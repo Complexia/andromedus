@@ -119,6 +119,7 @@ function extractWsCredentials(request: Request, url: URL): {
 } {
   let publishableKey =
     url.searchParams.get("publishableKey")?.trim() ||
+    request.headers.get("x-andromedus-publishable-key")?.trim() ||
     request.headers.get("x-durango-publishable-key")?.trim() ||
     null;
   let token = url.searchParams.get("token")?.trim() || extractBearerToken(request);
@@ -417,7 +418,11 @@ export async function handleWorkerFetch(
   }
 
   // 5. Server HTTP API (requires server or admin API key)
-  const serverKey = extractBearerToken(request) ?? request.headers.get("x-durango-live-key")?.trim() ?? null;
+  const serverKey =
+    extractBearerToken(request) ||
+    request.headers.get("x-andromedus-key")?.trim() ||
+    request.headers.get("x-durango-live-key")?.trim() ||
+    null;
   const matchedServerKey = await verifyApiKey(serverKey, project.apiKeys, ["server", "admin"]);
   if (!matchedServerKey) {
     return jsonWithCors(

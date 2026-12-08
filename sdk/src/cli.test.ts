@@ -53,7 +53,7 @@ describe("andromedus CLI", () => {
       const h = createTestIo(dir);
       expect(await runCli(["--help"], h.io)).toBe(0);
       const helpText = h.out.join("\n");
-      expect(helpText).toContain("andromedus v0.2.1");
+      expect(helpText).toContain("andromedus v0.2.2");
       expect(helpText).toContain("dev --cloud");
       expect(helpText).toContain("claim [token]");
       expect(helpText).toContain("state incr <key> [delta] [--by <n>] [--shard <key>]");
@@ -61,7 +61,7 @@ describe("andromedus CLI", () => {
 
       const v = createTestIo(dir);
       expect(await runCli(["-v"], v.io)).toBe(0);
-      expect(v.out).toEqual(["0.2.1"]);
+      expect(v.out).toEqual(["0.2.2"]);
 
       const c = createTestIo(dir);
       expect(await runCli(["console"], c.io)).toBe(0);
@@ -87,6 +87,32 @@ describe("andromedus CLI", () => {
       const status = JSON.parse(statusIo.out.join("\n"));
       expect(status.project).toBe("acme-board");
       expect(status.url).toBe("https://api.andromedus.dev");
+      expect(status.hasJwtSecret).toBe(false);
+
+      const humanNotSetIo = createTestIo(dir);
+      expect(await runCli(["status"], humanNotSetIo.io)).toBe(0);
+      expect(humanNotSetIo.out).toContain("Secret key:      not set");
+      expect(humanNotSetIo.out).toContain("JWT secret:      not set");
+      expect(humanNotSetIo.out.indexOf("JWT secret:      not set")).toBe(
+        humanNotSetIo.out.indexOf("Secret key:      not set") + 1,
+      );
+
+      const humanConfiguredIo = createTestIo(dir, {
+        ANDROMEDUS_SECRET_KEY: "and_sec_demo",
+        ANDROMEDUS_JWT_SECRET: "and_jwt_demo",
+      });
+      expect(await runCli(["status"], humanConfiguredIo.io)).toBe(0);
+      expect(humanConfiguredIo.out).toContain("Secret key:      configured");
+      expect(humanConfiguredIo.out).toContain("JWT secret:      configured");
+      expect(humanConfiguredIo.out.indexOf("JWT secret:      configured")).toBe(
+        humanConfiguredIo.out.indexOf("Secret key:      configured") + 1,
+      );
+
+      const legacyJwtIo = createTestIo(dir, {
+        DURANGO_LIVE_JWT_SECRET: ["legacy", "jwt", "fixture"].join("_"),
+      });
+      expect(await runCli(["status", "--json"], legacyJwtIo.io)).toBe(0);
+      expect(JSON.parse(legacyJwtIo.out.join("\n")).hasJwtSecret).toBe(true);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -408,6 +434,7 @@ describe("andromedus CLI", () => {
       expect(status.project).toBe("from-env-local");
       expect(status.hasPublishableKey).toBe(true);
       expect(status.hasSecretKey).toBe(true);
+      expect(status.hasJwtSecret).toBe(true);
       expect(status.consoleUrl).toBe("https://andromedus.dev");
 
       // 2. Explicit io.env overrides .env.local, and CLI flags override io.env

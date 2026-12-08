@@ -1,16 +1,16 @@
 export {
+  AndromedusClient,
+  AndromedusClientPool,
   DurangoLiveClient,
-  DurangoLiveClient as AndromedusClient,
   DurangoLiveClientPool,
-  DurangoLiveClientPool as AndromedusClientPool,
   buildLiveWebSocketUrl,
+  createAndromedusClient,
+  createAndromedusClientPool,
   createLiveClient,
-  createLiveClient as createAndromedusClient,
   createLiveClientPool,
-  createLiveClientPool as createAndromedusClientPool,
+  type AndromedusClientOptions,
   type AuthListener,
   type DurangoLiveClientOptions,
-  type DurangoLiveClientOptions as AndromedusClientOptions,
   type ErrorListener,
   type EventListener,
   type PresenceHandle,
@@ -22,8 +22,10 @@ export {
 } from "./client.js";
 
 export {
+  AndromedusError,
   DurangoLiveError,
-  DurangoLiveError as AndromedusError,
+  LEGACY_WEBHOOK_SIGNATURE_HEADER,
+  LEGACY_WEBHOOK_TIMESTAMP_HEADER,
   WEBHOOK_SIGNATURE_HEADER,
   WEBHOOK_TIMESTAMP_HEADER,
   WS_SUBPROTOCOL_AUTH_PREFIX,

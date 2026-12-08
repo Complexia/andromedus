@@ -720,4 +720,68 @@ describe("Worker entrypoint routing, auth, CORS, cache invalidation, and Server 
       expect(await badRes.json()).toMatchObject({ error: "invalid" });
     }
   });
+
+  test("accepts both X-Andromedus-* and legacy X-Durango-* auth headers on WS and HTTP APIs", async () => {
+    const mockNs = createMockLiveHubNamespace();
+    const { config, pubKey, serverKey } = await makeProjectConfig({
+      allowedOrigins: ["*"],
+      authConfig: { mode: "open", jwksUrl: null, issuer: null, audience: null, allowAnonymous: true },
+    });
+    const env: LiveEnv = {
+      LIVE_HUB: mockNs.namespace,
+      LIVE_DOMAIN: "api.andromedus.dev",
+      DURANGO_LIVE_STATIC_PROJECTS_JSON: JSON.stringify([config]),
+    };
+
+    // WS with new x-andromedus-publishable-key
+    const wsNew = await handleWorkerFetch(
+      new Request("https://api.andromedus.dev/v1/projects/acme/ws", {
+        headers: {
+          upgrade: "websocket",
+          "x-andromedus-publishable-key": pubKey,
+        },
+      }),
+      env,
+    );
+    expect(wsNew.status).toBe(200);
+
+    // WS with legacy x-durango-publishable-key
+    const wsLegacy = await handleWorkerFetch(
+      new Request("https://api.andromedus.dev/v1/projects/acme/ws", {
+        headers: {
+          upgrade: "websocket",
+          "x-durango-publishable-key": pubKey,
+        },
+      }),
+      env,
+    );
+    expect(wsLegacy.status).toBe(200);
+
+    // Server HTTP API with new x-andromedus-key
+    const httpNew = await handleWorkerFetch(
+      new Request("https://api.andromedus.dev/v1/projects/acme/stats", {
+        headers: { "x-andromedus-key": serverKey },
+      }),
+      env,
+    );
+    expect(httpNew.status).toBe(200);
+
+    // Server HTTP API with legacy x-durango-live-key
+    const httpLegacy = await handleWorkerFetch(
+      new Request("https://api.andromedus.dev/v1/projects/acme/stats", {
+        headers: { "x-durango-live-key": serverKey },
+      }),
+      env,
+    );
+    expect(httpLegacy.status).toBe(200);
+
+    // Server HTTP API with Authorization: Bearer still works
+    const httpBearer = await handleWorkerFetch(
+      new Request("https://api.andromedus.dev/v1/projects/acme/stats", {
+        headers: { authorization: `Bearer ${serverKey}` },
+      }),
+      env,
+    );
+    expect(httpBearer.status).toBe(200);
+  });
 });

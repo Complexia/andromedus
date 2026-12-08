@@ -24,6 +24,8 @@ import {
 import { signWebhookPayload, type FetchLike } from "./server.js";
 import {
   DurangoLiveError,
+  LEGACY_WEBHOOK_SIGNATURE_HEADER,
+  LEGACY_WEBHOOK_TIMESTAMP_HEADER,
   WEBHOOK_SIGNATURE_HEADER,
   WEBHOOK_TIMESTAMP_HEADER,
   WS_SUBPROTOCOL_AUTH_PREFIX,
@@ -233,11 +235,11 @@ export function loadOrCreateLocalCredentials(
     publishableKey:
       options?.overrides?.publishableKey ??
       existing?.publishableKey ??
-      `dl_pub_local_${randomBytes(16).toString("hex")}`,
+      `and_pub_local_${randomBytes(16).toString("hex")}`,
     secretKey:
       options?.overrides?.secretKey ??
       existing?.secretKey ??
-      `dl_sec_local_${randomBytes(24).toString("hex")}`,
+      `and_sec_local_${randomBytes(24).toString("hex")}`,
     signingSecret:
       options?.overrides?.signingSecret ??
       existing?.signingSecret ??
@@ -750,7 +752,8 @@ function buildCorsHeaders(origin: string | null): Record<string, string> {
   const headers: Record<string, string> = {
     "access-control-allow-origin": origin ?? "*",
     "access-control-allow-methods": "GET, POST, OPTIONS",
-    "access-control-allow-headers": "Authorization, Content-Type, X-Durango-Live-Key, X-Durango-Publishable-Key",
+    "access-control-allow-headers":
+      "Authorization, Content-Type, X-Andromedus-Key, X-Andromedus-Publishable-Key, X-Durango-Live-Key, X-Durango-Publishable-Key",
     "access-control-max-age": "86400",
     "cache-control": "no-store",
   };
@@ -1301,10 +1304,14 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
     const headers: Record<string, string> = {
       ...(extraHeaders ?? {}),
       "content-type": "application/json",
+      "x-andromedus-event": eventType,
+      "x-andromedus-project": credentials.project,
       "x-durango-live-event": eventType,
       "x-durango-live-project": credentials.project,
       [WEBHOOK_SIGNATURE_HEADER]: signature,
       [WEBHOOK_TIMESTAMP_HEADER]: String(timestampSec),
+      [LEGACY_WEBHOOK_SIGNATURE_HEADER]: signature,
+      [LEGACY_WEBHOOK_TIMESTAMP_HEADER]: String(timestampSec),
     };
     return fetchImpl(webhookUrl, { method: "POST", headers, body });
   };
@@ -1609,7 +1616,10 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
     }
 
     // Server HTTP API authentication
-    const providedKey = extractBearer(getHdr("authorization") ?? undefined) ?? getHdr("x-durango-live-key");
+    const providedKey =
+      extractBearer(getHdr("authorization") ?? undefined) ??
+      getHdr("x-andromedus-key") ??
+      getHdr("x-durango-live-key");
     if (!providedKey || !constantTimeStringEqual(providedKey, credentials.secretKey)) {
       sendJson(res, 401, { error: "unauthorized", message: "Valid server or admin API key required." }, cors);
       return;
@@ -2404,7 +2414,10 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
       return { ok: false, status: 429, body: { error: "limit_exceeded", message: "Too many local connections." } };
     }
 
-    let publishableKey = url.searchParams.get("publishableKey")?.trim() || getHdr("x-durango-publishable-key");
+    let publishableKey =
+      url.searchParams.get("publishableKey")?.trim() ||
+      getHdr("x-andromedus-publishable-key") ||
+      getHdr("x-durango-publishable-key");
     let token = url.searchParams.get("token")?.trim() || extractBearer(getHdr("authorization") ?? undefined);
     const offeredProtocols = parseWebSocketProtocols(getHdr("sec-websocket-protocol") ?? undefined);
 

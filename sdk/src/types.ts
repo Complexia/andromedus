@@ -23,10 +23,12 @@ export type LiveErrorCode =
 export const WS_SUBPROTOCOL_V1 = "durango-live.v1";
 export const WS_SUBPROTOCOL_PK_PREFIX = "durango-live.pk.";
 export const WS_SUBPROTOCOL_AUTH_PREFIX = "durango-live.auth.";
-export const WEBHOOK_SIGNATURE_HEADER = "X-Durango-Live-Signature";
-export const WEBHOOK_TIMESTAMP_HEADER = "X-Durango-Live-Timestamp";
+export const WEBHOOK_SIGNATURE_HEADER = "X-Andromedus-Signature";
+export const WEBHOOK_TIMESTAMP_HEADER = "X-Andromedus-Timestamp";
+export const LEGACY_WEBHOOK_SIGNATURE_HEADER = "X-Durango-Live-Signature";
+export const LEGACY_WEBHOOK_TIMESTAMP_HEADER = "X-Durango-Live-Timestamp";
 
-export class DurangoLiveError extends Error {
+export class AndromedusError extends Error {
   readonly code: LiveErrorCode;
   readonly status: number;
   readonly topic?: string;
@@ -38,13 +40,17 @@ export class DurangoLiveError extends Error {
     options?: { status?: number; topic?: string; details?: unknown; cause?: unknown },
   ) {
     super(message, options?.cause !== undefined ? { cause: options.cause } : undefined);
-    this.name = "DurangoLiveError";
+    this.name = "AndromedusError";
     this.code = code;
     this.status = options?.status ?? errorCodeToStatus(code);
     this.topic = options?.topic;
     this.details = options?.details;
   }
 }
+
+/** Backwards-compatible alias for `AndromedusError`. */
+export const DurangoLiveError = AndromedusError;
+export type DurangoLiveError = AndromedusError;
 
 export function errorCodeToStatus(code: LiveErrorCode): number {
   switch (code) {

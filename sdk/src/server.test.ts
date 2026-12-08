@@ -1,6 +1,14 @@
 import { describe, expect, test } from "bun:test";
 import {
+  AndromedusError,
+  AndromedusServer,
   DurangoLiveError,
+  DurangoLiveServer,
+  LEGACY_WEBHOOK_SIGNATURE_HEADER,
+  LEGACY_WEBHOOK_TIMESTAMP_HEADER,
+  WEBHOOK_SIGNATURE_HEADER,
+  WEBHOOK_TIMESTAMP_HEADER,
+  createAndromedusServer,
   createClientToken,
   createLiveServer,
   signWebhookPayload,
@@ -256,8 +264,10 @@ describe("DurangoLiveServer", () => {
       await server.publish("a", { event: "x", payload: 1 });
       throw new Error("Expected throw");
     } catch (err) {
+      expect(err).toBeInstanceOf(AndromedusError);
       expect(err).toBeInstanceOf(DurangoLiveError);
-      const liveErr = err as DurangoLiveError;
+      const liveErr = err as AndromedusError;
+      expect(liveErr.name).toBe("AndromedusError");
       expect(liveErr.code).toBe("limit_exceeded");
       expect(liveErr.status).toBe(429);
       expect(liveErr.message).toBe("Monthly quota exceeded.");
@@ -285,9 +295,21 @@ describe("DurangoLiveServer", () => {
       await slowServer.stats();
       throw new Error("Expected timeout");
     } catch (err) {
+      expect(err).toBeInstanceOf(AndromedusError);
       expect(err).toBeInstanceOf(DurangoLiveError);
-      expect((err as DurangoLiveError).code).toBe("timeout");
+      expect((err as AndromedusError).name).toBe("AndromedusError");
+      expect((err as AndromedusError).code).toBe("timeout");
     }
+
+    // Verify primary AndromedusServer and legacy DurangoLiveServer alias share identity & error messages
+    expect(DurangoLiveServer).toBe(AndromedusServer);
+    expect(createLiveServer).toBe(createAndromedusServer);
+    expect(() => new AndromedusServer({ url: "https://api.andromedus.dev", secretKey: "" })).toThrow(
+      "AndromedusServer requires a non-empty `secretKey`.",
+    );
+    expect(() => new AndromedusServer({ url: "", secretKey: "and_sec_1" })).toThrow(
+      "AndromedusServer requires a non-empty `url`.",
+    );
   });
 
   test("forwards expectedVersion on state.set and maps 409 conflict to DurangoLiveError", async () => {
@@ -486,6 +508,98 @@ describe("verifyWebhookSignature", () => {
         secret,
         signatureHeader: null,
         timestampHeader: String(tsSec),
+        rawBody,
+        nowMs,
+      }),
+    ).toBe(false);
+  });
+
+  test("resolves X-Andromedus-* and legacy X-Durango-Live-* headers case-insensitively from Headers and plain objects", async () => {
+    expect(WEBHOOK_SIGNATURE_HEADER).toBe("X-Andromedus-Signature");
+    expect(WEBHOOK_TIMESTAMP_HEADER).toBe("X-Andromedus-Timestamp");
+    expect(LEGACY_WEBHOOK_SIGNATURE_HEADER).toBe("X-Durango-Live-Signature");
+    expect(LEGACY_WEBHOOK_TIMESTAMP_HEADER).toBe("X-Durango-Live-Timestamp");
+
+    const secret = ["whsec", "dual", "header", "test"].join("_");
+    const nowMs = 1_750_000_000_000;
+    const tsSec = Math.floor(nowMs / 1000);
+    const rawBody = JSON.stringify({ event: "queue.batch", messages: [{ id: "m1" }] });
+    const sig = await signWebhookPayload({ secret, timestamp: tsSec, rawBody });
+
+    // 1. Web Headers with primary X-Andromedus-* headers
+    const andromedusHeaders = new Headers({
+      "X-Andromedus-Signature": sig,
+      "X-Andromedus-Timestamp": String(tsSec),
+    });
+    expect(
+      await verifyWebhookSignature({
+        secret,
+        headers: andromedusHeaders,
+        rawBody,
+        nowMs,
+      }),
+    ).toBe(true);
+
+    // 2. Web Headers with legacy X-Durango-Live-* headers
+    const legacyHeaders = new Headers({
+      "X-Durango-Live-Signature": sig,
+      "X-Durango-Live-Timestamp": String(tsSec),
+    });
+    expect(
+      await verifyWebhookSignature({
+        secret,
+        headers: legacyHeaders,
+        rawBody,
+        nowMs,
+      }),
+    ).toBe(true);
+
+    // 3. Plain Record with mixed/lowercase X-Andromedus-* headers
+    expect(
+      await verifyWebhookSignature({
+        secret,
+        headers: {
+          "x-andromedus-signature": sig,
+          "X-ANDROMEDUS-TIMESTAMP": String(tsSec),
+        },
+        rawBody,
+        nowMs,
+      }),
+    ).toBe(true);
+
+    // 4. Plain Record with mixed/lowercase legacy X-Durango-Live-* headers
+    expect(
+      await verifyWebhookSignature({
+        secret,
+        headers: {
+          "x-durango-live-signature": sig,
+          "X-DURANGO-LIVE-TIMESTAMP": String(tsSec),
+        },
+        rawBody,
+        nowMs,
+      }),
+    ).toBe(true);
+
+    // 5. Prefers X-Andromedus-* over legacy X-Durango-Live-* when both are present
+    expect(
+      await verifyWebhookSignature({
+        secret,
+        headers: {
+          "X-Durango-Live-Signature": "v1=0000000000000000000000000000000000000000000000000000000000000000",
+          "X-Durango-Live-Timestamp": "1",
+          "x-andromedus-signature": sig,
+          "x-andromedus-timestamp": String(tsSec),
+        },
+        rawBody,
+        nowMs,
+      }),
+    ).toBe(true);
+
+    // 6. Fails cleanly when headers object lacks signature headers
+    expect(
+      await verifyWebhookSignature({
+        secret,
+        headers: { "content-type": "application/json" },
         rawBody,
         nowMs,
       }),

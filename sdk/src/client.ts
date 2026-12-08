@@ -1,5 +1,5 @@
 import {
-  DurangoLiveError,
+  AndromedusError,
   WS_SUBPROTOCOL_AUTH_PREFIX,
   WS_SUBPROTOCOL_PK_PREFIX,
   WS_SUBPROTOCOL_V1,
@@ -35,16 +35,16 @@ export type ResyncListener = (topic: string, seq: number) => void;
 export type PresenceListener<T = Record<string, unknown>> = (peers: LivePresencePeer<T>[]) => void;
 export type StatusListener = (status: LiveConnectionStatus) => void;
 export type AuthListener = (state: LiveAuthState) => void;
-export type ErrorListener = (error: DurangoLiveError) => void;
+export type ErrorListener = (error: AndromedusError) => void;
 
 export type TokenProvider = () => string | null | Promise<string | null>;
 
-export interface DurangoLiveClientOptions {
+export interface AndromedusClientOptions {
   /** Base Andromedus URL (e.g. "https://api.andromedus.dev", "https://my-app.api.andromedus.dev", or custom URL). */
   url: string;
   /** Project slug. When set and `url` does not already include `/v1/projects/`, connects to `/v1/projects/:slug/ws`. */
   project?: string;
-  /** Public publishable key (`dl_pub_...`) for client connections. */
+  /** Public publishable key (`and_pub_...`) for client connections. */
   publishableKey?: string;
   /** Explicit hub name (default `"global"`). */
   hub?: string;
@@ -96,7 +96,7 @@ export interface PresenceHandle<T extends Record<string, unknown> = Record<strin
 
 interface PendingAuthRequest {
   resolve: (state: LiveAuthState) => void;
-  reject: (err: DurangoLiveError) => void;
+  reject: (err: AndromedusError) => void;
   timer: ReturnType<typeof setTimeout> | null;
 }
 
@@ -212,7 +212,7 @@ export function buildLiveWebSocketUrl(options: {
 }): string {
   const raw = options.url.trim();
   if (!raw) {
-    throw new DurangoLiveError("invalid", "DurangoLiveClient requires a non-empty `url`.");
+    throw new AndromedusError("invalid", "AndromedusClient requires a non-empty `url`.");
   }
 
   let parsed: URL;
@@ -222,7 +222,7 @@ export function buildLiveWebSocketUrl(options: {
     const g = globalThis as { location?: { origin?: string } };
     const origin = g.location?.origin;
     if (!origin) {
-      throw new DurangoLiveError(
+      throw new AndromedusError(
         "invalid",
         `Relative URL ${JSON.stringify(raw)} requires a browser location. Pass an absolute URL such as "https://api.andromedus.dev".`,
       );
@@ -288,7 +288,7 @@ function createSocketWithFallback(
   return { ws, headersSent: false };
 }
 
-export class DurangoLiveClient {
+export class AndromedusClient {
   readonly url: string;
   readonly project?: string;
   readonly hub: string;
@@ -341,9 +341,9 @@ export class DurangoLiveClient {
   private readonly topicPeers = new Map<string, LivePresencePeer[]>();
   private readonly localPresence = new Map<string, Record<string, unknown>>();
 
-  constructor(options: DurangoLiveClientOptions) {
+  constructor(options: AndromedusClientOptions) {
     if (!options?.url || typeof options.url !== "string") {
-      throw new DurangoLiveError("invalid", "DurangoLiveClient requires an `url` option.");
+      throw new AndromedusError("invalid", "AndromedusClient requires an `url` option.");
     }
     this.url = options.url;
     this.project = options.project;
@@ -445,7 +445,7 @@ export class DurangoLiveClient {
     if (ws && (ws.readyState === WS_OPEN || ws.readyState === WS_CONNECTING)) {
       ws.close(1000, "client_disconnect");
     }
-    this.rejectPendingAuth(new DurangoLiveError("unavailable", "Connection closed before auth completed."));
+    this.rejectPendingAuth(new AndromedusError("unavailable", "Connection closed before auth completed."));
     this.setStatus("idle");
   }
 
@@ -626,7 +626,7 @@ export class DurangoLiveClient {
     }
   }
 
-  private emitError(error: DurangoLiveError): void {
+  private emitError(error: AndromedusError): void {
     for (const listener of this.errorListeners) {
       listener(error);
     }
@@ -670,9 +670,9 @@ export class DurangoLiveClient {
     if (typeof g.WebSocket === "function") {
       return g.WebSocket;
     }
-    throw new DurangoLiveError(
+    throw new AndromedusError(
       "unavailable",
-      "No WebSocket implementation found. Pass `WebSocket` in DurangoLiveClientOptions.",
+      "No WebSocket implementation found. Pass `WebSocket` in AndromedusClientOptions.",
     );
   }
 
@@ -794,7 +794,7 @@ export class DurangoLiveClient {
         entry.timer = setTimeout(() => {
           const idx = this.pendingAuthRequests.indexOf(entry);
           if (idx !== -1) this.pendingAuthRequests.splice(idx, 1);
-          reject(new DurangoLiveError("timeout", "Timed out waiting for auth_ok from Andromedus."));
+          reject(new AndromedusError("timeout", "Timed out waiting for auth_ok from Andromedus."));
         }, this.authTimeoutMs);
       }
       this.pendingAuthRequests.push(entry);
@@ -809,7 +809,7 @@ export class DurangoLiveClient {
     }
   }
 
-  private rejectPendingAuth(error: DurangoLiveError): void {
+  private rejectPendingAuth(error: AndromedusError): void {
     const queued = this.pendingAuthRequests.splice(0, this.pendingAuthRequests.length);
     for (const entry of queued) {
       if (entry.timer) clearTimeout(entry.timer);
@@ -836,9 +836,9 @@ export class DurangoLiveClient {
       if (!this.ws || this.ws.readyState !== WS_OPEN) return;
       void this.refreshAuth().catch((err) => {
         const liveErr =
-          err instanceof DurangoLiveError
+          err instanceof AndromedusError
             ? err
-            : new DurangoLiveError("unauthorized", err instanceof Error ? err.message : "Token refresh failed.", {
+            : new AndromedusError("unauthorized", err instanceof Error ? err.message : "Token refresh failed.", {
                 cause: err,
               });
         this.emitError(liveErr);
@@ -864,9 +864,9 @@ export class DurangoLiveClient {
         } catch (err) {
           if (gen !== this.connectGeneration) return;
           const liveErr =
-            err instanceof DurangoLiveError
+            err instanceof AndromedusError
               ? err
-              : new DurangoLiveError("unauthorized", err instanceof Error ? err.message : "Failed to fetch auth token.", {
+              : new AndromedusError("unauthorized", err instanceof Error ? err.message : "Failed to fetch auth token.", {
                   cause: err,
                 });
           this.emitError(liveErr);
@@ -882,9 +882,9 @@ export class DurangoLiveClient {
         WebSocketImpl = this.resolveWebSocketCtor();
       } catch (err) {
         const liveErr =
-          err instanceof DurangoLiveError
+          err instanceof AndromedusError
             ? err
-            : new DurangoLiveError("unavailable", "Unable to construct WebSocket.", { cause: err });
+            : new AndromedusError("unavailable", "Unable to construct WebSocket.", { cause: err });
         this.emitError(liveErr);
         this.setStatus("idle");
         return;
@@ -996,7 +996,7 @@ export class DurangoLiveClient {
         this.clearTokenRefreshTimer();
         this.awaitingInitialMessageAuth = false;
         this.rejectPendingAuth(
-          new DurangoLiveError("network", "WebSocket closed while waiting for auth acknowledgement."),
+          new AndromedusError("network", "WebSocket closed while waiting for auth acknowledgement."),
         );
 
         if (!this.shouldBeConnected()) {
@@ -1048,7 +1048,7 @@ export class DurangoLiveClient {
       }
 
       case "auth_error": {
-        const err = new DurangoLiveError(normalizeServerErrorCode(msg.code), msg.message, {
+        const err = new AndromedusError(normalizeServerErrorCode(msg.code), msg.message, {
           status: 401,
         });
         this.rejectPendingAuth(err);
@@ -1108,7 +1108,7 @@ export class DurangoLiveClient {
       case "error": {
         const serverErr: LiveServerError = msg;
         this.emitError(
-          new DurangoLiveError(normalizeServerErrorCode(serverErr.code), serverErr.message, {
+          new AndromedusError(normalizeServerErrorCode(serverErr.code), serverErr.message, {
             topic: serverErr.topic,
           }),
         );
@@ -1163,21 +1163,24 @@ export class DurangoLiveClient {
 }
 
 /** Create a new isomorphic Andromedus client. */
-export function createLiveClient(options: DurangoLiveClientOptions): DurangoLiveClient {
-  return new DurangoLiveClient(options);
+export function createAndromedusClient(options: AndromedusClientOptions): AndromedusClient {
+  return new AndromedusClient(options);
 }
 
+/** Backwards-compatible alias for `createAndromedusClient`. */
+export const createLiveClient = createAndromedusClient;
+
 /**
- * Pool for caching and sharing multiplexed `DurangoLiveClient` instances per `(hub, shardKey)`
+ * Pool for caching and sharing multiplexed `AndromedusClient` instances per `(hub, shardKey)`
  * across an application.
  */
-export class DurangoLiveClientPool {
-  private readonly defaults: DurangoLiveClientOptions;
-  private readonly clients = new Map<string, DurangoLiveClient>();
+export class AndromedusClientPool {
+  private readonly defaults: AndromedusClientOptions;
+  private readonly clients = new Map<string, AndromedusClient>();
   private currentToken: string | null;
   private currentGetToken?: TokenProvider;
 
-  constructor(defaults: DurangoLiveClientOptions) {
+  constructor(defaults: AndromedusClientOptions) {
     this.defaults = defaults;
     this.currentToken = defaults.token ?? null;
     this.currentGetToken = defaults.getToken;
@@ -1189,11 +1192,11 @@ export class DurangoLiveClientPool {
     return `${hub}\0${shardKey}`;
   }
 
-  get(opts?: LiveRoutingOptions): DurangoLiveClient {
+  get(opts?: LiveRoutingOptions): AndromedusClient {
     const key = this.keyFor(opts);
     let client = this.clients.get(key);
     if (!client) {
-      client = new DurangoLiveClient({
+      client = new AndromedusClient({
         ...this.defaults,
         hub: opts?.hub ?? this.defaults.hub,
         shardKey: opts?.shardKey ?? this.defaults.shardKey,
@@ -1233,16 +1236,17 @@ export class DurangoLiveClientPool {
   }
 }
 
-export function createLiveClientPool(options: DurangoLiveClientOptions): DurangoLiveClientPool {
-  return new DurangoLiveClientPool(options);
+export function createAndromedusClientPool(options: AndromedusClientOptions): AndromedusClientPool {
+  return new AndromedusClientPool(options);
 }
 
+/** Backwards-compatible alias for `createAndromedusClientPool`. */
+export const createLiveClientPool = createAndromedusClientPool;
+
 export {
-  DurangoLiveClient as AndromedusClient,
-  DurangoLiveClientPool as AndromedusClientPool,
-  createLiveClient as createAndromedusClient,
-  createLiveClientPool as createAndromedusClientPool,
-  type DurangoLiveClientOptions as AndromedusClientOptions,
+  AndromedusClient as DurangoLiveClient,
+  AndromedusClientPool as DurangoLiveClientPool,
+  type AndromedusClientOptions as DurangoLiveClientOptions,
 };
 
-export { DurangoLiveError, DurangoLiveError as AndromedusError } from "./types.js";
+export { AndromedusError, DurangoLiveError } from "./types.js";

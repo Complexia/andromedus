@@ -1,4 +1,6 @@
 import {
+  LEGACY_WEBHOOK_SIGNATURE_HEADER,
+  LEGACY_WEBHOOK_TIMESTAMP_HEADER,
   WEBHOOK_SIGNATURE_HEADER,
   WEBHOOK_TIMESTAMP_HEADER,
   signWebhookPayload,
@@ -1608,12 +1610,16 @@ export class StandaloneLiveHubCore {
     const timestampSec = Math.floor(this.now() / 1000);
     const headers = new Headers({
       "content-type": "application/json",
+      "x-andromedus-event": eventType,
+      "x-andromedus-project": this.context.projectSlug,
       "x-durango-live-event": eventType,
       "x-durango-live-project": this.context.projectSlug,
     });
     const signed = await signWebhookPayload(this.context.signingSecret, timestampSec, body);
     headers.set(WEBHOOK_SIGNATURE_HEADER, signed.header);
     headers.set(WEBHOOK_TIMESTAMP_HEADER, signed.timestamp);
+    headers.set(LEGACY_WEBHOOK_SIGNATURE_HEADER, signed.header);
+    headers.set(LEGACY_WEBHOOK_TIMESTAMP_HEADER, signed.timestamp);
 
     return this.fetchImpl(webhookUrl, {
       method: "POST",

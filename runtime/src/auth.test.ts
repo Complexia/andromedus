@@ -1,7 +1,12 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import {
+  LEGACY_WEBHOOK_SIGNATURE_HEADER,
+  LEGACY_WEBHOOK_TIMESTAMP_HEADER,
+  WEBHOOK_SIGNATURE_HEADER,
+  WEBHOOK_TIMESTAMP_HEADER,
   base64UrlEncodeBytes,
   base64UrlEncodeString,
+  buildCorsHeaders,
   clearJwksCache,
   isOriginAllowed,
   sha256Hex,
@@ -283,11 +288,22 @@ describe("API key verification, CORS origins, and HMAC webhooks", () => {
     const ts = 1_750_000_123;
 
     const signed = await signWebhookPayload(secret, ts, body);
+    expect(WEBHOOK_SIGNATURE_HEADER).toBe("X-Andromedus-Signature");
+    expect(WEBHOOK_TIMESTAMP_HEADER).toBe("X-Andromedus-Timestamp");
+    expect(LEGACY_WEBHOOK_SIGNATURE_HEADER).toBe("X-Durango-Live-Signature");
+    expect(LEGACY_WEBHOOK_TIMESTAMP_HEADER).toBe("X-Durango-Live-Timestamp");
     expect(signed.header.startsWith("v1=")).toBe(true);
     expect(signed.timestamp).toBe(String(ts));
     expect(await verifyWebhookSignature(secret, ts, body, signed.header)).toBe(true);
     expect(await verifyWebhookSignature(secret, ts + 1, body, signed.header)).toBe(false);
     expect(await verifyWebhookSignature("wrong-secret", ts, body, signed.header)).toBe(false);
     expect(await verifyWebhookSignature(secret, ts, `${body} `, signed.header)).toBe(false);
+
+    const cors = buildCorsHeaders("https://app.example.com", ["https://app.example.com"]);
+    const allowHeaders = cors.get("access-control-allow-headers") ?? "";
+    expect(allowHeaders).toContain("X-Andromedus-Key");
+    expect(allowHeaders).toContain("X-Andromedus-Publishable-Key");
+    expect(allowHeaders).toContain("X-Durango-Live-Key");
+    expect(allowHeaders).toContain("X-Durango-Publishable-Key");
   });
 });

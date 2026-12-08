@@ -403,16 +403,16 @@ export function usePresence<T extends Record<string, unknown> = Record<string, u
 export { DurangoLiveProvider as AndromedusProvider, type DurangoLiveProviderProps as AndromedusProviderProps };
 
 export {
+  AndromedusClient,
+  AndromedusClientPool,
   DurangoLiveClient,
-  DurangoLiveClient as AndromedusClient,
   DurangoLiveClientPool,
-  DurangoLiveClientPool as AndromedusClientPool,
+  createAndromedusClient,
+  createAndromedusClientPool,
   createLiveClient,
-  createLiveClient as createAndromedusClient,
   createLiveClientPool,
-  createLiveClientPool as createAndromedusClientPool,
+  type AndromedusClientOptions,
   type DurangoLiveClientOptions,
-  type DurangoLiveClientOptions as AndromedusClientOptions,
 } from "./client.js";
 export type {
   LiveAuthState,

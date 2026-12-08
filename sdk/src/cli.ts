@@ -36,7 +36,7 @@ export {
 const DEFAULT_EDGE_URL = "https://api.andromedus.dev";
 const DEFAULT_CONTROL_URL = "https://andromedus.dev";
 const CONSOLE_URL = "https://andromedus.dev";
-const CLI_VERSION = "0.2.1";
+const CLI_VERSION = "0.2.2";
 
 const BOOLEAN_FLAGS = new Set([
   "help",
@@ -368,7 +368,12 @@ function resolveRuntimeConfig(flags: Record<string, string | boolean>, io: CliIo
     envString(io.env, "ANDROMEDUS_PUBLISHABLE_KEY") ??
     envString(io.env, "DURANGO_LIVE_PUBLISHABLE_KEY");
 
-  return { url, project, secretKey, publishableKey, configPath: file?.path ?? null };
+  const jwtSecret =
+    flagString(flags, "secret") ??
+    envString(io.env, "ANDROMEDUS_JWT_SECRET") ??
+    envString(io.env, "DURANGO_LIVE_JWT_SECRET");
+
+  return { url, project, secretKey, publishableKey, jwtSecret, configPath: file?.path ?? null };
 }
 
 function parseJsonArg(raw: string, label: string): unknown {
@@ -898,6 +903,7 @@ export async function runCli(argv: readonly string[], customIo?: Partial<CliIo>)
         configFile: cfg.configPath,
         hasPublishableKey: Boolean(cfg.publishableKey),
         hasSecretKey: Boolean(cfg.secretKey),
+        hasJwtSecret: Boolean(cfg.jwtSecret),
         consoleUrl: CONSOLE_URL,
       };
       if (asJson) {
@@ -908,6 +914,7 @@ export async function runCli(argv: readonly string[], customIo?: Partial<CliIo>)
         io.stdout(`Config file:     ${summary.configFile ?? "(none)"}`);
         io.stdout(`Publishable key: ${summary.hasPublishableKey ? "configured" : "not set"}`);
         io.stdout(`Secret key:      ${summary.hasSecretKey ? "configured" : "not set"}`);
+        io.stdout(`JWT secret:      ${summary.hasJwtSecret ? "configured" : "not set"}`);
         io.stdout(`Console:         ${summary.consoleUrl}`);
       }
       return 0;
@@ -942,10 +949,7 @@ export async function runCli(argv: readonly string[], customIo?: Partial<CliIo>)
       if (!userId) {
         throw new Error("Missing --user <id>.");
       }
-      const secret =
-        flagString(flags, "secret") ??
-        envString(io.env, "ANDROMEDUS_JWT_SECRET") ??
-        envString(io.env, "DURANGO_LIVE_JWT_SECRET");
+      const secret = resolveRuntimeConfig(flags, io).jwtSecret;
       if (!secret) {
         throw new Error("Missing signing secret. Pass --secret <key> or set ANDROMEDUS_JWT_SECRET.");
       }

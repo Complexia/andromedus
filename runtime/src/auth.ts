@@ -508,7 +508,7 @@ export function buildCorsHeaders(origin: string | null, allowedOrigins: string[]
   headers.set("access-control-allow-methods", "GET, POST, OPTIONS");
   headers.set(
     "access-control-allow-headers",
-    "Authorization, Content-Type, X-Durango-Live-Key, X-Durango-Publishable-Key",
+    "Authorization, Content-Type, X-Andromedus-Key, X-Andromedus-Publishable-Key, X-Durango-Live-Key, X-Durango-Publishable-Key",
   );
   headers.set("access-control-max-age", "86400");
   return headers;
@@ -518,8 +518,10 @@ export function buildCorsHeaders(origin: string | null, allowedOrigins: string[]
 // Outgoing HMAC-SHA256 Webhook signer
 // ---------------------------------------------------------------------------
 
-export const WEBHOOK_SIGNATURE_HEADER = "X-Durango-Live-Signature";
-export const WEBHOOK_TIMESTAMP_HEADER = "X-Durango-Live-Timestamp";
+export const WEBHOOK_SIGNATURE_HEADER = "X-Andromedus-Signature";
+export const WEBHOOK_TIMESTAMP_HEADER = "X-Andromedus-Timestamp";
+export const LEGACY_WEBHOOK_SIGNATURE_HEADER = "X-Durango-Live-Signature";
+export const LEGACY_WEBHOOK_TIMESTAMP_HEADER = "X-Durango-Live-Timestamp";
 
 export interface SignedWebhookHeaders {
   signature: string;

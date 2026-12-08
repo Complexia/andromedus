@@ -1,6 +1,8 @@
 import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
 import {
+  LEGACY_WEBHOOK_SIGNATURE_HEADER,
+  LEGACY_WEBHOOK_TIMESTAMP_HEADER,
   signHs256Jwt,
   verifyWebhookSignature,
   WEBHOOK_SIGNATURE_HEADER,
@@ -312,7 +314,14 @@ describe("Tier limit enforcement", () => {
 describe("Jobs, Queues + DLQ, HMAC webhook delivery, and Workflows", () => {
   test("dispatches scheduled jobs via HMAC-SHA256 signed webhooks with retry backoff", async () => {
     const signingSecret = "whsec_jobs_123";
-    const calls: Array<{ url: string; sig: string | null; ts: string | null; body: string }> = [];
+    const calls: Array<{
+      url: string;
+      sig: string | null;
+      ts: string | null;
+      legacySig: string | null;
+      legacyTs: string | null;
+      body: string;
+    }> = [];
     let attemptNum = 0;
 
     const mockFetch = (async (input: string | URL | Request, init?: RequestInit) => {
@@ -322,6 +331,8 @@ describe("Jobs, Queues + DLQ, HMAC webhook delivery, and Workflows", () => {
         url: String(input),
         sig: headers.get(WEBHOOK_SIGNATURE_HEADER),
         ts: headers.get(WEBHOOK_TIMESTAMP_HEADER),
+        legacySig: headers.get(LEGACY_WEBHOOK_SIGNATURE_HEADER),
+        legacyTs: headers.get(LEGACY_WEBHOOK_TIMESTAMP_HEADER),
         body: String(init?.body ?? ""),
       });
       if (attemptNum === 1) {
@@ -355,10 +366,15 @@ describe("Jobs, Queues + DLQ, HMAC webhook delivery, and Workflows", () => {
     expect(afterFail.attempts).toBe(1);
     expect(afterFail.lastError).toContain("500");
 
-    // Verify HMAC signature on webhook request
+    // Verify HMAC signature on webhook request (both Andromedus and legacy headers)
     expect(calls[0]!.url).toBe("https://hooks.acme.io/jobs");
+    expect(calls[0]!.sig).toBe(calls[0]!.legacySig);
+    expect(calls[0]!.ts).toBe(calls[0]!.legacyTs);
     expect(
       await verifyWebhookSignature(signingSecret, calls[0]!.ts!, calls[0]!.body, calls[0]!.sig!),
+    ).toBe(true);
+    expect(
+      await verifyWebhookSignature(signingSecret, calls[0]!.legacyTs!, calls[0]!.body, calls[0]!.legacySig!),
     ).toBe(true);
 
     // Advance 2s -> attempt 2 succeeds
@@ -376,12 +392,19 @@ describe("Jobs, Queues + DLQ, HMAC webhook delivery, and Workflows", () => {
     const mockFetch = (async (_input: string | URL | Request, init?: RequestInit) => {
       const headers = new Headers(init?.headers);
       const rawBody = String(init?.body ?? "");
-      const sigValid = await verifyWebhookSignature(
-        signingSecret,
-        headers.get(WEBHOOK_TIMESTAMP_HEADER)!,
-        rawBody,
-        headers.get(WEBHOOK_SIGNATURE_HEADER)!,
-      );
+      const sigValid =
+        (await verifyWebhookSignature(
+          signingSecret,
+          headers.get(WEBHOOK_TIMESTAMP_HEADER)!,
+          rawBody,
+          headers.get(WEBHOOK_SIGNATURE_HEADER)!,
+        )) &&
+        (await verifyWebhookSignature(
+          signingSecret,
+          headers.get(LEGACY_WEBHOOK_TIMESTAMP_HEADER)!,
+          rawBody,
+          headers.get(LEGACY_WEBHOOK_SIGNATURE_HEADER)!,
+        ));
       const parsed = JSON.parse(rawBody) as { messages: Array<{ id: string }> };
       deliveredBatches.push({ sigValid, messageCount: parsed.messages.length });
       if (shouldFailId && parsed.messages.some((m) => m.id === shouldFailId)) {

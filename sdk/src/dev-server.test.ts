@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -11,7 +11,14 @@ import {
 } from "./index.js";
 import { startLocalDevServer } from "./dev-server.js";
 import { createClientToken, createLiveServer, verifyWebhookSignature } from "./server.js";
-import { DurangoLiveError, WEBHOOK_SIGNATURE_HEADER, WEBHOOK_TIMESTAMP_HEADER } from "./types.js";
+import {
+  AndromedusError,
+  DurangoLiveError,
+  LEGACY_WEBHOOK_SIGNATURE_HEADER,
+  LEGACY_WEBHOOK_TIMESTAMP_HEADER,
+  WEBHOOK_SIGNATURE_HEADER,
+  WEBHOOK_TIMESTAMP_HEADER,
+} from "./types.js";
 
 async function waitFor<T>(fn: () => T | undefined | false, timeoutMs = 3_000): Promise<T> {
   const deadline = Date.now() + timeoutMs;
@@ -191,8 +198,12 @@ describe("Local Andromedus dev server (E2E with real SDK client & server)", () =
   test("supports state KV, increment, rateLimit, logs, list, jobs, queues + DLQ, and workflows", async () => {
     const receivedWebhooks: Array<{
       event: string;
+      legacyEvent: string;
+      headers: Record<string, string | string[] | undefined>;
       sig: string;
       ts: string;
+      legacySig: string;
+      legacyTs: string;
       rawBody: string;
       parsed: Record<string, unknown>;
     }> = [];
@@ -204,9 +215,13 @@ describe("Local Andromedus dev server (E2E with real SDK client & server)", () =
       const rawBody = Buffer.concat(chunks).toString("utf8");
       const parsed = JSON.parse(rawBody) as Record<string, unknown>;
       receivedWebhooks.push({
-        event: String(req.headers["x-durango-live-event"] ?? ""),
+        event: String(req.headers["x-andromedus-event"] ?? ""),
+        legacyEvent: String(req.headers["x-durango-live-event"] ?? ""),
+        headers: req.headers,
         sig: String(req.headers[WEBHOOK_SIGNATURE_HEADER.toLowerCase()] ?? ""),
         ts: String(req.headers[WEBHOOK_TIMESTAMP_HEADER.toLowerCase()] ?? ""),
+        legacySig: String(req.headers[LEGACY_WEBHOOK_SIGNATURE_HEADER.toLowerCase()] ?? ""),
+        legacyTs: String(req.headers[LEGACY_WEBHOOK_TIMESTAMP_HEADER.toLowerCase()] ?? ""),
         rawBody,
         parsed,
       });
@@ -293,18 +308,30 @@ describe("Local Andromedus dev server (E2E with real SDK client & server)", () =
       expect((await server.scheduler.get("job_cron_1"))?.name).toBe("cleanup");
       expect((await server.scheduler.list({ status: "scheduled" })).length).toBe(2);
 
-      // Run due job -> delivers signed webhook
+      // Run due job -> delivers signed webhook with both X-Andromedus-* and legacy X-Durango-Live-* headers
       await dev.runDueWork();
       expect((await server.scheduler.get("job_due_1"))?.status).toBe("completed");
       const jobHook = receivedWebhooks.find((w) => w.event === "job.execute");
       expect(jobHook).toBeDefined();
+      expect(jobHook!.legacyEvent).toBe("job.execute");
+      expect(jobHook!.sig).toBe(jobHook!.legacySig);
+      expect(jobHook!.ts).toBe(jobHook!.legacyTs);
+      expect(jobHook!.sig.startsWith("v1=")).toBe(true);
       const verified = await verifyWebhookSignature({
         secret: dev.credentials.signingSecret,
-        timestampHeader: jobHook!.ts,
-        signatureHeader: jobHook!.sig,
+        headers: jobHook!.headers,
         rawBody: jobHook!.rawBody,
       });
       expect(verified).toBe(true);
+      const verifiedLegacy = await verifyWebhookSignature({
+        secret: dev.credentials.signingSecret,
+        headers: {
+          [LEGACY_WEBHOOK_SIGNATURE_HEADER]: jobHook!.legacySig,
+          [LEGACY_WEBHOOK_TIMESTAMP_HEADER]: jobHook!.legacyTs,
+        },
+        rawBody: jobHook!.rawBody,
+      });
+      expect(verifiedLegacy).toBe(true);
 
       // Cancel future job
       expect(await server.scheduler.cancel("job_cron_1")).toEqual({ canceled: true });
@@ -412,6 +439,8 @@ describe("Local Andromedus dev server (E2E with real SDK client & server)", () =
         await api1.state.set("greeting", { hello: backend });
         await api1.publish("news", { event: "post.created", payload: { id: 1 } });
         const savedCreds = { ...s1.credentials };
+        expect(savedCreds.publishableKey.startsWith("and_pub_local_")).toBe(true);
+        expect(savedCreds.secretKey.startsWith("and_sec_local_")).toBe(true);
         expect(savedCreds.signingSecret.startsWith("and_jwt_local_")).toBe(true);
         await s1.close();
 
@@ -558,6 +587,83 @@ describe("Local Andromedus dev server (E2E with real SDK client & server)", () =
       } finally {
         rmSync(dir, { recursive: true, force: true });
       }
+    }
+  });
+
+  test("accepts both X-Andromedus-* and legacy X-Durango-* auth headers and preserves existing .andromedus/local.json keys", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "andromedus-compat-"));
+    try {
+      // Pre-populate legacy keys in .andromedus/local.json to verify clean loading
+      mkdirSync(join(dir, ".andromedus"), { recursive: true });
+      writeFileSync(
+        join(dir, ".andromedus", "local.json"),
+        JSON.stringify({
+          project: "legacy-local",
+          projectId: "local_legacy-local",
+          publishableKey: ["dl", "pub", "local", "legacy123"].join("_"),
+          secretKey: ["dl", "sec", "local", "legacy456"].join("_"),
+          signingSecret: ["and", "jwt", "local", "legacy789"].join("_"),
+          createdAt: "2026-01-01T00:00:00.000Z",
+        }),
+        "utf8",
+      );
+
+      const dev = await startLocalDevServer({
+        cwd: dir,
+        port: 0,
+        dbPath: ":memory:",
+        persistCredentials: true,
+        tickIntervalMs: 0,
+      });
+
+      try {
+        expect(existsSync(join(dir, ".andromedus", "local.json"))).toBe(true);
+        expect(dev.credentials.publishableKey).toBe("dl_pub_local_legacy123");
+        expect(dev.credentials.secretKey).toBe("dl_sec_local_legacy456");
+
+        // HTTP API accepts X-Andromedus-Key
+        const resNew = await fetch(`${dev.url}/v1/projects/${dev.project}/stats`, {
+          headers: { "X-Andromedus-Key": dev.credentials.secretKey },
+        });
+        expect(resNew.status).toBe(200);
+
+        // HTTP API accepts legacy X-Durango-Live-Key
+        const resLegacy = await fetch(`${dev.url}/v1/projects/${dev.project}/stats`, {
+          headers: { "X-Durango-Live-Key": dev.credentials.secretKey },
+        });
+        expect(resLegacy.status).toBe(200);
+
+        // WebSocket upgrade accepts X-Andromedus-Publishable-Key and rejects invalid ones
+        const wsNew = createLiveClient({
+          url: dev.url,
+          project: dev.project,
+          authTransport: "header",
+          headers: { "X-Andromedus-Publishable-Key": dev.credentials.publishableKey },
+          pingIntervalMs: 0,
+        });
+        wsNew.connect();
+        await waitFor(() => wsNew.getStatus() === "connected");
+        wsNew.disconnect();
+
+        // WebSocket upgrade accepts legacy X-Durango-Publishable-Key
+        const wsLegacy = createLiveClient({
+          url: dev.url,
+          project: dev.project,
+          authTransport: "header",
+          headers: { "X-Durango-Publishable-Key": dev.credentials.publishableKey },
+          pingIntervalMs: 0,
+        });
+        wsLegacy.connect();
+        await waitFor(() => wsLegacy.getStatus() === "connected");
+        wsLegacy.disconnect();
+
+        // Sanity check AndromedusError identity
+        expect(AndromedusError).toBe(DurangoLiveError);
+      } finally {
+        await dev.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });

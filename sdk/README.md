@@ -126,7 +126,7 @@ import {
 const live = createLiveServer({
   url: process.env.ANDROMEDUS_URL!,
   project: process.env.ANDROMEDUS_PROJECT!,
-  secretKey: process.env.ANDROMEDUS_SECRET_KEY!,
+  secretKey: process.env.ANDROMEDUS_SECRET_KEY!, // and_sec_...
 });
 
 // Push a direct delta to subscribed clients with zero DB reads
@@ -146,6 +146,13 @@ const token = await createClientToken({
   secret: process.env.ANDROMEDUS_JWT_SECRET!,
   user: { id: "u_1", email: "ada@example.com", name: "Ada" },
   expiresInSeconds: 3600,
+});
+
+// Verify incoming webhook signatures (reads X-Andromedus-* with legacy X-Durango-Live-* fallback)
+const isValid = await verifyWebhookSignature({
+  secret: process.env.ANDROMEDUS_JWT_SECRET!,
+  headers: req.headers,
+  rawBody,
 });
 ```
 

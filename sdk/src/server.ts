@@ -1,5 +1,9 @@
 import {
-  DurangoLiveError,
+  AndromedusError,
+  LEGACY_WEBHOOK_SIGNATURE_HEADER,
+  LEGACY_WEBHOOK_TIMESTAMP_HEADER,
+  WEBHOOK_SIGNATURE_HEADER,
+  WEBHOOK_TIMESTAMP_HEADER,
   type AppendLogOptions,
   type DeadLetterMessage,
   type InvalidateResult,
@@ -34,12 +38,12 @@ const textEncoder = new TextEncoder();
 
 export type FetchLike = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
 
-export interface DurangoLiveServerOptions {
+export interface AndromedusServerOptions {
   /** Base Andromedus URL (e.g. "https://api.andromedus.dev" or "https://my-app.api.andromedus.dev"). */
   url: string;
   /** Project slug. When set and `url` does not already include `/v1/projects/`, targets `/v1/projects/:slug/...`. */
   project?: string;
-  /** Project secret key (`dl_sec_...`) sent as `Authorization: Bearer <secretKey>`. */
+  /** Project secret key (`and_sec_...`) sent as `Authorization: Bearer <secretKey>`. */
   secretKey: string;
   /** Optional custom `fetch` implementation (defaults to `globalThis.fetch`). */
   fetch?: FetchLike;
@@ -47,7 +51,7 @@ export interface DurangoLiveServerOptions {
   timeoutMs?: number;
 }
 
-export interface DurangoLiveStateClient {
+export interface AndromedusStateClient {
   get: <T = unknown>(key: string, opts?: LiveRoutingOptions) => Promise<LiveStateEntry<T> | null>;
   set: <T = unknown>(key: string, value: T, opts?: StateWriteOptions) => Promise<LiveStateEntry<T>>;
   delete: (key: string, opts?: StateDeleteOptions) => Promise<{ deleted: boolean }>;
@@ -67,7 +71,7 @@ export interface DurangoLiveStateClient {
   ) => Promise<LiveStateEntry<T>[]>;
 }
 
-export interface DurangoLiveSchedulerClient {
+export interface AndromedusSchedulerClient {
   runAfter: <T = unknown>(
     delayMs: number,
     name: string,
@@ -97,7 +101,7 @@ export interface DurangoLiveSchedulerClient {
   list: (filter?: ScheduleListFilter) => Promise<ScheduledJob[]>;
 }
 
-export interface DurangoLiveQueuesClient {
+export interface AndromedusQueuesClient {
   send: <T = unknown>(
     queueName: string,
     body: T,
@@ -121,7 +125,7 @@ export interface DurangoLiveQueuesClient {
   purgeDeadLetters: (queueName: string, opts?: LiveRoutingOptions) => Promise<{ purged: number }>;
 }
 
-export interface DurangoLiveWorkflowsClient {
+export interface AndromedusWorkflowsClient {
   create: <Params = unknown>(
     name: string,
     opts?: WorkflowCreateOptions<Params>,
@@ -143,7 +147,7 @@ export interface DurangoLiveWorkflowsClient {
 function resolveApiBase(url: string, project?: string): string {
   const clean = url.trim().replace(/\/+$/, "");
   if (!clean) {
-    throw new DurangoLiveError("invalid", "DurangoLiveServer requires a non-empty `url`.");
+    throw new AndromedusError("invalid", "AndromedusServer requires a non-empty `url`.");
   }
   const parsed = new URL(clean);
   const path = parsed.pathname.replace(/\/+$/, "");
@@ -186,26 +190,26 @@ function mapHttpErrorCode(status: number, bodyCode?: string): LiveErrorCode {
   return "invalid";
 }
 
-export class DurangoLiveServer {
+export class AndromedusServer {
   readonly baseUrl: string;
   private readonly secretKey: string;
   private readonly fetchImpl: FetchLike;
   private readonly timeoutMs: number;
 
-  readonly state: DurangoLiveStateClient;
-  readonly scheduler: DurangoLiveSchedulerClient;
-  readonly queues: DurangoLiveQueuesClient;
-  readonly workflows: DurangoLiveWorkflowsClient;
+  readonly state: AndromedusStateClient;
+  readonly scheduler: AndromedusSchedulerClient;
+  readonly queues: AndromedusQueuesClient;
+  readonly workflows: AndromedusWorkflowsClient;
 
-  constructor(options: DurangoLiveServerOptions) {
+  constructor(options: AndromedusServerOptions) {
     if (!options?.secretKey || typeof options.secretKey !== "string") {
-      throw new DurangoLiveError("invalid", "DurangoLiveServer requires a non-empty `secretKey`.");
+      throw new AndromedusError("invalid", "AndromedusServer requires a non-empty `secretKey`.");
     }
     this.baseUrl = resolveApiBase(options.url, options.project);
     this.secretKey = options.secretKey;
     const resolvedFetch = options.fetch ?? globalThis.fetch?.bind(globalThis);
     if (!resolvedFetch) {
-      throw new DurangoLiveError("unavailable", "No `fetch` implementation available. Pass `fetch` in options.");
+      throw new AndromedusError("unavailable", "No `fetch` implementation available. Pass `fetch` in options.");
     }
     this.fetchImpl = resolvedFetch;
     this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
@@ -335,7 +339,7 @@ export class DurangoLiveServer {
     this.scheduler = {
       runAfter: <T = unknown>(delayMs: number, name: string, payload?: T, opts?: ScheduleOptions) => {
         if (!Number.isFinite(delayMs) || delayMs < 0) {
-          throw new DurangoLiveError("invalid", "runAfter delayMs must be a non-negative finite number.");
+          throw new AndromedusError("invalid", "runAfter delayMs must be a non-negative finite number.");
         }
         return scheduleJob<T>(
           { name, payload: payload ?? null, runAt: Date.now() + Math.floor(delayMs) },
@@ -345,13 +349,13 @@ export class DurangoLiveServer {
       runAt: <T = unknown>(when: Date | number, name: string, payload?: T, opts?: ScheduleOptions) => {
         const ts = when instanceof Date ? when.getTime() : when;
         if (!Number.isFinite(ts)) {
-          throw new DurangoLiveError("invalid", "runAt requires a valid Date or epoch timestamp.");
+          throw new AndromedusError("invalid", "runAt requires a valid Date or epoch timestamp.");
         }
         return scheduleJob<T>({ name, payload: payload ?? null, runAt: Math.floor(ts) }, opts);
       },
       every: <T = unknown>(intervalMs: number, name: string, payload?: T, opts?: ScheduleOptions) => {
         if (!Number.isFinite(intervalMs) || intervalMs <= 0) {
-          throw new DurangoLiveError("invalid", "every intervalMs must be a positive number.");
+          throw new AndromedusError("invalid", "every intervalMs must be a positive number.");
         }
         const interval = Math.floor(intervalMs);
         return scheduleJob<T>(
@@ -361,7 +365,7 @@ export class DurangoLiveServer {
       },
       cron: <T = unknown>(expression: string, name: string, payload?: T, opts?: ScheduleOptions) => {
         if (!expression || typeof expression !== "string" || !expression.trim()) {
-          throw new DurangoLiveError("invalid", "cron requires a non-empty cron expression.");
+          throw new AndromedusError("invalid", "cron requires a non-empty cron expression.");
         }
         return scheduleJob<T>(
           { name, payload: payload ?? null, cron: expression.trim() },
@@ -510,10 +514,10 @@ export class DurangoLiveServer {
     opts?: LiveRoutingOptions,
   ): Promise<PublishResult> {
     if (!topic) {
-      throw new DurangoLiveError("invalid", "publish requires a non-empty topic.");
+      throw new AndromedusError("invalid", "publish requires a non-empty topic.");
     }
     if (!input?.event || !input.event.trim()) {
-      throw new DurangoLiveError("invalid", "publish requires a non-empty event name.");
+      throw new AndromedusError("invalid", "publish requires a non-empty event name.");
     }
     return this.request<PublishResult>(
       "POST",
@@ -526,7 +530,7 @@ export class DurangoLiveServer {
   invalidate(topics: string | string[], opts?: LiveRoutingOptions): Promise<InvalidateResult> {
     const list = Array.isArray(topics) ? topics : [topics];
     if (list.length === 0) {
-      throw new DurangoLiveError("invalid", "invalidate requires at least one topic.");
+      throw new AndromedusError("invalid", "invalidate requires at least one topic.");
     }
     return this.request<InvalidateResult>("POST", "/invalidate", { topics: list }, opts);
   }
@@ -536,7 +540,7 @@ export class DurangoLiveServer {
     opts?: LiveRoutingOptions,
   ): Promise<LivePresencePeer<T>[]> {
     if (!topic) {
-      throw new DurangoLiveError("invalid", "presence requires a non-empty topic.");
+      throw new AndromedusError("invalid", "presence requires a non-empty topic.");
     }
     const res = await this.request<{ peers: LivePresencePeer<T>[] }>(
       "GET",
@@ -608,7 +612,7 @@ export class DurangoLiveServer {
     } catch (err) {
       if (timer) clearTimeout(timer);
       const isAbort = err instanceof Error && err.name === "AbortError";
-      throw new DurangoLiveError(
+      throw new AndromedusError(
         isAbort ? "timeout" : "network",
         isAbort
           ? `Andromedus request timed out after ${this.timeoutMs}ms (${method} ${path}).`
@@ -637,7 +641,7 @@ export class DurangoLiveServer {
         topic?: string;
       };
       const code = mapHttpErrorCode(res.status, errBody.code ?? errBody.error);
-      throw new DurangoLiveError(
+      throw new AndromedusError(
         code,
         errBody.message ?? `Andromedus request failed (${res.status}).`,
         { status: res.status, topic: errBody.topic, details: parsed },
@@ -649,9 +653,12 @@ export class DurangoLiveServer {
 }
 
 /** Create a server-side Andromedus SDK instance. */
-export function createLiveServer(options: DurangoLiveServerOptions): DurangoLiveServer {
-  return new DurangoLiveServer(options);
+export function createAndromedusServer(options: AndromedusServerOptions): AndromedusServer {
+  return new AndromedusServer(options);
 }
+
+/** Backwards-compatible alias for `createAndromedusServer`. */
+export const createLiveServer = createAndromedusServer;
 
 // ---------------------------------------------------------------------------
 // Zero-dependency Web Crypto helpers: HS256 JWT minting & Webhook verification
@@ -669,7 +676,7 @@ function bytesToBase64Url(bytes: Uint8Array): string {
   } else if (typeof Buffer !== "undefined") {
     base64 = Buffer.from(bytes).toString("base64");
   } else {
-    throw new DurangoLiveError("unavailable", "No base64 encoder available in this runtime.");
+    throw new AndromedusError("unavailable", "No base64 encoder available in this runtime.");
   }
   return base64.replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
 }
@@ -705,7 +712,7 @@ function constantTimeEqual(a: Uint8Array, b: Uint8Array): boolean {
 
 async function hmacSha256(secret: string, data: Uint8Array): Promise<Uint8Array> {
   if (!globalThis.crypto?.subtle) {
-    throw new DurangoLiveError("unavailable", "Web Crypto API (`crypto.subtle`) is required.");
+    throw new AndromedusError("unavailable", "Web Crypto API (`crypto.subtle`) is required.");
   }
   const key = await globalThis.crypto.subtle.importKey(
     "raw",
@@ -741,14 +748,14 @@ export interface CreateClientTokenInput {
  */
 export async function createClientToken(input: CreateClientTokenInput): Promise<string> {
   if (!input.secret) {
-    throw new DurangoLiveError("invalid", "createClientToken requires a non-empty `secret`.");
+    throw new AndromedusError("invalid", "createClientToken requires a non-empty `secret`.");
   }
   if (!input.user?.id) {
-    throw new DurangoLiveError("invalid", "createClientToken requires `user.id`.");
+    throw new AndromedusError("invalid", "createClientToken requires `user.id`.");
   }
   const expiresIn = input.expiresInSeconds ?? DEFAULT_TOKEN_EXPIRES_IN_SECONDS;
   if (!Number.isFinite(expiresIn) || expiresIn <= 0) {
-    throw new DurangoLiveError("invalid", "expiresInSeconds must be a positive number.");
+    throw new AndromedusError("invalid", "expiresInSeconds must be a positive number.");
   }
 
   const now = Math.floor(input.nowSeconds ?? Date.now() / 1000);
@@ -797,12 +804,52 @@ export async function signWebhookPayload(input: SignWebhookPayloadInput): Promis
   return `v1=${bytesToHex(mac)}`;
 }
 
+export type WebhookHeadersLike =
+  | Headers
+  | Record<string, string | string[] | null | undefined>;
+
+function lookupWebhookHeader(
+  headers: WebhookHeadersLike | null | undefined,
+  ...names: string[]
+): string | undefined {
+  if (!headers) return undefined;
+  if (typeof (headers as Headers).get === "function") {
+    const h = headers as Headers;
+    for (const name of names) {
+      const value = h.get(name);
+      if (typeof value === "string" && value.trim()) {
+        return value.trim();
+      }
+    }
+    return undefined;
+  }
+
+  const entries = Object.entries(headers as Record<string, string | string[] | null | undefined>);
+  for (const name of names) {
+    const target = name.toLowerCase();
+    for (const [k, raw] of entries) {
+      if (k.toLowerCase() !== target) continue;
+      const val = Array.isArray(raw) ? raw[0] : raw;
+      if (typeof val === "string" && val.trim()) {
+        return val.trim();
+      }
+    }
+  }
+  return undefined;
+}
+
 export interface VerifyWebhookSignatureInput {
   /** Project webhook signing secret. */
   secret: string;
-  /** Value of the signature header (supports `"v1=<hex>"`, raw `"<hex>"`, or `"t=<ts>,v1=<hex>"`). */
-  signatureHeader: string | null | undefined;
-  /** Value of the timestamp header (Unix seconds or milliseconds; optional if embedded as `t=` in `signatureHeader`). */
+  /**
+   * Optional HTTP headers (`Headers` or plain `Record<string, string>` / Node `req.headers`).
+   * Looks up `X-Andromedus-Signature` / `X-Andromedus-Timestamp` first, falling back to
+   * legacy `X-Durango-Live-Signature` / `X-Durango-Live-Timestamp` (case-insensitive).
+   */
+  headers?: WebhookHeadersLike | null | undefined;
+  /** Value of the signature header (supports `"v1=<hex>"`, raw `"<hex>"`, or `"t=<ts>,v1=<hex>"`). Optional when `headers` is provided. */
+  signatureHeader?: string | null | undefined;
+  /** Value of the timestamp header (Unix seconds or milliseconds; optional if `headers` is provided or embedded as `t=` in `signatureHeader`). */
   timestampHeader?: string | null | undefined;
   /** Raw, unparsed HTTP request body. */
   rawBody: string | Uint8Array;
@@ -816,14 +863,21 @@ export interface VerifyWebhookSignatureInput {
  * Constant-time HMAC-SHA256 verification helper for incoming Andromedus job/queue webhooks.
  */
 export async function verifyWebhookSignature(input: VerifyWebhookSignatureInput): Promise<boolean> {
-  if (!input.secret || !input.signatureHeader) {
+  const resolvedSignatureHeader =
+    input.signatureHeader?.trim() ||
+    lookupWebhookHeader(input.headers, WEBHOOK_SIGNATURE_HEADER, LEGACY_WEBHOOK_SIGNATURE_HEADER);
+
+  if (!input.secret || !resolvedSignatureHeader) {
     return false;
   }
 
-  let timestampRaw = input.timestampHeader?.trim() || "";
+  let timestampRaw =
+    input.timestampHeader?.trim() ||
+    lookupWebhookHeader(input.headers, WEBHOOK_TIMESTAMP_HEADER, LEGACY_WEBHOOK_TIMESTAMP_HEADER) ||
+    "";
   const candidateHexes: string[] = [];
 
-  const header = input.signatureHeader.trim();
+  const header = resolvedSignatureHeader;
   if (header.includes(",")) {
     for (const part of header.split(",")) {
       const [k, v] = part.trim().split("=");
@@ -877,14 +931,19 @@ export async function verifyWebhookSignature(input: VerifyWebhookSignatureInput)
 }
 
 export {
-  DurangoLiveServer as AndromedusServer,
-  createLiveServer as createAndromedusServer,
-  type DurangoLiveServerOptions as AndromedusServerOptions,
+  AndromedusServer as DurangoLiveServer,
+  type AndromedusServerOptions as DurangoLiveServerOptions,
+  type AndromedusStateClient as DurangoLiveStateClient,
+  type AndromedusSchedulerClient as DurangoLiveSchedulerClient,
+  type AndromedusQueuesClient as DurangoLiveQueuesClient,
+  type AndromedusWorkflowsClient as DurangoLiveWorkflowsClient,
 };
 
 export {
+  AndromedusError,
   DurangoLiveError,
-  DurangoLiveError as AndromedusError,
+  LEGACY_WEBHOOK_SIGNATURE_HEADER,
+  LEGACY_WEBHOOK_TIMESTAMP_HEADER,
   WEBHOOK_SIGNATURE_HEADER,
   WEBHOOK_TIMESTAMP_HEADER,
   errorCodeToStatus,

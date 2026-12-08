@@ -140,12 +140,12 @@ export {
 };
 
 export {
+  AndromedusClient,
+  AndromedusClientPool,
   DurangoLiveClient,
-  DurangoLiveClient as AndromedusClient,
   DurangoLiveClientPool,
-  DurangoLiveClientPool as AndromedusClientPool,
+  type AndromedusClientOptions,
   type DurangoLiveClientOptions,
-  type DurangoLiveClientOptions as AndromedusClientOptions,
 } from "./client.js";
 export type {
   LiveAuthState,
