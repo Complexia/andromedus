@@ -1,6 +1,6 @@
 {
   "name": "andromedus",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "description": "Universal, zero-lock-in realtime edge SDK and CLI for Andromedus (powered by Durango): pub/sub, presence, hot SQLite state, queues, and durable workflows.",
   "homepage": "https://andromedus.dev",
   "repository": {
@@ -49,6 +49,11 @@
       "types": "./dist/cli.d.ts",
       "import": "./dist/cli.js",
       "default": "./dist/cli.js"
+    },
+    "./dev": {
+      "types": "./dist/dev-server.d.ts",
+      "import": "./dist/dev-server.js",
+      "default": "./dist/dev-server.js"
     }
   },
   "scripts": {

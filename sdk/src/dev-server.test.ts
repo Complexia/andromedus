@@ -1,0 +1,461 @@
+import { describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  createLiveClient,
+  type LiveEventMessage,
+  type LivePresencePeer,
+} from "./index.js";
+import { startLocalDevServer } from "./dev-server.js";
+import { createClientToken, createLiveServer, verifyWebhookSignature } from "./server.js";
+import { WEBHOOK_SIGNATURE_HEADER, WEBHOOK_TIMESTAMP_HEADER } from "./types.js";
+
+async function waitFor<T>(fn: () => T | undefined | false, timeoutMs = 3_000): Promise<T> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const val = fn();
+    if (val) return val;
+    await new Promise((r) => setTimeout(r, 15));
+  }
+  throw new Error("Timed out waiting for condition");
+}
+
+describe("Local Andromedus dev server (E2E with real SDK client & server)", () => {
+  test("serves /healthz, CORS preflight, pub/sub, invalidation, replay, resync, presence, and token auth", async () => {
+    const dev = await startLocalDevServer({
+      port: 0,
+      project: "acme-local",
+      dbPath: ":memory:",
+      maxRingEventsPerTopic: 3,
+      tickIntervalMs: 0,
+    });
+
+    const server = createLiveServer({
+      url: dev.url,
+      project: dev.project,
+      secretKey: dev.credentials.secretKey,
+    });
+
+    try {
+      // 1. Health check & CORS
+      const healthRes = await fetch(`${dev.url}/healthz`, {
+        headers: { Origin: "http://localhost:3000" },
+      });
+      expect(healthRes.status).toBe(200);
+      expect(healthRes.headers.get("access-control-allow-origin")).toBe("http://localhost:3000");
+      const health = (await healthRes.json()) as { ok: boolean; mode: string; project: string };
+      expect(health.ok).toBe(true);
+      expect(health.mode).toBe("local");
+      expect(health.project).toBe("acme-local");
+
+      const optRes = await fetch(`${dev.url}/v1/projects/acme-local/publish`, {
+        method: "OPTIONS",
+        headers: { Origin: "http://localhost:3000" },
+      });
+      expect(optRes.status).toBe(204);
+
+      // 2. Real client subscribe + publish + invalidate + presence
+      const events1: LiveEventMessage[] = [];
+      const peers1: LivePresencePeer[][] = [];
+      const client1 = createLiveClient({
+        url: dev.url,
+        project: dev.project,
+        publishableKey: dev.credentials.publishableKey,
+        pingIntervalMs: 0,
+        idleCloseMs: 60_000,
+      });
+
+      const unsub1 = client1.subscribe("board:1", {
+        onEvent: (e) => events1.push(e),
+      });
+      const pres1 = client1.joinPresence("board:1", { cursor: { x: 10, y: 20 } }, (peers) => {
+        peers1.push(peers);
+      });
+
+      await waitFor(() => peers1.some((list) => list.length === 1));
+      const httpPeers = await server.presence("board:1");
+      expect(httpPeers).toHaveLength(1);
+      expect(httpPeers[0]!.data).toEqual({ cursor: { x: 10, y: 20 } });
+
+      // Publish delta
+      const pub1 = await server.publish("board:1", { event: "card.added", payload: { id: "c1" } });
+      expect(pub1).toEqual({ seq: 1, delivered: 1 });
+      await waitFor(() => events1.length === 1);
+      expect(events1[0]!.event).toBe("card.added");
+      expect(events1[0]!.payload).toEqual({ id: "c1" });
+      expect(events1[0]!.kind).toBe("delta");
+
+      // Invalidate topic
+      const inv = await server.invalidate(["board:1"]);
+      expect(inv.seqs["board:1"]).toBe(2);
+      expect(inv.delivered).toBe(1);
+      await waitFor(() => events1.length === 2);
+      expect(events1[1]!.kind).toBe("invalidate");
+
+      // 3. Disconnect & reconnect replay (`since`) while missed events are in ring buffer
+      client1.disconnect();
+      // Presence should be cleaned up on disconnect
+      await waitFor(async () => (await server.presence("board:1")).length === 0).catch(() => {});
+      await new Promise((r) => setTimeout(r, 30));
+      expect(await server.presence("board:1")).toHaveLength(0);
+
+      // Publish 2 missed events (seq 3 and 4, ring size is 3 -> holds [2, 3, 4])
+      await server.publish("board:1", { event: "card.moved", payload: { id: "c1", col: "doing" } });
+      await server.publish("board:1", { event: "card.moved", payload: { id: "c1", col: "done" } });
+
+      client1.connect();
+      await waitFor(() => events1.length === 4);
+      expect(events1.map((e) => e.seq)).toEqual([1, 2, 3, 4]);
+
+      // 4. Resync when gap exceeds ring buffer size (ring size = 3)
+      const resyncs: Array<{ topic: string; seq: number }> = [];
+      const unsubResync = client1.subscribe("board:1", {
+        onResync: (topic, seq) => resyncs.push({ topic, seq }),
+      });
+      client1.disconnect();
+      await new Promise((r) => setTimeout(r, 30));
+      // Push 5 events (seq 5..9; ring retains [7, 8, 9], client last saw 4 -> 4 < 7 - 1 => resync!)
+      for (let i = 0; i < 5; i += 1) {
+        await server.publish("board:1", { event: "burst", payload: { i } });
+      }
+      client1.connect();
+      await waitFor(() => resyncs.length === 1);
+      expect(resyncs[0]).toEqual({ topic: "board:1", seq: 9 });
+
+      pres1.leave();
+      unsubResync();
+      unsub1();
+      client1.disconnect();
+
+      // 5. Authenticated connection + private topic + in-band token refresh
+      const tokenAda = await createClientToken({
+        secret: dev.credentials.signingSecret,
+        user: { id: "usr_ada", name: "Ada", email: "ada@example.com" },
+        expiresInSeconds: 3600,
+      });
+      const tokenGrace = await createClientToken({
+        secret: dev.credentials.signingSecret,
+        user: { id: "usr_grace", name: "Grace" },
+        expiresInSeconds: 3600,
+      });
+
+      const authEvents: LiveEventMessage[] = [];
+      const authClient = createLiveClient({
+        url: dev.url,
+        project: dev.project,
+        publishableKey: dev.credentials.publishableKey,
+        token: tokenAda,
+        pingIntervalMs: 0,
+      });
+      const unsubPriv = authClient.subscribe("user:usr_ada:inbox", {
+        onEvent: (e) => authEvents.push(e),
+      });
+
+      await waitFor(() => authClient.getAuthState().authenticated && authClient.getAuthState().user?.id === "usr_ada");
+      await new Promise((r) => setTimeout(r, 40));
+
+      const privPub = await server.publish("user:usr_ada:inbox", {
+        event: "msg.new",
+        payload: { text: "secret" },
+      });
+      expect(privPub.delivered).toBe(1);
+      await waitFor(() => authEvents.length === 1);
+      expect(authEvents[0]!.payload).toEqual({ text: "secret" });
+
+      // In-band refresh to a different user revokes `user:usr_ada:inbox`
+      const nextAuth = await authClient.setToken(tokenGrace);
+      expect(nextAuth.authenticated).toBe(true);
+      expect(nextAuth.user?.id).toBe("usr_grace");
+
+      const afterRevoke = await server.publish("user:usr_ada:inbox", {
+        event: "msg.new",
+        payload: { text: "should-not-deliver" },
+      });
+      expect(afterRevoke.delivered).toBe(0);
+
+      unsubPriv();
+      authClient.disconnect();
+
+      // 6. Stats endpoint
+      const stats = await server.stats();
+      expect(stats.projectSlug).toBe("acme-local");
+      expect(stats.hub).toBe("global");
+    } finally {
+      await dev.close();
+    }
+  });
+
+  test("supports state KV, increment, rateLimit, logs, list, jobs, queues + DLQ, and workflows", async () => {
+    const receivedWebhooks: Array<{
+      event: string;
+      sig: string;
+      ts: string;
+      rawBody: string;
+      parsed: Record<string, unknown>;
+    }> = [];
+    let failQueueWebhook = true;
+
+    const webhookServer = createServer(async (req, res) => {
+      const chunks: Buffer[] = [];
+      for await (const c of req) chunks.push(c as Buffer);
+      const rawBody = Buffer.concat(chunks).toString("utf8");
+      const parsed = JSON.parse(rawBody) as Record<string, unknown>;
+      receivedWebhooks.push({
+        event: String(req.headers["x-durango-live-event"] ?? ""),
+        sig: String(req.headers[WEBHOOK_SIGNATURE_HEADER.toLowerCase()] ?? ""),
+        ts: String(req.headers[WEBHOOK_TIMESTAMP_HEADER.toLowerCase()] ?? ""),
+        rawBody,
+        parsed,
+      });
+      if (parsed.type === "queue.batch" && failQueueWebhook) {
+        res.writeHead(500, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: "boom" }));
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ ok: true }));
+    });
+
+    const webhookPort = await new Promise<number>((resolve) => {
+      webhookServer.listen(0, "127.0.0.1", () => {
+        resolve((webhookServer.address() as AddressInfo).port);
+      });
+    });
+    const webhookUrl = `http://127.0.0.1:${webhookPort}/hook`;
+
+    const dev = await startLocalDevServer({
+      port: 0,
+      project: "features-local",
+      dbPath: ":memory:",
+      tickIntervalMs: 0,
+    });
+    const server = createLiveServer({
+      url: dev.url,
+      project: dev.project,
+      secretKey: dev.credentials.secretKey,
+    });
+
+    try {
+      // --- State KV ---
+      expect(await server.state.get("missing")).toBeNull();
+      const s1 = await server.state.set("cfg:theme", { dark: true });
+      expect(s1.version).toBe(1);
+      expect(s1.value).toEqual({ dark: true });
+      const s2 = await server.state.set("cfg:theme", { dark: false });
+      expect(s2.version).toBe(2);
+      expect((await server.state.get("cfg:theme"))?.value).toEqual({ dark: false });
+
+      // Increment
+      const inc1 = await server.state.increment("counter:hits", 5);
+      const inc2 = await server.state.increment("counter:hits", 2);
+      expect(inc1.value).toBe(5);
+      expect(inc2.value).toBe(7);
+
+      // List with prefix
+      const listed = await server.state.list("cfg:");
+      expect(listed.map((e) => e.key)).toEqual(["cfg:theme"]);
+
+      // Delete
+      expect(await server.state.delete("cfg:theme")).toEqual({ deleted: true });
+      expect(await server.state.delete("cfg:theme")).toEqual({ deleted: false });
+
+      // Rate limit
+      const rl1 = await server.state.rateLimit("api:u1", { limit: 2, windowMs: 10_000 });
+      const rl2 = await server.state.rateLimit("api:u1", { limit: 2, windowMs: 10_000 });
+      const rl3 = await server.state.rateLimit("api:u1", { limit: 2, windowMs: 10_000 });
+      expect(rl1.allowed).toBe(true);
+      expect(rl1.remaining).toBe(1);
+      expect(rl2.allowed).toBe(true);
+      expect(rl2.remaining).toBe(0);
+      expect(rl3.allowed).toBe(false);
+
+      // Logs
+      await server.state.appendLog("audit:1", { action: "a" }, { maxItems: 2 });
+      await server.state.appendLog("audit:1", { action: "b" }, { maxItems: 2 });
+      await server.state.appendLog("audit:1", { action: "c" }, { maxItems: 2 });
+      const logs = await server.state.getLog<{ action: string }>("audit:1");
+      expect(logs.map((l) => l.item.action)).toEqual(["b", "c"]);
+
+      // --- Scheduler ---
+      const dueJob = await server.scheduler.runAfter(0, "send.digest", { userId: "u1" }, {
+        id: "job_due_1",
+        webhookUrl,
+      });
+      expect(dueJob.status).toBe("scheduled");
+
+      const futureJob = await server.scheduler.cron("*/5 * * * *", "cleanup", { dryRun: false }, {
+        id: "job_cron_1",
+      });
+      expect(futureJob.cron).toBe("*/5 * * * *");
+      expect((await server.scheduler.get("job_cron_1"))?.name).toBe("cleanup");
+      expect((await server.scheduler.list({ status: "scheduled" })).length).toBe(2);
+
+      // Run due job -> delivers signed webhook
+      await dev.runDueWork();
+      expect((await server.scheduler.get("job_due_1"))?.status).toBe("completed");
+      const jobHook = receivedWebhooks.find((w) => w.event === "job.execute");
+      expect(jobHook).toBeDefined();
+      const verified = await verifyWebhookSignature({
+        secret: dev.credentials.signingSecret,
+        timestampHeader: jobHook!.ts,
+        signatureHeader: jobHook!.sig,
+        rawBody: jobHook!.rawBody,
+      });
+      expect(verified).toBe(true);
+
+      // Cancel future job
+      expect(await server.scheduler.cancel("job_cron_1")).toEqual({ canceled: true });
+      expect((await server.scheduler.get("job_cron_1"))?.status).toBe("canceled");
+
+      // --- Queues & DLQ ---
+      const q1 = await server.queues.send("emails", { to: "a@example.com" }, { idempotencyKey: "k1" });
+      const q1Dup = await server.queues.send("emails", { to: "a@example.com" }, { idempotencyKey: "k1" });
+      expect(q1.deduplicated).toBe(false);
+      expect(q1Dup.deduplicated).toBe(true);
+      expect(q1Dup.id).toBe(q1.id);
+
+      const batch = await server.queues.sendBatch("emails", [
+        { body: { to: "b@example.com" }, delaySeconds: 60 },
+        { body: { to: "c@example.com" }, idempotencyKey: "k1" },
+      ]);
+      expect(batch.deduplicated).toBe(1);
+      expect(batch.ids).toHaveLength(2);
+
+      const qStats = await server.queues.stats("emails");
+      expect(qStats.pending).toBe(1);
+      expect(qStats.delayed).toBe(1);
+      expect(qStats.deadLettered).toBe(0);
+
+      // Failing webhook message -> moves to DLQ after maxRetries: 1
+      const dlqMsg = await server.queues.send(
+        "webhooks",
+        { task: "fail-once" },
+        { maxRetries: 1, webhookUrl },
+      );
+      await dev.runDueWork();
+      const dlqList = await server.queues.listDeadLetters("webhooks");
+      expect(dlqList).toHaveLength(1);
+      expect(dlqList[0]!.id).toBe(dlqMsg.id);
+      expect(dlqList[0]!.lastError).toContain("HTTP 500");
+
+      // Replay single DLQ message with webhook now succeeding
+      failQueueWebhook = false;
+      expect(await server.queues.replayDeadLetter("webhooks", dlqMsg.id)).toBe(true);
+      expect(await server.queues.listDeadLetters("webhooks")).toHaveLength(0);
+      await dev.runDueWork();
+      expect((await server.queues.stats("webhooks")).pending).toBe(0);
+
+      // Replay-all & purge on another failing batch
+      failQueueWebhook = true;
+      await server.queues.sendBatch(
+        "webhooks",
+        [{ body: { n: 1 } }, { body: { n: 2 } }],
+        { maxRetries: 1, webhookUrl },
+      );
+      await dev.runDueWork();
+      expect((await server.queues.listDeadLetters("webhooks")).length).toBe(2);
+      expect(await server.queues.purgeDeadLetters("webhooks")).toEqual({ purged: 2 });
+
+      // --- Workflows ---
+      const wf = await server.workflows.create("onboarding", {
+        id: "wf_user_42",
+        params: { email: "ada@example.com" },
+      });
+      expect(wf.id).toBe("wf_user_42");
+      expect(wf.status).toBe("queued");
+
+      const wfDetail = await server.workflows.get("wf_user_42");
+      expect(wfDetail?.params).toEqual({ email: "ada@example.com" });
+      expect(wfDetail?.steps).toEqual([]);
+
+      expect(await server.workflows.sendEvent("wf_user_42", { type: "email.verified", payload: { ok: true } })).toEqual({
+        accepted: true,
+      });
+
+      const paused = await server.workflows.pause("wf_user_42");
+      expect(paused.status).toBe("paused");
+
+      const resumed = await server.workflows.resume("wf_user_42");
+      expect(resumed.status).toBe("queued");
+
+      const terminated = await server.workflows.terminate("wf_user_42");
+      expect(terminated.status).toBe("terminated");
+      expect(terminated.completedAt).toBeNumber();
+
+      // Events rejected after termination
+      expect(await server.workflows.sendEvent("wf_user_42", { type: "late" })).toEqual({ accepted: false });
+    } finally {
+      await dev.close();
+      await new Promise<void>((resolve) => webhookServer.close(() => resolve()));
+    }
+  });
+
+  test("persists state & credentials across server restarts for both SQLite and JSON backends", async () => {
+    for (const backend of ["sqlite", "json"] as const) {
+      const dir = mkdtempSync(join(tmpdir(), `andromedus-persist-${backend}-`));
+      try {
+        const s1 = await startLocalDevServer({
+          cwd: dir,
+          port: 0,
+          project: "persist-app",
+          storageBackend: backend,
+          tickIntervalMs: 0,
+        });
+        const api1 = createLiveServer({
+          url: s1.url,
+          project: s1.project,
+          secretKey: s1.credentials.secretKey,
+        });
+        await api1.state.set("greeting", { hello: backend });
+        await api1.publish("news", { event: "post.created", payload: { id: 1 } });
+        const savedCreds = { ...s1.credentials };
+        await s1.close();
+
+        // Restart against the same cwd/db
+        const s2 = await startLocalDevServer({
+          cwd: dir,
+          port: 0,
+          storageBackend: backend,
+          tickIntervalMs: 0,
+        });
+        expect(s2.credentials.publishableKey).toBe(savedCreds.publishableKey);
+        expect(s2.credentials.secretKey).toBe(savedCreds.secretKey);
+        expect(s2.credentials.signingSecret).toBe(savedCreds.signingSecret);
+
+        const api2 = createLiveServer({
+          url: s2.url,
+          project: s2.project,
+          secretKey: s2.credentials.secretKey,
+        });
+        const entry = await api2.state.get<{ hello: string }>("greeting");
+        expect(entry?.value).toEqual({ hello: backend });
+        const nextPub = await api2.publish("news", { event: "post.created", payload: { id: 2 } });
+        expect(nextPub.seq).toBe(2);
+        await s2.close();
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    }
+  });
+
+  test("automatically falls back to next available port unless strictPort is enabled", async () => {
+    const s1 = await startLocalDevServer({ port: 0, dbPath: ":memory:", tickIntervalMs: 0 });
+    try {
+      const s2 = await startLocalDevServer({ port: s1.port, dbPath: ":memory:", tickIntervalMs: 0 });
+      try {
+        expect(s2.port).toBeGreaterThan(s1.port);
+      } finally {
+        await s2.close();
+      }
+
+      await expect(
+        startLocalDevServer({ port: s1.port, strictPort: true, dbPath: ":memory:", tickIntervalMs: 0 }),
+      ).rejects.toThrow();
+    } finally {
+      await s1.close();
+    }
+  });
+});

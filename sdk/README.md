@@ -4,6 +4,21 @@ Universal, zero-lock-in realtime edge SDK and CLI for **Andromedus** ([andromedu
 
 Works across **browsers, Next.js, TanStack Start, Expo / React Native, Node.js, Bun, Deno, and Edge runtimes** with zero runtime dependencies.
 
+## Zero-Account Quick Start
+
+Build and test immediately without creating an account:
+
+```bash
+# 1. Local dev server (SQLite-backed HTTP + WebSockets on 127.0.0.1:8787 + auto .env.local)
+bunx andromedus dev
+
+# 2. Or provision a free temporary edge sandbox on api.andromedus.dev + claim URL
+bunx andromedus dev --cloud
+bunx andromedus claim
+```
+
+`andromedus dev` automatically detects Next.js (`NEXT_PUBLIC_*`), Vite (`VITE_*`), and Expo (`EXPO_PUBLIC_*`) in `package.json` and updates a managed `# andromedus:start` ... `# andromedus:end` block in `.env.local` without clobbering your existing variables.
+
 ## Installation
 
 ```bash
@@ -24,12 +39,19 @@ Optional peer dependencies (only install what your runtime uses):
 | `andromedus/react` | `AndromedusProvider`, `DurangoLiveProvider`, `useLiveQuery`, `usePresence`, `useLiveEvent`, `useLiveStatus`, `useLiveAuth` |
 | `andromedus/react-native` | `createReactNativeLiveClient`, `createReactNativeAndromedusClient`, `createReactNativeLifecycle` (`AppState` + `NetInfo`) |
 | `andromedus/server` | `AndromedusServer`, `createLiveServer`, `createAndromedusServer`, `createClientToken` (HS256 JWT), `verifyWebhookSignature` |
+| `andromedus/dev` | Programmatic local dev server (`startLocalDevServer`, `writeAndromedusEnvFile`) for tests and custom scripts |
 
 ## CLI
 
 The `andromedus` CLI ships inside this package:
 
 ```bash
+# Zero-account local server & claimable cloud sandboxes
+bunx andromedus dev [--port 8787] [--project my-app] [--reset] [--json]
+bunx andromedus dev --cloud [--new] [--name "My App"] [--json]
+bunx andromedus claim [token] [--json]
+
+# Project & runtime commands
 bunx andromedus init --project my-app
 bunx andromedus health
 bunx andromedus status
@@ -46,12 +68,12 @@ bunx andromedus queues send emails --payload '{"to":"ada@example.com"}'
 ```tsx
 import { AndromedusProvider, useLiveQuery, usePresence } from "andromedus/react";
 
-export function Providers({ children, getToken }: { children: React.ReactNode; getToken: () => Promise<string> }) {
+export function Providers({ children, getToken }: { children: React.ReactNode; getToken?: () => Promise<string> }) {
   return (
     <AndromedusProvider
-      url="https://api.andromedus.dev"
-      project="my-app"
-      publishableKey="dl_pub_..."
+      url={process.env.NEXT_PUBLIC_ANDROMEDUS_URL!}
+      project={process.env.NEXT_PUBLIC_ANDROMEDUS_PROJECT!}
+      publishableKey={process.env.NEXT_PUBLIC_ANDROMEDUS_PUBLISHABLE_KEY}
       getToken={getToken}
     >
       {children}
@@ -82,9 +104,9 @@ import NetInfo from "@react-native-community/netinfo";
 import { createReactNativeLiveClient } from "andromedus/react-native";
 
 export const live = createReactNativeLiveClient({
-  url: "https://api.andromedus.dev",
-  project: "my-app",
-  publishableKey: "dl_pub_...",
+  url: process.env.EXPO_PUBLIC_ANDROMEDUS_URL!,
+  project: process.env.EXPO_PUBLIC_ANDROMEDUS_PROJECT!,
+  publishableKey: process.env.EXPO_PUBLIC_ANDROMEDUS_PUBLISHABLE_KEY,
   appState: AppState,
   netInfo: NetInfo,
   getToken: () => authStore.getToken(),
@@ -101,8 +123,8 @@ import {
 } from "andromedus/server";
 
 const live = createLiveServer({
-  url: "https://api.andromedus.dev",
-  project: "my-app",
+  url: process.env.ANDROMEDUS_URL!,
+  project: process.env.ANDROMEDUS_PROJECT!,
   secretKey: process.env.ANDROMEDUS_SECRET_KEY!,
 });
 

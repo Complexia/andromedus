@@ -297,6 +297,20 @@ export async function handleWorkerFetch(
     );
   }
 
+  if (project.expiresAt) {
+    const expiresAtMs = Date.parse(project.expiresAt);
+    if (Number.isFinite(expiresAtMs) && expiresAtMs <= now()) {
+      return jsonWithCors(
+        {
+          error: "project_expired",
+          message: `Anonymous sandbox ${JSON.stringify(project.slug)} has expired. Run \`bunx andromedus dev --cloud --new\` for a fresh sandbox or claim a permanent project at https://andromedus.dev.`,
+        },
+        410,
+        corsHeaders,
+      );
+    }
+  }
+
   // CORS preflight
   if (request.method === "OPTIONS") {
     if (!isOriginAllowed(origin, project.allowedOrigins)) {

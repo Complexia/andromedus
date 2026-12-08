@@ -114,6 +114,8 @@ function normalizeProjectConfig(raw: Record<string, unknown>): LiveProjectConfig
     shardConfig,
     apiKeys,
     webhookUrl: typeof raw.webhookUrl === "string" && raw.webhookUrl.trim() ? raw.webhookUrl.trim() : null,
+    isAnonymous: typeof raw.isAnonymous === "boolean" ? raw.isAnonymous : false,
+    expiresAt: typeof raw.expiresAt === "string" && raw.expiresAt.trim() ? raw.expiresAt.trim() : null,
   };
 }
 

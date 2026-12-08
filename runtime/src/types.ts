@@ -45,6 +45,8 @@ export interface LiveProjectConfig {
   shardConfig: LiveProjectShardConfig;
   apiKeys: LiveProjectApiKey[];
   webhookUrl?: string | null;
+  isAnonymous?: boolean;
+  expiresAt?: string | null;
 }
 
 export interface LiveUser {
@@ -82,7 +84,8 @@ export type LiveErrorCode =
   | "conflict"
   | "payload_too_large"
   | "limit_exceeded"
-  | "project_suspended";
+  | "project_suspended"
+  | "project_expired";
 
 export class LiveError extends Error {
   readonly code: LiveErrorCode;
@@ -109,6 +112,8 @@ export function codeToStatus(code: LiveErrorCode): number {
       return 404;
     case "conflict":
       return 409;
+    case "project_expired":
+      return 410;
     case "payload_too_large":
       return 413;
     case "limit_exceeded":

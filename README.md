@@ -10,12 +10,33 @@ Andromedus delivers hibernatable WebSockets, zero-DB-read direct delta push, pre
 
 | Directory | Package | Description |
 |---|---|---|
-| [`sdk/`](./sdk) | [`andromedus`](https://www.npmjs.com/package/andromedus) | Universal TypeScript SDK (core client, React / TanStack Query hooks, Expo / React Native client, Server SDK, JWT minting, HMAC webhook verification) + `andromedus` CLI. |
+| [`sdk/`](./sdk) | [`andromedus`](https://www.npmjs.com/package/andromedus) | Universal TypeScript SDK (core client, React / TanStack Query hooks, Expo / React Native client, Server SDK, JWT minting, HMAC webhook verification, local dev server) + `andromedus` CLI. |
 | [`runtime/`](./runtime) | Edge Worker | Multi-tenant Cloudflare Worker + SQLite-backed Hibernatable Durable Objects runtime serving `api.andromedus.dev` (self-hostable). |
 
-## Quick Start
+## Zero-Account Quick Start
 
-Install the SDK and CLI:
+Start building immediately with **no signup, no login, and no credit card**:
+
+### Option A — Local Dev Server (`andromedus dev`)
+
+Runs a full wire-compatible Andromedus HTTP + WebSocket server locally (SQLite-backed, zero runtime dependencies) and automatically writes `.env.local` (including `NEXT_PUBLIC_*`, `VITE_*`, or `EXPO_PUBLIC_*` when detected):
+
+```bash
+bunx andromedus dev
+# or with npx:
+npx andromedus dev
+```
+
+### Option B — Free Temporary Cloud Sandbox (`andromedus dev --cloud`)
+
+Provisions an instant, zero-account edge sandbox on `api.andromedus.dev`, writes `.env.local`, and prints a **Claim URL** so you (or your user) can attach it to an account later:
+
+```bash
+bunx andromedus dev --cloud
+bunx andromedus claim
+```
+
+### Install the SDK
 
 ```bash
 bun add andromedus
@@ -23,24 +44,17 @@ bun add andromedus
 pnpm add andromedus
 ```
 
-Initialize your project or ping the edge runtime with the bundled CLI:
-
-```bash
-bunx andromedus init --project my-app
-bunx andromedus health
-```
-
 Connect from React / Next.js:
 
 ```tsx
 import { AndromedusProvider, useLiveQuery, usePresence } from "andromedus/react";
 
-export function Providers({ children, getToken }: { children: React.ReactNode; getToken: () => Promise<string> }) {
+export function Providers({ children, getToken }: { children: React.ReactNode; getToken?: () => Promise<string> }) {
   return (
     <AndromedusProvider
-      url="https://api.andromedus.dev"
-      project="my-app"
-      publishableKey="dl_pub_..."
+      url={process.env.NEXT_PUBLIC_ANDROMEDUS_URL!}
+      project={process.env.NEXT_PUBLIC_ANDROMEDUS_PROJECT!}
+      publishableKey={process.env.NEXT_PUBLIC_ANDROMEDUS_PUBLISHABLE_KEY}
       getToken={getToken}
     >
       {children}
@@ -55,8 +69,8 @@ Push direct deltas and enqueue durable background work from any server or edge r
 import { createLiveServer } from "andromedus/server";
 
 const live = createLiveServer({
-  url: "https://api.andromedus.dev",
-  project: "my-app",
+  url: process.env.ANDROMEDUS_URL!,
+  project: process.env.ANDROMEDUS_PROJECT!,
   secretKey: process.env.ANDROMEDUS_SECRET_KEY!,
 });
 

@@ -16,6 +16,7 @@ import {
   WS_SUBPROTOCOL_AUTH_PREFIX,
   WS_SUBPROTOCOL_PK_PREFIX,
   WS_SUBPROTOCOL_V1,
+  codeToStatus,
   type LiveEnv,
   type LiveProjectConfig,
   type LiveUser,
@@ -159,6 +160,8 @@ async function makeProjectConfig(overrides?: Partial<LiveProjectConfig>): Promis
       { id: "key_adm", role: "admin", keyHash: await sha256Hex(adminKey) },
     ],
     webhookUrl: overrides?.webhookUrl ?? "https://hooks.acme.io/live",
+    isAnonymous: overrides?.isAnonymous ?? false,
+    expiresAt: overrides?.expiresAt ?? null,
   };
   return { config, pubKey, serverKey, adminKey };
 }
@@ -551,5 +554,89 @@ describe("Worker entrypoint routing, auth, CORS, cache invalidation, and Server 
       maxPendingJobs: 777,
       maxShards: 16,
     });
+  });
+
+  test("enforces anonymous sandbox expiry with 410 project_expired even while config is cached", async () => {
+    expect(codeToStatus("project_expired")).toBe(410);
+
+    const mockNs = createMockLiveHubNamespace();
+    const baseMs = 1_750_000_000_000;
+    let currentMs = baseMs;
+    const expiresAt = new Date(baseMs + 10_000).toISOString();
+
+    const { config, pubKey, serverKey } = await makeProjectConfig({
+      id: "proj_sandbox",
+      slug: "dev-sandbox-abc123",
+      allowedOrigins: ["*"],
+      authConfig: { mode: "mixed", jwksUrl: null, issuer: null, audience: null, allowAnonymous: true },
+      isAnonymous: true,
+      expiresAt,
+    });
+
+    let controlPlaneCalls = 0;
+    const mockFetch = (async () => {
+      controlPlaneCalls += 1;
+      return Response.json(config);
+    }) as unknown as typeof fetch;
+
+    const env: LiveEnv = {
+      LIVE_HUB: mockNs.namespace,
+      DURANGO_CONTROL_PLANE_URL: "https://durango.sh",
+      DURANGO_LIVE_CONTROL_SECRET: "secret",
+    };
+
+    // Before expiry: HTTP API and WebSocket upgrade succeed
+    const beforeStats = await handleWorkerFetch(
+      new Request("https://api.andromedus.dev/v1/projects/dev-sandbox-abc123/stats", {
+        headers: {
+          origin: "http://localhost:3000",
+          authorization: `Bearer ${serverKey}`,
+        },
+      }),
+      env,
+      { fetchImpl: mockFetch, now: () => currentMs },
+    );
+    expect(beforeStats.status).toBe(200);
+    expect(controlPlaneCalls).toBe(1);
+
+    const beforeWs = await handleWorkerFetch(
+      new Request(
+        `https://api.andromedus.dev/v1/projects/dev-sandbox-abc123/ws?publishableKey=${pubKey}`,
+        { headers: { upgrade: "websocket", origin: "http://localhost:3000" } },
+      ),
+      env,
+      { fetchImpl: mockFetch, now: () => currentMs },
+    );
+    expect(beforeWs.status).toBe(200);
+    expect(controlPlaneCalls).toBe(1); // still served from config cache
+
+    // Advance time past expiresAt while STILL within the 30s config cache TTL
+    currentMs = baseMs + 12_000;
+
+    const afterStats = await handleWorkerFetch(
+      new Request("https://api.andromedus.dev/v1/projects/dev-sandbox-abc123/stats", {
+        headers: {
+          origin: "http://localhost:3000",
+          authorization: `Bearer ${serverKey}`,
+        },
+      }),
+      env,
+      { fetchImpl: mockFetch, now: () => currentMs },
+    );
+    expect(afterStats.status).toBe(410);
+    expect(afterStats.headers.get("access-control-allow-origin")).toBe("http://localhost:3000");
+    expect(await afterStats.json()).toMatchObject({ error: "project_expired" });
+    expect(controlPlaneCalls).toBe(1); // enforced directly from cached expiresAt!
+
+    const afterWs = await handleWorkerFetch(
+      new Request(
+        `https://api.andromedus.dev/v1/projects/dev-sandbox-abc123/ws?publishableKey=${pubKey}`,
+        { headers: { upgrade: "websocket", origin: "http://localhost:3000" } },
+      ),
+      env,
+      { fetchImpl: mockFetch, now: () => currentMs },
+    );
+    expect(afterWs.status).toBe(410);
+    expect(await afterWs.json()).toMatchObject({ error: "project_expired" });
   });
 });

@@ -1,16 +1,104 @@
 #!/usr/bin/env node
 import { existsSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { basename, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import {
+  detectProjectFrameworks,
+  ensureAndromedusGitignore,
+  loadOrCreateLocalCredentials,
+  sanitizeProjectSlug,
+  startLocalDevServer,
+  writeAndromedusEnvFile,
+  type DetectedFramework,
+  type LocalDevCredentials,
+  type LocalDevServer,
+  type LocalDevServerOptions,
+  type WriteAndromedusEnvFileOptions,
+  type WriteAndromedusEnvFileResult,
+} from "./dev-server.js";
 import { createClientToken, createLiveServer, type FetchLike } from "./server.js";
 
+export {
+  detectProjectFrameworks,
+  ensureAndromedusGitignore,
+  loadOrCreateLocalCredentials,
+  sanitizeProjectSlug,
+  startLocalDevServer,
+  writeAndromedusEnvFile,
+  type DetectedFramework,
+  type LocalDevCredentials,
+  type LocalDevServer,
+  type LocalDevServerOptions,
+  type WriteAndromedusEnvFileOptions,
+  type WriteAndromedusEnvFileResult,
+};
+
 const DEFAULT_EDGE_URL = "https://api.andromedus.dev";
+const DEFAULT_CONTROL_URL = "https://andromedus.dev";
 const CONSOLE_URL = "https://andromedus.dev/live";
-const CLI_VERSION = "0.1.1";
+const CLI_VERSION = "0.2.0";
+
+const BOOLEAN_FLAGS = new Set([
+  "help",
+  "version",
+  "json",
+  "force",
+  "cloud",
+  "new",
+  "no-env",
+  "reset",
+  "strict-port",
+]);
 
 export interface AndromedusConfigFile {
   url?: string;
   project?: string;
+}
+
+export interface CloudSandboxProject {
+  id: string;
+  slug: string;
+  name: string;
+  endpointUrl?: string;
+  edgeUrl?: string;
+  isAnonymous?: boolean;
+  expiresAt?: string | null;
+  claimedAt?: string | null;
+}
+
+export interface CloudSandboxCredentials {
+  publishableKey: string;
+  secretKey: string;
+  signingSecret: string;
+}
+
+export interface CloudSandboxClaim {
+  token: string;
+  url: string;
+  expiresAt?: string | null;
+}
+
+export interface CloudSandboxRecord {
+  controlUrl: string;
+  status?: string;
+  project: CloudSandboxProject;
+  credentials: CloudSandboxCredentials;
+  claim: CloudSandboxClaim;
+  limits?: Record<string, unknown>;
+  createdAt?: string;
+}
+
+interface ClaimStatusResponse {
+  status?: string;
+  project?: Partial<CloudSandboxProject>;
+  projectSlug?: string;
+  claim?: Partial<CloudSandboxClaim>;
+  claimUrl?: string;
+  url?: string;
+  expiresAt?: string | null;
+  claimedAt?: string | null;
+  error?: string;
+  message?: string;
 }
 
 export interface CliIo {
@@ -19,6 +107,8 @@ export interface CliIo {
   cwd: string;
   env: Record<string, string | undefined>;
   fetch?: FetchLike;
+  /** Optional abort signal for stopping `andromedus dev` cleanly in tests or wrappers. */
+  signal?: AbortSignal;
 }
 
 interface ParsedArgs {
@@ -43,7 +133,7 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
       } else {
         const key = token.slice(2);
         const next = argv[i + 1];
-        if (next !== undefined && !next.startsWith("-")) {
+        if (!BOOLEAN_FLAGS.has(key) && next !== undefined && !next.startsWith("-")) {
           flags[key] = next;
           i += 1;
         } else {
@@ -63,7 +153,7 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
                 ? "url"
                 : short;
       const next = argv[i + 1];
-      if (mapped !== "help" && mapped !== "version" && next !== undefined && !next.startsWith("-")) {
+      if (!BOOLEAN_FLAGS.has(mapped) && next !== undefined && !next.startsWith("-")) {
         flags[mapped] = next;
         i += 1;
       } else {
@@ -93,6 +183,68 @@ function loadConfigFile(cwd: string): { path: string; config: AndromedusConfigFi
   } catch {
     return null;
   }
+}
+
+function writeConfigFile(cwd: string, patch: AndromedusConfigFile, onlyIfMissing: boolean): { path: string; written: boolean } {
+  const targetPath = resolve(cwd, "andromedus.json");
+  if (onlyIfMissing && existsSync(targetPath)) {
+    return { path: targetPath, written: false };
+  }
+  let existing: Record<string, unknown> = {};
+  if (existsSync(targetPath)) {
+    try {
+      const parsed = JSON.parse(readFileSync(targetPath, "utf8"));
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        existing = parsed as Record<string, unknown>;
+      }
+    } catch {
+      existing = {};
+    }
+  }
+  const next = { ...existing, ...patch };
+  writeFileSync(targetPath, `${JSON.stringify(next, null, 2)}\n`, "utf8");
+  return { path: targetPath, written: true };
+}
+
+function cloudSandboxPath(cwd: string): string {
+  return resolve(cwd, ".andromedus", "cloud-sandbox.json");
+}
+
+function loadCachedCloudSandbox(cwd: string): CloudSandboxRecord | null {
+  const path = cloudSandboxPath(cwd);
+  if (!existsSync(path)) return null;
+  try {
+    const parsed = JSON.parse(readFileSync(path, "utf8")) as CloudSandboxRecord;
+    if (!parsed || typeof parsed !== "object" || !parsed.claim?.token || !parsed.project?.slug || !parsed.credentials) {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function saveCachedCloudSandbox(cwd: string, record: CloudSandboxRecord): string {
+  ensureAndromedusGitignore(cwd);
+  const path = cloudSandboxPath(cwd);
+  writeFileSync(path, `${JSON.stringify(record, null, 2)}\n`, "utf8");
+  return path;
+}
+
+function isTimestampExpired(iso: string | null | undefined): boolean {
+  if (!iso) return false;
+  const ts = Date.parse(iso);
+  if (!Number.isFinite(ts)) return false;
+  return ts <= Date.now();
+}
+
+function resolveControlUrl(flags: Record<string, string | boolean>, io: CliIo, fallback?: string): string {
+  return (
+    flagString(flags, "control-url") ??
+    io.env.ANDROMEDUS_CONTROL_URL ??
+    fallback ??
+    DEFAULT_CONTROL_URL
+  ).replace(/\/+$/, "");
 }
 
 function resolveRuntimeConfig(flags: Record<string, string | boolean>, io: CliIo) {
@@ -132,6 +284,16 @@ function parseJsonArg(raw: string, label: string): unknown {
   }
 }
 
+async function safeParseJsonResponse<T>(res: Response): Promise<T | null> {
+  const text = await res.text();
+  if (!text.trim()) return null;
+  try {
+    return JSON.parse(text) as T;
+  } catch {
+    return null;
+  }
+}
+
 function printHelp(stdout: (line: string) => void): void {
   stdout(
     [
@@ -140,21 +302,28 @@ function printHelp(stdout: (line: string) => void): void {
       "Usage:",
       "  andromedus <command> [options]",
       "",
-      "Commands:",
-      "  init [--project <slug>] [--url <url>] [--force]   Create andromedus.json in this project",
-      "  status                                            Show resolved project & environment config",
-      "  health [--url <url>]                              Ping the Andromedus edge runtime (/healthz)",
-      "  console                                           Print the Andromedus web console URL",
-      "  token mint --user <id> [--secret <key>]           Mint a signed HS256 client JWT",
+      "Zero-account quickstart:",
+      "  dev [--port <n>] [--host <host>] [--project <slug>]    Start a local Andromedus dev server (no account)",
+      "      [--db <path>] [--env-file <path>] [--no-env] [--reset] [--strict-port]",
+      "  dev --cloud [--new] [--name <name>] [--env-file <path>] Provision a free temporary cloud sandbox + claim URL",
+      "      [--control-url <url>] [--no-env]",
+      "  claim [token] [--control-url <url>]                    Inspect claim status for your cloud sandbox",
+      "",
+      "Project & runtime commands:",
+      "  init [--project <slug>] [--url <url>] [--force]        Create andromedus.json in this project",
+      "  status                                                 Show resolved project & environment config",
+      "  health [--url <url>]                                   Ping the Andromedus edge runtime (/healthz)",
+      "  console                                                Print the Andromedus web console URL",
+      "  token mint --user <id> [--secret <key>]                Mint a signed HS256 client JWT",
       "             [--email <email>] [--name <name>] [--ttl <seconds>]",
-      "  publish <topic> --event <name> [--payload <json>] Push a direct realtime delta to subscribers",
+      "  publish <topic> --event <name> [--payload <json>]      Push a direct realtime delta to subscribers",
       "          [--shard <key>]",
-      "  state get <key> [--shard <key>]                   Read a hot DO-SQLite state key",
-      "  state set <key> <json> [--ttl-ms <ms>] [--shard <key>]  Write a hot state value",
-      "  state incr <key> [--by <n>] [--shard <key>]       Atomically increment a hot state counter",
-      "  state delete <key> [--shard <key>]                Delete a hot state key",
+      "  state get <key> [--shard <key>]                        Read a hot DO-SQLite state key",
+      "  state set <key> <json> [--ttl-ms <ms>] [--shard <key>] Write a hot state value",
+      "  state incr <key> [--by <n>] [--shard <key>]            Atomically increment a hot state counter",
+      "  state delete <key> [--shard <key>]                     Delete a hot state key",
       "  queues send <queue> --payload <json> [--delay <sec>] [--shard <key>]",
-      "  queues dlq <queue> [--shard <key>]                Inspect dead-letter queue entries",
+      "  queues dlq <queue> [--shard <key>]                     Inspect dead-letter queue entries",
       "",
       "Global options:",
       "  --url <url>             Edge base URL (default: https://api.andromedus.dev)",
@@ -189,6 +358,373 @@ function requireServerClient(flags: Record<string, string | boolean>, io: CliIo)
   });
 }
 
+async function waitForShutdown(signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return;
+  await new Promise<void>((resolveWait) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      process.off("SIGINT", finish);
+      process.off("SIGTERM", finish);
+      signal?.removeEventListener("abort", finish);
+      resolveWait();
+    };
+    process.once("SIGINT", finish);
+    process.once("SIGTERM", finish);
+    signal?.addEventListener("abort", finish, { once: true });
+  });
+}
+
+async function runLocalDevCommand(flags: Record<string, string | boolean>, io: CliIo, asJson: boolean): Promise<number> {
+  const portRaw = flagString(flags, "port");
+  let port: number | undefined;
+  if (portRaw !== undefined) {
+    port = Number(portRaw);
+    if (!Number.isInteger(port) || port < 0 || port > 65535) {
+      throw new Error(`Invalid --port value ${JSON.stringify(portRaw)}. Expected an integer between 0 and 65535.`);
+    }
+  }
+
+  const host = flagString(flags, "host");
+  const project = flagString(flags, "project");
+  const dbPath = flagString(flags, "db");
+  const envFile = flagString(flags, "env-file");
+  const noEnv = flags["no-env"] === true;
+  const reset = flags.reset === true;
+  const strictPort = flags["strict-port"] === true;
+
+  const devServer = await startLocalDevServer({
+    cwd: io.cwd,
+    port,
+    host,
+    project,
+    dbPath,
+    reset,
+    strictPort,
+    fetch: io.fetch,
+  });
+
+  try {
+    let envResult: WriteAndromedusEnvFileResult | null = null;
+    if (!noEnv) {
+      envResult = writeAndromedusEnvFile({
+        cwd: io.cwd,
+        envFile,
+        url: devServer.url,
+        project: devServer.project,
+        publishableKey: devServer.credentials.publishableKey,
+        secretKey: devServer.credentials.secretKey,
+        signingSecret: devServer.credentials.signingSecret,
+        mode: "local",
+      });
+    }
+
+    const configResult = writeConfigFile(
+      io.cwd,
+      { url: devServer.url, project: devServer.project },
+      true,
+    );
+
+    if (asJson) {
+      io.stdout(
+        JSON.stringify({
+          ok: true,
+          mode: "local",
+          url: devServer.url,
+          wsUrl: devServer.wsUrl,
+          host: devServer.host,
+          port: devServer.port,
+          project: devServer.project,
+          credentials: {
+            publishableKey: devServer.credentials.publishableKey,
+            secretKey: devServer.credentials.secretKey,
+            signingSecret: devServer.credentials.signingSecret,
+          },
+          dbPath: devServer.dbPath,
+          storageBackend: devServer.storageBackend,
+          envFile: envResult?.path ?? null,
+          frameworks: envResult?.frameworks ?? [],
+          configFile: configResult.path,
+          configCreated: configResult.written,
+        }),
+      );
+    } else {
+      const lines = [
+        `Andromedus local dev server running (no account required)`,
+        "",
+        `  HTTP URL:        ${devServer.url}`,
+        `  WebSocket URL:   ${devServer.wsUrl}`,
+        `  Project:         ${devServer.project}`,
+        `  Storage:         ${devServer.dbPath} (${devServer.storageBackend})`,
+        "",
+        `  Publishable key: ${devServer.credentials.publishableKey}`,
+        `  Secret key:      ${devServer.credentials.secretKey}`,
+        `  JWT secret:      ${devServer.credentials.signingSecret}`,
+      ];
+      if (envResult) {
+        const fwSuffix = envResult.frameworks.length > 0 ? ` (${envResult.frameworks.join(", ")})` : "";
+        lines.push("", `  Updated env:     ${envResult.path}${fwSuffix}`);
+      }
+      if (configResult.written) {
+        lines.push(`  Created config:  ${configResult.path}`);
+      }
+      lines.push("", "Ready. Press Ctrl+C to stop.");
+      io.stdout(lines.join("\n"));
+    }
+
+    await waitForShutdown(io.signal);
+    return 0;
+  } finally {
+    await devServer.close();
+  }
+}
+
+async function runCloudDevCommand(flags: Record<string, string | boolean>, io: CliIo, asJson: boolean): Promise<number> {
+  const fetchFn = io.fetch ?? globalThis.fetch;
+  if (!fetchFn) {
+    throw new Error("No `fetch` implementation available in this runtime.");
+  }
+
+  const controlUrl = resolveControlUrl(flags, io);
+  const forceNew = flags.new === true;
+  const customName = flagString(flags, "name");
+  const envFile = flagString(flags, "env-file");
+  const noEnv = flags["no-env"] === true;
+
+  let record: CloudSandboxRecord | null = null;
+  let reused = false;
+
+  if (!forceNew) {
+    const cached = loadCachedCloudSandbox(io.cwd);
+    if (
+      cached &&
+      cached.controlUrl.replace(/\/+$/, "") === controlUrl &&
+      (cached.status === "claimed" || !isTimestampExpired(cached.claim.expiresAt ?? cached.project.expiresAt))
+    ) {
+      try {
+        const checkRes = await fetchFn(`${controlUrl}/api/live/claim/${encodeURIComponent(cached.claim.token)}`, {
+          method: "GET",
+          headers: { Accept: "application/json" },
+        });
+        if (checkRes.ok) {
+          const checkBody = await safeParseJsonResponse<ClaimStatusResponse>(checkRes);
+          const status = checkBody?.status ?? "claimable";
+          if (status === "claimable" || status === "claimed") {
+            record = {
+              ...cached,
+              status,
+              project: {
+                ...cached.project,
+                ...(checkBody?.project?.expiresAt !== undefined ? { expiresAt: checkBody.project.expiresAt } : {}),
+                ...(checkBody?.claimedAt !== undefined ? { claimedAt: checkBody.claimedAt } : {}),
+              },
+              claim: {
+                ...cached.claim,
+                ...(checkBody?.claim?.url ? { url: checkBody.claim.url } : checkBody?.claimUrl ? { url: checkBody.claimUrl } : {}),
+                ...(checkBody?.expiresAt !== undefined ? { expiresAt: checkBody.expiresAt } : {}),
+              },
+            };
+            reused = true;
+            saveCachedCloudSandbox(io.cwd, record);
+          }
+        }
+      } catch {
+        // Network/check failure -> fall through to provision a fresh sandbox
+      }
+    }
+  }
+
+  if (!record) {
+    const sandboxName = customName ?? (basename(resolve(io.cwd)) || "andromedus-sandbox");
+    const res = await fetchFn(`${controlUrl}/api/live/sandbox`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json",
+      },
+      body: JSON.stringify({ name: sandboxName }),
+    });
+
+    const parsed = await safeParseJsonResponse<{
+      project?: CloudSandboxProject;
+      credentials?: CloudSandboxCredentials;
+      claim?: CloudSandboxClaim;
+      limits?: Record<string, unknown>;
+      error?: string;
+      message?: string;
+    }>(res);
+
+    if (!res.ok || !parsed?.project || !parsed?.credentials || !parsed?.claim) {
+      const detail = parsed?.message ?? parsed?.error ?? `HTTP ${res.status}`;
+      throw new Error(`Failed to provision cloud sandbox at ${controlUrl}/api/live/sandbox: ${detail}`);
+    }
+
+    record = {
+      controlUrl,
+      status: "claimable",
+      project: parsed.project,
+      credentials: parsed.credentials,
+      claim: parsed.claim,
+      limits: parsed.limits,
+      createdAt: new Date().toISOString(),
+    };
+    saveCachedCloudSandbox(io.cwd, record);
+  }
+
+  const edgeUrl = (record.project.edgeUrl || record.project.endpointUrl || DEFAULT_EDGE_URL).replace(/\/+$/, "");
+
+  let envResult: WriteAndromedusEnvFileResult | null = null;
+  if (!noEnv) {
+    envResult = writeAndromedusEnvFile({
+      cwd: io.cwd,
+      envFile,
+      url: edgeUrl,
+      project: record.project.slug,
+      publishableKey: record.credentials.publishableKey,
+      secretKey: record.credentials.secretKey,
+      signingSecret: record.credentials.signingSecret,
+      mode: "cloud",
+      claimUrl: record.claim.url,
+    });
+  }
+
+  const configResult = writeConfigFile(
+    io.cwd,
+    { url: edgeUrl, project: record.project.slug },
+    false,
+  );
+
+  if (asJson) {
+    io.stdout(
+      JSON.stringify(
+        {
+          ok: true,
+          mode: "cloud",
+          reused,
+          controlUrl,
+          status: record.status ?? "claimable",
+          project: record.project,
+          credentials: record.credentials,
+          claim: record.claim,
+          limits: record.limits ?? null,
+          envFile: envResult?.path ?? null,
+          frameworks: envResult?.frameworks ?? [],
+          configFile: configResult.path,
+        },
+        null,
+        2,
+      ),
+    );
+  } else {
+    const expiresAt = record.claim.expiresAt ?? record.project.expiresAt ?? null;
+    const lines = [
+      reused
+        ? `Reusing active Andromedus Cloud sandbox (${record.status ?? "claimable"})`
+        : `Provisioned temporary Andromedus Cloud sandbox (no account required)`,
+      "",
+      `  Edge URL:        ${edgeUrl}`,
+      `  Project:         ${record.project.slug}`,
+      `  Publishable key: ${record.credentials.publishableKey}`,
+      `  Secret key:      ${record.credentials.secretKey}`,
+      `  JWT secret:      ${record.credentials.signingSecret}`,
+    ];
+    if (expiresAt) {
+      lines.push(`  Expires at:      ${expiresAt}`);
+    }
+    if (envResult) {
+      const fwSuffix = envResult.frameworks.length > 0 ? ` (${envResult.frameworks.join(", ")})` : "";
+      lines.push("", `  Updated env:     ${envResult.path}${fwSuffix}`);
+    }
+    lines.push(`  Updated config:  ${configResult.path}`);
+    lines.push(
+      "",
+      `  Claim URL:       ${record.claim.url}`,
+      "  Open the Claim URL in your browser to keep this project permanently, or run `andromedus claim` to check status.",
+    );
+    io.stdout(lines.join("\n"));
+  }
+
+  return 0;
+}
+
+async function runClaimCommand(
+  tokenArg: string | undefined,
+  flags: Record<string, string | boolean>,
+  io: CliIo,
+  asJson: boolean,
+): Promise<number> {
+  const fetchFn = io.fetch ?? globalThis.fetch;
+  if (!fetchFn) {
+    throw new Error("No `fetch` implementation available in this runtime.");
+  }
+
+  const cached = loadCachedCloudSandbox(io.cwd);
+  const token = tokenArg?.trim() || cached?.claim.token;
+  if (!token) {
+    throw new Error(
+      "Missing claim token. Pass a token (`andromedus claim <token>`) or run `andromedus dev --cloud` first.",
+    );
+  }
+
+  const controlUrl = resolveControlUrl(flags, io, cached?.controlUrl);
+  const res = await fetchFn(`${controlUrl}/api/live/claim/${encodeURIComponent(token)}`, {
+    method: "GET",
+    headers: { Accept: "application/json" },
+  });
+  const body = await safeParseJsonResponse<ClaimStatusResponse>(res);
+
+  if (!res.ok && !body?.status) {
+    if (res.status === 410) {
+      const fallback = {
+        status: "expired",
+        token,
+        projectSlug: cached?.project.slug ?? null,
+        expiresAt: cached?.claim.expiresAt ?? cached?.project.expiresAt ?? null,
+        claimUrl: cached?.claim.url ?? `${controlUrl}/claim/${token}`,
+      };
+      if (asJson) {
+        io.stdout(JSON.stringify(fallback, null, 2));
+      } else {
+        io.stdout(`Status:     expired`);
+        if (fallback.projectSlug) io.stdout(`Project:    ${fallback.projectSlug}`);
+        io.stdout(`Claim URL:  ${fallback.claimUrl}`);
+      }
+      return 0;
+    }
+    const detail = body?.message ?? body?.error ?? `HTTP ${res.status}`;
+    throw new Error(`Failed to check claim status: ${detail}`);
+  }
+
+  const status = body?.status ?? "claimable";
+  const projectSlug = body?.project?.slug ?? body?.projectSlug ?? cached?.project.slug ?? null;
+  const expiresAt = body?.expiresAt ?? body?.claim?.expiresAt ?? body?.project?.expiresAt ?? cached?.claim.expiresAt ?? null;
+  const claimedAt = body?.claimedAt ?? body?.project?.claimedAt ?? null;
+  const claimUrl = body?.claim?.url ?? body?.claimUrl ?? body?.url ?? cached?.claim.url ?? `${controlUrl}/claim/${token}`;
+
+  const output = {
+    status,
+    token,
+    projectSlug,
+    expiresAt,
+    claimedAt,
+    claimUrl,
+    ...(body?.project ? { project: body.project } : {}),
+  };
+
+  if (asJson) {
+    io.stdout(JSON.stringify(output, null, 2));
+  } else {
+    io.stdout(`Status:     ${status}`);
+    if (projectSlug) io.stdout(`Project:    ${projectSlug}`);
+    if (expiresAt) io.stdout(`Expires at: ${expiresAt}`);
+    if (claimedAt) io.stdout(`Claimed at: ${claimedAt}`);
+    io.stdout(`Claim URL:  ${claimUrl}`);
+  }
+
+  return 0;
+}
+
 export async function runCli(argv: readonly string[], customIo?: Partial<CliIo>): Promise<number> {
   const io: CliIo = {
     stdout: customIo?.stdout ?? ((line) => process.stdout.write(`${line}\n`)),
@@ -196,6 +732,7 @@ export async function runCli(argv: readonly string[], customIo?: Partial<CliIo>)
     cwd: customIo?.cwd ?? process.cwd(),
     env: customIo?.env ?? process.env,
     fetch: customIo?.fetch,
+    signal: customIo?.signal,
   };
 
   const { positionals, flags } = parseArgs(argv);
@@ -213,6 +750,17 @@ export async function runCli(argv: readonly string[], customIo?: Partial<CliIo>)
   }
 
   try {
+    if (cmd === "dev") {
+      if (flags.cloud === true) {
+        return await runCloudDevCommand(flags, io, asJson);
+      }
+      return await runLocalDevCommand(flags, io, asJson);
+    }
+
+    if (cmd === "claim") {
+      return await runClaimCommand(sub, flags, io, asJson);
+    }
+
     if (cmd === "console") {
       io.stdout(CONSOLE_URL);
       return 0;
@@ -235,13 +783,10 @@ export async function runCli(argv: readonly string[], customIo?: Partial<CliIo>)
         io.stdout(`Created ${targetPath}`);
         io.stdout("");
         io.stdout("Next steps:");
-        io.stdout(`  1. Create a project and API keys at ${CONSOLE_URL}`);
-        io.stdout("  2. Add to your .env.local:");
-        io.stdout(`     ANDROMEDUS_URL=${nextConfig.url}`);
-        io.stdout(`     ANDROMEDUS_PROJECT=${nextConfig.project}`);
-        io.stdout("     ANDROMEDUS_PUBLISHABLE_KEY=<dl_pub_...>");
-        io.stdout("     ANDROMEDUS_SECRET_KEY=<dl_sec_...>");
-        io.stdout("  3. Install the SDK: bun add andromedus");
+        io.stdout("  • Local dev (no account):  bunx andromedus dev");
+        io.stdout("  • Cloud sandbox (no acct): bunx andromedus dev --cloud");
+        io.stdout(`  • Or manage keys at:       ${CONSOLE_URL}`);
+        io.stdout("  • Install the SDK:         bun add andromedus");
       }
       return 0;
     }
