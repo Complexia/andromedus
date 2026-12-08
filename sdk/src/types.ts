@@ -1,4 +1,4 @@
-// Shared wire protocol, client, server, and domain types for @durango/live.
+// Shared wire protocol, client, server, and domain types for andromedus.
 
 export type LiveConnectionStatus = "idle" | "connecting" | "connected" | "reconnecting";
 
@@ -241,6 +241,12 @@ export interface InvalidateResult {
 export interface StateWriteOptions extends LiveRoutingOptions {
   /** Optional time-to-live in milliseconds. */
   ttlMs?: number;
+  /**
+   * Optional optimistic concurrency (CAS) version check:
+   * - `0`: create-if-absent (throws `409 conflict` if a non-expired entry already exists).
+   * - `N > 0`: update only if the current non-expired entry's `version === N` (throws `409 conflict` otherwise).
+   */
+  expectedVersion?: number;
   /** Optional topic to broadcast a direct delta to on write. */
   topic?: string;
   /** Event name for the broadcast delta (default "state.updated"). */

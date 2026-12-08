@@ -502,3 +502,96 @@ describe("Jobs, Queues + DLQ, HMAC webhook delivery, and Workflows", () => {
     expect(failed.error).toContain("fatal business error");
   });
 });
+
+describe("Hot SQLite state optimistic concurrency (expectedVersion CAS)", () => {
+  test("creates with expectedVersion: 0, updates matching version, rejects stale version without mutating or broadcasting", async () => {
+    const h = createHarness();
+    const ws = h.connect({ id: "alice" });
+    await h.core.onMessage(ws, JSON.stringify({ type: "subscribe", topic: "room:1" }));
+    ws.clear();
+
+    // expectedVersion: 0 creates a new key at version 1
+    const v1 = h.core.stateSet("doc:1", { title: "Draft" }, { expectedVersion: 0, topic: "room:1" });
+    expect(v1.version).toBe(1);
+    expect(v1.value).toEqual({ title: "Draft" });
+    expect(ws.messages().filter((m) => m.type === "event")).toHaveLength(1);
+
+    // expectedVersion: 0 rejects when key already exists
+    ws.clear();
+    try {
+      h.core.stateSet("doc:1", { title: "Overwrite" }, { expectedVersion: 0, topic: "room:1" });
+      expect.unreachable("should throw 409 conflict");
+    } catch (err) {
+      expect((err as { code?: string; status?: number }).code).toBe("conflict");
+      expect((err as { code?: string; status?: number }).status).toBe(409);
+    }
+    expect(h.core.stateGet("doc:1")?.value).toEqual({ title: "Draft" });
+    expect(ws.messages()).toHaveLength(0);
+
+    // expectedVersion: 1 updates version 1 -> 2
+    const v2 = h.core.stateSet("doc:1", { title: "Final" }, { expectedVersion: 1, topic: "room:1", event: "doc.saved" });
+    expect(v2.version).toBe(2);
+    expect(v2.value).toEqual({ title: "Final" });
+    expect(ws.messages().filter((m) => m.type === "event" && m.event === "doc.saved")).toHaveLength(1);
+
+    // Stale expectedVersion: 1 fails with 409 conflict without modifying value or broadcasting
+    ws.clear();
+    try {
+      h.core.stateSet("doc:1", { title: "Stale" }, { expectedVersion: 1, topic: "room:1", event: "doc.saved" });
+      expect.unreachable("should throw 409 conflict");
+    } catch (err) {
+      expect((err as { code?: string; status?: number }).code).toBe("conflict");
+      expect((err as { code?: string; status?: number }).status).toBe(409);
+    }
+    expect(h.core.stateGet("doc:1")?.version).toBe(2);
+    expect(h.core.stateGet("doc:1")?.value).toEqual({ title: "Final" });
+    expect(ws.messages()).toHaveLength(0);
+
+    // Non-existent key with expectedVersion > 0 fails with 409 conflict
+    try {
+      h.core.stateSet("doc:missing", { a: 1 }, { expectedVersion: 1 });
+      expect.unreachable("should throw 409 conflict");
+    } catch (err) {
+      expect((err as { code?: string; status?: number }).code).toBe("conflict");
+      expect((err as { code?: string; status?: number }).status).toBe(409);
+    }
+  });
+
+  test("allows recreating expired TTL key with expectedVersion: 0 at version 1 and resets version without CAS", () => {
+    const h = createHarness();
+
+    const first = h.core.stateSet("lock:job", { owner: "w1" }, { ttlMs: 5_000, expectedVersion: 0 });
+    expect(first.version).toBe(1);
+    const bumped = h.core.stateSet("lock:job", { owner: "w1-renew" }, { ttlMs: 5_000, expectedVersion: 1 });
+    expect(bumped.version).toBe(2);
+
+    // Still live -> expectedVersion: 0 fails
+    expect(() => h.core.stateSet("lock:job", { owner: "w2" }, { expectedVersion: 0 })).toThrow(/already exists/);
+
+    // Advance past TTL -> expectedVersion: 0 succeeds and version resets cleanly to 1
+    h.advance(5_000);
+    const recreated = h.core.stateSet("lock:job", { owner: "w2" }, { ttlMs: 5_000, expectedVersion: 0 });
+    expect(recreated.version).toBe(1);
+    expect(recreated.value).toEqual({ owner: "w2" });
+
+    // Also resets version cleanly to 1 on expired key even without expectedVersion
+    h.core.stateSet("lock:job", { owner: "w2-v2" }, { ttlMs: 1_000 });
+    expect(h.core.stateGet("lock:job")?.version).toBe(2);
+    h.advance(1_000);
+    const fresh = h.core.stateSet("lock:job", { owner: "w3" });
+    expect(fresh.version).toBe(1);
+  });
+
+  test("rejects invalid expectedVersion values with 400 invalid", () => {
+    const h = createHarness();
+    for (const bad of [-1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, "1" as unknown as number]) {
+      try {
+        h.core.stateSet("k", { v: 1 }, { expectedVersion: bad });
+        expect.unreachable(`should reject ${String(bad)}`);
+      } catch (err) {
+        expect((err as { code?: string; status?: number }).code).toBe("invalid");
+        expect((err as { code?: string; status?: number }).status).toBe(400);
+      }
+    }
+  });
+});

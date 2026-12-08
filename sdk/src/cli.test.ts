@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { parseArgs, runCli, writeAndromedusEnvFile } from "./cli.js";
+import { loadDotEnvFiles, parseArgs, parseDotEnv, runCli, writeAndromedusEnvFile } from "./cli.js";
 
 function createTestIo(
   cwd: string,
@@ -53,13 +53,19 @@ describe("andromedus CLI", () => {
       const h = createTestIo(dir);
       expect(await runCli(["--help"], h.io)).toBe(0);
       const helpText = h.out.join("\n");
-      expect(helpText).toContain("andromedus v0.2.0");
+      expect(helpText).toContain("andromedus v0.2.1");
       expect(helpText).toContain("dev --cloud");
       expect(helpText).toContain("claim [token]");
+      expect(helpText).toContain("state incr <key> [delta] [--by <n>] [--shard <key>]");
+      expect(helpText).toContain("Console & API keys: https://andromedus.dev");
 
       const v = createTestIo(dir);
       expect(await runCli(["-v"], v.io)).toBe(0);
-      expect(v.out).toEqual(["0.2.0"]);
+      expect(v.out).toEqual(["0.2.1"]);
+
+      const c = createTestIo(dir);
+      expect(await runCli(["console"], c.io)).toBe(0);
+      expect(c.out).toEqual(["https://andromedus.dev"]);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -335,6 +341,187 @@ describe("andromedus CLI", () => {
       const claimParsed2 = JSON.parse(claim2.out.join("\n"));
       expect(claimParsed2.status).toBe("claimed");
       expect(claimParsed2.token).toBe("clm_tok_2");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("auto-loads .env.local (with .env fallback) while respecting CLI flags > io.env > .env.local > .env > andromedus.json", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "andromedus-dotenv-cli-"));
+    try {
+      // Verify parser handles comments, export prefix, quotes, unescaping, inline comments
+      const parsed = parseDotEnv(
+        [
+          "# full line comment",
+          "",
+          "export ANDROMEDUS_PROJECT=from-dotenv # trailing comment",
+          "DOUBLE_QUOTED=\"hello\\nworld\" # after quote",
+          "SINGLE_QUOTED='raw\\nvalue' # after single quote",
+          "URL_WITH_HASH=https://example.com#frag",
+        ].join("\n"),
+      );
+      expect(parsed).toEqual({
+        ANDROMEDUS_PROJECT: "from-dotenv",
+        DOUBLE_QUOTED: "hello\nworld",
+        SINGLE_QUOTED: "raw\\nvalue",
+        URL_WITH_HASH: "https://example.com#frag",
+      });
+
+      writeFileSync(
+        join(dir, "andromedus.json"),
+        JSON.stringify({ url: "https://config.example.com", project: "from-config" }),
+        "utf8",
+      );
+      writeFileSync(
+        join(dir, ".env"),
+        [
+          "ANDROMEDUS_URL=https://env-fallback.example.com",
+          "ANDROMEDUS_PROJECT=from-env",
+          "ANDROMEDUS_SECRET_KEY=dl_sec_from_env",
+          "ANDROMEDUS_JWT_SECRET=and_jwt_from_env",
+          "ANDROMEDUS_CONTROL_URL=https://control-env.example.com",
+        ].join("\n") + "\n",
+        "utf8",
+      );
+      writeFileSync(
+        join(dir, ".env.local"),
+        [
+          "# local overrides",
+          "export ANDROMEDUS_URL=http://127.0.0.1:8787 # local dev",
+          "ANDROMEDUS_PROJECT=\"from-env-local\"",
+          "ANDROMEDUS_PUBLISHABLE_KEY='dl_pub_from_local'",
+        ].join("\n") + "\n",
+        "utf8",
+      );
+
+      const loaded = loadDotEnvFiles(dir);
+      expect(loaded.ANDROMEDUS_URL).toBe("http://127.0.0.1:8787");
+      expect(loaded.ANDROMEDUS_PROJECT).toBe("from-env-local");
+      expect(loaded.ANDROMEDUS_SECRET_KEY).toBe("dl_sec_from_env");
+      expect(loaded.ANDROMEDUS_PUBLISHABLE_KEY).toBe("dl_pub_from_local");
+
+      // 1. status auto-loads .env.local + .env fallback (and undefined io.env keys do not mask .env.local)
+      const statusIo = createTestIo(dir, { ANDROMEDUS_PROJECT: undefined });
+      expect(await runCli(["status", "--json"], statusIo.io)).toBe(0);
+      const status = JSON.parse(statusIo.out.join("\n"));
+      expect(status.url).toBe("http://127.0.0.1:8787");
+      expect(status.project).toBe("from-env-local");
+      expect(status.hasPublishableKey).toBe(true);
+      expect(status.hasSecretKey).toBe(true);
+      expect(status.consoleUrl).toBe("https://andromedus.dev");
+
+      // 2. Explicit io.env overrides .env.local, and CLI flags override io.env
+      const overrideIo = createTestIo(dir, {
+        ANDROMEDUS_PROJECT: "from-process-env",
+        ANDROMEDUS_URL: "https://from-process-env.example.com",
+      });
+      expect(await runCli(["status", "--project", "from-flag", "--json"], overrideIo.io)).toBe(0);
+      const overridden = JSON.parse(overrideIo.out.join("\n"));
+      expect(overridden.project).toBe("from-flag");
+      expect(overridden.url).toBe("https://from-process-env.example.com");
+
+      // 3. token mint reads ANDROMEDUS_JWT_SECRET from .env fallback
+      const tokenIo = createTestIo(dir);
+      expect(await runCli(["token", "mint", "--user", "usr_dotenv"], tokenIo.io)).toBe(0);
+      const parts = tokenIo.out[0]!.split(".");
+      expect(parts).toHaveLength(3);
+      const jwtPayload = JSON.parse(Buffer.from(parts[1]!, "base64url").toString("utf8"));
+      expect(jwtPayload.sub).toBe("usr_dotenv");
+
+      // 4. state set and publish auto-load url, project, and secretKey from .env.local / .env
+      const requests: Array<{ url: string; auth: string | null; body: unknown }> = [];
+      const mockFetch = async (input: string | URL | Request, init?: RequestInit) => {
+        const headers = new Headers(init?.headers);
+        const body = typeof init?.body === "string" ? JSON.parse(init.body) : undefined;
+        requests.push({ url: String(input), auth: headers.get("authorization"), body });
+        if (String(input).includes("/state/set")) {
+          return new Response(
+            JSON.stringify({ entry: { key: "k1", value: { ok: true }, version: 1, expiresAt: null, updatedAt: 1 } }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (String(input).includes("/publish")) {
+          return new Response(JSON.stringify({ seq: 1, delivered: 2 }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        return new Response(JSON.stringify({ status: "claimable", claimUrl: "https://control-env.example.com/claim/t1" }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      };
+
+      const setIo = createTestIo(dir);
+      expect(await runCli(["state", "set", "k1", "{\"ok\":true}"], { ...setIo.io, fetch: mockFetch })).toBe(0);
+      expect(requests[0]!.url).toBe("http://127.0.0.1:8787/v1/projects/from-env-local/state/set");
+      expect(requests[0]!.auth).toBe("Bearer dl_sec_from_env");
+
+      const pubIo = createTestIo(dir);
+      expect(
+        await runCli(["publish", "room:1", "--event", "ping", "--payload", "{\"n\":1}"], {
+          ...pubIo.io,
+          fetch: mockFetch,
+        }),
+      ).toBe(0);
+      expect(requests[1]!.url).toBe("http://127.0.0.1:8787/v1/projects/from-env-local/publish");
+      expect(requests[1]!.auth).toBe("Bearer dl_sec_from_env");
+
+      // 5. claim picks up ANDROMEDUS_CONTROL_URL from .env
+      const claimIo = createTestIo(dir);
+      expect(await runCli(["claim", "tok_env", "--json"], { ...claimIo.io, fetch: mockFetch })).toBe(0);
+      expect(requests[2]!.url).toBe("https://control-env.example.com/api/live/claim/tok_env");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("supports positional delta, --by (including negative), default 1, and rejects invalid deltas on state incr", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "andromedus-incr-cli-"));
+    try {
+      const seenDeltas: number[] = [];
+      const mockFetch = async (_input: string | URL | Request, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body ?? "{}")) as { key: string; delta: number };
+        seenDeltas.push(body.delta);
+        return new Response(
+          JSON.stringify({
+            entry: { key: body.key, value: body.delta, version: seenDeltas.length, expiresAt: null, updatedAt: 1 },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      };
+
+      const env = {
+        ANDROMEDUS_URL: "http://127.0.0.1:8787",
+        ANDROMEDUS_PROJECT: "incr-app",
+        ANDROMEDUS_SECRET_KEY: "dl_sec_test",
+      };
+
+      // 1. Positional delta: `state incr <key> 5`
+      const posIo = createTestIo(dir, env);
+      expect(await runCli(["state", "incr", "hits", "5"], { ...posIo.io, fetch: mockFetch })).toBe(0);
+
+      // 2. Flag delta with negative number: `state incr <key> --by -2`
+      const flagIo = createTestIo(dir, env);
+      expect(await runCli(["state", "incr", "hits", "--by", "-2"], { ...flagIo.io, fetch: mockFetch })).toBe(0);
+
+      // 3. Default delta: `state incr <key>` -> 1
+      const defIo = createTestIo(dir, env);
+      expect(await runCli(["state", "incr", "hits"], { ...defIo.io, fetch: mockFetch })).toBe(0);
+
+      expect(seenDeltas).toEqual([5, -2, 1]);
+
+      // 4. Rejects non-numeric positional delta `state incr <key> nope`
+      const badPosIo = createTestIo(dir, env);
+      expect(await runCli(["state", "incr", "hits", "nope"], { ...badPosIo.io, fetch: mockFetch })).toBe(1);
+      expect(badPosIo.err.join("\n")).toContain("Invalid increment delta");
+
+      // 5. Rejects passing both positional delta and --by
+      const bothIo = createTestIo(dir, env);
+      expect(await runCli(["state", "incr", "hits", "5", "--by", "2"], { ...bothIo.io, fetch: mockFetch })).toBe(1);
+      expect(bothIo.err.join("\n")).toContain("Cannot specify both");
+
+      expect(seenDeltas).toEqual([5, -2, 1]);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

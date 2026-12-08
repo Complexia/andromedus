@@ -35,8 +35,8 @@ export {
 
 const DEFAULT_EDGE_URL = "https://api.andromedus.dev";
 const DEFAULT_CONTROL_URL = "https://andromedus.dev";
-const CONSOLE_URL = "https://andromedus.dev/live";
-const CLI_VERSION = "0.2.0";
+const CONSOLE_URL = "https://andromedus.dev";
+const CLI_VERSION = "0.2.1";
 
 const BOOLEAN_FLAGS = new Set([
   "help",
@@ -116,6 +116,10 @@ interface ParsedArgs {
   flags: Record<string, string | boolean>;
 }
 
+function isNegativeNumber(token: string): boolean {
+  return /^-(?:\d+\.?\d*|\.\d+)$/.test(token);
+}
+
 export function parseArgs(argv: readonly string[]): ParsedArgs {
   const positionals: string[] = [];
   const flags: Record<string, string | boolean> = {};
@@ -133,14 +137,14 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
       } else {
         const key = token.slice(2);
         const next = argv[i + 1];
-        if (!BOOLEAN_FLAGS.has(key) && next !== undefined && !next.startsWith("-")) {
+        if (!BOOLEAN_FLAGS.has(key) && next !== undefined && (!next.startsWith("-") || isNegativeNumber(next))) {
           flags[key] = next;
           i += 1;
         } else {
           flags[key] = true;
         }
       }
-    } else if (token.startsWith("-") && token.length === 2) {
+    } else if (token.startsWith("-") && token.length === 2 && !isNegativeNumber(token)) {
       const short = token.slice(1);
       const mapped =
         short === "h"
@@ -153,7 +157,7 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
                 ? "url"
                 : short;
       const next = argv[i + 1];
-      if (!BOOLEAN_FLAGS.has(mapped) && next !== undefined && !next.startsWith("-")) {
+      if (!BOOLEAN_FLAGS.has(mapped) && next !== undefined && (!next.startsWith("-") || isNegativeNumber(next))) {
         flags[mapped] = next;
         i += 1;
       } else {
@@ -170,6 +174,97 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
 function flagString(flags: Record<string, string | boolean>, key: string): string | undefined {
   const value = flags[key];
   return typeof value === "string" && value.trim() ? value.trim() : undefined;
+}
+
+function envString(env: Record<string, string | undefined>, key: string): string | undefined {
+  const value = env[key];
+  return typeof value === "string" && value.trim() ? value.trim() : undefined;
+}
+
+export function parseDotEnv(content: string): Record<string, string> {
+  const result: Record<string, string> = {};
+  const lines = content.split(/\r?\n/);
+
+  for (const rawLine of lines) {
+    let line = rawLine.trim();
+    if (!line || line.startsWith("#")) continue;
+    if (/^export\s+/.test(line)) {
+      line = line.replace(/^export\s+/, "").trim();
+    }
+    const eq = line.indexOf("=");
+    if (eq <= 0) continue;
+
+    const key = line.slice(0, eq).trim();
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) continue;
+
+    const rawVal = line.slice(eq + 1).trim();
+    let value: string;
+
+    if (rawVal.startsWith("\"")) {
+      let out = "";
+      let i = 1;
+      while (i < rawVal.length) {
+        const ch = rawVal[i]!;
+        if (ch === "\\" && i + 1 < rawVal.length) {
+          const next = rawVal[i + 1]!;
+          if (next === "n") out += "\n";
+          else if (next === "r") out += "\r";
+          else if (next === "t") out += "\t";
+          else if (next === "\"" || next === "\\") out += next;
+          else out += `\\${next}`;
+          i += 2;
+          continue;
+        }
+        if (ch === "\"") {
+          break;
+        }
+        out += ch;
+        i += 1;
+      }
+      value = out;
+    } else if (rawVal.startsWith("'")) {
+      const closing = rawVal.indexOf("'", 1);
+      value = closing === -1 ? rawVal.slice(1) : rawVal.slice(1, closing);
+    } else if (rawVal.startsWith("#")) {
+      value = "";
+    } else {
+      value = rawVal.replace(/\s+#.*$/, "").trim();
+    }
+
+    result[key] = value;
+  }
+
+  return result;
+}
+
+export function loadDotEnvFiles(cwd: string): Record<string, string> {
+  const merged: Record<string, string> = {};
+  for (const filename of [".env.local", ".env"]) {
+    const filePath = resolve(cwd, filename);
+    if (!existsSync(filePath)) continue;
+    try {
+      const parsed = parseDotEnv(readFileSync(filePath, "utf8"));
+      for (const [key, value] of Object.entries(parsed)) {
+        if (!(key in merged)) {
+          merged[key] = value;
+        }
+      }
+    } catch {
+      // Ignore unreadable env files
+    }
+  }
+  return merged;
+}
+
+function resolveEffectiveEnv(io: CliIo): Record<string, string | undefined> {
+  const fromFiles = loadDotEnvFiles(io.cwd);
+  const merged: Record<string, string | undefined> = { ...fromFiles };
+  for (const [key, value] of Object.entries(io.env)) {
+    if (value !== undefined) {
+      merged[key] = value;
+    }
+  }
+  return merged;
 }
 
 function loadConfigFile(cwd: string): { path: string; config: AndromedusConfigFile } | null {
@@ -241,7 +336,7 @@ function isTimestampExpired(iso: string | null | undefined): boolean {
 function resolveControlUrl(flags: Record<string, string | boolean>, io: CliIo, fallback?: string): string {
   return (
     flagString(flags, "control-url") ??
-    io.env.ANDROMEDUS_CONTROL_URL ??
+    envString(io.env, "ANDROMEDUS_CONTROL_URL") ??
     fallback ??
     DEFAULT_CONTROL_URL
   ).replace(/\/+$/, "");
@@ -251,27 +346,27 @@ function resolveRuntimeConfig(flags: Record<string, string | boolean>, io: CliIo
   const file = loadConfigFile(io.cwd);
   const url = (
     flagString(flags, "url") ??
-    io.env.ANDROMEDUS_URL ??
-    io.env.DURANGO_LIVE_URL ??
+    envString(io.env, "ANDROMEDUS_URL") ??
+    envString(io.env, "DURANGO_LIVE_URL") ??
     file?.config.url ??
     DEFAULT_EDGE_URL
   ).replace(/\/+$/, "");
 
   const project =
     flagString(flags, "project") ??
-    io.env.ANDROMEDUS_PROJECT ??
-    io.env.DURANGO_LIVE_PROJECT ??
+    envString(io.env, "ANDROMEDUS_PROJECT") ??
+    envString(io.env, "DURANGO_LIVE_PROJECT") ??
     file?.config.project;
 
   const secretKey =
     flagString(flags, "secret-key") ??
-    io.env.ANDROMEDUS_SECRET_KEY ??
-    io.env.DURANGO_LIVE_SECRET_KEY;
+    envString(io.env, "ANDROMEDUS_SECRET_KEY") ??
+    envString(io.env, "DURANGO_LIVE_SECRET_KEY");
 
   const publishableKey =
     flagString(flags, "publishable-key") ??
-    io.env.ANDROMEDUS_PUBLISHABLE_KEY ??
-    io.env.DURANGO_LIVE_PUBLISHABLE_KEY;
+    envString(io.env, "ANDROMEDUS_PUBLISHABLE_KEY") ??
+    envString(io.env, "DURANGO_LIVE_PUBLISHABLE_KEY");
 
   return { url, project, secretKey, publishableKey, configPath: file?.path ?? null };
 }
@@ -320,7 +415,7 @@ function printHelp(stdout: (line: string) => void): void {
       "          [--shard <key>]",
       "  state get <key> [--shard <key>]                        Read a hot DO-SQLite state key",
       "  state set <key> <json> [--ttl-ms <ms>] [--shard <key>] Write a hot state value",
-      "  state incr <key> [--by <n>] [--shard <key>]            Atomically increment a hot state counter",
+      "  state incr <key> [delta] [--by <n>] [--shard <key>]    Atomically increment a hot state counter",
       "  state delete <key> [--shard <key>]                     Delete a hot state key",
       "  queues send <queue> --payload <json> [--delay <sec>] [--shard <key>]",
       "  queues dlq <queue> [--shard <key>]                     Inspect dead-letter queue entries",
@@ -726,13 +821,17 @@ async function runClaimCommand(
 }
 
 export async function runCli(argv: readonly string[], customIo?: Partial<CliIo>): Promise<number> {
-  const io: CliIo = {
+  const baseIo: CliIo = {
     stdout: customIo?.stdout ?? ((line) => process.stdout.write(`${line}\n`)),
     stderr: customIo?.stderr ?? ((line) => process.stderr.write(`${line}\n`)),
     cwd: customIo?.cwd ?? process.cwd(),
     env: customIo?.env ?? process.env,
     fetch: customIo?.fetch,
     signal: customIo?.signal,
+  };
+  const io: CliIo = {
+    ...baseIo,
+    env: resolveEffectiveEnv(baseIo),
   };
 
   const { positionals, flags } = parseArgs(argv);
@@ -845,8 +944,8 @@ export async function runCli(argv: readonly string[], customIo?: Partial<CliIo>)
       }
       const secret =
         flagString(flags, "secret") ??
-        io.env.ANDROMEDUS_JWT_SECRET ??
-        io.env.DURANGO_LIVE_JWT_SECRET;
+        envString(io.env, "ANDROMEDUS_JWT_SECRET") ??
+        envString(io.env, "DURANGO_LIVE_JWT_SECRET");
       if (!secret) {
         throw new Error("Missing signing secret. Pass --secret <key> or set ANDROMEDUS_JWT_SECRET.");
       }
@@ -911,9 +1010,32 @@ export async function runCli(argv: readonly string[], customIo?: Partial<CliIo>)
         return 0;
       }
       if (sub === "incr") {
-        if (!arg1) throw new Error("Usage: andromedus state incr <key> [--by <n>]");
-        const byRaw = flagString(flags, "by");
-        const delta = byRaw ? Number(byRaw) : 1;
+        if (!arg1) throw new Error("Usage: andromedus state incr <key> [delta] [--by <n>] [--shard <key>]");
+        const hasByFlag = flags.by !== undefined;
+        const hasPositional = arg2 !== undefined;
+        if (hasByFlag && hasPositional) {
+          throw new Error(
+            "Cannot specify both a positional delta and --by. Usage: andromedus state incr <key> [delta] [--by <n>] [--shard <key>]",
+          );
+        }
+        let delta = 1;
+        if (hasByFlag) {
+          if (typeof flags.by !== "string" || !flags.by.trim()) {
+            throw new Error("Invalid increment delta for --by: expected a finite number.");
+          }
+          delta = Number(flags.by.trim());
+          if (!Number.isFinite(delta)) {
+            throw new Error(`Invalid increment delta ${JSON.stringify(flags.by)}: expected a finite number.`);
+          }
+        } else if (hasPositional) {
+          if (!arg2.trim()) {
+            throw new Error(`Invalid increment delta ${JSON.stringify(arg2)}: expected a finite number.`);
+          }
+          delta = Number(arg2.trim());
+          if (!Number.isFinite(delta)) {
+            throw new Error(`Invalid increment delta ${JSON.stringify(arg2)}: expected a finite number.`);
+          }
+        }
         const entry = await server.state.increment(arg1, delta, routing);
         io.stdout(JSON.stringify(entry, null, 2));
         return 0;

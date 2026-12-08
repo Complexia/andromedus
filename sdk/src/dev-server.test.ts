@@ -11,7 +11,7 @@ import {
 } from "./index.js";
 import { startLocalDevServer } from "./dev-server.js";
 import { createClientToken, createLiveServer, verifyWebhookSignature } from "./server.js";
-import { WEBHOOK_SIGNATURE_HEADER, WEBHOOK_TIMESTAMP_HEADER } from "./types.js";
+import { DurangoLiveError, WEBHOOK_SIGNATURE_HEADER, WEBHOOK_TIMESTAMP_HEADER } from "./types.js";
 
 async function waitFor<T>(fn: () => T | undefined | false, timeoutMs = 3_000): Promise<T> {
   const deadline = Date.now() + timeoutMs;
@@ -412,6 +412,7 @@ describe("Local Andromedus dev server (E2E with real SDK client & server)", () =
         await api1.state.set("greeting", { hello: backend });
         await api1.publish("news", { event: "post.created", payload: { id: 1 } });
         const savedCreds = { ...s1.credentials };
+        expect(savedCreds.signingSecret.startsWith("and_jwt_local_")).toBe(true);
         await s1.close();
 
         // Restart against the same cwd/db
@@ -456,6 +457,107 @@ describe("Local Andromedus dev server (E2E with real SDK client & server)", () =
       ).rejects.toThrow();
     } finally {
       await s1.close();
+    }
+  });
+
+  test("enforces expectedVersion CAS and resets expired TTL rows to version 1 for both SQLite and JSON backends", async () => {
+    for (const backend of ["sqlite", "json"] as const) {
+      const dir = mkdtempSync(join(tmpdir(), `andromedus-cas-${backend}-`));
+      try {
+        const dev = await startLocalDevServer({
+          cwd: dir,
+          port: 0,
+          project: "cas-app",
+          storageBackend: backend,
+          tickIntervalMs: 0,
+        });
+        const api = createLiveServer({
+          url: dev.url,
+          project: dev.project,
+          secretKey: dev.credentials.secretKey,
+        });
+
+        try {
+          // 1. expectedVersion: 0 creates when absent at version 1
+          const v1 = await api.state.set("cas:doc", { rev: "a" }, { expectedVersion: 0 });
+          expect(v1.version).toBe(1);
+          expect(v1.value).toEqual({ rev: "a" });
+
+          // 2. expectedVersion: 0 fails with 409 conflict when active row exists
+          try {
+            await api.state.set("cas:doc", { rev: "dup" }, { expectedVersion: 0 });
+            throw new Error("Expected 409 conflict");
+          } catch (err) {
+            expect(err).toBeInstanceOf(DurangoLiveError);
+            expect((err as DurangoLiveError).code).toBe("conflict");
+            expect((err as DurangoLiveError).status).toBe(409);
+          }
+
+          // 3. expectedVersion: 1 matches and updates to version 2
+          const v2 = await api.state.set("cas:doc", { rev: "b" }, { expectedVersion: 1 });
+          expect(v2.version).toBe(2);
+          expect(v2.value).toEqual({ rev: "b" });
+
+          // 4. Stale expectedVersion: 1 fails with 409 conflict and leaves value intact
+          try {
+            await api.state.set("cas:doc", { rev: "stale" }, { expectedVersion: 1 });
+            throw new Error("Expected 409 conflict");
+          } catch (err) {
+            expect(err).toBeInstanceOf(DurangoLiveError);
+            expect((err as DurangoLiveError).code).toBe("conflict");
+            expect((err as DurangoLiveError).status).toBe(409);
+          }
+          expect((await api.state.get("cas:doc"))?.value).toEqual({ rev: "b" });
+
+          // 5. expectedVersion > 0 on missing key throws 409 conflict
+          try {
+            await api.state.set("cas:missing", { x: 1 }, { expectedVersion: 1 });
+            throw new Error("Expected 409 conflict");
+          } catch (err) {
+            expect(err).toBeInstanceOf(DurangoLiveError);
+            expect((err as DurangoLiveError).code).toBe("conflict");
+            expect((err as DurangoLiveError).status).toBe(409);
+          }
+
+          // 6. Invalid expectedVersion returns 400 invalid
+          try {
+            await api.state.set("cas:doc", { rev: "bad" }, { expectedVersion: -1 });
+            throw new Error("Expected 400 invalid");
+          } catch (err) {
+            expect(err).toBeInstanceOf(DurangoLiveError);
+            expect((err as DurangoLiveError).code).toBe("invalid");
+            expect((err as DurangoLiveError).status).toBe(400);
+          }
+
+          // 7. Expired TTL row counts as absent -> expectedVersion: 0 succeeds at version 1
+          const ttl1 = await api.state.set("cas:ttl", { step: 1 }, { ttlMs: 25 });
+          expect(ttl1.version).toBe(1);
+          const ttl2 = await api.state.set("cas:ttl", { step: 2 }, { expectedVersion: 1, ttlMs: 25 });
+          expect(ttl2.version).toBe(2);
+
+          await new Promise((r) => setTimeout(r, 45));
+
+          const recreated = await api.state.set("cas:ttl", { step: 3 }, { expectedVersion: 0 });
+          expect(recreated.version).toBe(1);
+          expect(recreated.value).toEqual({ step: 3 });
+
+          // 8. Overwriting an expired TTL row without expectedVersion also resets version to 1
+          const exp1 = await api.state.set("cas:ttl2", { n: 1 }, { ttlMs: 25 });
+          const exp2 = await api.state.set("cas:ttl2", { n: 2 }, { ttlMs: 25 });
+          expect(exp1.version).toBe(1);
+          expect(exp2.version).toBe(2);
+
+          await new Promise((r) => setTimeout(r, 45));
+
+          const resetRow = await api.state.set("cas:ttl2", { n: 3 });
+          expect(resetRow.version).toBe(1);
+          expect(resetRow.value).toEqual({ n: 3 });
+        } finally {
+          await dev.close();
+        }
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
     }
   });
 });

@@ -289,6 +289,49 @@ describe("DurangoLiveServer", () => {
       expect((err as DurangoLiveError).code).toBe("timeout");
     }
   });
+
+  test("forwards expectedVersion on state.set and maps 409 conflict to DurangoLiveError", async () => {
+    let callIdx = 0;
+    const { fetchImpl, calls } = createMockFetch(() => {
+      callIdx += 1;
+      if (callIdx === 1) {
+        return jsonRes({ entry: { key: "lock:1", value: { owner: "a" }, version: 1, expiresAt: null, updatedAt: 100 } });
+      }
+      return jsonRes({ error: "conflict", message: "Version mismatch." }, 409);
+    });
+
+    const server = createLiveServer({
+      url: "https://api.andromedus.dev",
+      project: "demo",
+      secretKey: "dl_sec_cas",
+      fetch: fetchImpl,
+    });
+
+    const created = await server.state.set("lock:1", { owner: "a" }, { expectedVersion: 0, ttlMs: 5_000 });
+    expect(created.version).toBe(1);
+    expect(calls[0]!.body).toEqual({
+      key: "lock:1",
+      value: { owner: "a" },
+      ttlMs: 5_000,
+      expectedVersion: 0,
+    });
+
+    try {
+      await server.state.set("lock:1", { owner: "b" }, { expectedVersion: 0 });
+      throw new Error("Expected conflict error");
+    } catch (err) {
+      expect(err).toBeInstanceOf(DurangoLiveError);
+      const liveErr = err as DurangoLiveError;
+      expect(liveErr.code).toBe("conflict");
+      expect(liveErr.status).toBe(409);
+      expect(liveErr.message).toBe("Version mismatch.");
+    }
+    expect(calls[1]!.body).toEqual({
+      key: "lock:1",
+      value: { owner: "b" },
+      expectedVersion: 0,
+    });
+  });
 });
 
 describe("createClientToken", () => {

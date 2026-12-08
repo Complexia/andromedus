@@ -1361,12 +1361,39 @@ export class StandaloneLiveHubCore {
   stateSet(
     key: string,
     value: unknown,
-    options?: { ttlMs?: number; topic?: string; event?: string },
+    options?: { ttlMs?: number; topic?: string; event?: string; expectedVersion?: number },
   ): LiveStateEntry {
     validateStateKey(key);
+    const expectedVersion = options?.expectedVersion;
+    if (expectedVersion !== undefined) {
+      if (typeof expectedVersion !== "number" || !Number.isInteger(expectedVersion) || expectedVersion < 0) {
+        throw new LiveError("invalid", "expectedVersion must be a non-negative integer.");
+      }
+    }
     const now = this.now();
     const serialized = serializeJsonPayload(value, "value", this.context.limits.maxPayloadBytes);
     const expiresAt = typeof options?.ttlMs === "number" && options.ttlMs > 0 ? now + Math.floor(options.ttlMs) : null;
+
+    // Fetch current non-expired row (also removes expired rows so INSERT resets version cleanly to 1)
+    const existing = this.stateGet(key);
+
+    if (expectedVersion !== undefined) {
+      if (expectedVersion === 0 && existing !== null) {
+        throw new LiveError(
+          "conflict",
+          `State key ${JSON.stringify(key)} already exists (version ${existing.version}, expected 0).`,
+          409,
+        );
+      }
+      if (expectedVersion > 0 && (existing === null || existing.version !== expectedVersion)) {
+        throw new LiveError(
+          "conflict",
+          `Version conflict for state key ${JSON.stringify(key)} (expected ${expectedVersion}, current ${existing?.version ?? 0}).`,
+          409,
+        );
+      }
+    }
+
     this.sql.exec(
       `INSERT INTO _live_kv (key, value, version, expires_at, updated_at)
        VALUES (?, ?, 1, ?, ?)
@@ -3180,6 +3207,7 @@ export class StandaloneLiveHubCore {
           ttlMs?: number;
           topic?: string;
           event?: string;
+          expectedVersion?: number;
         }>(request);
         return jsonResponse({ entry: this.stateSet(body.key, body.value, body) });
       }

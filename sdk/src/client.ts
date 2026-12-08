@@ -40,7 +40,7 @@ export type ErrorListener = (error: DurangoLiveError) => void;
 export type TokenProvider = () => string | null | Promise<string | null>;
 
 export interface DurangoLiveClientOptions {
-  /** Base Durango Live URL (e.g. "https://live.durango.sh", "https://my-app.live.durango.sh", or custom URL). */
+  /** Base Andromedus URL (e.g. "https://api.andromedus.dev", "https://my-app.api.andromedus.dev", or custom URL). */
   url: string;
   /** Project slug. When set and `url` does not already include `/v1/projects/`, connects to `/v1/projects/:slug/ws`. */
   project?: string;
@@ -224,7 +224,7 @@ export function buildLiveWebSocketUrl(options: {
     if (!origin) {
       throw new DurangoLiveError(
         "invalid",
-        `Relative URL ${JSON.stringify(raw)} requires a browser location. Pass an absolute URL such as "https://live.durango.sh".`,
+        `Relative URL ${JSON.stringify(raw)} requires a browser location. Pass an absolute URL such as "https://api.andromedus.dev".`,
       );
     }
     parsed = new URL(raw, origin);
@@ -794,7 +794,7 @@ export class DurangoLiveClient {
         entry.timer = setTimeout(() => {
           const idx = this.pendingAuthRequests.indexOf(entry);
           if (idx !== -1) this.pendingAuthRequests.splice(idx, 1);
-          reject(new DurangoLiveError("timeout", "Timed out waiting for auth_ok from Durango Live."));
+          reject(new DurangoLiveError("timeout", "Timed out waiting for auth_ok from Andromedus."));
         }, this.authTimeoutMs);
       }
       this.pendingAuthRequests.push(entry);
@@ -1162,7 +1162,7 @@ export class DurangoLiveClient {
   }
 }
 
-/** Create a new isomorphic Durango Live client. */
+/** Create a new isomorphic Andromedus client. */
 export function createLiveClient(options: DurangoLiveClientOptions): DurangoLiveClient {
   return new DurangoLiveClient(options);
 }
@@ -1236,3 +1236,13 @@ export class DurangoLiveClientPool {
 export function createLiveClientPool(options: DurangoLiveClientOptions): DurangoLiveClientPool {
   return new DurangoLiveClientPool(options);
 }
+
+export {
+  DurangoLiveClient as AndromedusClient,
+  DurangoLiveClientPool as AndromedusClientPool,
+  createLiveClient as createAndromedusClient,
+  createLiveClientPool as createAndromedusClientPool,
+  type DurangoLiveClientOptions as AndromedusClientOptions,
+};
+
+export { DurangoLiveError, DurangoLiveError as AndromedusError } from "./types.js";

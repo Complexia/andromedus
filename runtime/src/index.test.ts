@@ -639,4 +639,85 @@ describe("Worker entrypoint routing, auth, CORS, cache invalidation, and Server 
     expect(afterWs.status).toBe(410);
     expect(await afterWs.json()).toMatchObject({ error: "project_expired" });
   });
+
+  test("supports optimistic concurrency (expectedVersion) via POST /state/set HTTP API", async () => {
+    const mockNs = createMockLiveHubNamespace();
+    const { config, serverKey } = await makeProjectConfig({
+      allowedOrigins: ["https://app.acme.io"],
+    });
+    const env: LiveEnv = {
+      LIVE_HUB: mockNs.namespace,
+      LIVE_DOMAIN: "live.durango.sh",
+      DURANGO_LIVE_STATIC_PROJECTS_JSON: JSON.stringify([config]),
+    };
+
+    const callState = (path: string, body: unknown) =>
+      handleWorkerFetch(
+        new Request(`https://live.durango.sh/v1/projects/acme${path}`, {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${serverKey}`,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify(body),
+        }),
+        env,
+      );
+
+    // Create with expectedVersion: 0 -> 200, version 1
+    const createRes = await callState("/state/set", {
+      key: "cas:doc",
+      value: { rev: "a" },
+      expectedVersion: 0,
+    });
+    expect(createRes.status).toBe(200);
+    expect(((await createRes.json()) as { entry: { version: number; value: { rev: string } } }).entry).toMatchObject({
+      version: 1,
+      value: { rev: "a" },
+    });
+
+    // Duplicate create with expectedVersion: 0 -> 409 conflict
+    const dupCreate = await callState("/state/set", {
+      key: "cas:doc",
+      value: { rev: "dup" },
+      expectedVersion: 0,
+    });
+    expect(dupCreate.status).toBe(409);
+    expect(await dupCreate.json()).toMatchObject({ error: "conflict" });
+
+    // Matching expectedVersion: 1 -> 200, version 2
+    const updateRes = await callState("/state/set", {
+      key: "cas:doc",
+      value: { rev: "b" },
+      expectedVersion: 1,
+    });
+    expect(updateRes.status).toBe(200);
+    expect(((await updateRes.json()) as { entry: { version: number } }).entry.version).toBe(2);
+
+    // Stale expectedVersion: 1 -> 409 conflict, stored value unchanged
+    const staleRes = await callState("/state/set", {
+      key: "cas:doc",
+      value: { rev: "stale" },
+      expectedVersion: 1,
+    });
+    expect(staleRes.status).toBe(409);
+    expect(await staleRes.json()).toMatchObject({ error: "conflict" });
+
+    const getRes = await callState("/state/get", { key: "cas:doc" });
+    expect(((await getRes.json()) as { entry: { version: number; value: { rev: string } } }).entry).toMatchObject({
+      version: 2,
+      value: { rev: "b" },
+    });
+
+    // Invalid expectedVersion (-1, 1.5) -> 400 invalid
+    for (const badVersion of [-1, 1.5]) {
+      const badRes = await callState("/state/set", {
+        key: "cas:doc",
+        value: { rev: "bad" },
+        expectedVersion: badVersion,
+      });
+      expect(badRes.status).toBe(400);
+      expect(await badRes.json()).toMatchObject({ error: "invalid" });
+    }
+  });
 });

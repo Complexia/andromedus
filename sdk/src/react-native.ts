@@ -98,7 +98,7 @@ export function createReactNativeLifecycle(
 }
 
 /**
- * Create a Durango Live client pre-configured for Expo / React Native:
+ * Create an Andromedus client pre-configured for Expo / React Native:
  * - Uses `authTransport: "header"` by default (sending `Authorization: Bearer <token>` on upgrade,
  *   automatically falling back to in-band `"message"` auth if the runtime WebSocket rejects headers).
  * - Attaches `AppState` (and optional `NetInfo`) lifecycle listeners with zero browser globals.
@@ -118,7 +118,7 @@ export function createReactNativeLiveClient(
 }
 
 /**
- * Create a pooled Durango Live client manager pre-configured for Expo / React Native.
+ * Create a pooled Andromedus client manager pre-configured for Expo / React Native.
  */
 export function createReactNativeLiveClientPool(
   options: ReactNativeLiveClientOptions,

@@ -43,7 +43,7 @@ Optional peer dependencies (only install what your runtime uses):
 
 ## CLI
 
-The `andromedus` CLI ships inside this package:
+The `andromedus` CLI ships inside this package and automatically loads `.env.local` (then `.env`) from the current directory (`CLI flags > process.env > .env.local > .env > andromedus.json`):
 
 ```bash
 # Zero-account local server & claimable cloud sandboxes
@@ -58,6 +58,7 @@ bunx andromedus status
 bunx andromedus token mint --user usr_123 --name "Ada"
 bunx andromedus publish tasks:org_123 --event task.updated --payload '{"id":"tsk_1"}'
 bunx andromedus state get counter:visits
+bunx andromedus state incr counter:visits 5
 bunx andromedus queues send emails --payload '{"to":"ada@example.com"}'
 ```
 
@@ -135,7 +136,9 @@ await live.publish(
   { shardKey: "org_123" },
 );
 
-// Atomic hot state & rate limiting
+// Atomic hot state (with optimistic concurrency CAS) & rate limiting
+const created = await live.state.set("lock:job_1", { owner: "w1" }, { expectedVersion: 0, ttlMs: 30_000 });
+await live.state.set("lock:job_1", { owner: "w1", done: true }, { expectedVersion: created.version });
 const limit = await live.state.rateLimit("api:user_1", { limit: 100, windowMs: 60_000 });
 
 // Mint a short-lived client JWT (pure Web Crypto HS256, zero external deps)

@@ -44,7 +44,7 @@ interface LiveContextValue {
 const DurangoLiveContext = createContext<LiveContextValue | null>(null);
 
 export interface LiveHookOptions extends LiveRoutingOptions {
-  /** Optional explicit client override (bypasses `DurangoLiveProvider` context). */
+  /** Optional explicit client override (bypasses `AndromedusProvider` / `DurangoLiveProvider` context). */
   client?: DurangoLiveClient;
 }
 
@@ -68,7 +68,7 @@ export type DurangoLiveProviderProps =
     });
 
 /**
- * React context provider for Durango Live.
+ * React context provider for Andromedus.
  *
  * Accepts either a pre-built `client` / `pool` or connection config (`url`, `project`, `getToken`,
  * `token`, etc.). Works seamlessly with Clerk, WorkOS, Better Auth, NextAuth, or custom JWTs:
@@ -179,7 +179,7 @@ export function DurangoLiveProvider(props: DurangoLiveProviderProps): ReactNode 
   );
 }
 
-/** Retrieve the active `DurangoLiveClient` for a hub / shardKey. */
+/** Retrieve the active `AndromedusClient` (`DurangoLiveClient`) for a hub / shardKey. */
 export function useLiveClient(opts?: LiveHookOptions): DurangoLiveClient {
   const ctx = useContext(DurangoLiveContext);
   const explicitClient = opts?.client;
@@ -219,7 +219,7 @@ export function useLiveStatus(opts?: LiveHookOptions): LiveConnectionStatus {
   return useSyncExternalStore(subscribe, getSnapshot, getServerSnapshot);
 }
 
-/** Observe the current Durango Live session auth state (`{ user, expiresAt, authenticated }`). */
+/** Observe the current Andromedus session auth state (`{ user, expiresAt, authenticated }`). */
 export function useLiveAuth(opts?: LiveHookOptions): LiveAuthState {
   const client = useLiveClient(opts);
   const subscribe = useCallback(
@@ -281,7 +281,7 @@ export interface UseLiveQueryOptions<
 }
 
 /**
- * Reactive live query on top of TanStack Query + Durango Live:
+ * Reactive live query on top of TanStack Query + Andromedus:
  * - Runs `queryFn` via TanStack Query with full caching, deduping, retries, and SSR hydration.
  * - Never opens a WebSocket during SSR; connects and subscribes cleanly after client mount.
  * - Direct deltas: if `onEvent` returns a value, updates the query cache with zero refetches.

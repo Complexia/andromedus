@@ -241,7 +241,7 @@ export function loadOrCreateLocalCredentials(
     signingSecret:
       options?.overrides?.signingSecret ??
       existing?.signingSecret ??
-      `dl_whsec_local_${randomBytes(24).toString("hex")}`,
+      `and_jwt_local_${randomBytes(24).toString("hex")}`,
     createdAt: options?.overrides?.createdAt ?? existing?.createdAt ?? new Date().toISOString(),
   };
 
@@ -1718,11 +1718,22 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
       if (route.subpath === "/state/set") {
         const hub = resolveFromBody(body);
         const key = validateStateKey(body.key);
+        let expectedVersion: number | undefined;
+        if (body.expectedVersion !== undefined) {
+          if (
+            typeof body.expectedVersion !== "number" ||
+            !Number.isInteger(body.expectedVersion) ||
+            body.expectedVersion < 0
+          ) {
+            throw new DurangoLiveError("invalid", "expectedVersion must be a non-negative integer.");
+          }
+          expectedVersion = body.expectedVersion;
+        }
         const now = Date.now();
         const serialized = serializePayload(body.value ?? null, "value", limits.maxPayloadBytes);
         const ttlMs = typeof body.ttlMs === "number" && body.ttlMs > 0 ? Math.floor(body.ttlMs) : null;
         const expiresAt = ttlMs !== null ? now + ttlMs : null;
-        const row = storage.kvSet(hub, key, serialized, expiresAt, now);
+        const row = storage.kvSet(hub, key, serialized, expiresAt, now, expectedVersion);
         const entry: LiveStateEntry = {
           key: row.key,
           value: safeParseJson(row.value, null),

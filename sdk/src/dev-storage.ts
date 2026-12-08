@@ -5,7 +5,14 @@
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
-import type { JobStatus, QueueStats, WorkflowStatus, WorkflowStepKind, WorkflowStepStatus } from "./types.js";
+import {
+  DurangoLiveError,
+  type JobStatus,
+  type QueueStats,
+  type WorkflowStatus,
+  type WorkflowStepKind,
+  type WorkflowStepStatus,
+} from "./types.js";
 
 export type DevStorageBackend = "bun:sqlite" | "node:sqlite" | "json";
 
@@ -145,7 +152,14 @@ export interface DevStorage {
 
   // KV state
   kvGet(hub: string, key: string, now: number): StoredKvRow | null;
-  kvSet(hub: string, key: string, valueJson: string, expiresAt: number | null, now: number): StoredKvRow;
+  kvSet(
+    hub: string,
+    key: string,
+    valueJson: string,
+    expiresAt: number | null,
+    now: number,
+    expectedVersion?: number,
+  ): StoredKvRow;
   kvDelete(hub: string, key: string, now: number): boolean;
   kvList(hub: string, prefix: string, limit: number, now: number): StoredKvRow[];
   kvCount(hub: string, now: number): number;
@@ -520,22 +534,55 @@ class SqliteDevStorage implements DevStorage {
     };
   }
 
-  kvSet(hub: string, key: string, valueJson: string, expiresAt: number | null, now: number): StoredKvRow {
+  kvSet(
+    hub: string,
+    key: string,
+    valueJson: string,
+    expiresAt: number | null,
+    now: number,
+    expectedVersion?: number,
+  ): StoredKvRow {
+    const existing = this.kvGet(hub, key, now);
+    if (expectedVersion !== undefined) {
+      if (expectedVersion === 0 && existing !== null) {
+        throw new DurangoLiveError(
+          "conflict",
+          `State key ${JSON.stringify(key)} already exists (version ${existing.version}).`,
+          { status: 409 },
+        );
+      }
+      if (expectedVersion > 0 && (!existing || existing.version !== expectedVersion)) {
+        throw new DurangoLiveError(
+          "conflict",
+          `Version conflict for state key ${JSON.stringify(key)}: expected ${expectedVersion}, got ${existing ? existing.version : 0}.`,
+          { status: 409 },
+        );
+      }
+    }
+    const nextVersion = existing ? existing.version + 1 : 1;
     this.run(
       `INSERT INTO dev_kv (hub, key, value, version, expires_at, updated_at)
-       VALUES (?, ?, ?, 1, ?, ?)
+       VALUES (?, ?, ?, ?, ?, ?)
        ON CONFLICT(hub, key) DO UPDATE SET
          value = excluded.value,
-         version = dev_kv.version + 1,
+         version = excluded.version,
          expires_at = excluded.expires_at,
          updated_at = excluded.updated_at`,
       hub,
       key,
       valueJson,
+      nextVersion,
       expiresAt,
       now,
     );
-    return this.kvGet(hub, key, now - 1)!;
+    return {
+      hub,
+      key,
+      value: valueJson,
+      version: nextVersion,
+      expiresAt,
+      updatedAt: now,
+    };
   }
 
   kvDelete(hub: string, key: string, now: number): boolean {
@@ -1388,29 +1435,44 @@ class JsonDevStorage implements DevStorage {
     return { ...row };
   }
 
-  kvSet(hub: string, key: string, valueJson: string, expiresAt: number | null, now: number): StoredKvRow {
+  kvSet(
+    hub: string,
+    key: string,
+    valueJson: string,
+    expiresAt: number | null,
+    now: number,
+    expectedVersion?: number,
+  ): StoredKvRow {
+    const existing = this.kvGet(hub, key, now);
+    if (expectedVersion !== undefined) {
+      if (expectedVersion === 0 && existing !== null) {
+        throw new DurangoLiveError(
+          "conflict",
+          `State key ${JSON.stringify(key)} already exists (version ${existing.version}).`,
+          { status: 409 },
+        );
+      }
+      if (expectedVersion > 0 && (!existing || existing.version !== expectedVersion)) {
+        throw new DurangoLiveError(
+          "conflict",
+          `Version conflict for state key ${JSON.stringify(key)}: expected ${expectedVersion}, got ${existing ? existing.version : 0}.`,
+          { status: 409 },
+        );
+      }
+    }
+    const nextVersion = existing ? existing.version + 1 : 1;
+    const next: StoredKvRow = {
+      hub,
+      key,
+      value: valueJson,
+      version: nextVersion,
+      expiresAt,
+      updatedAt: now,
+    };
     const idx = this.data.kv.findIndex((r) => r.hub === hub && r.key === key);
-    let next: StoredKvRow;
     if (idx !== -1) {
-      const prev = this.data.kv[idx]!;
-      next = {
-        hub,
-        key,
-        value: valueJson,
-        version: prev.version + 1,
-        expiresAt,
-        updatedAt: now,
-      };
       this.data.kv[idx] = next;
     } else {
-      next = {
-        hub,
-        key,
-        value: valueJson,
-        version: 1,
-        expiresAt,
-        updatedAt: now,
-      };
       this.data.kv.push(next);
     }
     this.persist();

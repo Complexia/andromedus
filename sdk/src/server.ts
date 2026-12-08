@@ -35,7 +35,7 @@ const textEncoder = new TextEncoder();
 export type FetchLike = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
 
 export interface DurangoLiveServerOptions {
-  /** Base Durango Live URL (e.g. "https://live.durango.sh" or "https://my-app.live.durango.sh"). */
+  /** Base Andromedus URL (e.g. "https://api.andromedus.dev" or "https://my-app.api.andromedus.dev"). */
   url: string;
   /** Project slug. When set and `url` does not already include `/v1/projects/`, targets `/v1/projects/:slug/...`. */
   project?: string;
@@ -228,6 +228,7 @@ export class DurangoLiveServer {
             key,
             value: value ?? null,
             ttlMs: opts?.ttlMs,
+            expectedVersion: opts?.expectedVersion,
             topic: opts?.topic,
             event: opts?.event,
           },
@@ -610,8 +611,8 @@ export class DurangoLiveServer {
       throw new DurangoLiveError(
         isAbort ? "timeout" : "network",
         isAbort
-          ? `Durango Live request timed out after ${this.timeoutMs}ms (${method} ${path}).`
-          : `Durango Live network error: ${err instanceof Error ? err.message : String(err)}`,
+          ? `Andromedus request timed out after ${this.timeoutMs}ms (${method} ${path}).`
+          : `Andromedus network error: ${err instanceof Error ? err.message : String(err)}`,
         { cause: err },
       );
     } finally {
@@ -638,7 +639,7 @@ export class DurangoLiveServer {
       const code = mapHttpErrorCode(res.status, errBody.code ?? errBody.error);
       throw new DurangoLiveError(
         code,
-        errBody.message ?? `Durango Live request failed (${res.status}).`,
+        errBody.message ?? `Andromedus request failed (${res.status}).`,
         { status: res.status, topic: errBody.topic, details: parsed },
       );
     }
@@ -647,7 +648,7 @@ export class DurangoLiveServer {
   }
 }
 
-/** Create a server-side Durango Live SDK instance. */
+/** Create a server-side Andromedus SDK instance. */
 export function createLiveServer(options: DurangoLiveServerOptions): DurangoLiveServer {
   return new DurangoLiveServer(options);
 }
@@ -718,7 +719,7 @@ async function hmacSha256(secret: string, data: Uint8Array): Promise<Uint8Array>
 }
 
 export interface CreateClientTokenInput {
-  /** Shared HMAC-SHA256 signing secret (or your Durango Live JWT signing secret). */
+  /** Shared HMAC-SHA256 signing secret (or your Andromedus JWT signing secret). */
   secret: string;
   /** Authenticated user identity embedded into the JWT. */
   user: LiveUser;
@@ -735,7 +736,7 @@ export interface CreateClientTokenInput {
 }
 
 /**
- * Mint a short-lived HS256 JWT for `@durango/live` clients using pure Web Crypto (zero external deps).
+ * Mint a short-lived HS256 JWT for `andromedus` clients using pure Web Crypto (zero external deps).
  * Runs in Node.js, Bun, Deno, Cloudflare Workers, and Vercel Edge.
  */
 export async function createClientToken(input: CreateClientTokenInput): Promise<string> {
@@ -812,7 +813,7 @@ export interface VerifyWebhookSignatureInput {
 }
 
 /**
- * Constant-time HMAC-SHA256 verification helper for incoming Durango Live job/queue webhooks.
+ * Constant-time HMAC-SHA256 verification helper for incoming Andromedus job/queue webhooks.
  */
 export async function verifyWebhookSignature(input: VerifyWebhookSignatureInput): Promise<boolean> {
   if (!input.secret || !input.signatureHeader) {

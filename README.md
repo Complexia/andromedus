@@ -19,7 +19,7 @@ Start building immediately with **no signup, no login, and no credit card**:
 
 ### Option A — Local Dev Server (`andromedus dev`)
 
-Runs a full wire-compatible Andromedus HTTP + WebSocket server locally (SQLite-backed, zero runtime dependencies) and automatically writes `.env.local` (including `NEXT_PUBLIC_*`, `VITE_*`, or `EXPO_PUBLIC_*` when detected):
+Runs a full wire-compatible Andromedus HTTP + WebSocket server locally (SQLite-backed, zero runtime dependencies) and automatically writes `.env.local` (including `NEXT_PUBLIC_*`, `VITE_*`, or `EXPO_PUBLIC_*` when detected). All `andromedus` CLI commands auto-load `.env.local` and `.env` from your working directory:
 
 ```bash
 bunx andromedus dev
@@ -78,6 +78,9 @@ await live.publish("tasks:room-1", {
   event: "task.updated",
   payload: { id: "tsk_1", status: "done" },
 });
+
+// Optimistic concurrency (CAS) on atomic hot state (`expectedVersion: 0` = create-if-absent)
+await live.state.set("room:1:owner", { userId: "usr_1" }, { expectedVersion: 0 });
 ```
 
 ## Development
