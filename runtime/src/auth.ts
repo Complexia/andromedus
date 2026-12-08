@@ -1,0 +1,559 @@
+import {
+  LiveError,
+  type LiveApiKeyRole,
+  type LiveProjectApiKey,
+  type LiveProjectAuthConfig,
+  type LiveUser,
+} from "./types";
+
+const encoder = new TextEncoder();
+const decoder = new TextDecoder();
+
+export function bytesToHex(bytes: Uint8Array): string {
+  let out = "";
+  for (let i = 0; i < bytes.length; i++) {
+    out += bytes[i]!.toString(16).padStart(2, "0");
+  }
+  return out;
+}
+
+export function timingSafeEqual(a: Uint8Array, b: Uint8Array): boolean {
+  const maxLen = Math.max(a.length, b.length);
+  let diff = a.length ^ b.length;
+  for (let i = 0; i < maxLen; i++) {
+    diff |= (a[i] ?? 0) ^ (b[i] ?? 0);
+  }
+  return diff === 0;
+}
+
+export function timingSafeEqualStrings(a: string, b: string): boolean {
+  return timingSafeEqual(encoder.encode(a), encoder.encode(b));
+}
+
+export async function sha256Hex(input: string): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", encoder.encode(input));
+  return bytesToHex(new Uint8Array(digest));
+}
+
+const BASE64URL_RE = /^[A-Za-z0-9_-]*$/;
+
+export function base64UrlEncodeBytes(bytes: Uint8Array): string {
+  let binary = "";
+  for (let i = 0; i < bytes.length; i++) {
+    binary += String.fromCharCode(bytes[i]!);
+  }
+  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+export function base64UrlEncodeString(value: string): string {
+  return base64UrlEncodeBytes(encoder.encode(value));
+}
+
+export function base64UrlDecodeToBytes(input: string): Uint8Array {
+  if (!input || !BASE64URL_RE.test(input)) {
+    throw new LiveError("unauthorized", "Malformed base64url segment.");
+  }
+  const normalized = input.replace(/-/g, "+").replace(/_/g, "/");
+  const padLen = (4 - (normalized.length % 4)) % 4;
+  const padded = normalized + "=".repeat(padLen);
+  let binary: string;
+  try {
+    binary = atob(padded);
+  } catch {
+    throw new LiveError("unauthorized", "Malformed base64url segment.");
+  }
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
+
+export function base64UrlDecodeString(input: string): string {
+  return decoder.decode(base64UrlDecodeToBytes(input));
+}
+
+// ---------------------------------------------------------------------------
+// API Key verification
+// ---------------------------------------------------------------------------
+
+export async function verifyApiKey(
+  key: string | null | undefined,
+  apiKeys: LiveProjectApiKey[],
+  allowedRoles: LiveApiKeyRole[],
+): Promise<LiveProjectApiKey | null> {
+  if (!key || typeof key !== "string" || key.trim().length === 0) return null;
+  const hashBytes = encoder.encode(await sha256Hex(key.trim()));
+  const roleSet = new Set<LiveApiKeyRole>(allowedRoles);
+  let matched: LiveProjectApiKey | null = null;
+
+  for (const candidate of apiKeys) {
+    if (!roleSet.has(candidate.role)) continue;
+    const candidateHashBytes = encoder.encode(candidate.keyHash.trim().toLowerCase());
+    if (timingSafeEqual(hashBytes, candidateHashBytes)) {
+      matched = candidate;
+    }
+  }
+  return matched;
+}
+
+// ---------------------------------------------------------------------------
+// Universal Web Crypto JWT verification (RS256, ES256 via JWKS + HS256)
+// ---------------------------------------------------------------------------
+
+interface JwtHeader {
+  alg?: unknown;
+  kid?: unknown;
+  typ?: unknown;
+}
+
+interface JwkEntry extends JsonWebKey {
+  kid?: string;
+}
+
+interface CachedJwks {
+  keys: JwkEntry[];
+  imported: Map<string, CryptoKey>;
+  fetchedAt: number;
+}
+
+const JWKS_CACHE_TTL_MS = 5 * 60_000;
+const jwksCache = new Map<string, CachedJwks>();
+
+export function clearJwksCache(url?: string): void {
+  if (url) {
+    jwksCache.delete(url);
+  } else {
+    jwksCache.clear();
+  }
+}
+
+async function fetchJwks(
+  jwksUrl: string,
+  opts: { fetchImpl: typeof fetch; nowMs: number; forceRefresh?: boolean },
+): Promise<CachedJwks> {
+  const existing = jwksCache.get(jwksUrl);
+  if (!opts.forceRefresh && existing && opts.nowMs - existing.fetchedAt < JWKS_CACHE_TTL_MS) {
+    return existing;
+  }
+
+  let res: Response;
+  try {
+    res = await opts.fetchImpl(jwksUrl, {
+      method: "GET",
+      headers: { accept: "application/json" },
+    });
+  } catch (err) {
+    throw new LiveError(
+      "unavailable",
+      `Failed to fetch JWKS from ${jwksUrl}: ${err instanceof Error ? err.message : String(err)}`,
+      503,
+    );
+  }
+
+  if (!res.ok) {
+    throw new LiveError("unavailable", `JWKS endpoint returned HTTP ${res.status}.`, 503);
+  }
+
+  let body: { keys?: unknown };
+  try {
+    body = (await res.json()) as { keys?: unknown };
+  } catch {
+    throw new LiveError("unavailable", "JWKS endpoint returned invalid JSON.", 503);
+  }
+
+  if (!Array.isArray(body?.keys)) {
+    throw new LiveError("unavailable", "JWKS response is missing a valid keys array.", 503);
+  }
+
+  const entry: CachedJwks = {
+    keys: body.keys as JwkEntry[],
+    imported: new Map(),
+    fetchedAt: opts.nowMs,
+  };
+  jwksCache.set(jwksUrl, entry);
+  return entry;
+}
+
+function jwkMatchesAlgorithm(jwk: JwkEntry, alg: "RS256" | "ES256"): boolean {
+  if (jwk.use && jwk.use !== "sig") return false;
+  if (jwk.alg && jwk.alg !== alg) return false;
+  if (alg === "RS256") return jwk.kty === "RSA";
+  return jwk.kty === "EC" && jwk.crv === "P-256";
+}
+
+function findMatchingJwks(keys: JwkEntry[], alg: "RS256" | "ES256", kid?: string): JwkEntry[] {
+  const compatible = keys.filter((k) => jwkMatchesAlgorithm(k, alg));
+  if (kid) {
+    return compatible.filter((k) => k.kid === kid);
+  }
+  return compatible;
+}
+
+async function importJwkForAlg(
+  cache: CachedJwks,
+  jwk: JwkEntry,
+  alg: "RS256" | "ES256",
+): Promise<CryptoKey> {
+  const cacheKey = `${alg}:${jwk.kid ?? ""}:${jwk.n ?? jwk.x ?? ""}`;
+  const cached = cache.imported.get(cacheKey);
+  if (cached) return cached;
+
+  const importAlg =
+    alg === "RS256"
+      ? ({ name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" } as const)
+      : ({ name: "ECDSA", namedCurve: "P-256" } as const);
+
+  const key = await crypto.subtle.importKey("jwk", jwk, importAlg, false, ["verify"]);
+  cache.imported.set(cacheKey, key);
+  return key;
+}
+
+async function verifyJwksSignature(
+  signingInput: Uint8Array,
+  signature: Uint8Array,
+  alg: "RS256" | "ES256",
+  kid: string | undefined,
+  jwksUrl: string,
+  opts: { fetchImpl: typeof fetch; nowMs: number },
+): Promise<boolean> {
+  if (alg === "ES256" && signature.byteLength !== 64) {
+    return false;
+  }
+
+  let cache = await fetchJwks(jwksUrl, { ...opts, forceRefresh: false });
+  let candidates = findMatchingJwks(cache.keys, alg, kid);
+
+  // Key rotation support: if kid is missing from cached JWKS, refresh once.
+  if (candidates.length === 0) {
+    cache = await fetchJwks(jwksUrl, { ...opts, forceRefresh: true });
+    candidates = findMatchingJwks(cache.keys, alg, kid);
+  }
+
+  if (candidates.length === 0) {
+    return false;
+  }
+
+  const verifyAlg =
+    alg === "RS256"
+      ? ({ name: "RSASSA-PKCS1-v1_5" } as const)
+      : ({ name: "ECDSA", hash: "SHA-256" } as const);
+
+  const tryVerify = async (list: JwkEntry[], currentCache: CachedJwks): Promise<boolean> => {
+    for (const jwk of list) {
+      try {
+        const cryptoKey = await importJwkForAlg(currentCache, jwk, alg);
+        const ok = await crypto.subtle.verify(verifyAlg, cryptoKey, signature, signingInput);
+        if (ok) return true;
+      } catch {
+        // Try next candidate JWK
+      }
+    }
+    return false;
+  };
+
+  if (await tryVerify(candidates, cache)) return true;
+
+  // If signature failed on a cached key (e.g., key rotated under same kid), refresh once and retry.
+  const refreshed = await fetchJwks(jwksUrl, { ...opts, forceRefresh: true });
+  const refreshedCandidates = findMatchingJwks(refreshed.keys, alg, kid);
+  return tryVerify(refreshedCandidates, refreshed);
+}
+
+async function computeHmacSha256(secret: string, data: Uint8Array): Promise<Uint8Array> {
+  const key = await crypto.subtle.importKey(
+    "raw",
+    encoder.encode(secret),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"],
+  );
+  const sig = await crypto.subtle.sign("HMAC", key, data);
+  return new Uint8Array(sig);
+}
+
+export async function signHs256Jwt(
+  payload: Record<string, unknown>,
+  secret: string,
+  extraHeader: Record<string, unknown> = {},
+): Promise<string> {
+  const header = { alg: "HS256", typ: "JWT", ...extraHeader };
+  const headerB64 = base64UrlEncodeString(JSON.stringify(header));
+  const payloadB64 = base64UrlEncodeString(JSON.stringify(payload));
+  const signingInput = `${headerB64}.${payloadB64}`;
+  const sigBytes = await computeHmacSha256(secret, encoder.encode(signingInput));
+  return `${signingInput}.${base64UrlEncodeBytes(sigBytes)}`;
+}
+
+export interface VerifiedJwtResult {
+  user: LiveUser;
+  expiresAt: number | null;
+  payload: Record<string, unknown>;
+  algorithm: "HS256" | "RS256" | "ES256";
+}
+
+export async function verifyJwt(
+  token: string,
+  config: { authConfig: LiveProjectAuthConfig; signingSecret: string },
+  opts?: { nowSec?: number; fetchImpl?: typeof fetch; clockSkewSec?: number },
+): Promise<VerifiedJwtResult> {
+  if (typeof token !== "string" || token.trim().length === 0) {
+    throw new LiveError("unauthorized", "Missing authentication token.");
+  }
+
+  const parts = token.trim().split(".");
+  if (parts.length !== 3 || !parts[0] || !parts[1] || !parts[2]) {
+    throw new LiveError("unauthorized", "Malformed JWT.");
+  }
+
+  const [headerB64, payloadB64, signatureB64] = parts as [string, string, string];
+
+  let header: JwtHeader;
+  let payload: Record<string, unknown>;
+  try {
+    header = JSON.parse(base64UrlDecodeString(headerB64)) as JwtHeader;
+    const decodedPayload = JSON.parse(base64UrlDecodeString(payloadB64));
+    if (!decodedPayload || typeof decodedPayload !== "object" || Array.isArray(decodedPayload)) {
+      throw new Error("Payload must be a JSON object");
+    }
+    payload = decodedPayload as Record<string, unknown>;
+  } catch (err) {
+    if (err instanceof LiveError) throw err;
+    throw new LiveError("unauthorized", "Invalid JWT JSON encoding.");
+  }
+
+  const alg = header.alg;
+  if (alg !== "HS256" && alg !== "RS256" && alg !== "ES256") {
+    throw new LiveError("unauthorized", `Unsupported JWT algorithm ${JSON.stringify(alg)}.`);
+  }
+
+  const mode = config.authConfig.mode;
+  if (mode === "hs256" && alg !== "HS256") {
+    throw new LiveError("unauthorized", `Algorithm ${alg} is not allowed in hs256 mode.`);
+  }
+  if (mode === "jwks" && alg !== "RS256" && alg !== "ES256") {
+    throw new LiveError("unauthorized", `Algorithm ${alg} is not allowed in jwks mode.`);
+  }
+
+  const signingInput = encoder.encode(`${headerB64}.${payloadB64}`);
+  const signatureBytes = base64UrlDecodeToBytes(signatureB64);
+  const nowSec = opts?.nowSec ?? Math.floor(Date.now() / 1000);
+  const clockSkewSec = opts?.clockSkewSec ?? 0;
+
+  let signatureValid = false;
+  if (alg === "HS256") {
+    if (!config.signingSecret) {
+      throw new LiveError("unauthorized", "HS256 signing secret is not configured for this project.");
+    }
+    const expected = await computeHmacSha256(config.signingSecret, signingInput);
+    signatureValid = timingSafeEqual(expected, signatureBytes);
+  } else {
+    const jwksUrl = config.authConfig.jwksUrl?.trim();
+    if (!jwksUrl) {
+      throw new LiveError("unauthorized", "JWKS URL is not configured for this project.");
+    }
+    const kid = typeof header.kid === "string" && header.kid.length > 0 ? header.kid : undefined;
+    signatureValid = await verifyJwksSignature(signingInput, signatureBytes, alg, kid, jwksUrl, {
+      fetchImpl: opts?.fetchImpl ?? fetch,
+      nowMs: nowSec * 1000,
+    });
+  }
+
+  if (!signatureValid) {
+    throw new LiveError("unauthorized", "Invalid JWT signature.");
+  }
+
+  // Validate temporal claims
+  let expiresAt: number | null = null;
+  if (payload.exp !== undefined) {
+    if (typeof payload.exp !== "number" || !Number.isFinite(payload.exp)) {
+      throw new LiveError("unauthorized", "Invalid JWT exp claim.");
+    }
+    if (nowSec - clockSkewSec >= payload.exp) {
+      throw new LiveError("unauthorized", "JWT has expired.");
+    }
+    expiresAt = Math.floor(payload.exp * 1000);
+  }
+
+  if (payload.nbf !== undefined) {
+    if (typeof payload.nbf !== "number" || !Number.isFinite(payload.nbf)) {
+      throw new LiveError("unauthorized", "Invalid JWT nbf claim.");
+    }
+    if (nowSec + clockSkewSec < payload.nbf) {
+      throw new LiveError("unauthorized", "JWT is not yet valid (nbf).");
+    }
+  }
+
+  // Validate issuer
+  const expectedIssuer = config.authConfig.issuer?.trim();
+  if (expectedIssuer) {
+    if (typeof payload.iss !== "string" || payload.iss !== expectedIssuer) {
+      throw new LiveError("unauthorized", "JWT issuer mismatch.");
+    }
+  }
+
+  // Validate audience
+  const expectedAudience = config.authConfig.audience?.trim();
+  if (expectedAudience) {
+    const aud = payload.aud;
+    const audMatches =
+      (typeof aud === "string" && aud === expectedAudience) ||
+      (Array.isArray(aud) && aud.some((entry) => typeof entry === "string" && entry === expectedAudience));
+    if (!audMatches) {
+      throw new LiveError("unauthorized", "JWT audience mismatch.");
+    }
+  }
+
+  // Extract subject
+  if (typeof payload.sub !== "string" || payload.sub.trim().length === 0) {
+    throw new LiveError("unauthorized", "JWT is missing a valid sub claim.");
+  }
+
+  const user: LiveUser = {
+    id: payload.sub,
+    email: typeof payload.email === "string" ? payload.email : null,
+    name: typeof payload.name === "string" ? payload.name : null,
+    image:
+      typeof payload.picture === "string"
+        ? payload.picture
+        : typeof payload.image === "string"
+          ? payload.image
+          : null,
+    claims: payload,
+  };
+
+  return {
+    user,
+    expiresAt,
+    payload,
+    algorithm: alg,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// CORS & Origin allowlist
+// ---------------------------------------------------------------------------
+
+function normalizePort(url: URL): string {
+  if (url.port) return url.port;
+  return url.protocol === "https:" ? "443" : "80";
+}
+
+function matchOriginPattern(parsedOrigin: URL, rawPattern: string): boolean {
+  const pattern = rawPattern.trim().replace(/\/+$/, "");
+  if (!pattern) return false;
+  if (pattern === "*") return true;
+
+  // Wildcard subdomain pattern: https://*.example.com or http://*.example.com:3000
+  const wildcardMatch = /^(https?):\/\/\*\.([^/:]+)(?::(\d+))?$/i.exec(pattern);
+  if (wildcardMatch) {
+    const proto = `${wildcardMatch[1]!.toLowerCase()}:`;
+    const baseDomain = wildcardMatch[2]!.toLowerCase();
+    const expectedPort = wildcardMatch[3] ?? (proto === "https:" ? "443" : "80");
+
+    if (parsedOrigin.protocol !== proto) return false;
+    if (normalizePort(parsedOrigin) !== expectedPort) return false;
+
+    const host = parsedOrigin.hostname.toLowerCase();
+    return host.length > baseDomain.length + 1 && host.endsWith(`.${baseDomain}`);
+  }
+
+  // Exact origin match
+  try {
+    const parsedPattern = new URL(pattern);
+    return (
+      parsedPattern.protocol === parsedOrigin.protocol &&
+      parsedPattern.hostname.toLowerCase() === parsedOrigin.hostname.toLowerCase() &&
+      normalizePort(parsedPattern) === normalizePort(parsedOrigin)
+    );
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Checks whether an Origin header is permitted by the project's allowlist.
+ * Non-browser native clients (Expo, iOS, Node, Bun, Rust) omit `Origin` and are always allowed.
+ */
+export function isOriginAllowed(origin: string | null | undefined, allowedOrigins: string[]): boolean {
+  if (!origin) return true;
+
+  let parsedOrigin: URL;
+  try {
+    parsedOrigin = new URL(origin);
+  } catch {
+    return false;
+  }
+
+  if (parsedOrigin.protocol !== "http:" && parsedOrigin.protocol !== "https:") {
+    return false;
+  }
+
+  for (const pattern of allowedOrigins) {
+    if (matchOriginPattern(parsedOrigin, pattern)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function buildCorsHeaders(origin: string | null, allowedOrigins: string[]): Headers {
+  const headers = new Headers();
+  if (origin && isOriginAllowed(origin, allowedOrigins)) {
+    headers.set("access-control-allow-origin", origin);
+    headers.set("vary", "Origin");
+  } else if (!origin && allowedOrigins.includes("*")) {
+    headers.set("access-control-allow-origin", "*");
+  }
+  headers.set("access-control-allow-methods", "GET, POST, OPTIONS");
+  headers.set(
+    "access-control-allow-headers",
+    "Authorization, Content-Type, X-Durango-Live-Key, X-Durango-Publishable-Key",
+  );
+  headers.set("access-control-max-age", "86400");
+  return headers;
+}
+
+// ---------------------------------------------------------------------------
+// Outgoing HMAC-SHA256 Webhook signer
+// ---------------------------------------------------------------------------
+
+export const WEBHOOK_SIGNATURE_HEADER = "X-Durango-Live-Signature";
+export const WEBHOOK_TIMESTAMP_HEADER = "X-Durango-Live-Timestamp";
+
+export interface SignedWebhookHeaders {
+  signature: string;
+  header: string;
+  timestamp: string;
+}
+
+export async function signWebhookPayload(
+  secret: string,
+  timestamp: number,
+  body: string,
+): Promise<SignedWebhookHeaders> {
+  const ts = String(Math.floor(timestamp));
+  const payloadBytes = encoder.encode(`${ts}.${body}`);
+  const mac = await computeHmacSha256(secret, payloadBytes);
+  const signature = bytesToHex(mac);
+  return {
+    signature,
+    header: `v1=${signature}`,
+    timestamp: ts,
+  };
+}
+
+export async function verifyWebhookSignature(
+  secret: string,
+  timestamp: number | string,
+  body: string,
+  signatureHeader: string,
+): Promise<boolean> {
+  if (!signatureHeader || !signatureHeader.startsWith("v1=")) return false;
+  const provided = signatureHeader.slice(3).trim().toLowerCase();
+  if (!provided) return false;
+  const tsNum = typeof timestamp === "number" ? timestamp : Number(timestamp);
+  if (!Number.isFinite(tsNum)) return false;
+  const expected = await signWebhookPayload(secret, tsNum, body);
+  return timingSafeEqualStrings(expected.signature, provided);
+}

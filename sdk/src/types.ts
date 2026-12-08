@@ -1,0 +1,454 @@
+// Shared wire protocol, client, server, and domain types for @durango/live.
+
+export type LiveConnectionStatus = "idle" | "connecting" | "connected" | "reconnecting";
+
+export type LiveTier = "free" | "pro" | "scale";
+
+export type LiveAuthTransport = "subprotocol" | "query" | "message" | "header";
+
+export type LiveErrorCode =
+  | "unavailable"
+  | "unauthorized"
+  | "forbidden"
+  | "invalid"
+  | "not_found"
+  | "conflict"
+  | "payload_too_large"
+  | "limit_exceeded"
+  | "project_suspended"
+  | "timeout"
+  | "network"
+  | "internal";
+
+export const WS_SUBPROTOCOL_V1 = "durango-live.v1";
+export const WS_SUBPROTOCOL_PK_PREFIX = "durango-live.pk.";
+export const WS_SUBPROTOCOL_AUTH_PREFIX = "durango-live.auth.";
+export const WEBHOOK_SIGNATURE_HEADER = "X-Durango-Live-Signature";
+export const WEBHOOK_TIMESTAMP_HEADER = "X-Durango-Live-Timestamp";
+
+export class DurangoLiveError extends Error {
+  readonly code: LiveErrorCode;
+  readonly status: number;
+  readonly topic?: string;
+  readonly details?: unknown;
+
+  constructor(
+    code: LiveErrorCode,
+    message: string,
+    options?: { status?: number; topic?: string; details?: unknown; cause?: unknown },
+  ) {
+    super(message, options?.cause !== undefined ? { cause: options.cause } : undefined);
+    this.name = "DurangoLiveError";
+    this.code = code;
+    this.status = options?.status ?? errorCodeToStatus(code);
+    this.topic = options?.topic;
+    this.details = options?.details;
+  }
+}
+
+export function errorCodeToStatus(code: LiveErrorCode): number {
+  switch (code) {
+    case "unavailable":
+      return 503;
+    case "unauthorized":
+      return 401;
+    case "forbidden":
+    case "project_suspended":
+      return 403;
+    case "not_found":
+      return 404;
+    case "conflict":
+      return 409;
+    case "payload_too_large":
+      return 413;
+    case "limit_exceeded":
+      return 429;
+    case "timeout":
+      return 408;
+    case "network":
+      return 0;
+    case "internal":
+      return 500;
+    default:
+      return 400;
+  }
+}
+
+export interface LiveUser {
+  id: string;
+  email?: string | null;
+  name?: string | null;
+  image?: string | null;
+  roles?: string[];
+  claims?: Record<string, unknown>;
+}
+
+export interface LiveAuthState {
+  authenticated: boolean;
+  user: LiveUser | null;
+  expiresAt: number | null;
+}
+
+export interface LiveEventMessage<T = unknown> {
+  seq: number;
+  topic: string;
+  kind: "delta" | "invalidate";
+  event: string;
+  payload: T;
+  ts: number;
+}
+
+export interface LivePresencePeer<T = Record<string, unknown>> {
+  id: string;
+  userId?: string;
+  name?: string | null;
+  image?: string | null;
+  data: T;
+  updatedAt: number;
+}
+
+export interface LiveServerError {
+  code: string;
+  message: string;
+  topic?: string;
+}
+
+// ---------------------------------------------------------------------------
+// WebSocket wire protocol
+// ---------------------------------------------------------------------------
+
+export type ClientLiveMessage =
+  | { type: "auth"; token: string }
+  | { type: "subscribe"; topic: string; since?: number }
+  | { type: "unsubscribe"; topic: string }
+  | { type: "presence"; topic: string; data: Record<string, unknown> }
+  | { type: "ping" };
+
+export type ServerLiveMessage =
+  | {
+      type: "hello";
+      connId: string;
+      project: string;
+      hub: string;
+      user: LiveUser | null;
+      expiresAt: number | null;
+      serverTime?: number;
+    }
+  | {
+      type: "auth_ok";
+      user: LiveUser | null;
+      expiresAt: number | null;
+    }
+  | {
+      type: "auth_error";
+      code: string;
+      message: string;
+    }
+  | { type: "subscribed"; topic: string; seq: number; peers: LivePresencePeer[] }
+  | { type: "unsubscribed"; topic: string; reason?: string }
+  | {
+      type: "event";
+      topic: string;
+      seq: number;
+      kind: "delta" | "invalidate";
+      event: string;
+      payload: unknown;
+      ts: number;
+    }
+  | { type: "resync"; topic: string; seq: number }
+  | { type: "presence"; topic: string; peers: LivePresencePeer[] }
+  | { type: "pong"; ts: number }
+  | { type: "error"; code: string; message: string; topic?: string };
+
+// ---------------------------------------------------------------------------
+// Pluggable WebSocket & lifecycle interfaces (isomorphic across runtimes)
+// ---------------------------------------------------------------------------
+
+export interface WebSocketMessageEventLike {
+  data: unknown;
+}
+
+export interface WebSocketCloseEventLike {
+  code?: number;
+  reason?: string;
+  wasClean?: boolean;
+}
+
+export interface WebSocketLike {
+  readonly readyState: number;
+  send(data: string): void;
+  close(code?: number, reason?: string): void;
+  addEventListener(type: "open", listener: () => void): void;
+  addEventListener(type: "message", listener: (event: WebSocketMessageEventLike) => void): void;
+  addEventListener(type: "close", listener: (event: WebSocketCloseEventLike) => void): void;
+  addEventListener(type: "error", listener: (event: unknown) => void): void;
+  removeEventListener?(type: string, listener: (...args: any[]) => void): void;
+}
+
+export interface WebSocketConstructorOptions {
+  headers?: Record<string, string>;
+}
+
+export type WebSocketConstructor = {
+  new (
+    url: string,
+    protocols?: string | string[],
+    options?: WebSocketConstructorOptions,
+  ): WebSocketLike;
+  readonly CONNECTING?: number;
+  readonly OPEN?: number;
+  readonly CLOSING?: number;
+  readonly CLOSED?: number;
+};
+
+export interface LiveLifecycleHandlers {
+  onOnline: () => void;
+  onForeground: () => void;
+  onBackground?: () => void;
+  onOffline?: () => void;
+}
+
+export interface LiveLifecycleAdapter {
+  subscribe(handlers: LiveLifecycleHandlers): () => void;
+}
+
+// ---------------------------------------------------------------------------
+// Routing & Hot State types
+// ---------------------------------------------------------------------------
+
+export interface LiveRoutingOptions {
+  /** Explicit scope hub name (default "global"). */
+  hub?: string;
+  /** Deterministic shard routing key (automatically mapped to a hub shard). */
+  shardKey?: string;
+}
+
+export interface PublishInput<T = unknown> {
+  event: string;
+  payload: T;
+}
+
+export interface PublishResult {
+  seq: number;
+  delivered: number;
+}
+
+export interface InvalidateResult {
+  seqs: Record<string, number>;
+  delivered: number;
+}
+
+export interface StateWriteOptions extends LiveRoutingOptions {
+  /** Optional time-to-live in milliseconds. */
+  ttlMs?: number;
+  /** Optional topic to broadcast a direct delta to on write. */
+  topic?: string;
+  /** Event name for the broadcast delta (default "state.updated"). */
+  event?: string;
+}
+
+export interface StateDeleteOptions extends LiveRoutingOptions {
+  topic?: string;
+  event?: string;
+}
+
+export interface AppendLogOptions extends LiveRoutingOptions {
+  /** Maximum entries retained in the ring buffer (default 100, max 1000). */
+  maxItems?: number;
+  /** Optional topic to broadcast the appended entry as a direct delta. */
+  topic?: string;
+  /** Event name for the broadcast delta (default "log.appended"). */
+  event?: string;
+}
+
+export interface LiveStateEntry<T = unknown> {
+  key: string;
+  value: T;
+  version: number;
+  expiresAt: number | null;
+  updatedAt: number;
+}
+
+export interface StateLogEntry<T = unknown> {
+  id: number;
+  item: T;
+  ts: number;
+}
+
+export interface RateLimitResult {
+  allowed: boolean;
+  count: number;
+  remaining: number;
+  resetAt: number;
+}
+
+// ---------------------------------------------------------------------------
+// Scheduler types
+// ---------------------------------------------------------------------------
+
+export type JobStatus = "scheduled" | "running" | "completed" | "failed" | "canceled";
+
+export interface ScheduledJob<TPayload = unknown> {
+  id: string;
+  name: string;
+  payload: TPayload;
+  runAt: number;
+  status: JobStatus;
+  attempts: number;
+  maxAttempts: number;
+  backoffMs: number;
+  intervalMs: number | null;
+  cron: string | null;
+  webhookUrl?: string | null;
+  lastError: string | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface ScheduleOptions extends LiveRoutingOptions {
+  /** Optional stable job id (upserts/replaces an existing scheduled job with the same id). */
+  id?: string;
+  /** Maximum delivery attempts before marking failed (default 3, range 1..10). */
+  maxAttempts?: number;
+  /** Base exponential retry backoff in ms (default 1000, range 100..600000). */
+  backoffMs?: number;
+  /** Optional webhook URL to invoke when this job executes. */
+  webhookUrl?: string;
+  /** Optional extra headers sent with the webhook invocation. */
+  webhookHeaders?: Record<string, string>;
+}
+
+export interface ScheduleListFilter extends LiveRoutingOptions {
+  status?: JobStatus;
+  name?: string;
+  limit?: number;
+}
+
+// ---------------------------------------------------------------------------
+// Queues types
+// ---------------------------------------------------------------------------
+
+export type BackoffStrategy = "constant" | "linear" | "exponential";
+
+export interface QueueSendOptions extends LiveRoutingOptions {
+  delaySeconds?: number;
+  idempotencyKey?: string;
+  maxRetries?: number;
+  webhookUrl?: string;
+}
+
+export interface QueueBatchItem<T = unknown> {
+  body: T;
+  delaySeconds?: number;
+  idempotencyKey?: string;
+}
+
+export interface QueueSendBatchOptions extends LiveRoutingOptions {
+  maxRetries?: number;
+  webhookUrl?: string;
+}
+
+export interface QueueStats {
+  queue: string;
+  pending: number;
+  delayed: number;
+  processing: number;
+  deadLettered: number;
+}
+
+export interface DeadLetterMessage<T = unknown> {
+  id: string;
+  queue: string;
+  body: T;
+  attempts: number;
+  lastError: string | null;
+  webhookUrl?: string | null;
+  originalCreatedAt: number;
+  deadLetteredAt: number;
+}
+
+// ---------------------------------------------------------------------------
+// Workflows types
+// ---------------------------------------------------------------------------
+
+export type WorkflowStatus =
+  | "queued"
+  | "running"
+  | "sleeping"
+  | "waiting"
+  | "paused"
+  | "complete"
+  | "errored"
+  | "terminated";
+
+export type WorkflowStepKind = "do" | "sleep" | "sleepUntil" | "waitForEvent";
+
+export type WorkflowStepStatus = "running" | "retrying" | "sleeping" | "waiting" | "completed" | "failed";
+
+export interface WorkflowStepTrace {
+  name: string;
+  kind: WorkflowStepKind;
+  status: WorkflowStepStatus;
+  attempts: number;
+  output?: unknown;
+  error: string | null;
+  startedAt: number;
+  completedAt: number | null;
+  durationMs: number | null;
+}
+
+export interface WorkflowInstanceStatus<Output = unknown> {
+  id: string;
+  name: string;
+  status: WorkflowStatus;
+  output?: Output;
+  error: string | null;
+  wakeAt: number | null;
+  waitingEventType: string | null;
+  waitingStepName: string | null;
+  waitingTimeoutAt: number | null;
+  createdAt: number;
+  updatedAt: number;
+  completedAt: number | null;
+}
+
+export interface WorkflowInstanceDetail<Params = unknown, Output = unknown>
+  extends WorkflowInstanceStatus<Output> {
+  params: Params;
+  steps: WorkflowStepTrace[];
+}
+
+export interface WorkflowCreateOptions<Params = unknown> extends LiveRoutingOptions {
+  id?: string;
+  params?: Params;
+  webhookUrl?: string;
+}
+
+// ---------------------------------------------------------------------------
+// Project & Hub stats
+// ---------------------------------------------------------------------------
+
+export interface LiveProjectLimits {
+  maxConnectionsPerProject: number;
+  monthlyEvents: number;
+  maxPayloadBytes: number;
+  maxTopicsPerSocket: number;
+  maxRingEventsPerTopic: number;
+  maxPendingJobs: number;
+  maxShards: number;
+}
+
+export interface ProjectHubStats {
+  projectId: string;
+  projectSlug: string;
+  hub: string;
+  connections: number;
+  subscribedTopics: number;
+  topics: Record<string, number>;
+  stateEntries: number;
+  pendingJobs: number;
+  pendingQueueMessages: number;
+  deadLetterMessages: number;
+  activeWorkflows: number;
+  limits?: LiveProjectLimits;
+}

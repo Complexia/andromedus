@@ -1,0 +1,28 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "durango-live",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-08-01",
+  "workers_dev": true,
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "LIVE_HUB",
+        "class_name": "DurangoLiveHub"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["DurangoLiveHub"]
+    }
+  ],
+  "vars": {
+    "LIVE_DOMAIN": "api.andromedus.dev",
+    "DURANGO_CONTROL_PLANE_URL": "https://durango.sh"
+  },
+  "observability": {
+    "enabled": true
+  }
+}

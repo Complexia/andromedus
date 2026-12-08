@@ -1,0 +1,131 @@
+import { DurableObject } from "cloudflare:workers";
+import {
+  StandaloneLiveHubCore,
+  type LiveSocketHandle,
+  type StandaloneSocketAttachment,
+} from "./hub-core";
+import {
+  INTERNAL_SUBPROTOCOL_HEADER,
+  INTERNAL_USER_HEADER,
+  type LiveEnv,
+  type LiveUser,
+} from "./types";
+
+function wrapWebSocket(ws: WebSocket): LiveSocketHandle {
+  return {
+    send: (data) => ws.send(data),
+    close: (code, reason) => ws.close(code, reason),
+    getAttachment: () => {
+      try {
+        return (ws.deserializeAttachment() as StandaloneSocketAttachment | null) ?? null;
+      } catch {
+        return null;
+      }
+    },
+    setAttachment: (attachment) => {
+      ws.serializeAttachment(attachment);
+    },
+  };
+}
+
+function parseUserHeader(raw: string | null): { user: LiveUser | null; expiresAt: number | null } {
+  if (!raw) return { user: null, expiresAt: null };
+  try {
+    const parsed = JSON.parse(raw) as { user?: LiveUser | null; expiresAt?: number | null };
+    return {
+      user: parsed.user ?? null,
+      expiresAt: typeof parsed.expiresAt === "number" ? parsed.expiresAt : null,
+    };
+  } catch {
+    return { user: null, expiresAt: null };
+  }
+}
+
+export class DurangoLiveHub extends DurableObject<LiveEnv> {
+  private readonly core: StandaloneLiveHubCore;
+
+  constructor(ctx: DurableObjectState, env: LiveEnv) {
+    super(ctx, env);
+    this.ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
+    this.core = new StandaloneLiveHubCore({
+      sql: {
+        exec: <T extends Record<string, unknown>>(query: string, ...params: unknown[]) =>
+          this.ctx.storage.sql.exec(query, ...params).toArray() as unknown as T[],
+      },
+      sockets: {
+        list: () => this.ctx.getWebSockets().map(wrapWebSocket),
+      },
+      alarm: {
+        set: (ts) => this.ctx.storage.setAlarm(ts),
+        delete: () => this.ctx.storage.deleteAlarm(),
+      },
+    });
+    this.ctx.blockConcurrencyWhile(async () => {
+      this.core.initSchema();
+    });
+  }
+
+  override async fetch(request: Request): Promise<Response> {
+    const url = new URL(request.url);
+    if (url.pathname === "/__live/ws") {
+      this.core.applyContextFromRequest(request);
+
+      if (request.headers.get("upgrade")?.toLowerCase() !== "websocket") {
+        return Response.json(
+          { error: "upgrade_required", message: "Expected WebSocket upgrade." },
+          { status: 426, headers: { "cache-control": "no-store" } },
+        );
+      }
+
+      if (!this.core.canAcceptConnection()) {
+        const limit = this.core.getLimits().maxConnectionsPerProject;
+        return Response.json(
+          {
+            error: "limit_exceeded",
+            message: `Project connection limit reached (max ${limit}).`,
+          },
+          { status: 429, headers: { "cache-control": "no-store" } },
+        );
+      }
+
+      const pair = new WebSocketPair();
+      const [client, server] = Object.values(pair) as [WebSocket, WebSocket];
+      const { user, expiresAt } = parseUserHeader(request.headers.get(INTERNAL_USER_HEADER));
+      const attachment = this.core.createAttachment(user, expiresAt);
+
+      this.ctx.acceptWebSocket(server);
+      server.serializeAttachment(attachment);
+      this.core.onConnect(wrapWebSocket(server));
+
+      const responseHeaders = new Headers();
+      const negotiatedSubprotocol = request.headers.get(INTERNAL_SUBPROTOCOL_HEADER);
+      if (negotiatedSubprotocol) {
+        responseHeaders.set("sec-websocket-protocol", negotiatedSubprotocol);
+      }
+
+      return new Response(null, {
+        status: 101,
+        webSocket: client,
+        headers: responseHeaders,
+      });
+    }
+
+    return this.core.handleRpc(request);
+  }
+
+  override async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
+    await this.core.onMessage(wrapWebSocket(ws), message);
+  }
+
+  override async webSocketClose(ws: WebSocket): Promise<void> {
+    this.core.onDisconnect(wrapWebSocket(ws));
+  }
+
+  override async webSocketError(ws: WebSocket): Promise<void> {
+    this.core.onDisconnect(wrapWebSocket(ws));
+  }
+
+  override async alarm(): Promise<void> {
+    await this.core.runAlarm();
+  }
+}

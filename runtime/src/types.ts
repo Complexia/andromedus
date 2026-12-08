@@ -1,0 +1,374 @@
+export type LiveProjectStatus = "active" | "suspended";
+export type LiveTier = "free" | "pro" | "scale";
+export type LiveAuthMode = "jwks" | "hs256" | "mixed" | "open";
+export type LiveApiKeyRole = "publishable" | "server" | "admin";
+export type LiveShardStrategy = "auto" | "manual";
+
+export interface LiveProjectLimits {
+  maxConnectionsPerProject: number;
+  monthlyEvents: number;
+  maxPayloadBytes: number;
+  maxTopicsPerSocket: number;
+  maxRingEventsPerTopic: number;
+  maxPendingJobs: number;
+  maxShards: number;
+}
+
+export interface LiveProjectAuthConfig {
+  mode: LiveAuthMode;
+  jwksUrl?: string | null;
+  issuer?: string | null;
+  audience?: string | null;
+  allowAnonymous: boolean;
+}
+
+export interface LiveProjectShardConfig {
+  strategy: LiveShardStrategy;
+  shardCount: number;
+}
+
+export interface LiveProjectApiKey {
+  id: string;
+  role: LiveApiKeyRole;
+  keyHash: string;
+}
+
+export interface LiveProjectConfig {
+  id: string;
+  slug: string;
+  status: LiveProjectStatus;
+  tier: LiveTier;
+  limits: LiveProjectLimits;
+  allowedOrigins: string[];
+  authConfig: LiveProjectAuthConfig;
+  signingSecret: string;
+  shardConfig: LiveProjectShardConfig;
+  apiKeys: LiveProjectApiKey[];
+  webhookUrl?: string | null;
+}
+
+export interface LiveUser {
+  id: string;
+  email?: string | null;
+  name?: string | null;
+  image?: string | null;
+  claims?: Record<string, unknown>;
+}
+
+export interface LiveHubRuntimeContext {
+  projectId: string;
+  projectSlug: string;
+  hub: string;
+  limits: LiveProjectLimits;
+  authConfig: LiveProjectAuthConfig;
+  signingSecret: string;
+  webhookUrl?: string | null;
+}
+
+export interface LiveEnv {
+  LIVE_HUB: DurableObjectNamespace;
+  DURANGO_CONTROL_PLANE_URL?: string;
+  DURANGO_LIVE_CONTROL_SECRET?: string;
+  DURANGO_LIVE_STATIC_PROJECTS_JSON?: string;
+  LIVE_DOMAIN?: string;
+}
+
+export type LiveErrorCode =
+  | "unavailable"
+  | "unauthorized"
+  | "forbidden"
+  | "invalid"
+  | "not_found"
+  | "conflict"
+  | "payload_too_large"
+  | "limit_exceeded"
+  | "project_suspended";
+
+export class LiveError extends Error {
+  readonly code: LiveErrorCode;
+  readonly status: number;
+
+  constructor(code: LiveErrorCode, message: string, status = codeToStatus(code)) {
+    super(message);
+    this.name = "LiveError";
+    this.code = code;
+    this.status = status;
+  }
+}
+
+export function codeToStatus(code: LiveErrorCode): number {
+  switch (code) {
+    case "unavailable":
+      return 503;
+    case "unauthorized":
+      return 401;
+    case "forbidden":
+    case "project_suspended":
+      return 403;
+    case "not_found":
+      return 404;
+    case "conflict":
+      return 409;
+    case "payload_too_large":
+      return 413;
+    case "limit_exceeded":
+      return 429;
+    default:
+      return 400;
+  }
+}
+
+export interface LiveEvent<T = unknown> {
+  seq: number;
+  topic: string;
+  kind: "delta" | "invalidate";
+  event: string;
+  payload: T;
+  ts: number;
+}
+
+export interface PresencePeer<T = Record<string, unknown>> {
+  id: string;
+  userId?: string;
+  name?: string | null;
+  image?: string | null;
+  data: T;
+  updatedAt: number;
+}
+
+export type ServerLiveMessage =
+  | {
+      type: "hello";
+      connId: string;
+      project: string;
+      hub: string;
+      user: LiveUser | null;
+      expiresAt: number | null;
+    }
+  | { type: "auth_ok"; user: LiveUser; expiresAt: number | null }
+  | { type: "auth_error"; code: string; message: string }
+  | { type: "subscribed"; topic: string; seq: number; peers: PresencePeer[] }
+  | { type: "unsubscribed"; topic: string; reason?: string }
+  | {
+      type: "event";
+      topic: string;
+      seq: number;
+      kind: "delta" | "invalidate";
+      event: string;
+      payload: unknown;
+      ts: number;
+    }
+  | { type: "resync"; topic: string; seq: number }
+  | { type: "presence"; topic: string; peers: PresencePeer[] }
+  | { type: "pong"; ts: number }
+  | { type: "error"; code: string; message: string; topic?: string };
+
+export type ClientLiveMessage =
+  | { type: "auth"; token: string }
+  | { type: "subscribe"; topic: string; since?: number }
+  | { type: "unsubscribe"; topic: string }
+  | { type: "presence"; topic: string; data: Record<string, unknown> }
+  | { type: "ping" };
+
+export interface LiveStateEntry<T = unknown> {
+  key: string;
+  value: T;
+  version: number;
+  expiresAt: number | null;
+  updatedAt: number;
+}
+
+export interface RateLimitResult {
+  allowed: boolean;
+  count: number;
+  remaining: number;
+  resetAt: number;
+}
+
+export type JobStatus = "scheduled" | "running" | "completed" | "failed" | "canceled";
+
+export interface ScheduledJob<TPayload = unknown> {
+  id: string;
+  name: string;
+  payload: TPayload;
+  runAt: number;
+  status: JobStatus;
+  attempts: number;
+  maxAttempts: number;
+  backoffMs: number;
+  intervalMs: number | null;
+  cron: string | null;
+  webhookUrl: string | null;
+  lastError: string | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export type BackoffStrategy = "constant" | "linear" | "exponential";
+
+export interface QueueRetryOptions {
+  delaySeconds?: number;
+}
+
+export interface QueueMessage<T = unknown> {
+  readonly id: string;
+  readonly body: T;
+  readonly attempts: number;
+  readonly timestamp: Date;
+  ack(): void;
+  retry(opts?: QueueRetryOptions): void;
+}
+
+export interface QueueBatch<T = unknown> {
+  readonly queue: string;
+  readonly messages: ReadonlyArray<QueueMessage<T>>;
+  ackAll(): void;
+  retryAll(opts?: QueueRetryOptions): void;
+}
+
+export interface QueueStats {
+  queue: string;
+  pending: number;
+  delayed: number;
+  processing: number;
+  deadLettered: number;
+}
+
+export interface DeadLetterMessage<T = unknown> {
+  id: string;
+  queue: string;
+  body: T;
+  attempts: number;
+  lastError: string | null;
+  webhookUrl: string | null;
+  originalCreatedAt: number;
+  deadLetteredAt: number;
+}
+
+export type DurationUnit =
+  | "ms"
+  | "millisecond"
+  | "milliseconds"
+  | "s"
+  | "sec"
+  | "secs"
+  | "second"
+  | "seconds"
+  | "m"
+  | "min"
+  | "mins"
+  | "minute"
+  | "minutes"
+  | "h"
+  | "hr"
+  | "hrs"
+  | "hour"
+  | "hours"
+  | "d"
+  | "day"
+  | "days"
+  | "w"
+  | "week"
+  | "weeks";
+
+export type DurationString = `${number}${"" | " "}${DurationUnit}`;
+
+export type WorkflowStatus =
+  | "queued"
+  | "running"
+  | "sleeping"
+  | "waiting"
+  | "paused"
+  | "complete"
+  | "errored"
+  | "terminated";
+
+export type WorkflowStepKind = "do" | "sleep" | "sleepUntil" | "waitForEvent";
+export type WorkflowStepStatus = "running" | "retrying" | "sleeping" | "waiting" | "completed" | "failed";
+
+export interface WorkflowEvent<Params = unknown> {
+  readonly instanceId: string;
+  readonly workflowName: string;
+  readonly payload: Params;
+  readonly timestamp: Date;
+}
+
+export interface WorkflowStepConfig {
+  retries?: {
+    limit: number;
+    delay?: number | DurationString;
+    backoff?: BackoffStrategy;
+  };
+  timeout?: number | DurationString;
+}
+
+export interface WorkflowStep {
+  do<T>(stepName: string, fn: () => Promise<T> | T): Promise<T>;
+  do<T>(stepName: string, config: WorkflowStepConfig, fn: () => Promise<T> | T): Promise<T>;
+  sleep(stepName: string, duration: number | DurationString): Promise<void>;
+  sleepUntil(stepName: string, timestamp: Date | number | string): Promise<void>;
+  waitForEvent<T = unknown>(
+    stepName: string,
+    opts: { type: string; timeout?: number | DurationString },
+  ): Promise<{ type: string; payload: T; timestamp: Date }>;
+}
+
+export type WorkflowHandler<Params = unknown, Output = unknown> = (
+  event: WorkflowEvent<Params>,
+  step: WorkflowStep,
+) => Promise<Output>;
+
+export interface WorkflowStepTrace {
+  name: string;
+  kind: WorkflowStepKind;
+  status: WorkflowStepStatus;
+  attempts: number;
+  output?: unknown;
+  error: string | null;
+  startedAt: number;
+  completedAt: number | null;
+  durationMs: number | null;
+}
+
+export interface WorkflowInstanceStatus<Output = unknown> {
+  id: string;
+  name: string;
+  status: WorkflowStatus;
+  output?: Output;
+  error: string | null;
+  wakeAt: number | null;
+  waitingEventType: string | null;
+  waitingStepName: string | null;
+  waitingTimeoutAt: number | null;
+  createdAt: number;
+  updatedAt: number;
+  completedAt: number | null;
+}
+
+export interface WorkflowInstanceDetail<Params = unknown, Output = unknown>
+  extends WorkflowInstanceStatus<Output> {
+  params: Params;
+  steps: WorkflowStepTrace[];
+}
+
+export interface HubStats {
+  projectId: string;
+  projectSlug: string;
+  hub: string;
+  connections: number;
+  subscribedTopics: number;
+  topics: Record<string, number>;
+  stateEntries: number;
+  pendingJobs: number;
+  pendingQueueMessages: number;
+  deadLetterMessages: number;
+  activeWorkflows: number;
+  limits: LiveProjectLimits;
+}
+
+export const INTERNAL_CONTEXT_HEADER = "x-durango-live-context";
+export const INTERNAL_USER_HEADER = "x-durango-live-user";
+export const INTERNAL_SUBPROTOCOL_HEADER = "x-durango-live-subprotocol";
+export const WS_SUBPROTOCOL_V1 = "durango-live.v1";
+export const WS_SUBPROTOCOL_PK_PREFIX = "durango-live.pk.";
+export const WS_SUBPROTOCOL_AUTH_PREFIX = "durango-live.auth.";

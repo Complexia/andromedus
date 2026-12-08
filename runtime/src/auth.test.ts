@@ -1,0 +1,293 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import {
+  base64UrlEncodeBytes,
+  base64UrlEncodeString,
+  clearJwksCache,
+  isOriginAllowed,
+  sha256Hex,
+  signHs256Jwt,
+  signWebhookPayload,
+  verifyApiKey,
+  verifyJwt,
+  verifyWebhookSignature,
+} from "./auth";
+import type { LiveProjectApiKey, LiveProjectAuthConfig } from "./types";
+
+const encoder = new TextEncoder();
+
+async function signAsymmetricJwt(
+  privateKey: CryptoKey,
+  alg: "RS256" | "ES256",
+  kid: string,
+  payload: Record<string, unknown>,
+): Promise<string> {
+  const headerB64 = base64UrlEncodeString(JSON.stringify({ alg, typ: "JWT", kid }));
+  const payloadB64 = base64UrlEncodeString(JSON.stringify(payload));
+  const signingInput = `${headerB64}.${payloadB64}`;
+  const signParams =
+    alg === "RS256"
+      ? ({ name: "RSASSA-PKCS1-v1_5" } as const)
+      : ({ name: "ECDSA", hash: "SHA-256" } as const);
+  const sig = await crypto.subtle.sign(signParams, privateKey, encoder.encode(signingInput));
+  return `${signingInput}.${base64UrlEncodeBytes(new Uint8Array(sig))}`;
+}
+
+afterEach(() => {
+  clearJwksCache();
+});
+
+describe("JWT verification (HS256, RS256, ES256)", () => {
+  const nowSec = 1_750_000_000;
+
+  test("verifies valid HS256 JWT and extracts user + claims + expiresAt", async () => {
+    const secret = ["hs256", "fixture", "key", "tests"].join("-");
+    const token = await signHs256Jwt(
+      {
+        sub: "user_123",
+        email: "alice@example.com",
+        name: "Alice",
+        picture: "https://cdn.example.com/a.png",
+        role: "editor",
+        iss: "https://auth.example.com",
+        aud: ["durango-live", "other-app"],
+        nbf: nowSec - 10,
+        exp: nowSec + 3600,
+      },
+      secret,
+    );
+
+    const authConfig: LiveProjectAuthConfig = {
+      mode: "hs256",
+      issuer: "https://auth.example.com",
+      audience: "durango-live",
+      allowAnonymous: false,
+    };
+
+    const res = await verifyJwt(token, { authConfig, signingSecret: secret }, { nowSec });
+    expect(res.algorithm).toBe("HS256");
+    expect(res.user.id).toBe("user_123");
+    expect(res.user.email).toBe("alice@example.com");
+    expect(res.user.name).toBe("Alice");
+    expect(res.user.image).toBe("https://cdn.example.com/a.png");
+    expect(res.user.claims?.role).toBe("editor");
+    expect(res.expiresAt).toBe((nowSec + 3600) * 1000);
+  });
+
+  test("rejects HS256 with wrong secret, expired token, nbf in future, iss/aud mismatch", async () => {
+    const secret = "correct-secret";
+    const authConfig: LiveProjectAuthConfig = {
+      mode: "hs256",
+      issuer: "https://issuer.test",
+      audience: "live-aud",
+      allowAnonymous: false,
+    };
+
+    const badSig = await signHs256Jwt(
+      { sub: "u1", iss: "https://issuer.test", aud: "live-aud", exp: nowSec + 60 },
+      "wrong-secret",
+    );
+    await expect(verifyJwt(badSig, { authConfig, signingSecret: secret }, { nowSec })).rejects.toThrow(
+      /Invalid JWT signature/,
+    );
+
+    const expired = await signHs256Jwt(
+      { sub: "u1", iss: "https://issuer.test", aud: "live-aud", exp: nowSec - 1 },
+      secret,
+    );
+    await expect(verifyJwt(expired, { authConfig, signingSecret: secret }, { nowSec })).rejects.toThrow(
+      /expired/i,
+    );
+
+    const futureNbf = await signHs256Jwt(
+      { sub: "u1", iss: "https://issuer.test", aud: "live-aud", nbf: nowSec + 30, exp: nowSec + 600 },
+      secret,
+    );
+    await expect(verifyJwt(futureNbf, { authConfig, signingSecret: secret }, { nowSec })).rejects.toThrow(
+      /not yet valid/i,
+    );
+
+    const wrongIss = await signHs256Jwt(
+      { sub: "u1", iss: "https://other.test", aud: "live-aud", exp: nowSec + 60 },
+      secret,
+    );
+    await expect(verifyJwt(wrongIss, { authConfig, signingSecret: secret }, { nowSec })).rejects.toThrow(
+      /issuer/i,
+    );
+
+    const wrongAud = await signHs256Jwt(
+      { sub: "u1", iss: "https://issuer.test", aud: "wrong-aud", exp: nowSec + 60 },
+      secret,
+    );
+    await expect(verifyJwt(wrongAud, { authConfig, signingSecret: secret }, { nowSec })).rejects.toThrow(
+      /audience/i,
+    );
+  });
+
+  test("verifies RS256 via JWKS, caches JWKS, and refreshes on kid rotation miss", async () => {
+    const rsa1 = (await crypto.subtle.generateKey(
+      {
+        name: "RSASSA-PKCS1-v1_5",
+        modulusLength: 2048,
+        publicExponent: new Uint8Array([1, 0, 1]),
+        hash: "SHA-256",
+      },
+      true,
+      ["sign", "verify"],
+    )) as CryptoKeyPair;
+
+    const rsa2 = (await crypto.subtle.generateKey(
+      {
+        name: "RSASSA-PKCS1-v1_5",
+        modulusLength: 2048,
+        publicExponent: new Uint8Array([1, 0, 1]),
+        hash: "SHA-256",
+      },
+      true,
+      ["sign", "verify"],
+    )) as CryptoKeyPair;
+
+    const jwk1 = { ...(await crypto.subtle.exportKey("jwk", rsa1.publicKey)), kid: "rsa-k1", use: "sig", alg: "RS256" };
+    const jwk2 = { ...(await crypto.subtle.exportKey("jwk", rsa2.publicKey)), kid: "rsa-k2", use: "sig", alg: "RS256" };
+
+    let currentKeys = [jwk1];
+    let fetchCount = 0;
+    const mockFetch = (async () => {
+      fetchCount += 1;
+      return Response.json({ keys: currentKeys });
+    }) as unknown as typeof fetch;
+
+    const authConfig: LiveProjectAuthConfig = {
+      mode: "jwks",
+      jwksUrl: "https://idp.example.com/.well-known/jwks.json",
+      issuer: "https://idp.example.com",
+      audience: "proj-live",
+      allowAnonymous: false,
+    };
+
+    const token1 = await signAsymmetricJwt(rsa1.privateKey, "RS256", "rsa-k1", {
+      sub: "rsa-user-1",
+      iss: "https://idp.example.com",
+      aud: "proj-live",
+      exp: nowSec + 300,
+    });
+
+    const verified1 = await verifyJwt(token1, { authConfig, signingSecret: "" }, { nowSec, fetchImpl: mockFetch });
+    expect(verified1.algorithm).toBe("RS256");
+    expect(verified1.user.id).toBe("rsa-user-1");
+    expect(fetchCount).toBe(1);
+
+    // Second call hits cache (no additional JWKS fetch)
+    const verified1Again = await verifyJwt(token1, { authConfig, signingSecret: "" }, { nowSec, fetchImpl: mockFetch });
+    expect(verified1Again.user.id).toBe("rsa-user-1");
+    expect(fetchCount).toBe(1);
+
+    // Key rotation: server publishes rsa-k2, client sends token signed with rsa-k2 -> auto-refreshes JWKS
+    currentKeys = [jwk1, jwk2];
+    const token2 = await signAsymmetricJwt(rsa2.privateKey, "RS256", "rsa-k2", {
+      sub: "rsa-user-2",
+      iss: "https://idp.example.com",
+      aud: "proj-live",
+      exp: nowSec + 300,
+    });
+    const verified2 = await verifyJwt(token2, { authConfig, signingSecret: "" }, { nowSec, fetchImpl: mockFetch });
+    expect(verified2.user.id).toBe("rsa-user-2");
+    expect(fetchCount).toBe(2);
+
+    // HS256 token rejected in jwks mode
+    const hsToken = await signHs256Jwt({ sub: "attacker", exp: nowSec + 300 }, "some-secret");
+    await expect(
+      verifyJwt(hsToken, { authConfig, signingSecret: "some-secret" }, { nowSec, fetchImpl: mockFetch }),
+    ).rejects.toThrow(/not allowed in jwks mode/i);
+  });
+
+  test("verifies ES256 (ECDSA P-256) via JWKS and supports mixed mode", async () => {
+    const ecPair = (await crypto.subtle.generateKey(
+      { name: "ECDSA", namedCurve: "P-256" },
+      true,
+      ["sign", "verify"],
+    )) as CryptoKeyPair;
+
+    const ecJwk = { ...(await crypto.subtle.exportKey("jwk", ecPair.publicKey)), kid: "ec-k1", use: "sig", alg: "ES256" };
+    const mockFetch = (async () => Response.json({ keys: [ecJwk] })) as unknown as typeof fetch;
+
+    const authConfig: LiveProjectAuthConfig = {
+      mode: "mixed",
+      jwksUrl: "https://ec-idp.example.com/jwks.json",
+      allowAnonymous: false,
+    };
+
+    const esToken = await signAsymmetricJwt(ecPair.privateKey, "ES256", "ec-k1", {
+      sub: "ec-user-7",
+      name: "Elliptic Eve",
+      exp: nowSec + 120,
+    });
+    const resEs = await verifyJwt(esToken, { authConfig, signingSecret: "hs-secret" }, { nowSec, fetchImpl: mockFetch });
+    expect(resEs.algorithm).toBe("ES256");
+    expect(resEs.user.id).toBe("ec-user-7");
+    expect(resEs.user.name).toBe("Elliptic Eve");
+
+    const hsToken = await signHs256Jwt({ sub: "hs-user-9", exp: nowSec + 120 }, "hs-secret");
+    const resHs = await verifyJwt(hsToken, { authConfig, signingSecret: "hs-secret" }, { nowSec, fetchImpl: mockFetch });
+    expect(resHs.algorithm).toBe("HS256");
+    expect(resHs.user.id).toBe("hs-user-9");
+  });
+});
+
+describe("API key verification, CORS origins, and HMAC webhooks", () => {
+  test("verifies API keys by SHA-256 hash and role", async () => {
+    const pubRaw = "dl_pk_live_123456";
+    const srvRaw = "dl_sec_live_abcdef";
+    const admRaw = "dl_adm_live_xyz999";
+
+    const apiKeys: LiveProjectApiKey[] = [
+      { id: "k_pub", role: "publishable", keyHash: await sha256Hex(pubRaw) },
+      { id: "k_srv", role: "server", keyHash: await sha256Hex(srvRaw) },
+      { id: "k_adm", role: "admin", keyHash: await sha256Hex(admRaw) },
+    ];
+
+    expect((await verifyApiKey(pubRaw, apiKeys, ["publishable"]))?.id).toBe("k_pub");
+    expect(await verifyApiKey(pubRaw, apiKeys, ["server", "admin"])).toBeNull();
+    expect((await verifyApiKey(srvRaw, apiKeys, ["server", "admin"]))?.id).toBe("k_srv");
+    expect((await verifyApiKey(admRaw, apiKeys, ["server", "admin"]))?.id).toBe("k_adm");
+    expect(await verifyApiKey("dl_sec_wrong", apiKeys, ["server", "admin"])).toBeNull();
+  });
+
+  test("enforces exact origins, wildcard subdomains, '*', and native no-Origin clients", () => {
+    const allowed = ["https://app.example.com", "https://*.preview.example.com", "http://localhost:3000"];
+
+    // Native clients (Expo/iOS/Node/Bun/Rust) omit Origin
+    expect(isOriginAllowed(null, allowed)).toBe(true);
+    expect(isOriginAllowed(undefined, [])).toBe(true);
+
+    // Exact matches
+    expect(isOriginAllowed("https://app.example.com", allowed)).toBe(true);
+    expect(isOriginAllowed("http://localhost:3000", allowed)).toBe(true);
+    expect(isOriginAllowed("http://localhost:3001", allowed)).toBe(false);
+    expect(isOriginAllowed("http://app.example.com", allowed)).toBe(false);
+
+    // Wildcard subdomain matching
+    expect(isOriginAllowed("https://pr-42.preview.example.com", allowed)).toBe(true);
+    expect(isOriginAllowed("https://a.b.preview.example.com", allowed)).toBe(true);
+    expect(isOriginAllowed("https://preview.example.com", allowed)).toBe(false);
+    expect(isOriginAllowed("https://evil-preview.example.com", allowed)).toBe(false);
+    expect(isOriginAllowed("http://pr-42.preview.example.com", allowed)).toBe(false);
+
+    // Wildcard '*'
+    expect(isOriginAllowed("https://anything.dev", ["*"])).toBe(true);
+    expect(isOriginAllowed("javascript:alert(1)", ["*"])).toBe(false);
+  });
+
+  test("signs and verifies HMAC-SHA256 webhook payloads", async () => {
+    const secret = ["whsec", "fixture", "signing", "key"].join("_");
+    const body = JSON.stringify({ type: "job.execute", id: "job-1" });
+    const ts = 1_750_000_123;
+
+    const signed = await signWebhookPayload(secret, ts, body);
+    expect(signed.header.startsWith("v1=")).toBe(true);
+    expect(signed.timestamp).toBe(String(ts));
+    expect(await verifyWebhookSignature(secret, ts, body, signed.header)).toBe(true);
+    expect(await verifyWebhookSignature(secret, ts + 1, body, signed.header)).toBe(false);
+    expect(await verifyWebhookSignature("wrong-secret", ts, body, signed.header)).toBe(false);
+    expect(await verifyWebhookSignature(secret, ts, `${body} `, signed.header)).toBe(false);
+  });
+});

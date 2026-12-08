@@ -1,0 +1,504 @@
+import { Database } from "bun:sqlite";
+import { describe, expect, test } from "bun:test";
+import {
+  signHs256Jwt,
+  verifyWebhookSignature,
+  WEBHOOK_SIGNATURE_HEADER,
+  WEBHOOK_TIMESTAMP_HEADER,
+} from "./auth";
+import {
+  NonRetryableError,
+  StandaloneLiveHubCore,
+  type LiveSocketHandle,
+  type LiveSql,
+  type StandaloneSocketAttachment,
+} from "./hub-core";
+import { resolveProjectLimits } from "./limits";
+import type { LiveHubRuntimeContext, LiveUser, ServerLiveMessage, WorkflowHandler } from "./types";
+
+function createSqliteBackend(): LiveSql {
+  const db = new Database(":memory:");
+  return {
+    exec<T extends Record<string, unknown>>(query: string, ...params: unknown[]): T[] {
+      const stmt = db.query(query);
+      const trimmed = query.trimStart().toUpperCase();
+      if (trimmed.startsWith("SELECT")) {
+        return stmt.all(...(params as never[])) as T[];
+      }
+      stmt.run(...(params as never[]));
+      return [];
+    },
+  };
+}
+
+class MockSocket implements LiveSocketHandle {
+  sent: string[] = [];
+  closed = false;
+  closeCode?: number;
+  closeReason?: string;
+  private attachment: StandaloneSocketAttachment | null;
+
+  constructor(attachment: StandaloneSocketAttachment | null) {
+    this.attachment = attachment;
+  }
+
+  send(data: string): void {
+    this.sent.push(data);
+  }
+
+  close(code?: number, reason?: string): void {
+    this.closed = true;
+    this.closeCode = code;
+    this.closeReason = reason;
+  }
+
+  getAttachment(): StandaloneSocketAttachment | null {
+    return this.attachment;
+  }
+
+  setAttachment(attachment: StandaloneSocketAttachment): void {
+    this.attachment = attachment;
+  }
+
+  messages(): ServerLiveMessage[] {
+    return this.sent.filter((s) => s.startsWith("{")).map((s) => JSON.parse(s) as ServerLiveMessage);
+  }
+
+  clear(): void {
+    this.sent = [];
+  }
+}
+
+function createHarness(opts?: {
+  limits?: Partial<LiveHubRuntimeContext["limits"]>;
+  signingSecret?: string;
+  webhookUrl?: string | null;
+  authMode?: LiveHubRuntimeContext["authConfig"]["mode"];
+  nowStart?: number;
+  fetchImpl?: typeof fetch;
+  workflowHandlers?: Map<string, WorkflowHandler>;
+}) {
+  let currentNow = opts?.nowStart ?? 1_750_000_000_000;
+  let alarmAt: number | null = null;
+  const sockets: MockSocket[] = [];
+  const context: LiveHubRuntimeContext = {
+    projectId: "proj_1",
+    projectSlug: "acme",
+    hub: "global",
+    limits: resolveProjectLimits("free", opts?.limits),
+    authConfig: {
+      mode: opts?.authMode ?? "hs256",
+      jwksUrl: null,
+      issuer: null,
+      audience: null,
+      allowAnonymous: true,
+    },
+    signingSecret: opts?.signingSecret ?? "test-hs256-secret",
+    webhookUrl: opts?.webhookUrl ?? null,
+  };
+
+  const core = new StandaloneLiveHubCore({
+    sql: createSqliteBackend(),
+    sockets: { list: () => sockets },
+    alarm: {
+      set: async (ts) => {
+        alarmAt = ts;
+      },
+      delete: async () => {
+        alarmAt = null;
+      },
+    },
+    context,
+    now: () => currentNow,
+    fetchImpl: opts?.fetchImpl,
+    workflowHandlers: opts?.workflowHandlers,
+  });
+  core.initSchema();
+
+  const connect = (user: LiveUser | null = null, expiresAt: number | null = null): MockSocket => {
+    const att = core.createAttachment(user, expiresAt);
+    const ws = new MockSocket(att);
+    sockets.push(ws);
+    core.onConnect(ws);
+    return ws;
+  };
+
+  return {
+    core,
+    sockets,
+    connect,
+    getNow: () => currentNow,
+    setNow: (ms: number) => {
+      currentNow = ms;
+    },
+    advance: (ms: number) => {
+      currentNow += ms;
+    },
+    getAlarmAt: () => alarmAt,
+  };
+}
+
+describe("WebSocket hello & in-band auth token refresh", () => {
+  test("sends hello on connect, upgrades anonymous -> authed, rotates token, and revokes unauthorized user:* topics on identity switch", async () => {
+    const secret = ["ws", "auth", "refresh", "fixture"].join("-");
+    const h = createHarness({ signingSecret: secret });
+    const nowSec = Math.floor(h.getNow() / 1000);
+
+    // 1. Connect anonymously -> receives hello
+    const ws = h.connect(null, null);
+    const hello = ws.messages()[0];
+    expect(hello).toMatchObject({
+      type: "hello",
+      project: "acme",
+      hub: "global",
+      user: null,
+      expiresAt: null,
+    });
+
+    // Anonymous cannot subscribe to user:alice
+    ws.clear();
+    await h.core.onMessage(ws, JSON.stringify({ type: "subscribe", topic: "user:alice" }));
+    expect(ws.messages()[0]).toMatchObject({ type: "error", code: "forbidden", topic: "user:alice" });
+
+    // 2. Upgrade anonymous -> alice via in-band { type: "auth", token }
+    const aliceToken1 = await signHs256Jwt(
+      { sub: "alice", name: "Alice", email: "alice@acme.io", exp: nowSec + 60 },
+      secret,
+    );
+    ws.clear();
+    await h.core.onMessage(ws, JSON.stringify({ type: "auth", token: aliceToken1 }));
+    expect(ws.closed).toBe(false);
+    expect(ws.messages()[0]).toMatchObject({
+      type: "auth_ok",
+      user: { id: "alice", name: "Alice", email: "alice@acme.io" },
+      expiresAt: (nowSec + 60) * 1000,
+    });
+
+    // Now alice can subscribe to public, private, and user:alice + set presence
+    ws.clear();
+    await h.core.onMessage(ws, JSON.stringify({ type: "subscribe", topic: "room:lobby" }));
+    await h.core.onMessage(ws, JSON.stringify({ type: "subscribe", topic: "private:team" }));
+    await h.core.onMessage(ws, JSON.stringify({ type: "subscribe", topic: "user:alice" }));
+    await h.core.onMessage(ws, JSON.stringify({ type: "presence", topic: "user:alice", data: { status: "online" } }));
+    expect(ws.getAttachment()?.topics).toEqual(["room:lobby", "private:team", "user:alice"]);
+
+    // 3. Invalid token sends auth_error without dropping socket or revoking alice
+    ws.clear();
+    await h.core.onMessage(ws, JSON.stringify({ type: "auth", token: "not.a.valid.jwt" }));
+    expect(ws.closed).toBe(false);
+    expect(ws.messages()[0]).toMatchObject({ type: "auth_error", code: "unauthorized" });
+    expect(ws.getAttachment()?.user?.id).toBe("alice");
+
+    // 4. Rotate alice's token with extended expiry (no topics revoked)
+    const aliceToken2 = await signHs256Jwt({ sub: "alice", name: "Alice V2", exp: nowSec + 3600 }, secret);
+    ws.clear();
+    await h.core.onMessage(ws, JSON.stringify({ type: "auth", token: aliceToken2 }));
+    expect(ws.messages()).toHaveLength(1);
+    expect(ws.messages()[0]).toMatchObject({
+      type: "auth_ok",
+      user: { id: "alice", name: "Alice V2" },
+      expiresAt: (nowSec + 3600) * 1000,
+    });
+    expect(ws.getAttachment()?.topics).toEqual(["room:lobby", "private:team", "user:alice"]);
+
+    // 5. Switch identity to bob -> automatically unsubscribes user:alice with reason: "unauthorized"
+    const bobToken = await signHs256Jwt({ sub: "bob", name: "Bob", exp: nowSec + 3600 }, secret);
+    ws.clear();
+    await h.core.onMessage(ws, JSON.stringify({ type: "auth", token: bobToken }));
+    const msgs = ws.messages();
+    expect(msgs).toContainEqual({ type: "unsubscribed", topic: "user:alice", reason: "unauthorized" });
+    expect(msgs.find((m) => m.type === "auth_ok")).toMatchObject({
+      type: "auth_ok",
+      user: { id: "bob", name: "Bob" },
+    });
+    expect(ws.getAttachment()?.topics).toEqual(["room:lobby", "private:team"]);
+    expect(h.core.peersForTopic("user:alice")).toEqual([]);
+  });
+
+  test("rejects new protected topic subscriptions after token expires until refreshed", async () => {
+    const secret = "expiry-secret";
+    const h = createHarness({ signingSecret: secret });
+    const nowSec = Math.floor(h.getNow() / 1000);
+    const ws = h.connect({ id: "alice" }, (nowSec + 10) * 1000);
+
+    // Advance past expiration
+    h.advance(15_000);
+    ws.clear();
+    await h.core.onMessage(ws, JSON.stringify({ type: "subscribe", topic: "user:alice" }));
+    expect(ws.messages()[0]).toMatchObject({ type: "error", code: "unauthorized", topic: "user:alice" });
+
+    // Refresh in-band and retry subscribe
+    const refreshed = await signHs256Jwt({ sub: "alice", exp: Math.floor(h.getNow() / 1000) + 600 }, secret);
+    ws.clear();
+    await h.core.onMessage(ws, JSON.stringify({ type: "auth", token: refreshed }));
+    await h.core.onMessage(ws, JSON.stringify({ type: "subscribe", topic: "user:alice" }));
+    expect(ws.messages().some((m) => m.type === "subscribed" && m.topic === "user:alice")).toBe(true);
+  });
+});
+
+describe("Tier limit enforcement", () => {
+  test("enforces maxPayloadBytes, maxTopicsPerSocket, maxConnectionsPerProject, maxRingEventsPerTopic, and maxPendingJobs", async () => {
+    const h = createHarness({
+      limits: {
+        maxConnectionsPerProject: 2,
+        maxPayloadBytes: 256,
+        maxTopicsPerSocket: 2,
+        maxRingEventsPerTopic: 3,
+        maxPendingJobs: 2,
+      },
+    });
+
+    // maxConnectionsPerProject = 2
+    expect(h.core.canAcceptConnection()).toBe(true);
+    const ws1 = h.connect({ id: "u1" });
+    expect(h.core.canAcceptConnection()).toBe(true);
+    h.connect({ id: "u2" });
+    expect(h.core.canAcceptConnection()).toBe(false);
+
+    // maxTopicsPerSocket = 2
+    ws1.clear();
+    await h.core.onMessage(ws1, JSON.stringify({ type: "subscribe", topic: "t1" }));
+    await h.core.onMessage(ws1, JSON.stringify({ type: "subscribe", topic: "t2" }));
+    await h.core.onMessage(ws1, JSON.stringify({ type: "subscribe", topic: "t3" }));
+    expect(ws1.messages().at(-1)).toMatchObject({ type: "error", code: "limit_exceeded", topic: "t3" });
+
+    // maxPayloadBytes = 256 -> publish, stateSet, and WS frame reject oversized payloads
+    const bigPayload = { data: "x".repeat(400) };
+    expect(() => h.core.publish("t1", "big", bigPayload)).toThrow(/exceeds the 256 byte limit/);
+    try {
+      h.core.stateSet("bigkey", bigPayload);
+      expect.unreachable("should throw");
+    } catch (err) {
+      expect((err as { status?: number; code?: string }).status).toBe(413);
+      expect((err as { code?: string }).code).toBe("payload_too_large");
+    }
+    ws1.clear();
+    await h.core.onMessage(ws1, JSON.stringify({ type: "presence", topic: "t1", data: bigPayload }));
+    expect(ws1.messages()[0]).toMatchObject({ type: "error", code: "payload_too_large" });
+
+    // maxRingEventsPerTopic = 3 -> publish 5 events, only last 3 retained; since=1 triggers resync, since=3 replays 4 & 5
+    for (let i = 1; i <= 5; i++) {
+      h.core.publish("ring", "tick", { n: i });
+    }
+    const wsReconnect = new MockSocket(h.core.createAttachment(null, null));
+    await h.core.onMessage(wsReconnect, JSON.stringify({ type: "subscribe", topic: "ring", since: 1 }));
+    expect(wsReconnect.messages().some((m) => m.type === "resync" && m.topic === "ring" && m.seq === 5)).toBe(true);
+
+    const wsCatchup = new MockSocket(h.core.createAttachment(null, null));
+    await h.core.onMessage(wsCatchup, JSON.stringify({ type: "subscribe", topic: "ring", since: 3 }));
+    const replayed = wsCatchup.messages().filter((m) => m.type === "event");
+    expect(replayed.map((m) => (m.type === "event" ? m.seq : -1))).toEqual([4, 5]);
+
+    // maxPendingJobs = 2
+    await h.core.scheduleJob({ name: "j1", payload: {}, runAt: h.getNow() + 10_000 });
+    await h.core.scheduleJob({ name: "j2", payload: {}, runAt: h.getNow() + 20_000 });
+    try {
+      await h.core.scheduleJob({ name: "j3", payload: {}, runAt: h.getNow() + 30_000 });
+      expect.unreachable("should throw");
+    } catch (err) {
+      expect((err as { status?: number; code?: string }).status).toBe(429);
+      expect((err as { code?: string }).code).toBe("limit_exceeded");
+    }
+
+    // Stats reflect live counts + active limits
+    const stats = h.core.getStats();
+    expect(stats.connections).toBe(2);
+    expect(stats.subscribedTopics).toBe(2);
+    expect(stats.pendingJobs).toBe(2);
+    expect(stats.limits.maxPendingJobs).toBe(2);
+  });
+});
+
+describe("Jobs, Queues + DLQ, HMAC webhook delivery, and Workflows", () => {
+  test("dispatches scheduled jobs via HMAC-SHA256 signed webhooks with retry backoff", async () => {
+    const signingSecret = "whsec_jobs_123";
+    const calls: Array<{ url: string; sig: string | null; ts: string | null; body: string }> = [];
+    let attemptNum = 0;
+
+    const mockFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      attemptNum += 1;
+      const headers = new Headers(init?.headers);
+      calls.push({
+        url: String(input),
+        sig: headers.get(WEBHOOK_SIGNATURE_HEADER),
+        ts: headers.get(WEBHOOK_TIMESTAMP_HEADER),
+        body: String(init?.body ?? ""),
+      });
+      if (attemptNum === 1) {
+        return new Response("temporary error", { status: 500 });
+      }
+      return Response.json({ ok: true });
+    }) as unknown as typeof fetch;
+
+    const h = createHarness({
+      signingSecret,
+      webhookUrl: "https://hooks.acme.io/default",
+      fetchImpl: mockFetch,
+    });
+
+    const job = await h.core.scheduleJob({
+      name: "send.digest",
+      payload: { userId: "u42" },
+      delayMs: 1_000,
+      backoffMs: 2_000,
+      maxAttempts: 3,
+      webhookUrl: "https://hooks.acme.io/jobs",
+    });
+    expect(job.status).toBe("scheduled");
+
+    // Advance 1s -> attempt 1 fails with 500 and schedules retry
+    h.advance(1_000);
+    const run1 = await h.core.runAlarm();
+    expect(run1).toEqual({ ran: 1, succeeded: 0, failed: 1 });
+    const afterFail = h.core.getJob(job.id)!;
+    expect(afterFail.status).toBe("scheduled");
+    expect(afterFail.attempts).toBe(1);
+    expect(afterFail.lastError).toContain("500");
+
+    // Verify HMAC signature on webhook request
+    expect(calls[0]!.url).toBe("https://hooks.acme.io/jobs");
+    expect(
+      await verifyWebhookSignature(signingSecret, calls[0]!.ts!, calls[0]!.body, calls[0]!.sig!),
+    ).toBe(true);
+
+    // Advance 2s -> attempt 2 succeeds
+    h.advance(2_000);
+    const run2 = await h.core.runAlarm();
+    expect(run2).toEqual({ ran: 1, succeeded: 1, failed: 0 });
+    expect(h.core.getJob(job.id)!.status).toBe("completed");
+  });
+
+  test("dispatches queue batches via signed webhook, handles partial retry -> DLQ -> replay -> purge", async () => {
+    const signingSecret = ["whsec", "queues", "456"].join("_");
+    const deliveredBatches: Array<{ sigValid: boolean; messageCount: number }> = [];
+    let shouldFailId: string | null = null;
+
+    const mockFetch = (async (_input: string | URL | Request, init?: RequestInit) => {
+      const headers = new Headers(init?.headers);
+      const rawBody = String(init?.body ?? "");
+      const sigValid = await verifyWebhookSignature(
+        signingSecret,
+        headers.get(WEBHOOK_TIMESTAMP_HEADER)!,
+        rawBody,
+        headers.get(WEBHOOK_SIGNATURE_HEADER)!,
+      );
+      const parsed = JSON.parse(rawBody) as { messages: Array<{ id: string }> };
+      deliveredBatches.push({ sigValid, messageCount: parsed.messages.length });
+      if (shouldFailId && parsed.messages.some((m) => m.id === shouldFailId)) {
+        return Response.json({
+          ackIds: parsed.messages.filter((m) => m.id !== shouldFailId).map((m) => m.id),
+          retryIds: [{ id: shouldFailId, delaySeconds: 1 }],
+        });
+      }
+      return Response.json({ ackAll: true });
+    }) as unknown as typeof fetch;
+
+    const h = createHarness({
+      signingSecret,
+      webhookUrl: "https://hooks.acme.io/queues",
+      fetchImpl: mockFetch,
+    });
+
+    // Idempotency deduplication
+    const m1 = await h.core.queueSend({ queue: "emails", body: { to: "a@b.com" }, idempotencyKey: "k1", maxRetries: 2 });
+    const m1Dup = await h.core.queueSend({ queue: "emails", body: { to: "a@b.com" }, idempotencyKey: "k1", maxRetries: 2 });
+    expect(m1Dup.deduplicated).toBe(true);
+    expect(m1Dup.id).toBe(m1.id);
+
+    const m2 = await h.core.queueSend({ queue: "emails", body: { to: "fail@b.com" }, maxRetries: 2 });
+    shouldFailId = m2.id;
+
+    // First alarm: m1 acked, m2 retried (attempt 1 of 2)
+    await h.core.runAlarm();
+    expect(deliveredBatches[0]).toEqual({ sigValid: true, messageCount: 2 });
+    expect(h.core.queueStats("emails")).toEqual({
+      queue: "emails",
+      pending: 0,
+      delayed: 1,
+      processing: 0,
+      deadLettered: 0,
+    });
+
+    // Second alarm after 1s: m2 hits maxRetries=2 -> moved to DLQ
+    h.advance(1_000);
+    await h.core.runAlarm();
+    expect(h.core.queueStats("emails").deadLettered).toBe(1);
+    const dlq = h.core.queueListDeadLetters("emails");
+    expect(dlq).toHaveLength(1);
+    expect(dlq[0]!.id).toBe(m2.id);
+
+    // Replay DLQ message and let it succeed
+    shouldFailId = null;
+    expect(await h.core.queueReplayDeadLetter("emails", m2.id)).toBe(true);
+    await h.core.runAlarm();
+    expect(h.core.queueStats("emails")).toEqual({
+      queue: "emails",
+      pending: 0,
+      delayed: 0,
+      processing: 0,
+      deadLettered: 0,
+    });
+  });
+
+  test("executes durable multi-step workflows with sleep, waitForEvent, pause/resume, and NonRetryableError", async () => {
+    const wfHandlers = new Map<string, WorkflowHandler>();
+    let stepCalls = 0;
+
+    wfHandlers.set("order.fulfill", async (event, step) => {
+      const order = event.payload as { orderId: string };
+      const charged = await step.do("charge", async () => {
+        stepCalls += 1;
+        return { charged: true, orderId: order.orderId };
+      });
+      await step.sleep("cooldown", "5 seconds");
+      const approval = await step.waitForEvent<{ approvedBy: string }>("wait-approval", {
+        type: "order.approved",
+        timeout: "1 minute",
+      });
+      return { ...charged, approvedBy: approval.payload.approvedBy };
+    });
+
+    wfHandlers.set("fail.fast", async (_event, step) => {
+      await step.do("boom", { retries: { limit: 3 } }, () => {
+        throw new NonRetryableError("fatal business error");
+      });
+      return null;
+    });
+
+    const h = createHarness({ workflowHandlers: wfHandlers });
+    const created = await h.core.workflowCreate({ id: "wf-order-1", name: "order.fulfill", params: { orderId: "ord_9" } });
+    expect(created.status).toBe("queued");
+
+    // Run 1: executes charge, suspends on sleep
+    await h.core.runAlarm();
+    expect(h.core.workflowGet("wf-order-1")!.status).toBe("sleeping");
+    expect(stepCalls).toBe(1);
+
+    // Pause & resume while sleeping
+    expect((await h.core.workflowPause("wf-order-1")).status).toBe("paused");
+    expect((await h.core.workflowResume("wf-order-1")).status).toBe("sleeping");
+
+    // Advance 5s -> completes sleep, suspends on waitForEvent (charge NOT re-run!)
+    h.advance(5_000);
+    await h.core.runAlarm();
+    expect(h.core.workflowGet("wf-order-1")!.status).toBe("waiting");
+    expect(stepCalls).toBe(1);
+
+    // Send event -> completes workflow
+    expect(await h.core.workflowSendEvent({ id: "wf-order-1", type: "order.approved", payload: { approvedBy: "mgr_1" } })).toEqual({
+      accepted: true,
+    });
+    await h.core.runAlarm();
+    const done = h.core.workflowGet("wf-order-1")!;
+    expect(done.status).toBe("complete");
+    expect(done.output).toEqual({ charged: true, orderId: "ord_9", approvedBy: "mgr_1" });
+    expect(stepCalls).toBe(1);
+
+    // NonRetryableError fails immediately without retry
+    await h.core.workflowCreate({ id: "wf-fail-1", name: "fail.fast" });
+    await h.core.runAlarm();
+    const failed = h.core.workflowGet("wf-fail-1")!;
+    expect(failed.status).toBe("errored");
+    expect(failed.error).toContain("fatal business error");
+  });
+});

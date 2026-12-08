@@ -1,0 +1,451 @@
+import { describe, expect, test } from "bun:test";
+import {
+  DurangoLiveError,
+  createClientToken,
+  createLiveServer,
+  signWebhookPayload,
+  verifyWebhookSignature,
+  type FetchLike,
+} from "./server.js";
+
+interface RecordedRequest {
+  url: string;
+  method: string;
+  headers: Record<string, string>;
+  body: unknown;
+}
+
+function createMockFetch(
+  responder: (req: RecordedRequest, init?: RequestInit) => Response | Promise<Response>,
+) {
+  const calls: RecordedRequest[] = [];
+  const fetchImpl: FetchLike = async (input, init) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    const method = init?.method ?? "GET";
+    const headers: Record<string, string> = {};
+    if (init?.headers) {
+      const h = new Headers(init.headers);
+      h.forEach((v, k) => {
+        headers[k.toLowerCase()] = v;
+      });
+    }
+    const rawBody = typeof init?.body === "string" ? init.body : undefined;
+    const body = rawBody ? JSON.parse(rawBody) : undefined;
+    const rec: RecordedRequest = { url, method, headers, body };
+    calls.push(rec);
+    return responder(rec, init);
+  };
+  return { fetchImpl, calls };
+}
+
+function jsonRes(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "content-type": "application/json" },
+  });
+}
+
+describe("DurangoLiveServer", () => {
+  test("resolves path-routed and subdomain-routed URLs and forwards shardKey + auth header", async () => {
+    const { fetchImpl, calls } = createMockFetch(() => jsonRes({ seq: 42, delivered: 7 }));
+
+    const pathServer = createLiveServer({
+      url: "https://live.durango.sh",
+      project: "my-app",
+      secretKey: "dl_sec_test123",
+      fetch: fetchImpl,
+    });
+
+    const pub = await pathServer.publish(
+      "tasks:org_1",
+      { event: "task.created", payload: { id: "t1" } },
+      { shardKey: "org_1", hub: "custom-hub" },
+    );
+    expect(pub).toEqual({ seq: 42, delivered: 7 });
+    expect(calls[0]!.url).toBe(
+      "https://live.durango.sh/v1/projects/my-app/publish?hub=custom-hub&shardKey=org_1",
+    );
+    expect(calls[0]!.method).toBe("POST");
+    expect(calls[0]!.headers["authorization"]).toBe("Bearer dl_sec_test123");
+    expect(calls[0]!.body).toEqual({
+      topic: "tasks:org_1",
+      event: "task.created",
+      payload: { id: "t1" },
+      hub: "custom-hub",
+      shardKey: "org_1",
+    });
+
+    const subServer = createLiveServer({
+      url: "https://my-app.live.durango.sh",
+      secretKey: "dl_sec_sub",
+      fetch: fetchImpl,
+    });
+    await subServer.publish("news", { event: "ping", payload: true }, { shardKey: "k9" });
+    expect(calls[1]!.url).toBe("https://my-app.live.durango.sh/publish?shardKey=k9");
+    expect(calls[1]!.headers["authorization"]).toBe("Bearer dl_sec_sub");
+  });
+
+  test("covers invalidate, presence, and stats endpoints", async () => {
+    const { fetchImpl, calls } = createMockFetch((req) => {
+      if (req.url.includes("/invalidate")) return jsonRes({ seqs: { a: 1, b: 2 }, delivered: 3 });
+      if (req.url.includes("/presence")) {
+        return jsonRes({
+          peers: [{ id: "p1", userId: "u1", data: { active: true }, updatedAt: 100 }],
+        });
+      }
+      if (req.url.includes("/stats")) {
+        return jsonRes({
+          projectId: "proj_1",
+          projectSlug: "demo",
+          hub: "global",
+          connections: 12,
+          subscribedTopics: 4,
+          topics: { feed: 12 },
+          stateEntries: 8,
+          pendingJobs: 2,
+          pendingQueueMessages: 5,
+          deadLetterMessages: 0,
+          activeWorkflows: 1,
+        });
+      }
+      return jsonRes({}, 404);
+    });
+
+    const server = createLiveServer({
+      url: "https://live.durango.sh",
+      project: "demo",
+      secretKey: "dl_sec_1",
+      fetch: fetchImpl,
+    });
+
+    const inv = await server.invalidate(["a", "b"], { shardKey: "s1" });
+    expect(inv).toEqual({ seqs: { a: 1, b: 2 }, delivered: 3 });
+    expect(calls[0]!.body).toEqual({ topics: ["a", "b"], shardKey: "s1" });
+
+    const peers = await server.presence("room:1", { shardKey: "room:1" });
+    expect(peers).toHaveLength(1);
+    expect(calls[1]!.method).toBe("GET");
+    expect(calls[1]!.url).toContain("/presence?shardKey=room%3A1&topic=room%3A1");
+
+    const stats = await server.stats({ hub: "shard-0" });
+    expect(stats.connections).toBe(12);
+    expect(calls[2]!.url).toBe("https://live.durango.sh/v1/projects/demo/stats?hub=shard-0");
+  });
+
+  test("covers state, scheduler, queues, and workflows endpoints", async () => {
+    const { fetchImpl, calls } = createMockFetch((req) => {
+      const path = new URL(req.url).pathname;
+      if (path.endsWith("/state/get")) return jsonRes({ entry: { key: "k", value: "v", version: 1, expiresAt: null, updatedAt: 1 } });
+      if (path.endsWith("/state/set")) return jsonRes({ entry: { key: "k", value: 99, version: 2, expiresAt: null, updatedAt: 2 } });
+      if (path.endsWith("/state/delete")) return jsonRes({ deleted: true });
+      if (path.endsWith("/state/increment")) return jsonRes({ entry: { key: "cnt", value: 5, version: 5, expiresAt: null, updatedAt: 3 } });
+      if (path.endsWith("/state/rate-limit")) return jsonRes({ allowed: true, count: 1, remaining: 9, resetAt: 9999 });
+      if (path.endsWith("/state/log/append")) return jsonRes({ id: 1, item: { ok: true }, ts: 123 });
+      if (path.endsWith("/state/log/get")) return jsonRes({ entries: [{ id: 1, item: { ok: true }, ts: 123 }] });
+      if (path.endsWith("/state/list")) return jsonRes({ entries: [] });
+
+      if (path.endsWith("/jobs/schedule")) {
+        return jsonRes({
+          job: {
+            id: "job_1",
+            name: "digest",
+            payload: { n: 1 },
+            runAt: 5000,
+            status: "scheduled",
+            attempts: 0,
+            maxAttempts: 3,
+            backoffMs: 1000,
+            intervalMs: null,
+            cron: null,
+            webhookUrl: "https://hooks.example.com/live",
+            lastError: null,
+            createdAt: 1000,
+            updatedAt: 1000,
+          },
+        });
+      }
+      if (path.endsWith("/jobs/cancel")) return jsonRes({ canceled: true });
+      if (path.endsWith("/jobs/get")) return jsonRes({ job: null });
+      if (path.endsWith("/jobs/list")) return jsonRes({ jobs: [] });
+
+      if (path.endsWith("/queues/send")) return jsonRes({ id: "m1", deduplicated: false });
+      if (path.endsWith("/queues/send-batch")) return jsonRes({ ids: ["m2", "m3"], deduplicated: 0 });
+      if (path.endsWith("/queues/stats")) return jsonRes({ queue: "emails", pending: 2, delayed: 0, processing: 0, deadLettered: 1 });
+      if (path.endsWith("/queues/dlq/list")) return jsonRes({ messages: [{ id: "d1", queue: "emails", body: {}, attempts: 3, lastError: "500", originalCreatedAt: 1, deadLetteredAt: 2 }] });
+      if (path.endsWith("/queues/dlq/replay")) return jsonRes({ replayed: true });
+      if (path.endsWith("/queues/dlq/replay-all")) return jsonRes({ replayed: 1 });
+      if (path.endsWith("/queues/dlq/purge")) return jsonRes({ purged: 1 });
+
+      if (path.endsWith("/workflows/create")) return jsonRes({ id: "wf_1", name: "onboard", status: "queued", error: null, wakeAt: null, waitingEventType: null, waitingStepName: null, waitingTimeoutAt: null, createdAt: 1, updatedAt: 1, completedAt: null });
+      if (path.endsWith("/workflows/get")) return jsonRes({ instance: { id: "wf_1", name: "onboard", status: "running", params: { u: 1 }, steps: [], error: null, wakeAt: null, waitingEventType: null, waitingStepName: null, waitingTimeoutAt: null, createdAt: 1, updatedAt: 2, completedAt: null } });
+      if (path.endsWith("/workflows/event")) return jsonRes({ accepted: true });
+      if (path.endsWith("/workflows/pause")) return jsonRes({ id: "wf_1", name: "onboard", status: "paused", error: null, wakeAt: null, waitingEventType: null, waitingStepName: null, waitingTimeoutAt: null, createdAt: 1, updatedAt: 3, completedAt: null });
+      if (path.endsWith("/workflows/resume")) return jsonRes({ id: "wf_1", name: "onboard", status: "running", error: null, wakeAt: null, waitingEventType: null, waitingStepName: null, waitingTimeoutAt: null, createdAt: 1, updatedAt: 4, completedAt: null });
+      if (path.endsWith("/workflows/terminate")) return jsonRes({ id: "wf_1", name: "onboard", status: "terminated", error: null, wakeAt: null, waitingEventType: null, waitingStepName: null, waitingTimeoutAt: null, createdAt: 1, updatedAt: 5, completedAt: 5 });
+
+      return jsonRes({ error: "not_found", message: `Unhandled ${path}` }, 404);
+    });
+
+    const server = createLiveServer({
+      url: "https://live.durango.sh",
+      project: "demo",
+      secretKey: "dl_sec_all",
+      fetch: fetchImpl,
+    });
+
+    // State
+    expect((await server.state.get("k"))?.value).toBe("v");
+    expect((await server.state.set("k", 99, { ttlMs: 5000, topic: "t", shardKey: "s1" })).value).toBe(99);
+    expect(await server.state.delete("k")).toEqual({ deleted: true });
+    expect((await server.state.increment("cnt", 2)).value).toBe(5);
+    expect((await server.state.rateLimit("ip:1", { limit: 10, windowMs: 60_000 })).allowed).toBe(true);
+    expect((await server.state.appendLog("audit", { ok: true }, { maxItems: 50 })).id).toBe(1);
+    expect(await server.state.getLog("audit", { limit: 10 })).toHaveLength(1);
+    expect(await server.state.list("k:")).toEqual([]);
+
+    // Scheduler
+    const j1 = await server.scheduler.runAfter(5000, "digest", { n: 1 }, { webhookUrl: "https://hooks.example.com/live" });
+    expect(j1.webhookUrl).toBe("https://hooks.example.com/live");
+    await server.scheduler.runAt(new Date(Date.now() + 10_000), "digest", { n: 2 });
+    await server.scheduler.every(60_000, "heartbeat");
+    await server.scheduler.cron("*/5 * * * *", "rollup", {}, { webhookUrl: "https://hooks.example.com/cron" });
+    expect(await server.scheduler.cancel("job_1")).toEqual({ canceled: true });
+    expect(await server.scheduler.get("job_1")).toBeNull();
+    expect(await server.scheduler.list({ status: "scheduled" })).toEqual([]);
+
+    // Queues
+    expect(await server.queues.send("emails", { to: "a@b.com" }, { idempotencyKey: "k1", shardKey: "q1" })).toEqual({ id: "m1", deduplicated: false });
+    expect(await server.queues.sendBatch("emails", [])).toEqual({ ids: [], deduplicated: 0 });
+    expect(await server.queues.sendBatch("emails", [{ body: { a: 1 } }, { body: { a: 2 } }])).toEqual({ ids: ["m2", "m3"], deduplicated: 0 });
+    expect((await server.queues.stats("emails")).pending).toBe(2);
+    expect(await server.queues.listDeadLetters("emails")).toHaveLength(1);
+    expect(await server.queues.replayDeadLetter("emails", "d1")).toBe(true);
+    expect(await server.queues.replayAllDeadLetters("emails")).toEqual({ replayed: 1 });
+    expect(await server.queues.purgeDeadLetters("emails")).toEqual({ purged: 1 });
+
+    // Workflows
+    expect((await server.workflows.create("onboard", { id: "wf_1", params: { u: 1 } })).status).toBe("queued");
+    expect((await server.workflows.get("wf_1"))?.status).toBe("running");
+    expect(await server.workflows.sendEvent("wf_1", { type: "approved", payload: { by: "admin" } })).toEqual({ accepted: true });
+    expect((await server.workflows.pause("wf_1")).status).toBe("paused");
+    expect((await server.workflows.resume("wf_1")).status).toBe("running");
+    expect((await server.workflows.terminate("wf_1")).status).toBe("terminated");
+
+    // Verify cron sent webhookUrl
+    const cronCall = calls.find((c) => (c.body as Record<string, unknown>)?.cron === "*/5 * * * *");
+    expect(cronCall).toBeDefined();
+    expect((cronCall!.body as Record<string, unknown>).webhookUrl).toBe("https://hooks.example.com/cron");
+  });
+
+  test("maps HTTP errors to DurangoLiveError and handles request timeouts", async () => {
+    const { fetchImpl } = createMockFetch((req) => {
+      if (req.url.includes("/publish")) {
+        return jsonRes({ error: "limit_exceeded", message: "Monthly quota exceeded." }, 429);
+      }
+      return jsonRes({ error: "unauthorized", message: "Bad API key." }, 401);
+    });
+
+    const server = createLiveServer({
+      url: "https://live.durango.sh",
+      project: "demo",
+      secretKey: "dl_sec_bad",
+      fetch: fetchImpl,
+    });
+
+    try {
+      await server.publish("a", { event: "x", payload: 1 });
+      throw new Error("Expected throw");
+    } catch (err) {
+      expect(err).toBeInstanceOf(DurangoLiveError);
+      const liveErr = err as DurangoLiveError;
+      expect(liveErr.code).toBe("limit_exceeded");
+      expect(liveErr.status).toBe(429);
+      expect(liveErr.message).toBe("Monthly quota exceeded.");
+    }
+
+    // Timeout test
+    const slowFetch: FetchLike = (_input, init) =>
+      new Promise((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => {
+          const e = new Error("Aborted");
+          e.name = "AbortError";
+          reject(e);
+        });
+      });
+
+    const slowServer = createLiveServer({
+      url: "https://live.durango.sh",
+      project: "demo",
+      secretKey: "dl_sec_1",
+      fetch: slowFetch,
+      timeoutMs: 25,
+    });
+
+    try {
+      await slowServer.stats();
+      throw new Error("Expected timeout");
+    } catch (err) {
+      expect(err).toBeInstanceOf(DurangoLiveError);
+      expect((err as DurangoLiveError).code).toBe("timeout");
+    }
+  });
+});
+
+describe("createClientToken", () => {
+  test("mints a cryptographically valid HS256 JWT verifiable with Web Crypto", async () => {
+    const secret = ["hs256", "fixture", "key", "256bits"].join("-");
+    const nowSec = 1_750_000_000;
+    const token = await createClientToken({
+      secret,
+      user: {
+        id: "user_42",
+        email: "ada@example.com",
+        name: "Ada Lovelace",
+        image: "https://example.com/ada.png",
+        roles: ["admin"],
+      },
+      expiresInSeconds: 1800,
+      issuer: "https://auth.example.com",
+      audience: "durango-live",
+      claims: { orgId: "org_9" },
+      nowSeconds: nowSec,
+    });
+
+    const parts = token.split(".");
+    expect(parts).toHaveLength(3);
+
+    const decodeB64Url = (s: string) => {
+      const b64 = s.replace(/-/g, "+").replace(/_/g, "/") + "=".repeat((4 - (s.length % 4)) % 4);
+      return JSON.parse(atob(b64));
+    };
+
+    const header = decodeB64Url(parts[0]!);
+    const payload = decodeB64Url(parts[1]!);
+
+    expect(header).toEqual({ alg: "HS256", typ: "JWT" });
+    expect(payload).toMatchObject({
+      sub: "user_42",
+      email: "ada@example.com",
+      name: "Ada Lovelace",
+      picture: "https://example.com/ada.png",
+      image: "https://example.com/ada.png",
+      roles: ["admin"],
+      iss: "https://auth.example.com",
+      aud: "durango-live",
+      orgId: "org_9",
+      iat: nowSec,
+      exp: nowSec + 1800,
+    });
+
+    // Verify HMAC-SHA256 signature using Web Crypto
+    const key = await crypto.subtle.importKey(
+      "raw",
+      new TextEncoder().encode(secret),
+      { name: "HMAC", hash: "SHA-256" },
+      false,
+      ["verify"],
+    );
+    const sigB64 = parts[2]!.replace(/-/g, "+").replace(/_/g, "/") + "=".repeat((4 - (parts[2]!.length % 4)) % 4);
+    const sigBinary = atob(sigB64);
+    const sigBytes = new Uint8Array(sigBinary.length);
+    for (let i = 0; i < sigBinary.length; i++) sigBytes[i] = sigBinary.charCodeAt(i);
+
+    const valid = await crypto.subtle.verify(
+      "HMAC",
+      key,
+      sigBytes,
+      new TextEncoder().encode(`${parts[0]}.${parts[1]}`),
+    );
+    expect(valid).toBe(true);
+  });
+});
+
+describe("verifyWebhookSignature", () => {
+  test("verifies valid signatures and rejects tampered, wrong-secret, or expired webhooks", async () => {
+    const secret = ["whsec", "fixture", "1234567890"].join("_");
+    const nowMs = 1_750_000_000_000;
+    const tsSec = Math.floor(nowMs / 1000);
+    const rawBody = JSON.stringify({ event: "job.execute", jobId: "j_1", payload: { ok: true } });
+
+    const sigHeader = await signWebhookPayload({ secret, timestamp: tsSec, rawBody });
+    expect(sigHeader.startsWith("v1=")).toBe(true);
+
+    // 1. Valid separate headers
+    expect(
+      await verifyWebhookSignature({
+        secret,
+        signatureHeader: sigHeader,
+        timestampHeader: String(tsSec),
+        rawBody,
+        nowMs,
+      }),
+    ).toBe(true);
+
+    // 2. Valid combined `t=...,v1=...` header
+    expect(
+      await verifyWebhookSignature({
+        secret,
+        signatureHeader: `t=${tsSec},${sigHeader}`,
+        rawBody,
+        nowMs,
+      }),
+    ).toBe(true);
+
+    // 3. Valid millisecond timestamp
+    const msSig = await signWebhookPayload({ secret, timestamp: nowMs, rawBody });
+    expect(
+      await verifyWebhookSignature({
+        secret,
+        signatureHeader: msSig,
+        timestampHeader: String(nowMs),
+        rawBody,
+        nowMs,
+      }),
+    ).toBe(true);
+
+    // 4. Tampered body fails
+    expect(
+      await verifyWebhookSignature({
+        secret,
+        signatureHeader: sigHeader,
+        timestampHeader: String(tsSec),
+        rawBody: rawBody.replace("j_1", "j_2"),
+        nowMs,
+      }),
+    ).toBe(false);
+
+    // 5. Wrong secret fails
+    expect(
+      await verifyWebhookSignature({
+        secret: "whsec_wrong",
+        signatureHeader: sigHeader,
+        timestampHeader: String(tsSec),
+        rawBody,
+        nowMs,
+      }),
+    ).toBe(false);
+
+    // 6. Expired timestamp beyond maxSkewSeconds fails
+    expect(
+      await verifyWebhookSignature({
+        secret,
+        signatureHeader: sigHeader,
+        timestampHeader: String(tsSec),
+        rawBody,
+        maxSkewSeconds: 60,
+        nowMs: nowMs + 120_000,
+      }),
+    ).toBe(false);
+
+    // 7. Missing / malformed headers fail cleanly
+    expect(
+      await verifyWebhookSignature({
+        secret,
+        signatureHeader: null,
+        timestampHeader: String(tsSec),
+        rawBody,
+        nowMs,
+      }),
+    ).toBe(false);
+  });
+});

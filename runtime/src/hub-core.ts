@@ -1,0 +1,3324 @@
+import {
+  WEBHOOK_SIGNATURE_HEADER,
+  WEBHOOK_TIMESTAMP_HEADER,
+  signWebhookPayload,
+  verifyJwt,
+} from "./auth";
+import { resolveProjectLimits } from "./limits";
+import { DEFAULT_HUB } from "./sharding";
+import {
+  INTERNAL_CONTEXT_HEADER,
+  LiveError,
+  type BackoffStrategy,
+  type ClientLiveMessage,
+  type DeadLetterMessage,
+  type DurationString,
+  type HubStats,
+  type JobStatus,
+  type LiveHubRuntimeContext,
+  type LiveProjectLimits,
+  type LiveStateEntry,
+  type LiveUser,
+  type PresencePeer,
+  type QueueBatch,
+  type QueueMessage,
+  type QueueRetryOptions,
+  type QueueStats,
+  type RateLimitResult,
+  type ScheduledJob,
+  type ServerLiveMessage,
+  type WorkflowEvent,
+  type WorkflowHandler,
+  type WorkflowInstanceDetail,
+  type WorkflowInstanceStatus,
+  type WorkflowStatus,
+  type WorkflowStep,
+  type WorkflowStepConfig,
+  type WorkflowStepKind,
+  type WorkflowStepStatus,
+  type WorkflowStepTrace,
+} from "./types";
+
+// ---------------------------------------------------------------------------
+// Constants & validation
+// ---------------------------------------------------------------------------
+
+export const MIN_EVERY_INTERVAL_MS = 5_000;
+export const MAX_TOPIC_LENGTH = 128;
+export const MAX_KEY_LENGTH = 256;
+export const MAX_JOB_NAME_LENGTH = 96;
+export const MAX_QUEUE_NAME_LENGTH = 80;
+export const MAX_QUEUE_BATCH_SIZE = 100;
+export const MAX_QUEUE_RETRIES = 50;
+export const MAX_QUEUE_RETRY_DELAY_SECONDS = 43_200;
+export const DEFAULT_QUEUE_BATCH_SIZE = 10;
+export const DEFAULT_QUEUE_MAX_RETRIES = 3;
+export const DEFAULT_QUEUE_RETRY_DELAY_SECONDS = 5;
+export const DEFAULT_QUEUE_VISIBILITY_TIMEOUT_MS = 30_000;
+export const MAX_WORKFLOW_NAME_LENGTH = 96;
+export const MAX_WORKFLOW_ID_LENGTH = 90;
+export const MAX_STEP_NAME_LENGTH = 128;
+export const DEFAULT_WORKFLOW_STEP_RETRIES = 2;
+export const DEFAULT_WORKFLOW_STEP_RETRY_DELAY_MS = 2_000;
+export const MAX_WORKFLOW_RETRY_DELAY_MS = 24 * 60 * 60 * 1000;
+
+const ALARM_BATCH_LIMIT = 10;
+const STALE_RUNNING_MS = 2 * 60_000;
+const RETAINED_FINISHED_JOBS = 200;
+const MAX_BACKOFF_MS = 60 * 60_000;
+const META_CONTEXT_KEY = "runtime_context";
+
+const IDENT_RE = /^[A-Za-z0-9][A-Za-z0-9:_./-]{0,127}$/;
+const QUEUE_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9:_.-]{0,79}$/;
+const WORKFLOW_ID_RE = /^[A-Za-z0-9][A-Za-z0-9:_.-]{0,89}$/;
+const DURATION_RE =
+  /^\s*(\d+(?:\.\d+)?)\s*(ms|milliseconds?|s|secs?|seconds?|m|mins?|minutes?|h|hrs?|hours?|d|days?|w|weeks?)\s*$/i;
+
+const textEncoder = new TextEncoder();
+const textDecoder = new TextDecoder();
+
+export function validateTopic(topic: string): string {
+  if (typeof topic !== "string" || topic.length === 0 || topic.length > MAX_TOPIC_LENGTH || !IDENT_RE.test(topic)) {
+    throw new LiveError(
+      "invalid",
+      `Invalid topic ${JSON.stringify(topic)}: use 1-${MAX_TOPIC_LENGTH} chars from A-Z, a-z, 0-9, :, _, -, ., /.`,
+    );
+  }
+  return topic;
+}
+
+export function validateStateKey(key: string): string {
+  if (typeof key !== "string" || key.length === 0 || key.length > MAX_KEY_LENGTH || /[\u0000-\u001f\u007f]/.test(key)) {
+    throw new LiveError("invalid", `Invalid state key ${JSON.stringify(key)}.`);
+  }
+  return key;
+}
+
+export function validateJobName(name: string): string {
+  if (typeof name !== "string" || name.length === 0 || name.length > MAX_JOB_NAME_LENGTH || !IDENT_RE.test(name)) {
+    throw new LiveError("invalid", `Invalid job name ${JSON.stringify(name)}.`);
+  }
+  return name;
+}
+
+export function validateQueueName(name: string): string {
+  if (
+    typeof name !== "string" ||
+    name.length === 0 ||
+    name.length > MAX_QUEUE_NAME_LENGTH ||
+    !QUEUE_NAME_RE.test(name)
+  ) {
+    throw new LiveError(
+      "invalid",
+      `Invalid queue name ${JSON.stringify(name)}: use 1-${MAX_QUEUE_NAME_LENGTH} chars from A-Z, a-z, 0-9, :, _, -, .`,
+    );
+  }
+  return name;
+}
+
+export function validateWorkflowName(name: string): string {
+  if (
+    typeof name !== "string" ||
+    name.length === 0 ||
+    name.length > MAX_WORKFLOW_NAME_LENGTH ||
+    !IDENT_RE.test(name)
+  ) {
+    throw new LiveError("invalid", `Invalid workflow name ${JSON.stringify(name)}.`);
+  }
+  return name;
+}
+
+export function validateWorkflowId(id: string): string {
+  if (
+    typeof id !== "string" ||
+    id.length === 0 ||
+    id.length > MAX_WORKFLOW_ID_LENGTH ||
+    !WORKFLOW_ID_RE.test(id)
+  ) {
+    throw new LiveError(
+      "invalid",
+      `Invalid workflow instance id ${JSON.stringify(id)}: use 1-${MAX_WORKFLOW_ID_LENGTH} chars from A-Z, a-z, 0-9, :, _, -, .`,
+    );
+  }
+  return id;
+}
+
+export function validateStepName(name: string): string {
+  if (typeof name !== "string" || name.trim().length === 0 || name.length > MAX_STEP_NAME_LENGTH) {
+    throw new LiveError("invalid", `Invalid workflow step name ${JSON.stringify(name)}.`);
+  }
+  return name;
+}
+
+export function validateWebhookUrl(url: string | null | undefined): string | null {
+  if (url === undefined || url === null || url === "") return null;
+  if (typeof url !== "string") {
+    throw new LiveError("invalid", "webhookUrl must be a valid http(s) URL.");
+  }
+  const trimmed = url.trim();
+  if (!trimmed) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new LiveError("invalid", `Invalid webhookUrl ${JSON.stringify(url)}.`);
+  }
+  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+    throw new LiveError("invalid", "webhookUrl must use http:// or https://.");
+  }
+  return parsed.toString();
+}
+
+export function serializeJsonPayload(value: unknown, label: string, maxPayloadBytes: number): string {
+  let text: string;
+  try {
+    text = JSON.stringify(value === undefined ? null : value);
+  } catch {
+    throw new LiveError("invalid", `${label} must be JSON-serializable.`);
+  }
+  const byteLength = textEncoder.encode(text).byteLength;
+  if (byteLength > maxPayloadBytes) {
+    throw new LiveError(
+      "payload_too_large",
+      `${label} (${byteLength} bytes) exceeds the ${maxPayloadBytes} byte limit.`,
+      413,
+    );
+  }
+  return text;
+}
+
+export function parseDurationMs(duration: number | DurationString | string, label = "duration"): number {
+  if (typeof duration === "number") {
+    if (!Number.isFinite(duration) || duration < 0) {
+      throw new LiveError("invalid", `${label} must be a non-negative finite number of milliseconds.`);
+    }
+    return Math.floor(duration);
+  }
+  if (typeof duration !== "string") {
+    throw new LiveError("invalid", `${label} must be a number (ms) or duration string (e.g. "10 seconds").`);
+  }
+  const match = DURATION_RE.exec(duration);
+  if (!match) {
+    throw new LiveError(
+      "invalid",
+      `Invalid ${label} ${JSON.stringify(duration)}: expected e.g. "500ms", "10 seconds", "5 minutes", "2 hours", "1 day".`,
+    );
+  }
+  const amount = Number(match[1]);
+  const unit = match[2]!.toLowerCase();
+  if (!Number.isFinite(amount) || amount < 0) {
+    throw new LiveError("invalid", `Invalid ${label} ${JSON.stringify(duration)}.`);
+  }
+  let multiplier = 1;
+  if (unit === "ms" || unit.startsWith("millisecond")) multiplier = 1;
+  else if (unit === "s" || unit.startsWith("sec")) multiplier = 1_000;
+  else if (unit === "m" || unit.startsWith("min")) multiplier = 60_000;
+  else if (unit === "h" || unit.startsWith("hr") || unit.startsWith("hour")) multiplier = 3_600_000;
+  else if (unit === "d" || unit.startsWith("day")) multiplier = 86_400_000;
+  else if (unit === "w" || unit.startsWith("week")) multiplier = 7 * 86_400_000;
+  return Math.floor(amount * multiplier);
+}
+
+function computeBackoffMs(baseMs: number, attempt: number, backoff: BackoffStrategy, maxMs: number): number {
+  const safeAttempt = Math.max(1, attempt);
+  let delay: number;
+  if (backoff === "constant") {
+    delay = baseMs;
+  } else if (backoff === "linear") {
+    delay = baseMs * safeAttempt;
+  } else {
+    delay = baseMs * 2 ** (safeAttempt - 1);
+  }
+  if (!Number.isFinite(delay) || delay < 0) return maxMs;
+  return Math.min(maxMs, Math.floor(delay));
+}
+
+// ---------------------------------------------------------------------------
+// 5-field UTC cron expression parser
+// ---------------------------------------------------------------------------
+
+interface CronSpec {
+  minutes: Set<number>;
+  hours: Set<number>;
+  doms: Set<number>;
+  months: Set<number>;
+  dows: Set<number>;
+  domWildcard: boolean;
+  dowWildcard: boolean;
+}
+
+function parseCronField(field: string, min: number, max: number, normalize?: (v: number) => number): Set<number> {
+  const values = new Set<number>();
+  for (const part of field.split(",")) {
+    const [rangePart, stepPart, extra] = part.split("/");
+    if (!rangePart || extra !== undefined) {
+      throw new LiveError("invalid", `Invalid cron field ${JSON.stringify(field)}.`);
+    }
+    const step = stepPart === undefined ? 1 : Number(stepPart);
+    if (!Number.isInteger(step) || step <= 0) {
+      throw new LiveError("invalid", `Invalid cron step in ${JSON.stringify(field)}.`);
+    }
+    let start: number;
+    let end: number;
+    if (rangePart === "*") {
+      start = min;
+      end = max;
+    } else if (rangePart.includes("-")) {
+      const [a, b, more] = rangePart.split("-");
+      if (more !== undefined) throw new LiveError("invalid", `Invalid cron range in ${JSON.stringify(field)}.`);
+      start = Number(a);
+      end = Number(b);
+      if (!Number.isInteger(start) || !Number.isInteger(end) || start < min || end > max || start > end) {
+        throw new LiveError("invalid", `Cron range out of bounds in ${JSON.stringify(field)}.`);
+      }
+    } else {
+      start = Number(rangePart);
+      if (!Number.isInteger(start) || start < min || start > max) {
+        throw new LiveError("invalid", `Cron value out of bounds in ${JSON.stringify(field)}.`);
+      }
+      end = stepPart === undefined ? start : max;
+    }
+    for (let v = start; v <= end; v += step) {
+      values.add(normalize ? normalize(v) : v);
+    }
+  }
+  if (values.size === 0) throw new LiveError("invalid", `Empty cron field ${JSON.stringify(field)}.`);
+  return values;
+}
+
+export function parseCron(expression: string): CronSpec {
+  const fields = expression.trim().split(/\s+/);
+  if (fields.length !== 5) {
+    throw new LiveError(
+      "invalid",
+      `Cron expression must have 5 fields (minute hour dom month dow): ${JSON.stringify(expression)}.`,
+    );
+  }
+  const [minF, hourF, domF, monF, dowF] = fields as [string, string, string, string, string];
+  return {
+    minutes: parseCronField(minF, 0, 59),
+    hours: parseCronField(hourF, 0, 23),
+    doms: parseCronField(domF, 1, 31),
+    months: parseCronField(monF, 1, 12),
+    dows: parseCronField(dowF, 0, 7, (v) => (v === 7 ? 0 : v)),
+    domWildcard: domF === "*",
+    dowWildcard: dowF === "*",
+  };
+}
+
+export function nextCronTime(expression: string, afterMs = Date.now()): number {
+  const spec = parseCron(expression);
+  const start = new Date(Math.floor(afterMs / 60_000) * 60_000 + 60_000);
+  const maxYear = start.getUTCFullYear() + 5;
+
+  let year = start.getUTCFullYear();
+  let month = start.getUTCMonth() + 1;
+  let day = start.getUTCDate();
+  let hour = start.getUTCHours();
+  let minute = start.getUTCMinutes();
+
+  while (year <= maxYear) {
+    if (!spec.months.has(month)) {
+      month += 1;
+      if (month > 12) {
+        month = 1;
+        year += 1;
+      }
+      day = 1;
+      hour = 0;
+      minute = 0;
+      continue;
+    }
+
+    const daysInMonth = new Date(Date.UTC(year, month, 0)).getUTCDate();
+    if (day > daysInMonth) {
+      day = 1;
+      month += 1;
+      if (month > 12) {
+        month = 1;
+        year += 1;
+      }
+      hour = 0;
+      minute = 0;
+      continue;
+    }
+
+    const dow = new Date(Date.UTC(year, month - 1, day)).getUTCDay();
+    const domMatch = spec.doms.has(day);
+    const dowMatch = spec.dows.has(dow);
+    const dayOk =
+      spec.domWildcard && spec.dowWildcard
+        ? true
+        : spec.domWildcard
+          ? dowMatch
+          : spec.dowWildcard
+            ? domMatch
+            : domMatch || dowMatch;
+
+    if (!dayOk) {
+      day += 1;
+      hour = 0;
+      minute = 0;
+      continue;
+    }
+
+    if (!spec.hours.has(hour)) {
+      hour += 1;
+      if (hour > 23) {
+        hour = 0;
+        day += 1;
+      }
+      minute = 0;
+      continue;
+    }
+
+    if (!spec.minutes.has(minute)) {
+      minute += 1;
+      if (minute > 59) {
+        minute = 0;
+        hour += 1;
+        if (hour > 23) {
+          hour = 0;
+          day += 1;
+        }
+      }
+      continue;
+    }
+
+    return Date.UTC(year, month - 1, day, hour, minute, 0, 0);
+  }
+
+  throw new LiveError("invalid", `Could not find a next run time for cron expression ${JSON.stringify(expression)}.`);
+}
+
+// ---------------------------------------------------------------------------
+// Topic access control
+// ---------------------------------------------------------------------------
+
+/**
+ * Built-in topic authorization rules:
+ * - `user:<id>` or `user:<id>:*`: only that signed-in user.
+ * - `private:*` or `auth:*`: any signed-in user.
+ * - Any other topic: public.
+ */
+export function defaultTopicAllowed(topic: string, user: LiveUser | null): boolean {
+  if (topic.startsWith("user:")) {
+    const rest = topic.slice("user:".length);
+    const colon = rest.indexOf(":");
+    const ownerId = colon === -1 ? rest : rest.slice(0, colon);
+    return Boolean(user && ownerId && user.id === ownerId);
+  }
+  if (topic.startsWith("private:") || topic.startsWith("auth:")) {
+    return Boolean(user);
+  }
+  return true;
+}
+
+// ---------------------------------------------------------------------------
+// Workflow error helpers
+// ---------------------------------------------------------------------------
+
+export class NonRetryableError extends Error {
+  readonly nonRetryable = true;
+
+  constructor(message: string, options?: ErrorOptions) {
+    super(message, options);
+    this.name = "NonRetryableError";
+  }
+}
+
+export class WorkflowEventTimeoutError extends Error {
+  readonly stepName: string;
+  readonly eventType: string;
+
+  constructor(stepName: string, eventType: string, message?: string) {
+    super(
+      message ??
+        `Workflow step ${JSON.stringify(stepName)} timed out waiting for event ${JSON.stringify(eventType)}.`,
+    );
+    this.name = "WorkflowEventTimeoutError";
+    this.stepName = stepName;
+    this.eventType = eventType;
+  }
+}
+
+class WorkflowSuspendSignal {
+  readonly kind: "retry" | "sleep" | "wait";
+  readonly wakeAt: number | null;
+  readonly waitingEventType: string | null;
+  readonly waitingStepName: string | null;
+  readonly waitingTimeoutAt: number | null;
+
+  constructor(
+    kind: "retry" | "sleep" | "wait",
+    wakeAt: number | null,
+    waitingEventType: string | null = null,
+    waitingStepName: string | null = null,
+    waitingTimeoutAt: number | null = null,
+  ) {
+    this.kind = kind;
+    this.wakeAt = wakeAt;
+    this.waitingEventType = waitingEventType;
+    this.waitingStepName = waitingStepName;
+    this.waitingTimeoutAt = waitingTimeoutAt;
+  }
+}
+
+async function runWithTimeout<T>(fn: () => Promise<T> | T, timeoutMs: number | undefined, stepName: string): Promise<T> {
+  if (timeoutMs === undefined) {
+    return await fn();
+  }
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      Promise.resolve().then(() => fn()),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          reject(new Error(`Workflow step ${JSON.stringify(stepName)} timed out after ${timeoutMs}ms.`));
+        }, timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Hub interfaces & SQLite row shapes
+// ---------------------------------------------------------------------------
+
+export interface LiveSql {
+  exec<T extends Record<string, unknown> = Record<string, unknown>>(query: string, ...params: unknown[]): T[];
+}
+
+export interface StandaloneSocketAttachment {
+  connId: string;
+  projectId: string;
+  projectSlug: string;
+  hub: string;
+  user: LiveUser | null;
+  expiresAt: number | null;
+  topics: string[];
+  presence: Record<string, { data: Record<string, unknown>; updatedAt: number }>;
+}
+
+export interface LiveSocketHandle {
+  send(data: string): void;
+  close(code?: number, reason?: string): void;
+  getAttachment(): StandaloneSocketAttachment | null;
+  setAttachment(attachment: StandaloneSocketAttachment): void;
+}
+
+export interface LiveSocketPool {
+  list(): LiveSocketHandle[];
+}
+
+export interface LiveAlarmControl {
+  set(timestampMs: number): Promise<void>;
+  delete(): Promise<void>;
+}
+
+export type LocalJobHandler = (payload: unknown, job: ScheduledJob, attempt: number) => void | Promise<void>;
+export interface LocalQueueDefinition {
+  handler: (batch: QueueBatch<unknown>) => void | Promise<void>;
+  batchSize?: number;
+  maxRetries?: number;
+  retryDelaySeconds?: number;
+  backoff?: BackoffStrategy;
+  visibilityTimeoutMs?: number;
+}
+
+type JobRow = {
+  id: string;
+  name: string;
+  payload: string;
+  run_at: number;
+  status: string;
+  attempts: number;
+  max_attempts: number;
+  backoff_ms: number;
+  interval_ms: number | null;
+  cron_expr: string | null;
+  webhook_url: string | null;
+  last_error: string | null;
+  created_at: number;
+  updated_at: number;
+};
+
+type QueueMessageRow = {
+  id: string;
+  queue: string;
+  body: string;
+  status: string;
+  attempts: number;
+  max_retries: number;
+  available_at: number;
+  locked_until: number | null;
+  idempotency_key: string | null;
+  webhook_url: string | null;
+  last_error: string | null;
+  created_at: number;
+  updated_at: number;
+};
+
+type QueueDlqRow = {
+  id: string;
+  queue: string;
+  body: string;
+  attempts: number;
+  last_error: string | null;
+  webhook_url: string | null;
+  original_created_at: number;
+  dead_lettered_at: number;
+};
+
+type WorkflowInstanceRow = {
+  id: string;
+  name: string;
+  status: string;
+  params: string;
+  output: string | null;
+  error: string | null;
+  wake_at: number | null;
+  waiting_event_type: string | null;
+  waiting_step_name: string | null;
+  waiting_timeout_at: number | null;
+  created_at: number;
+  updated_at: number;
+  completed_at: number | null;
+};
+
+type WorkflowStepRow = {
+  instance_id: string;
+  step_name: string;
+  kind: string;
+  status: string;
+  attempts: number;
+  output: string | null;
+  error: string | null;
+  started_at: number;
+  completed_at: number | null;
+  duration_ms: number | null;
+};
+
+type WorkflowEventRow = {
+  id: number;
+  instance_id: string;
+  event_type: string;
+  payload: string;
+  created_at: number;
+  consumed_at: number | null;
+};
+
+function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "content-type": "application/json", "cache-control": "no-store" },
+  });
+}
+
+function errorResponse(code: string, message: string, status = 400): Response {
+  return jsonResponse({ error: code, message }, status);
+}
+
+function safeParseJson<T>(text: string, fallback: T): T {
+  try {
+    return JSON.parse(text) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+export function defaultRuntimeContext(): LiveHubRuntimeContext {
+  return {
+    projectId: "default",
+    projectSlug: "default",
+    hub: DEFAULT_HUB,
+    limits: resolveProjectLimits("free"),
+    authConfig: {
+      mode: "open",
+      jwksUrl: null,
+      issuer: null,
+      audience: null,
+      allowAnonymous: true,
+    },
+    signingSecret: "",
+    webhookUrl: null,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Standalone Multi-Tenant LiveHubCore
+// ---------------------------------------------------------------------------
+
+export interface StandaloneHubCoreDeps {
+  sql: LiveSql;
+  sockets: LiveSocketPool;
+  alarm: LiveAlarmControl;
+  context?: LiveHubRuntimeContext;
+  now?: () => number;
+  fetchImpl?: typeof fetch;
+  jobHandlers?: Map<string, LocalJobHandler>;
+  queueHandlers?: Map<string, LocalQueueDefinition>;
+  workflowHandlers?: Map<string, WorkflowHandler>;
+}
+
+export class StandaloneLiveHubCore {
+  private readonly sql: LiveSql;
+  private readonly sockets: LiveSocketPool;
+  private readonly alarm: LiveAlarmControl;
+  private readonly now: () => number;
+  private readonly fetchImpl: typeof fetch;
+  private readonly jobHandlers: Map<string, LocalJobHandler>;
+  private readonly queueHandlers: Map<string, LocalQueueDefinition>;
+  private readonly workflowHandlers: Map<string, WorkflowHandler>;
+  private context: LiveHubRuntimeContext;
+  private schemaInitialized = false;
+
+  constructor(deps: StandaloneHubCoreDeps) {
+    this.sql = deps.sql;
+    this.sockets = deps.sockets;
+    this.alarm = deps.alarm;
+    this.now = deps.now ?? (() => Date.now());
+    this.fetchImpl = deps.fetchImpl ?? fetch;
+    this.jobHandlers = deps.jobHandlers ?? new Map();
+    this.queueHandlers = deps.queueHandlers ?? new Map();
+    this.workflowHandlers = deps.workflowHandlers ?? new Map();
+    this.context = deps.context ?? defaultRuntimeContext();
+  }
+
+  getRuntimeContext(): LiveHubRuntimeContext {
+    return this.context;
+  }
+
+  getLimits(): LiveProjectLimits {
+    return this.context.limits;
+  }
+
+  setRuntimeContext(ctx: LiveHubRuntimeContext, persist = true): void {
+    this.context = {
+      ...ctx,
+      limits: resolveProjectLimits("free", ctx.limits),
+    };
+    if (persist && this.schemaInitialized) {
+      this.sql.exec(
+        `INSERT INTO _live_meta (key, value) VALUES (?, ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+        META_CONTEXT_KEY,
+        JSON.stringify(this.context),
+      );
+    }
+  }
+
+  private hydratePersistedContext(): void {
+    const rows = this.sql.exec<{ value: string }>(`SELECT value FROM _live_meta WHERE key = ?`, META_CONTEXT_KEY);
+    const raw = rows[0]?.value;
+    if (!raw) return;
+    const parsed = safeParseJson<LiveHubRuntimeContext | null>(raw, null);
+    if (parsed && parsed.projectId && parsed.limits) {
+      this.context = parsed;
+    }
+  }
+
+  initSchema(): void {
+    this.sql.exec(`
+      CREATE TABLE IF NOT EXISTS _live_meta (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+      )
+    `);
+    this.sql.exec(`
+      CREATE TABLE IF NOT EXISTS _live_events (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        topic TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        event TEXT NOT NULL,
+        payload TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+      )
+    `);
+    this.sql.exec(`CREATE INDEX IF NOT EXISTS _live_events_topic_seq ON _live_events(topic, seq)`);
+    this.sql.exec(`
+      CREATE TABLE IF NOT EXISTS _live_kv (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL,
+        version INTEGER NOT NULL DEFAULT 1,
+        expires_at INTEGER,
+        updated_at INTEGER NOT NULL
+      )
+    `);
+    this.sql.exec(`
+      CREATE TABLE IF NOT EXISTS _live_logs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        key TEXT NOT NULL,
+        item TEXT NOT NULL,
+        ts INTEGER NOT NULL
+      )
+    `);
+    this.sql.exec(`CREATE INDEX IF NOT EXISTS _live_logs_key_id ON _live_logs(key, id)`);
+    this.sql.exec(`
+      CREATE TABLE IF NOT EXISTS _live_jobs (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        payload TEXT NOT NULL,
+        run_at INTEGER NOT NULL,
+        status TEXT NOT NULL,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        max_attempts INTEGER NOT NULL DEFAULT 3,
+        backoff_ms INTEGER NOT NULL DEFAULT 1000,
+        interval_ms INTEGER,
+        cron_expr TEXT,
+        webhook_url TEXT,
+        last_error TEXT,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      )
+    `);
+    this.sql.exec(`CREATE INDEX IF NOT EXISTS _live_jobs_status_run_at ON _live_jobs(status, run_at)`);
+    this.sql.exec(`
+      CREATE TABLE IF NOT EXISTS live_queue_messages (
+        id TEXT PRIMARY KEY,
+        queue TEXT NOT NULL,
+        body TEXT NOT NULL,
+        status TEXT NOT NULL,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        max_retries INTEGER NOT NULL DEFAULT 3,
+        available_at INTEGER NOT NULL,
+        locked_until INTEGER,
+        idempotency_key TEXT,
+        webhook_url TEXT,
+        last_error TEXT,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      )
+    `);
+    this.sql.exec(`
+      CREATE UNIQUE INDEX IF NOT EXISTS live_queue_messages_queue_idem
+      ON live_queue_messages(queue, idempotency_key)
+      WHERE idempotency_key IS NOT NULL
+    `);
+    this.sql.exec(`
+      CREATE INDEX IF NOT EXISTS live_queue_messages_status_available
+      ON live_queue_messages(status, available_at)
+    `);
+    this.sql.exec(`
+      CREATE TABLE IF NOT EXISTS live_queue_dlq (
+        id TEXT PRIMARY KEY,
+        queue TEXT NOT NULL,
+        body TEXT NOT NULL,
+        attempts INTEGER NOT NULL,
+        last_error TEXT,
+        webhook_url TEXT,
+        original_created_at INTEGER NOT NULL,
+        dead_lettered_at INTEGER NOT NULL
+      )
+    `);
+    this.sql.exec(`
+      CREATE INDEX IF NOT EXISTS live_queue_dlq_queue_dead_lettered
+      ON live_queue_dlq(queue, dead_lettered_at)
+    `);
+    this.sql.exec(`
+      CREATE TABLE IF NOT EXISTS live_workflow_instances (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        status TEXT NOT NULL,
+        params TEXT NOT NULL,
+        output TEXT,
+        error TEXT,
+        wake_at INTEGER,
+        waiting_event_type TEXT,
+        waiting_step_name TEXT,
+        waiting_timeout_at INTEGER,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        completed_at INTEGER
+      )
+    `);
+    this.sql.exec(`
+      CREATE TABLE IF NOT EXISTS live_workflow_steps (
+        instance_id TEXT NOT NULL,
+        step_name TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        status TEXT NOT NULL,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        output TEXT,
+        error TEXT,
+        started_at INTEGER NOT NULL,
+        completed_at INTEGER,
+        duration_ms INTEGER,
+        PRIMARY KEY (instance_id, step_name)
+      )
+    `);
+    this.sql.exec(`
+      CREATE TABLE IF NOT EXISTS live_workflow_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        instance_id TEXT NOT NULL,
+        event_type TEXT NOT NULL,
+        payload TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        consumed_at INTEGER
+      )
+    `);
+    this.sql.exec(`
+      CREATE INDEX IF NOT EXISTS live_workflow_events_lookup
+      ON live_workflow_events(instance_id, event_type, consumed_at, id)
+    `);
+
+    this.schemaInitialized = true;
+    this.hydratePersistedContext();
+  }
+
+  // -------------------------------------------------------------------------
+  // WebSocket lifecycle, limits, & in-band auth refresh
+  // -------------------------------------------------------------------------
+
+  canAcceptConnection(): boolean {
+    return this.sockets.list().length < this.context.limits.maxConnectionsPerProject;
+  }
+
+  createAttachment(user: LiveUser | null, expiresAt: number | null): StandaloneSocketAttachment {
+    return {
+      connId: crypto.randomUUID(),
+      projectId: this.context.projectId,
+      projectSlug: this.context.projectSlug,
+      hub: this.context.hub,
+      user,
+      expiresAt,
+      topics: [],
+      presence: {},
+    };
+  }
+
+  onConnect(ws: LiveSocketHandle): void {
+    const att = ws.getAttachment();
+    if (!att) return;
+    this.send(ws, {
+      type: "hello",
+      connId: att.connId,
+      project: att.projectSlug,
+      hub: att.hub,
+      user: att.user,
+      expiresAt: att.expiresAt,
+    });
+  }
+
+  private send(ws: LiveSocketHandle, msg: ServerLiveMessage): boolean {
+    try {
+      ws.send(JSON.stringify(msg));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  private latestSeq(topic: string): number {
+    const rows = this.sql.exec<{ seq: number | null }>(
+      `SELECT MAX(seq) AS seq FROM _live_events WHERE topic = ?`,
+      topic,
+    );
+    const val = rows[0]?.seq;
+    return typeof val === "number" ? val : 0;
+  }
+
+  private earliestSeq(topic: string): number | null {
+    const rows = this.sql.exec<{ seq: number | null }>(
+      `SELECT MIN(seq) AS seq FROM _live_events WHERE topic = ?`,
+      topic,
+    );
+    const val = rows[0]?.seq;
+    return typeof val === "number" ? val : null;
+  }
+
+  private appendEvent(
+    topic: string,
+    kind: "delta" | "invalidate",
+    event: string,
+    payload: unknown,
+  ): { seq: number; ts: number } {
+    const ts = this.now();
+    const serialized = serializeJsonPayload(payload, "payload", this.context.limits.maxPayloadBytes);
+    this.sql.exec(
+      `INSERT INTO _live_events (topic, kind, event, payload, created_at) VALUES (?, ?, ?, ?, ?)`,
+      topic,
+      kind,
+      event,
+      serialized,
+      ts,
+    );
+    const seq = this.latestSeq(topic);
+    const maxRing = Math.max(1, this.context.limits.maxRingEventsPerTopic);
+    this.sql.exec(
+      `DELETE FROM _live_events WHERE topic = ? AND seq <= (
+        SELECT seq FROM _live_events WHERE topic = ? ORDER BY seq DESC LIMIT 1 OFFSET ?
+      )`,
+      topic,
+      topic,
+      maxRing,
+    );
+    return { seq, ts };
+  }
+
+  private broadcastToTopic(topic: string, msg: ServerLiveMessage): number {
+    const encoded = JSON.stringify(msg);
+    let delivered = 0;
+    for (const ws of this.sockets.list()) {
+      const att = ws.getAttachment();
+      if (!att || !att.topics.includes(topic)) continue;
+      try {
+        ws.send(encoded);
+        delivered += 1;
+      } catch {
+        // Socket already closed; cleaned up on close/error.
+      }
+    }
+    return delivered;
+  }
+
+  peersForTopic(topic: string): PresencePeer[] {
+    const peers: PresencePeer[] = [];
+    for (const ws of this.sockets.list()) {
+      const att = ws.getAttachment();
+      if (!att) continue;
+      const entry = att.presence[topic];
+      if (!entry) continue;
+      peers.push({
+        id: att.connId,
+        ...(att.user ? { userId: att.user.id, name: att.user.name ?? null, image: att.user.image ?? null } : {}),
+        data: entry.data,
+        updatedAt: entry.updatedAt,
+      });
+    }
+    return peers;
+  }
+
+  private broadcastPresence(topic: string): void {
+    this.broadcastToTopic(topic, {
+      type: "presence",
+      topic,
+      peers: this.peersForTopic(topic),
+    });
+  }
+
+  private effectiveSocketUser(att: StandaloneSocketAttachment): { user: LiveUser | null; expired: boolean } {
+    if (!att.user) return { user: null, expired: false };
+    if (att.expiresAt !== null && this.now() >= att.expiresAt) {
+      return { user: null, expired: true };
+    }
+    return { user: att.user, expired: false };
+  }
+
+  async onMessage(ws: LiveSocketHandle, raw: string | ArrayBuffer): Promise<void> {
+    const byteLength = typeof raw === "string" ? textEncoder.encode(raw).byteLength : raw.byteLength;
+    if (byteLength > this.context.limits.maxPayloadBytes) {
+      this.send(ws, {
+        type: "error",
+        code: "payload_too_large",
+        message: `Frame (${byteLength} bytes) exceeds the ${this.context.limits.maxPayloadBytes} byte limit.`,
+      });
+      return;
+    }
+
+    const text = typeof raw === "string" ? raw : textDecoder.decode(raw);
+    if (text === "ping") {
+      try {
+        ws.send("pong");
+      } catch {
+        // Ignore closed socket
+      }
+      return;
+    }
+
+    let msg: ClientLiveMessage;
+    try {
+      msg = JSON.parse(text) as ClientLiveMessage;
+    } catch {
+      this.send(ws, { type: "error", code: "invalid", message: "Invalid JSON frame." });
+      return;
+    }
+
+    const att = ws.getAttachment();
+    if (!att) return;
+
+    if (msg.type === "ping") {
+      this.send(ws, { type: "pong", ts: this.now() });
+      return;
+    }
+
+    // In-band WebSocket JWT authentication & token refresh
+    if (msg.type === "auth") {
+      if (typeof msg.token !== "string" || msg.token.trim().length === 0) {
+        this.send(ws, {
+          type: "auth_error",
+          code: "invalid",
+          message: "auth message requires a non-empty token string.",
+        });
+        return;
+      }
+
+      try {
+        const verified = await verifyJwt(
+          msg.token,
+          {
+            authConfig: this.context.authConfig,
+            signingSecret: this.context.signingSecret,
+          },
+          {
+            nowSec: Math.floor(this.now() / 1000),
+            fetchImpl: this.fetchImpl,
+          },
+        );
+
+        att.user = verified.user;
+        att.expiresAt = verified.expiresAt;
+
+        const revokedTopics: string[] = [];
+        const presenceChangedTopics: string[] = [];
+        const keptTopics: string[] = [];
+
+        for (const topic of att.topics) {
+          if (defaultTopicAllowed(topic, att.user)) {
+            keptTopics.push(topic);
+          } else {
+            revokedTopics.push(topic);
+            if (topic in att.presence) {
+              const nextPresence = { ...att.presence };
+              delete nextPresence[topic];
+              att.presence = nextPresence;
+              presenceChangedTopics.push(topic);
+            }
+          }
+        }
+
+        att.topics = keptTopics;
+        ws.setAttachment(att);
+
+        for (const topic of revokedTopics) {
+          this.send(ws, { type: "unsubscribed", topic, reason: "unauthorized" });
+        }
+        for (const topic of presenceChangedTopics) {
+          this.broadcastPresence(topic);
+        }
+
+        this.send(ws, {
+          type: "auth_ok",
+          user: verified.user,
+          expiresAt: verified.expiresAt,
+        });
+      } catch (err) {
+        const code = err instanceof LiveError ? err.code : "unauthorized";
+        const message = err instanceof Error ? err.message : "Authentication failed.";
+        this.send(ws, { type: "auth_error", code, message });
+      }
+      return;
+    }
+
+    if (msg.type === "subscribe") {
+      let topic: string;
+      try {
+        topic = validateTopic(msg.topic);
+      } catch (err) {
+        this.send(ws, {
+          type: "error",
+          code: "invalid",
+          message: err instanceof Error ? err.message : "Invalid topic.",
+          topic: msg.topic,
+        });
+        return;
+      }
+
+      const { user, expired } = this.effectiveSocketUser(att);
+      if (!defaultTopicAllowed(topic, user)) {
+        this.send(ws, {
+          type: "error",
+          code: expired ? "unauthorized" : "forbidden",
+          message: expired
+            ? `Authentication token expired; send an auth message to refresh before subscribing to ${topic}.`
+            : `Not authorized for topic ${topic}.`,
+          topic,
+        });
+        return;
+      }
+
+      const maxTopics = this.context.limits.maxTopicsPerSocket;
+      if (!att.topics.includes(topic)) {
+        if (att.topics.length >= maxTopics) {
+          this.send(ws, {
+            type: "error",
+            code: "limit_exceeded",
+            message: `Too many topic subscriptions (max ${maxTopics}).`,
+            topic,
+          });
+          return;
+        }
+        att.topics = [...att.topics, topic];
+        ws.setAttachment(att);
+      }
+
+      const latest = this.latestSeq(topic);
+      this.send(ws, { type: "subscribed", topic, seq: latest, peers: this.peersForTopic(topic) });
+
+      if (typeof msg.since === "number" && Number.isFinite(msg.since) && msg.since > 0 && latest > msg.since) {
+        const earliest = this.earliestSeq(topic);
+        if (earliest !== null && msg.since < earliest - 1) {
+          this.send(ws, { type: "resync", topic, seq: latest });
+        } else {
+          const missed = this.sql.exec<{
+            seq: number;
+            kind: "delta" | "invalidate";
+            event: string;
+            payload: string;
+            created_at: number;
+          }>(
+            `SELECT seq, kind, event, payload, created_at FROM _live_events WHERE topic = ? AND seq > ? ORDER BY seq ASC`,
+            topic,
+            Math.floor(msg.since),
+          );
+          for (const row of missed) {
+            this.send(ws, {
+              type: "event",
+              topic,
+              seq: row.seq,
+              kind: row.kind,
+              event: row.event,
+              payload: safeParseJson(row.payload, null),
+              ts: row.created_at,
+            });
+          }
+        }
+      }
+      return;
+    }
+
+    if (msg.type === "unsubscribe") {
+      const topic = msg.topic;
+      if (typeof topic !== "string") return;
+      const hadPresence = topic in att.presence;
+      att.topics = att.topics.filter((t) => t !== topic);
+      if (hadPresence) {
+        const nextPresence = { ...att.presence };
+        delete nextPresence[topic];
+        att.presence = nextPresence;
+      }
+      ws.setAttachment(att);
+      this.send(ws, { type: "unsubscribed", topic });
+      if (hadPresence) this.broadcastPresence(topic);
+      return;
+    }
+
+    if (msg.type === "presence") {
+      let topic: string;
+      try {
+        topic = validateTopic(msg.topic);
+      } catch (err) {
+        this.send(ws, {
+          type: "error",
+          code: "invalid",
+          message: err instanceof Error ? err.message : "Invalid topic.",
+          topic: msg.topic,
+        });
+        return;
+      }
+
+      if (!att.topics.includes(topic)) {
+        const { user, expired } = this.effectiveSocketUser(att);
+        if (!defaultTopicAllowed(topic, user)) {
+          this.send(ws, {
+            type: "error",
+            code: expired ? "unauthorized" : "forbidden",
+            message: expired
+              ? `Authentication token expired; send an auth message to refresh.`
+              : `Not authorized for topic ${topic}.`,
+            topic,
+          });
+          return;
+        }
+        const maxTopics = this.context.limits.maxTopicsPerSocket;
+        if (att.topics.length >= maxTopics) {
+          this.send(ws, {
+            type: "error",
+            code: "limit_exceeded",
+            message: `Too many topic subscriptions (max ${maxTopics}).`,
+            topic,
+          });
+          return;
+        }
+        att.topics = [...att.topics, topic];
+      }
+
+      const data = msg.data && typeof msg.data === "object" && !Array.isArray(msg.data) ? msg.data : {};
+      try {
+        serializeJsonPayload(data, "presence data", this.context.limits.maxPayloadBytes);
+      } catch (err) {
+        this.send(ws, {
+          type: "error",
+          code: err instanceof LiveError ? err.code : "invalid",
+          message: err instanceof Error ? err.message : "Invalid presence data.",
+          topic,
+        });
+        return;
+      }
+
+      att.presence = {
+        ...att.presence,
+        [topic]: { data, updatedAt: this.now() },
+      };
+      ws.setAttachment(att);
+      this.broadcastPresence(topic);
+      return;
+    }
+
+    this.send(ws, { type: "error", code: "invalid", message: "Unknown Live message type." });
+  }
+
+  onDisconnect(ws: LiveSocketHandle): void {
+    const att = ws.getAttachment();
+    if (!att) return;
+    const topicsWithPresence = Object.keys(att.presence);
+    if (topicsWithPresence.length === 0) return;
+    att.presence = {};
+    att.topics = [];
+    ws.setAttachment(att);
+    for (const topic of topicsWithPresence) {
+      this.broadcastPresence(topic);
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Pub/Sub
+  // -------------------------------------------------------------------------
+
+  publish(topic: string, event: string, payload: unknown): { seq: number; delivered: number } {
+    validateTopic(topic);
+    if (typeof event !== "string" || !event.trim()) {
+      throw new LiveError("invalid", "publish requires a non-empty event name.");
+    }
+    const cleanEvent = event.trim();
+    const { seq, ts } = this.appendEvent(topic, "delta", cleanEvent, payload);
+    const delivered = this.broadcastToTopic(topic, {
+      type: "event",
+      topic,
+      seq,
+      kind: "delta",
+      event: cleanEvent,
+      payload: payload ?? null,
+      ts,
+    });
+    return { seq, delivered };
+  }
+
+  invalidate(topics: string[]): { seqs: Record<string, number>; delivered: number } {
+    if (!Array.isArray(topics) || topics.length === 0) {
+      throw new LiveError("invalid", "invalidate requires a non-empty topics array.");
+    }
+    const seqs: Record<string, number> = {};
+    let delivered = 0;
+    for (const topic of topics) {
+      validateTopic(topic);
+      const { seq, ts } = this.appendEvent(topic, "invalidate", "invalidate", null);
+      seqs[topic] = seq;
+      delivered += this.broadcastToTopic(topic, {
+        type: "event",
+        topic,
+        seq,
+        kind: "invalidate",
+        event: "invalidate",
+        payload: null,
+        ts,
+      });
+    }
+    return { seqs, delivered };
+  }
+
+  // -------------------------------------------------------------------------
+  // Hot SQLite State
+  // -------------------------------------------------------------------------
+
+  stateGet(key: string): LiveStateEntry | null {
+    validateStateKey(key);
+    const now = this.now();
+    const rows = this.sql.exec<{
+      key: string;
+      value: string;
+      version: number;
+      expires_at: number | null;
+      updated_at: number;
+    }>(`SELECT key, value, version, expires_at, updated_at FROM _live_kv WHERE key = ?`, key);
+    const row = rows[0];
+    if (!row) return null;
+    if (row.expires_at !== null && row.expires_at <= now) {
+      this.sql.exec(`DELETE FROM _live_kv WHERE key = ?`, key);
+      return null;
+    }
+    return {
+      key: row.key,
+      value: safeParseJson(row.value, null),
+      version: row.version,
+      expiresAt: row.expires_at,
+      updatedAt: row.updated_at,
+    };
+  }
+
+  stateSet(
+    key: string,
+    value: unknown,
+    options?: { ttlMs?: number; topic?: string; event?: string },
+  ): LiveStateEntry {
+    validateStateKey(key);
+    const now = this.now();
+    const serialized = serializeJsonPayload(value, "value", this.context.limits.maxPayloadBytes);
+    const expiresAt = typeof options?.ttlMs === "number" && options.ttlMs > 0 ? now + Math.floor(options.ttlMs) : null;
+    this.sql.exec(
+      `INSERT INTO _live_kv (key, value, version, expires_at, updated_at)
+       VALUES (?, ?, 1, ?, ?)
+       ON CONFLICT(key) DO UPDATE SET
+         value = excluded.value,
+         version = _live_kv.version + 1,
+         expires_at = excluded.expires_at,
+         updated_at = excluded.updated_at`,
+      key,
+      serialized,
+      expiresAt,
+      now,
+    );
+    const entry = this.stateGet(key)!;
+    if (options?.topic) {
+      this.publish(options.topic, options.event ?? "state.updated", entry);
+    }
+    return entry;
+  }
+
+  stateDelete(key: string, options?: { topic?: string; event?: string }): { deleted: boolean } {
+    validateStateKey(key);
+    const existing = this.stateGet(key);
+    this.sql.exec(`DELETE FROM _live_kv WHERE key = ?`, key);
+    const deleted = existing !== null;
+    if (deleted && options?.topic) {
+      this.publish(options.topic, options.event ?? "state.deleted", { key });
+    }
+    return { deleted };
+  }
+
+  stateIncrement(
+    key: string,
+    delta = 1,
+    options?: { ttlMs?: number; topic?: string; event?: string },
+  ): LiveStateEntry<number> {
+    validateStateKey(key);
+    if (typeof delta !== "number" || !Number.isFinite(delta)) {
+      throw new LiveError("invalid", "increment delta must be a finite number.");
+    }
+    const existing = this.stateGet(key);
+    const base = typeof existing?.value === "number" && Number.isFinite(existing.value) ? existing.value : 0;
+    const next = base + delta;
+    return this.stateSet(key, next, {
+      ttlMs: options?.ttlMs,
+      topic: options?.topic,
+      event: options?.event ?? "state.updated",
+    }) as LiveStateEntry<number>;
+  }
+
+  stateRateLimit(key: string, limit: number, windowMs: number): RateLimitResult {
+    validateStateKey(key);
+    if (!Number.isInteger(limit) || limit <= 0) {
+      throw new LiveError("invalid", "rateLimit limit must be a positive integer.");
+    }
+    if (!Number.isFinite(windowMs) || windowMs < 100) {
+      throw new LiveError("invalid", "rateLimit windowMs must be at least 100ms.");
+    }
+    const now = this.now();
+    const rlKey = `__rl:${key}`;
+    const existing = this.stateGet(rlKey);
+    const current =
+      existing &&
+      typeof existing.value === "object" &&
+      existing.value !== null &&
+      typeof (existing.value as { count?: unknown }).count === "number" &&
+      typeof (existing.value as { resetAt?: unknown }).resetAt === "number" &&
+      (existing.value as { resetAt: number }).resetAt > now
+        ? (existing.value as { count: number; resetAt: number })
+        : { count: 0, resetAt: now + Math.floor(windowMs) };
+
+    if (current.count >= limit) {
+      return {
+        allowed: false,
+        count: current.count,
+        remaining: 0,
+        resetAt: current.resetAt,
+      };
+    }
+
+    const nextCount = current.count + 1;
+    const ttlMs = Math.max(1, current.resetAt - now);
+    this.stateSet(rlKey, { count: nextCount, resetAt: current.resetAt }, { ttlMs });
+    return {
+      allowed: true,
+      count: nextCount,
+      remaining: Math.max(0, limit - nextCount),
+      resetAt: current.resetAt,
+    };
+  }
+
+  stateAppendLog(
+    key: string,
+    item: unknown,
+    options?: { maxItems?: number; topic?: string; event?: string },
+  ): { id: number; item: unknown; ts: number } {
+    validateStateKey(key);
+    const ts = this.now();
+    const maxItems = Math.max(1, Math.min(1000, Math.floor(options?.maxItems ?? 100)));
+    const serialized = serializeJsonPayload(item, "item", this.context.limits.maxPayloadBytes);
+    this.sql.exec(`INSERT INTO _live_logs (key, item, ts) VALUES (?, ?, ?)`, key, serialized, ts);
+    const rows = this.sql.exec<{ id: number }>(`SELECT MAX(id) AS id FROM _live_logs WHERE key = ?`, key);
+    const id = rows[0]?.id ?? 0;
+    this.sql.exec(
+      `DELETE FROM _live_logs WHERE key = ? AND id <= (
+        SELECT id FROM _live_logs WHERE key = ? ORDER BY id DESC LIMIT 1 OFFSET ?
+      )`,
+      key,
+      key,
+      maxItems,
+    );
+    const entry = { id, item, ts };
+    if (options?.topic) {
+      this.publish(options.topic, options.event ?? "log.appended", entry);
+    }
+    return entry;
+  }
+
+  stateGetLog(key: string, limit = 100): Array<{ id: number; item: unknown; ts: number }> {
+    validateStateKey(key);
+    const capped = Math.max(1, Math.min(1000, Math.floor(limit)));
+    const rows = this.sql.exec<{ id: number; item: string; ts: number }>(
+      `SELECT id, item, ts FROM _live_logs WHERE key = ? ORDER BY id DESC LIMIT ?`,
+      key,
+      capped,
+    );
+    return rows.reverse().map((row) => ({
+      id: row.id,
+      item: safeParseJson(row.item, null),
+      ts: row.ts,
+    }));
+  }
+
+  stateList(prefix = "", limit = 100): LiveStateEntry[] {
+    const now = this.now();
+    const capped = Math.max(1, Math.min(500, Math.floor(limit)));
+    const escaped = prefix.replace(/[\\%_]/g, "\\$&");
+    const rows = this.sql.exec<{
+      key: string;
+      value: string;
+      version: number;
+      expires_at: number | null;
+      updated_at: number;
+    }>(
+      `SELECT key, value, version, expires_at, updated_at
+       FROM _live_kv
+       WHERE key NOT LIKE '__rl:%'
+         AND key LIKE ? ESCAPE '\\'
+         AND (expires_at IS NULL OR expires_at > ?)
+       ORDER BY key ASC
+       LIMIT ?`,
+      `${escaped}%`,
+      now,
+      capped,
+    );
+    return rows.map((row) => ({
+      key: row.key,
+      value: safeParseJson(row.value, null),
+      version: row.version,
+      expiresAt: row.expires_at,
+      updatedAt: row.updated_at,
+    }));
+  }
+
+  // -------------------------------------------------------------------------
+  // Durable Alarm & Webhook dispatch helper
+  // -------------------------------------------------------------------------
+
+  async syncAlarm(): Promise<number | null> {
+    const candidates: number[] = [];
+
+    const jobRow = this.sql.exec<{ next_run: number | null }>(
+      `SELECT MIN(run_at) AS next_run FROM _live_jobs WHERE status = 'scheduled'`,
+    )[0];
+    if (typeof jobRow?.next_run === "number") candidates.push(jobRow.next_run);
+
+    const queuePendingRow = this.sql.exec<{ next_run: number | null }>(
+      `SELECT MIN(available_at) AS next_run FROM live_queue_messages WHERE status = 'pending'`,
+    )[0];
+    if (typeof queuePendingRow?.next_run === "number") candidates.push(queuePendingRow.next_run);
+
+    const queueLockedRow = this.sql.exec<{ next_run: number | null }>(
+      `SELECT MIN(locked_until) AS next_run FROM live_queue_messages WHERE status = 'processing' AND locked_until IS NOT NULL`,
+    )[0];
+    if (typeof queueLockedRow?.next_run === "number") candidates.push(queueLockedRow.next_run);
+
+    const wfWakeRow = this.sql.exec<{ next_run: number | null }>(
+      `SELECT MIN(wake_at) AS next_run FROM live_workflow_instances WHERE status IN ('queued', 'sleeping') AND wake_at IS NOT NULL`,
+    )[0];
+    if (typeof wfWakeRow?.next_run === "number") candidates.push(wfWakeRow.next_run);
+
+    const wfWaitRow = this.sql.exec<{ next_run: number | null }>(
+      `SELECT MIN(waiting_timeout_at) AS next_run FROM live_workflow_instances WHERE status = 'waiting' AND waiting_timeout_at IS NOT NULL`,
+    )[0];
+    if (typeof wfWaitRow?.next_run === "number") candidates.push(wfWaitRow.next_run);
+
+    if (candidates.length > 0) {
+      const nextRun = Math.min(...candidates);
+      await this.alarm.set(Math.max(this.now(), nextRun));
+      return nextRun;
+    }
+    await this.alarm.delete();
+    return null;
+  }
+
+  private async dispatchSignedWebhook(
+    webhookUrl: string,
+    eventType: "job.execute" | "queue.batch",
+    payload: Record<string, unknown>,
+  ): Promise<Response> {
+    const body = JSON.stringify(payload);
+    const timestampSec = Math.floor(this.now() / 1000);
+    const headers = new Headers({
+      "content-type": "application/json",
+      "x-durango-live-event": eventType,
+      "x-durango-live-project": this.context.projectSlug,
+    });
+    const signed = await signWebhookPayload(this.context.signingSecret, timestampSec, body);
+    headers.set(WEBHOOK_SIGNATURE_HEADER, signed.header);
+    headers.set(WEBHOOK_TIMESTAMP_HEADER, signed.timestamp);
+
+    return this.fetchImpl(webhookUrl, {
+      method: "POST",
+      headers,
+      body,
+    });
+  }
+
+  // -------------------------------------------------------------------------
+  // Scheduled Jobs
+  // -------------------------------------------------------------------------
+
+  private rowToJob(row: JobRow): ScheduledJob {
+    return {
+      id: row.id,
+      name: row.name,
+      payload: safeParseJson(row.payload, null),
+      runAt: row.run_at,
+      status: row.status as JobStatus,
+      attempts: row.attempts,
+      maxAttempts: row.max_attempts,
+      backoffMs: row.backoff_ms,
+      intervalMs: row.interval_ms,
+      cron: row.cron_expr,
+      webhookUrl: row.webhook_url,
+      lastError: row.last_error,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    };
+  }
+
+  async scheduleJob(input: {
+    id?: string;
+    name: string;
+    payload?: unknown;
+    runAt?: number;
+    delayMs?: number;
+    intervalMs?: number | null;
+    cron?: string | null;
+    maxAttempts?: number;
+    backoffMs?: number;
+    webhookUrl?: string | null;
+  }): Promise<ScheduledJob> {
+    validateJobName(input.name);
+    const serialized = serializeJsonPayload(input.payload ?? null, "payload", this.context.limits.maxPayloadBytes);
+    const webhookUrl = validateWebhookUrl(input.webhookUrl);
+    const now = this.now();
+    const id = input.id?.trim() || crypto.randomUUID();
+    const maxAttempts = Math.max(1, Math.min(10, Math.floor(input.maxAttempts ?? 3)));
+    const backoffMs = Math.max(100, Math.min(600_000, Math.floor(input.backoffMs ?? 1000)));
+    const intervalMs =
+      input.intervalMs != null ? Math.max(MIN_EVERY_INTERVAL_MS, Math.floor(input.intervalMs)) : null;
+    const cronExpr = input.cron ? input.cron.trim() : null;
+    if (cronExpr) nextCronTime(cronExpr, now);
+
+    let runAt: number;
+    if (typeof input.runAt === "number" && Number.isFinite(input.runAt)) {
+      runAt = Math.floor(input.runAt);
+    } else if (typeof input.delayMs === "number" && Number.isFinite(input.delayMs) && input.delayMs >= 0) {
+      runAt = now + Math.floor(input.delayMs);
+    } else if (cronExpr) {
+      runAt = nextCronTime(cronExpr, now);
+    } else if (intervalMs !== null) {
+      runAt = now + intervalMs;
+    } else {
+      runAt = now;
+    }
+
+    const existing = this.getJob(id);
+    if (!existing) {
+      const countRows = this.sql.exec<{ c: number }>(
+        `SELECT COUNT(*) AS c FROM _live_jobs WHERE status IN ('scheduled', 'running')`,
+      );
+      const maxPending = this.context.limits.maxPendingJobs;
+      if ((countRows[0]?.c ?? 0) >= maxPending) {
+        throw new LiveError(
+          "limit_exceeded",
+          `Too many pending jobs in this hub (max ${maxPending}).`,
+          429,
+        );
+      }
+    }
+
+    this.sql.exec(
+      `INSERT INTO _live_jobs (id, name, payload, run_at, status, attempts, max_attempts, backoff_ms, interval_ms, cron_expr, webhook_url, last_error, created_at, updated_at)
+       VALUES (?, ?, ?, ?, 'scheduled', 0, ?, ?, ?, ?, ?, NULL, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET
+         name = excluded.name,
+         payload = excluded.payload,
+         run_at = excluded.run_at,
+         status = 'scheduled',
+         attempts = 0,
+         max_attempts = excluded.max_attempts,
+         backoff_ms = excluded.backoff_ms,
+         interval_ms = excluded.interval_ms,
+         cron_expr = excluded.cron_expr,
+         webhook_url = excluded.webhook_url,
+         last_error = NULL,
+         updated_at = excluded.updated_at`,
+      id,
+      input.name,
+      serialized,
+      runAt,
+      maxAttempts,
+      backoffMs,
+      intervalMs,
+      cronExpr,
+      webhookUrl,
+      now,
+      now,
+    );
+
+    await this.syncAlarm();
+    return this.getJob(id)!;
+  }
+
+  async cancelJob(id: string): Promise<{ canceled: boolean }> {
+    if (!id || typeof id !== "string") throw new LiveError("invalid", "cancel requires a job id.");
+    const existing = this.getJob(id);
+    if (!existing || (existing.status !== "scheduled" && existing.status !== "running")) {
+      return { canceled: false };
+    }
+    this.sql.exec(
+      `UPDATE _live_jobs SET status = 'canceled', updated_at = ? WHERE id = ? AND status IN ('scheduled', 'running')`,
+      this.now(),
+      id,
+    );
+    await this.syncAlarm();
+    return { canceled: true };
+  }
+
+  getJob(id: string): ScheduledJob | null {
+    const rows = this.sql.exec<JobRow>(`SELECT * FROM _live_jobs WHERE id = ?`, id);
+    return rows[0] ? this.rowToJob(rows[0]) : null;
+  }
+
+  listJobs(filter?: { status?: JobStatus; name?: string; limit?: number }): ScheduledJob[] {
+    const limit = Math.max(1, Math.min(200, Math.floor(filter?.limit ?? 50)));
+    const clauses: string[] = [];
+    const params: unknown[] = [];
+    if (filter?.status) {
+      clauses.push("status = ?");
+      params.push(filter.status);
+    }
+    if (filter?.name) {
+      clauses.push("name = ?");
+      params.push(filter.name);
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+    const rows = this.sql.exec<JobRow>(
+      `SELECT * FROM _live_jobs ${where} ORDER BY run_at ASC LIMIT ?`,
+      ...params,
+      limit,
+    );
+    return rows.map((r) => this.rowToJob(r));
+  }
+
+  private nextRecurringTime(job: ScheduledJob, afterMs: number): number | null {
+    if (job.cron) return nextCronTime(job.cron, afterMs);
+    if (job.intervalMs !== null) return afterMs + Math.max(MIN_EVERY_INTERVAL_MS, job.intervalMs);
+    return null;
+  }
+
+  async runAlarm(): Promise<{ ran: number; succeeded: number; failed: number }> {
+    const now = this.now();
+    this.sql.exec(
+      `UPDATE _live_jobs SET status = 'scheduled', updated_at = ? WHERE status = 'running' AND updated_at <= ?`,
+      now,
+      now - STALE_RUNNING_MS,
+    );
+
+    const due = this.sql.exec<JobRow>(
+      `SELECT * FROM _live_jobs WHERE status = 'scheduled' AND run_at <= ? ORDER BY run_at ASC LIMIT ?`,
+      now,
+      ALARM_BATCH_LIMIT,
+    );
+
+    let ran = 0;
+    let succeeded = 0;
+    let failed = 0;
+
+    for (const row of due) {
+      const attempt = row.attempts + 1;
+      const startTs = this.now();
+      this.sql.exec(
+        `UPDATE _live_jobs SET status = 'running', attempts = ?, updated_at = ? WHERE id = ? AND status = 'scheduled'`,
+        attempt,
+        startTs,
+        row.id,
+      );
+      ran += 1;
+      const job = this.rowToJob({ ...row, status: "running", attempts: attempt, updated_at: startTs });
+      const localHandler = this.jobHandlers.get(job.name);
+      const targetWebhook = job.webhookUrl ?? this.context.webhookUrl ?? null;
+
+      try {
+        if (localHandler) {
+          await localHandler(job.payload, job, attempt);
+        } else if (targetWebhook) {
+          const res = await this.dispatchSignedWebhook(targetWebhook, "job.execute", {
+            type: "job.execute",
+            projectId: this.context.projectId,
+            projectSlug: this.context.projectSlug,
+            hub: this.context.hub,
+            job,
+            attempt,
+            timestamp: startTs,
+          });
+          if (!res.ok) {
+            throw new Error(`Job webhook returned HTTP ${res.status}.`);
+          }
+        } else {
+          throw new Error(
+            `No webhookUrl or local handler configured for job ${JSON.stringify(job.name)}.`,
+          );
+        }
+
+        succeeded += 1;
+        const finishTs = this.now();
+        const current = this.getJob(job.id);
+        if (!current || current.status === "canceled") continue;
+
+        const nextRecurringAt = this.nextRecurringTime(job, finishTs);
+        if (nextRecurringAt !== null) {
+          this.sql.exec(
+            `UPDATE _live_jobs SET status = 'scheduled', run_at = ?, attempts = 0, last_error = NULL, updated_at = ? WHERE id = ?`,
+            nextRecurringAt,
+            finishTs,
+            job.id,
+          );
+        } else {
+          this.sql.exec(
+            `UPDATE _live_jobs SET status = 'completed', last_error = NULL, updated_at = ? WHERE id = ?`,
+            finishTs,
+            job.id,
+          );
+        }
+      } catch (err) {
+        failed += 1;
+        const finishTs = this.now();
+        const message = err instanceof Error ? err.message : String(err);
+        const current = this.getJob(job.id);
+        if (!current || current.status === "canceled") continue;
+
+        if (attempt < job.maxAttempts) {
+          const delay = Math.min(MAX_BACKOFF_MS, job.backoffMs * 2 ** (attempt - 1));
+          this.sql.exec(
+            `UPDATE _live_jobs SET status = 'scheduled', run_at = ?, last_error = ?, updated_at = ? WHERE id = ?`,
+            finishTs + delay,
+            message,
+            finishTs,
+            job.id,
+          );
+        } else {
+          const nextRecurringAt = this.nextRecurringTime(job, finishTs);
+          if (nextRecurringAt !== null) {
+            this.sql.exec(
+              `UPDATE _live_jobs SET status = 'scheduled', run_at = ?, attempts = 0, last_error = ?, updated_at = ? WHERE id = ?`,
+              nextRecurringAt,
+              message,
+              finishTs,
+              job.id,
+            );
+          } else {
+            this.sql.exec(
+              `UPDATE _live_jobs SET status = 'failed', last_error = ?, updated_at = ? WHERE id = ?`,
+              message,
+              finishTs,
+              job.id,
+            );
+          }
+        }
+      }
+    }
+
+    this.sql.exec(
+      `DELETE FROM _live_jobs WHERE status IN ('completed', 'failed', 'canceled') AND id NOT IN (
+        SELECT id FROM _live_jobs WHERE status IN ('completed', 'failed', 'canceled') ORDER BY updated_at DESC LIMIT ?
+      )`,
+      RETAINED_FINISHED_JOBS,
+    );
+
+    const queueStats = await this.processDueQueues();
+    ran += queueStats.ran;
+    succeeded += queueStats.succeeded;
+    failed += queueStats.failed;
+
+    const workflowStats = await this.processDueWorkflows();
+    ran += workflowStats.ran;
+    succeeded += workflowStats.succeeded;
+    failed += workflowStats.failed;
+
+    await this.syncAlarm();
+    return { ran, succeeded, failed };
+  }
+
+  // -------------------------------------------------------------------------
+  // Sharded Queues + DLQ + Webhook delivery
+  // -------------------------------------------------------------------------
+
+  private insertQueueMessage(
+    queue: string,
+    body: unknown,
+    opts: { delaySeconds?: number; idempotencyKey?: string; maxRetries?: number; webhookUrl?: string | null },
+    now: number,
+  ): { id: string; deduplicated: boolean } {
+    const serialized = serializeJsonPayload(body, "body", this.context.limits.maxPayloadBytes);
+    const webhookUrl = validateWebhookUrl(opts.webhookUrl);
+    const delaySeconds =
+      opts.delaySeconds !== undefined
+        ? Math.max(0, Math.min(MAX_QUEUE_RETRY_DELAY_SECONDS, opts.delaySeconds))
+        : 0;
+    const availableAt = now + Math.floor(delaySeconds * 1000);
+    const idempotencyKey = opts.idempotencyKey?.trim() ? opts.idempotencyKey.trim() : null;
+    const def = this.queueHandlers.get(queue);
+    const maxRetries = Math.max(
+      1,
+      Math.min(MAX_QUEUE_RETRIES, Math.floor(opts.maxRetries ?? def?.maxRetries ?? DEFAULT_QUEUE_MAX_RETRIES)),
+    );
+
+    if (idempotencyKey !== null) {
+      const existing = this.sql.exec<{ id: string }>(
+        `SELECT id FROM live_queue_messages WHERE queue = ? AND idempotency_key = ?`,
+        queue,
+        idempotencyKey,
+      )[0];
+      if (existing) {
+        return { id: existing.id, deduplicated: true };
+      }
+    }
+
+    const id = crypto.randomUUID();
+    this.sql.exec(
+      `INSERT INTO live_queue_messages
+        (id, queue, body, status, attempts, max_retries, available_at, locked_until, idempotency_key, webhook_url, last_error, created_at, updated_at)
+       VALUES (?, ?, ?, 'pending', 0, ?, ?, NULL, ?, ?, NULL, ?, ?)`,
+      id,
+      queue,
+      serialized,
+      maxRetries,
+      availableAt,
+      idempotencyKey,
+      webhookUrl,
+      now,
+      now,
+    );
+    return { id, deduplicated: false };
+  }
+
+  async queueSend(input: {
+    queue: string;
+    body: unknown;
+    delaySeconds?: number;
+    idempotencyKey?: string;
+    maxRetries?: number;
+    webhookUrl?: string | null;
+  }): Promise<{ id: string; deduplicated: boolean }> {
+    validateQueueName(input.queue);
+    const now = this.now();
+    const res = this.insertQueueMessage(input.queue, input.body, input, now);
+    if (!res.deduplicated) {
+      await this.syncAlarm();
+    }
+    return res;
+  }
+
+  async queueSendBatch(input: {
+    queue: string;
+    items: Array<{ body: unknown; delaySeconds?: number; idempotencyKey?: string; webhookUrl?: string | null }>;
+    maxRetries?: number;
+    webhookUrl?: string | null;
+  }): Promise<{ ids: string[]; deduplicated: number }> {
+    validateQueueName(input.queue);
+    if (!Array.isArray(input.items)) {
+      throw new LiveError("invalid", "sendBatch items must be an array.");
+    }
+    if (input.items.length > MAX_QUEUE_BATCH_SIZE) {
+      throw new LiveError("invalid", `sendBatch accepts at most ${MAX_QUEUE_BATCH_SIZE} messages per call.`);
+    }
+    if (input.items.length === 0) {
+      return { ids: [], deduplicated: 0 };
+    }
+    const batchWebhookUrl = validateWebhookUrl(input.webhookUrl);
+    for (let i = 0; i < input.items.length; i++) {
+      serializeJsonPayload(input.items[i]!.body, `items[${i}].body`, this.context.limits.maxPayloadBytes);
+      validateWebhookUrl(input.items[i]!.webhookUrl);
+    }
+    const now = this.now();
+    const ids: string[] = [];
+    let deduplicated = 0;
+    let insertedAny = false;
+    for (const item of input.items) {
+      const res = this.insertQueueMessage(
+        input.queue,
+        item.body,
+        {
+          delaySeconds: item.delaySeconds,
+          idempotencyKey: item.idempotencyKey,
+          maxRetries: input.maxRetries,
+          webhookUrl: item.webhookUrl ?? batchWebhookUrl,
+        },
+        now,
+      );
+      ids.push(res.id);
+      if (res.deduplicated) deduplicated += 1;
+      else insertedAny = true;
+    }
+    if (insertedAny) {
+      await this.syncAlarm();
+    }
+    return { ids, deduplicated };
+  }
+
+  queueStats(queue: string): QueueStats {
+    validateQueueName(queue);
+    const now = this.now();
+    const pending =
+      this.sql.exec<{ c: number }>(
+        `SELECT COUNT(*) AS c FROM live_queue_messages WHERE queue = ? AND status = 'pending' AND available_at <= ?`,
+        queue,
+        now,
+      )[0]?.c ?? 0;
+    const delayed =
+      this.sql.exec<{ c: number }>(
+        `SELECT COUNT(*) AS c FROM live_queue_messages WHERE queue = ? AND status = 'pending' AND available_at > ?`,
+        queue,
+        now,
+      )[0]?.c ?? 0;
+    const processing =
+      this.sql.exec<{ c: number }>(
+        `SELECT COUNT(*) AS c FROM live_queue_messages WHERE queue = ? AND status = 'processing'`,
+        queue,
+      )[0]?.c ?? 0;
+    const deadLettered =
+      this.sql.exec<{ c: number }>(`SELECT COUNT(*) AS c FROM live_queue_dlq WHERE queue = ?`, queue)[0]?.c ?? 0;
+    return { queue, pending, delayed, processing, deadLettered };
+  }
+
+  queueListDeadLetters<T = unknown>(queue: string, limit = 50): DeadLetterMessage<T>[] {
+    validateQueueName(queue);
+    const capped = Math.max(1, Math.min(200, Math.floor(limit)));
+    const rows = this.sql.exec<QueueDlqRow>(
+      `SELECT * FROM live_queue_dlq WHERE queue = ? ORDER BY dead_lettered_at DESC, rowid DESC LIMIT ?`,
+      queue,
+      capped,
+    );
+    return rows.map((row) => ({
+      id: row.id,
+      queue: row.queue,
+      body: safeParseJson(row.body, null) as T,
+      attempts: row.attempts,
+      lastError: row.last_error,
+      webhookUrl: row.webhook_url,
+      originalCreatedAt: row.original_created_at,
+      deadLetteredAt: row.dead_lettered_at,
+    }));
+  }
+
+  private replayDlqRow(row: QueueDlqRow, now: number): void {
+    const def = this.queueHandlers.get(row.queue);
+    const maxRetries = def?.maxRetries ?? DEFAULT_QUEUE_MAX_RETRIES;
+    const existing = this.sql.exec<{ id: string }>(`SELECT id FROM live_queue_messages WHERE id = ?`, row.id)[0];
+    const targetId = existing ? crypto.randomUUID() : row.id;
+    this.sql.exec(
+      `INSERT INTO live_queue_messages
+        (id, queue, body, status, attempts, max_retries, available_at, locked_until, idempotency_key, webhook_url, last_error, created_at, updated_at)
+       VALUES (?, ?, ?, 'pending', 0, ?, ?, NULL, NULL, ?, NULL, ?, ?)`,
+      targetId,
+      row.queue,
+      row.body,
+      maxRetries,
+      now,
+      row.webhook_url,
+      row.original_created_at,
+      now,
+    );
+    this.sql.exec(`DELETE FROM live_queue_dlq WHERE id = ?`, row.id);
+  }
+
+  async queueReplayDeadLetter(queue: string, id: string): Promise<boolean> {
+    validateQueueName(queue);
+    const row = this.sql.exec<QueueDlqRow>(
+      `SELECT * FROM live_queue_dlq WHERE queue = ? AND id = ?`,
+      queue,
+      id,
+    )[0];
+    if (!row) return false;
+    this.replayDlqRow(row, this.now());
+    await this.syncAlarm();
+    return true;
+  }
+
+  async queueReplayAllDeadLetters(queue: string, limit = 100): Promise<{ replayed: number }> {
+    validateQueueName(queue);
+    const capped = Math.max(1, Math.min(500, Math.floor(limit)));
+    const rows = this.sql.exec<QueueDlqRow>(
+      `SELECT * FROM live_queue_dlq WHERE queue = ? ORDER BY dead_lettered_at ASC, rowid ASC LIMIT ?`,
+      queue,
+      capped,
+    );
+    if (rows.length === 0) return { replayed: 0 };
+    const now = this.now();
+    for (const row of rows) {
+      this.replayDlqRow(row, now);
+    }
+    await this.syncAlarm();
+    return { replayed: rows.length };
+  }
+
+  queuePurgeDeadLetters(queue: string): { purged: number } {
+    validateQueueName(queue);
+    const count =
+      this.sql.exec<{ c: number }>(`SELECT COUNT(*) AS c FROM live_queue_dlq WHERE queue = ?`, queue)[0]?.c ?? 0;
+    if (count > 0) {
+      this.sql.exec(`DELETE FROM live_queue_dlq WHERE queue = ?`, queue);
+    }
+    return { purged: count };
+  }
+
+  private moveQueueMessageToDlq(row: QueueMessageRow, attempts: number, lastError: string | null, now: number): void {
+    this.sql.exec(
+      `INSERT OR REPLACE INTO live_queue_dlq
+        (id, queue, body, attempts, last_error, webhook_url, original_created_at, dead_lettered_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      row.id,
+      row.queue,
+      row.body,
+      attempts,
+      lastError,
+      row.webhook_url,
+      row.created_at,
+      now,
+    );
+    this.sql.exec(`DELETE FROM live_queue_messages WHERE id = ?`, row.id);
+  }
+
+  private async processDueQueues(): Promise<{ ran: number; succeeded: number; failed: number }> {
+    const now = this.now();
+    this.sql.exec(
+      `UPDATE live_queue_messages
+       SET status = 'pending', locked_until = NULL, available_at = ?, updated_at = ?
+       WHERE status = 'processing' AND locked_until IS NOT NULL AND locked_until <= ?`,
+      now,
+      now,
+      now,
+    );
+
+    const dueQueues = this.sql.exec<{ queue: string }>(
+      `SELECT queue
+       FROM live_queue_messages
+       WHERE status = 'pending' AND available_at <= ?
+       GROUP BY queue
+       ORDER BY MIN(available_at) ASC
+       LIMIT 20`,
+      now,
+    );
+    if (dueQueues.length === 0) {
+      return { ran: 0, succeeded: 0, failed: 0 };
+    }
+
+    let ran = 0;
+    let succeeded = 0;
+    let failed = 0;
+
+    for (const { queue: queueName } of dueQueues) {
+      const def = this.queueHandlers.get(queueName);
+      const batchSize = def?.batchSize ?? DEFAULT_QUEUE_BATCH_SIZE;
+      const visibilityTimeoutMs = def?.visibilityTimeoutMs ?? DEFAULT_QUEUE_VISIBILITY_TIMEOUT_MS;
+      const retryDelaySeconds = def?.retryDelaySeconds ?? DEFAULT_QUEUE_RETRY_DELAY_SECONDS;
+      const backoff: BackoffStrategy = def?.backoff ?? "exponential";
+
+      const rows = this.sql.exec<QueueMessageRow>(
+        `SELECT * FROM live_queue_messages
+         WHERE queue = ? AND status = 'pending' AND available_at <= ?
+         ORDER BY available_at ASC, rowid ASC
+         LIMIT ?`,
+        queueName,
+        now,
+        batchSize,
+      );
+      if (rows.length === 0) continue;
+
+      const lockTs = this.now();
+      const lockedUntil = lockTs + visibilityTimeoutMs;
+      const claimed: Array<QueueMessageRow & { nextAttempts: number }> = [];
+      for (const row of rows) {
+        const nextAttempts = row.attempts + 1;
+        this.sql.exec(
+          `UPDATE live_queue_messages
+           SET status = 'processing', attempts = ?, locked_until = ?, updated_at = ?
+           WHERE id = ? AND status = 'pending'`,
+          nextAttempts,
+          lockedUntil,
+          lockTs,
+          row.id,
+        );
+        claimed.push({ ...row, nextAttempts });
+      }
+      if (claimed.length === 0) continue;
+
+      ran += claimed.length;
+
+      type QueueDecision = { action: "ack" } | { action: "retry"; delaySeconds?: number };
+      const decisions = new Map<string, QueueDecision>();
+      const batchState: { decision: QueueDecision | null } = { decision: null };
+
+      const messages: QueueMessage<unknown>[] = claimed.map((row) => ({
+        id: row.id,
+        body: safeParseJson(row.body, null),
+        attempts: row.nextAttempts,
+        timestamp: new Date(row.created_at),
+        ack() {
+          decisions.set(row.id, { action: "ack" });
+        },
+        retry(opts?: QueueRetryOptions) {
+          decisions.set(row.id, { action: "retry", delaySeconds: opts?.delaySeconds });
+        },
+      }));
+
+      const batch: QueueBatch<unknown> = {
+        queue: queueName,
+        messages,
+        ackAll() {
+          batchState.decision = { action: "ack" };
+        },
+        retryAll(opts?: QueueRetryOptions) {
+          batchState.decision = { action: "retry", delaySeconds: opts?.delaySeconds };
+        },
+      };
+
+      let threw = false;
+      let thrownError: string | null = null;
+      const targetWebhook = claimed.find((r) => r.webhook_url)?.webhook_url ?? this.context.webhookUrl ?? null;
+
+      try {
+        if (def) {
+          await def.handler(batch);
+        } else if (targetWebhook) {
+          const res = await this.dispatchSignedWebhook(targetWebhook, "queue.batch", {
+            type: "queue.batch",
+            projectId: this.context.projectId,
+            projectSlug: this.context.projectSlug,
+            hub: this.context.hub,
+            queue: queueName,
+            messages: claimed.map((row) => ({
+              id: row.id,
+              body: safeParseJson(row.body, null),
+              attempts: row.nextAttempts,
+              timestamp: new Date(row.created_at).toISOString(),
+            })),
+            timestamp: lockTs,
+          });
+          if (!res.ok) {
+            throw new Error(`Queue webhook returned HTTP ${res.status}.`);
+          }
+          // Optionally honor structured per-message ack/retry response JSON
+          const contentType = res.headers.get("content-type") ?? "";
+          if (contentType.includes("application/json")) {
+            const parsed = (await res.json().catch(() => null)) as {
+              ackIds?: string[];
+              retryIds?: Array<string | { id: string; delaySeconds?: number }>;
+              ackAll?: boolean;
+              retryAll?: boolean | { delaySeconds?: number };
+            } | null;
+            if (parsed && typeof parsed === "object") {
+              if (parsed.ackAll === true) batch.ackAll();
+              if (parsed.retryAll === true) batch.retryAll();
+              else if (parsed.retryAll && typeof parsed.retryAll === "object") {
+                batch.retryAll({ delaySeconds: parsed.retryAll.delaySeconds });
+              }
+              if (Array.isArray(parsed.ackIds)) {
+                for (const id of parsed.ackIds) decisions.set(id, { action: "ack" });
+              }
+              if (Array.isArray(parsed.retryIds)) {
+                for (const item of parsed.retryIds) {
+                  if (typeof item === "string") {
+                    decisions.set(item, { action: "retry" });
+                  } else if (item && typeof item === "object" && typeof item.id === "string") {
+                    decisions.set(item.id, { action: "retry", delaySeconds: item.delaySeconds });
+                  }
+                }
+              }
+            }
+          }
+        } else {
+          throw new Error(`No webhookUrl or local handler configured for queue ${JSON.stringify(queueName)}.`);
+        }
+      } catch (err) {
+        threw = true;
+        thrownError = err instanceof Error ? err.message : String(err);
+      }
+
+      const finishTs = this.now();
+      const batchDecision = batchState.decision;
+      for (const row of claimed) {
+        const individual = decisions.get(row.id);
+        let action: "ack" | "retry";
+        let explicitDelaySeconds: number | undefined;
+
+        if (individual) {
+          action = individual.action;
+          explicitDelaySeconds = individual.action === "retry" ? individual.delaySeconds : undefined;
+        } else if (batchDecision) {
+          action = batchDecision.action;
+          explicitDelaySeconds = batchDecision.action === "retry" ? batchDecision.delaySeconds : undefined;
+        } else {
+          action = threw ? "retry" : "ack";
+        }
+
+        if (action === "ack") {
+          this.sql.exec(`DELETE FROM live_queue_messages WHERE id = ?`, row.id);
+          succeeded += 1;
+        } else {
+          failed += 1;
+          const errorText = thrownError ?? row.last_error ?? "Message explicitly retried.";
+          if (row.nextAttempts >= row.max_retries) {
+            this.moveQueueMessageToDlq(row, row.nextAttempts, errorText, finishTs);
+          } else {
+            const delayMs =
+              typeof explicitDelaySeconds === "number" && Number.isFinite(explicitDelaySeconds)
+                ? Math.max(0, Math.min(MAX_QUEUE_RETRY_DELAY_SECONDS, explicitDelaySeconds)) * 1000
+                : computeBackoffMs(
+                    retryDelaySeconds * 1000,
+                    row.nextAttempts,
+                    backoff,
+                    MAX_QUEUE_RETRY_DELAY_SECONDS * 1000,
+                  );
+            this.sql.exec(
+              `UPDATE live_queue_messages
+               SET status = 'pending',
+                   available_at = ?,
+                   locked_until = NULL,
+                   last_error = ?,
+                   updated_at = ?
+               WHERE id = ?`,
+              finishTs + Math.floor(delayMs),
+              errorText,
+              finishTs,
+              row.id,
+            );
+          }
+        }
+      }
+    }
+
+    return { ran, succeeded, failed };
+  }
+
+  // -------------------------------------------------------------------------
+  // Durable Workflows
+  // -------------------------------------------------------------------------
+
+  private getWorkflowRow(id: string): WorkflowInstanceRow | null {
+    const rows = this.sql.exec<WorkflowInstanceRow>(`SELECT * FROM live_workflow_instances WHERE id = ?`, id);
+    return rows[0] ?? null;
+  }
+
+  private rowToWorkflowStatus<Output = unknown>(row: WorkflowInstanceRow): WorkflowInstanceStatus<Output> {
+    const status: WorkflowInstanceStatus<Output> = {
+      id: row.id,
+      name: row.name,
+      status: row.status as WorkflowStatus,
+      error: row.error,
+      wakeAt: row.wake_at,
+      waitingEventType: row.waiting_event_type,
+      waitingStepName: row.waiting_step_name,
+      waitingTimeoutAt: row.waiting_timeout_at,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+      completedAt: row.completed_at,
+    };
+    if (row.output !== null) {
+      status.output = safeParseJson(row.output, null) as Output;
+    }
+    return status;
+  }
+
+  private notifyWorkflowStatus(status: WorkflowInstanceStatus): void {
+    try {
+      this.publish(`workflow:${status.id}`, "workflow.updated", status);
+    } catch {
+      // Best-effort broadcast
+    }
+  }
+
+  async workflowCreate(input: { id?: string; name: string; params?: unknown }): Promise<WorkflowInstanceStatus> {
+    validateWorkflowName(input.name);
+    const id = input.id ? validateWorkflowId(input.id) : crypto.randomUUID();
+    const serializedParams = serializeJsonPayload(input.params ?? null, "params", this.context.limits.maxPayloadBytes);
+    const existing = this.getWorkflowRow(id);
+    if (existing) {
+      throw new LiveError("conflict", `Workflow instance ${JSON.stringify(id)} already exists.`, 409);
+    }
+    const now = this.now();
+    this.sql.exec(
+      `INSERT INTO live_workflow_instances
+        (id, name, status, params, output, error, wake_at, waiting_event_type, waiting_step_name, waiting_timeout_at, created_at, updated_at, completed_at)
+       VALUES (?, ?, 'queued', ?, NULL, NULL, ?, NULL, NULL, NULL, ?, ?, NULL)`,
+      id,
+      input.name,
+      serializedParams,
+      now,
+      now,
+      now,
+    );
+    await this.syncAlarm();
+    const status = this.rowToWorkflowStatus(this.getWorkflowRow(id)!);
+    this.notifyWorkflowStatus(status);
+    return status;
+  }
+
+  workflowGet<Params = unknown, Output = unknown>(id: string): WorkflowInstanceDetail<Params, Output> | null {
+    validateWorkflowId(id);
+    const row = this.getWorkflowRow(id);
+    if (!row) return null;
+    const stepRows = this.sql.exec<WorkflowStepRow>(
+      `SELECT * FROM live_workflow_steps WHERE instance_id = ? ORDER BY started_at ASC, rowid ASC`,
+      id,
+    );
+    const steps: WorkflowStepTrace[] = stepRows.map((s) => {
+      const trace: WorkflowStepTrace = {
+        name: s.step_name,
+        kind: s.kind as WorkflowStepKind,
+        status: s.status as WorkflowStepStatus,
+        attempts: s.attempts,
+        error: s.error,
+        startedAt: s.started_at,
+        completedAt: s.completed_at,
+        durationMs: s.duration_ms,
+      };
+      if (s.output !== null) {
+        trace.output = safeParseJson(s.output, null);
+      }
+      return trace;
+    });
+    return {
+      ...this.rowToWorkflowStatus<Output>(row),
+      params: safeParseJson(row.params, null) as Params,
+      steps,
+    };
+  }
+
+  async workflowSendEvent(input: { id: string; type: string; payload?: unknown }): Promise<{ accepted: boolean }> {
+    validateWorkflowId(input.id);
+    const eventType = typeof input.type === "string" ? input.type.trim() : "";
+    if (!eventType) {
+      throw new LiveError("invalid", "sendEvent requires a non-empty event type.");
+    }
+    const serialized = serializeJsonPayload(
+      input.payload ?? null,
+      "event payload",
+      this.context.limits.maxPayloadBytes,
+    );
+    const row = this.getWorkflowRow(input.id);
+    if (!row || row.status === "complete" || row.status === "errored" || row.status === "terminated") {
+      return { accepted: false };
+    }
+    const now = this.now();
+    this.sql.exec(
+      `INSERT INTO live_workflow_events (instance_id, event_type, payload, created_at, consumed_at)
+       VALUES (?, ?, ?, ?, NULL)`,
+      input.id,
+      eventType,
+      serialized,
+      now,
+    );
+    if (row.status === "waiting" && row.waiting_event_type === eventType) {
+      this.sql.exec(
+        `UPDATE live_workflow_instances
+         SET status = 'queued',
+             wake_at = ?,
+             waiting_event_type = NULL,
+             waiting_step_name = NULL,
+             waiting_timeout_at = NULL,
+             updated_at = ?
+         WHERE id = ? AND status = 'waiting'`,
+        now,
+        now,
+        input.id,
+      );
+      await this.syncAlarm();
+      const updated = this.getWorkflowRow(input.id);
+      if (updated) this.notifyWorkflowStatus(this.rowToWorkflowStatus(updated));
+    }
+    return { accepted: true };
+  }
+
+  async workflowPause(id: string): Promise<WorkflowInstanceStatus> {
+    validateWorkflowId(id);
+    const row = this.getWorkflowRow(id);
+    if (!row) {
+      throw new LiveError("not_found", `Workflow instance ${JSON.stringify(id)} not found.`, 404);
+    }
+    if (row.status === "complete" || row.status === "errored" || row.status === "terminated") {
+      throw new LiveError("conflict", `Cannot pause workflow instance in ${JSON.stringify(row.status)} state.`, 409);
+    }
+    if (row.status === "paused") {
+      return this.rowToWorkflowStatus(row);
+    }
+    const now = this.now();
+    this.sql.exec(`UPDATE live_workflow_instances SET status = 'paused', updated_at = ? WHERE id = ?`, now, id);
+    await this.syncAlarm();
+    const status = this.rowToWorkflowStatus(this.getWorkflowRow(id)!);
+    this.notifyWorkflowStatus(status);
+    return status;
+  }
+
+  async workflowResume(id: string): Promise<WorkflowInstanceStatus> {
+    validateWorkflowId(id);
+    const row = this.getWorkflowRow(id);
+    if (!row) {
+      throw new LiveError("not_found", `Workflow instance ${JSON.stringify(id)} not found.`, 404);
+    }
+    if (row.status === "complete" || row.status === "errored" || row.status === "terminated") {
+      throw new LiveError("conflict", `Cannot resume workflow instance in ${JSON.stringify(row.status)} state.`, 409);
+    }
+    if (row.status !== "paused") {
+      return this.rowToWorkflowStatus(row);
+    }
+    const now = this.now();
+    if (row.waiting_event_type !== null) {
+      const pendingEv = this.sql.exec<{ id: number }>(
+        `SELECT id FROM live_workflow_events
+         WHERE instance_id = ? AND event_type = ? AND consumed_at IS NULL
+         ORDER BY id ASC LIMIT 1`,
+        id,
+        row.waiting_event_type,
+      )[0];
+      if (pendingEv || (row.waiting_timeout_at !== null && row.waiting_timeout_at <= now)) {
+        this.sql.exec(
+          `UPDATE live_workflow_instances
+           SET status = 'queued',
+               wake_at = ?,
+               waiting_event_type = NULL,
+               waiting_step_name = NULL,
+               waiting_timeout_at = NULL,
+               updated_at = ?
+           WHERE id = ?`,
+          now,
+          now,
+          id,
+        );
+      } else {
+        this.sql.exec(
+          `UPDATE live_workflow_instances SET status = 'waiting', wake_at = ?, updated_at = ? WHERE id = ?`,
+          row.waiting_timeout_at,
+          now,
+          id,
+        );
+      }
+    } else if (row.wake_at !== null && row.wake_at > now) {
+      this.sql.exec(`UPDATE live_workflow_instances SET status = 'sleeping', updated_at = ? WHERE id = ?`, now, id);
+    } else {
+      this.sql.exec(
+        `UPDATE live_workflow_instances SET status = 'queued', wake_at = ?, updated_at = ? WHERE id = ?`,
+        now,
+        now,
+        id,
+      );
+    }
+    await this.syncAlarm();
+    const status = this.rowToWorkflowStatus(this.getWorkflowRow(id)!);
+    this.notifyWorkflowStatus(status);
+    return status;
+  }
+
+  async workflowTerminate(id: string): Promise<WorkflowInstanceStatus> {
+    validateWorkflowId(id);
+    const row = this.getWorkflowRow(id);
+    if (!row) {
+      throw new LiveError("not_found", `Workflow instance ${JSON.stringify(id)} not found.`, 404);
+    }
+    if (row.status === "complete" || row.status === "errored" || row.status === "terminated") {
+      return this.rowToWorkflowStatus(row);
+    }
+    const now = this.now();
+    this.sql.exec(
+      `UPDATE live_workflow_instances
+       SET status = 'terminated',
+           wake_at = NULL,
+           waiting_event_type = NULL,
+           waiting_step_name = NULL,
+           waiting_timeout_at = NULL,
+           completed_at = ?,
+           updated_at = ?
+       WHERE id = ?`,
+      now,
+      now,
+      id,
+    );
+    await this.syncAlarm();
+    const status = this.rowToWorkflowStatus(this.getWorkflowRow(id)!);
+    this.notifyWorkflowStatus(status);
+    return status;
+  }
+
+  private getWorkflowStepRow(instanceId: string, stepName: string): WorkflowStepRow | null {
+    const rows = this.sql.exec<WorkflowStepRow>(
+      `SELECT * FROM live_workflow_steps WHERE instance_id = ? AND step_name = ?`,
+      instanceId,
+      stepName,
+    );
+    return rows[0] ?? null;
+  }
+
+  private async processDueWorkflows(): Promise<{ ran: number; succeeded: number; failed: number }> {
+    const now = this.now();
+    const due = this.sql.exec<WorkflowInstanceRow>(
+      `SELECT * FROM live_workflow_instances
+       WHERE (status IN ('queued', 'sleeping') AND wake_at IS NOT NULL AND wake_at <= ?)
+          OR (status = 'waiting' AND waiting_timeout_at IS NOT NULL AND waiting_timeout_at <= ?)
+       ORDER BY COALESCE(wake_at, waiting_timeout_at) ASC
+       LIMIT 10`,
+      now,
+      now,
+    );
+    if (due.length === 0) return { ran: 0, succeeded: 0, failed: 0 };
+
+    let ran = 0;
+    let succeeded = 0;
+    let failed = 0;
+    for (const row of due) {
+      ran += 1;
+      const outcome = await this.runWorkflowInstance(row);
+      if (outcome === "errored") failed += 1;
+      else succeeded += 1;
+    }
+    return { ran, succeeded, failed };
+  }
+
+  private async runWorkflowInstance(row: WorkflowInstanceRow): Promise<"complete" | "suspended" | "errored"> {
+    const startTs = this.now();
+    this.sql.exec(
+      `UPDATE live_workflow_instances
+       SET status = 'running',
+           wake_at = NULL,
+           waiting_event_type = NULL,
+           waiting_step_name = NULL,
+           waiting_timeout_at = NULL,
+           updated_at = ?
+       WHERE id = ?`,
+      startTs,
+      row.id,
+    );
+
+    const handler = this.workflowHandlers.get(row.name);
+    if (!handler) {
+      const errMsg = `No handler registered for workflow ${JSON.stringify(row.name)}.`;
+      const failTs = this.now();
+      this.sql.exec(
+        `UPDATE live_workflow_instances
+         SET status = 'errored', error = ?, wake_at = NULL, completed_at = ?, updated_at = ?
+         WHERE id = ?`,
+        errMsg,
+        failTs,
+        failTs,
+        row.id,
+      );
+      const updated = this.getWorkflowRow(row.id);
+      if (updated) this.notifyWorkflowStatus(this.rowToWorkflowStatus(updated));
+      return "errored";
+    }
+
+    let suspendedSignal: WorkflowSuspendSignal | null = null;
+    const ensureNotSuspended = () => {
+      if (suspendedSignal) throw suspendedSignal;
+    };
+
+    const step: WorkflowStep = {
+      do: async <T>(
+        stepName: string,
+        configOrFn: WorkflowStepConfig | (() => Promise<T> | T),
+        maybeFn?: () => Promise<T> | T,
+      ): Promise<T> => {
+        ensureNotSuspended();
+        validateStepName(stepName);
+
+        const hasConfig = typeof configOrFn !== "function";
+        const config: WorkflowStepConfig = hasConfig ? configOrFn : {};
+        const fn = (hasConfig ? maybeFn : configOrFn) as (() => Promise<T> | T) | undefined;
+        if (typeof fn !== "function") {
+          throw new LiveError("invalid", `step.do(${JSON.stringify(stepName)}) requires a callback function.`);
+        }
+
+        const existing = this.getWorkflowStepRow(row.id, stepName);
+        if (existing?.status === "completed") {
+          return (existing.output === null ? undefined : safeParseJson(existing.output, null)) as T;
+        }
+        if (existing?.status === "failed") {
+          throw new Error(existing.error ?? `Workflow step ${JSON.stringify(stepName)} failed.`);
+        }
+
+        const retryLimit = Math.max(0, Math.min(20, Math.floor(config.retries?.limit ?? DEFAULT_WORKFLOW_STEP_RETRIES)));
+        const retryBaseDelayMs =
+          config.retries?.delay !== undefined
+            ? parseDurationMs(config.retries.delay, "step retry delay")
+            : DEFAULT_WORKFLOW_STEP_RETRY_DELAY_MS;
+        const retryBackoff: BackoffStrategy =
+          config.retries?.backoff === "constant" ||
+          config.retries?.backoff === "linear" ||
+          config.retries?.backoff === "exponential"
+            ? config.retries.backoff
+            : "exponential";
+        const timeoutMs =
+          config.timeout !== undefined ? parseDurationMs(config.timeout, "step timeout") : undefined;
+
+        const attempt = (existing?.attempts ?? 0) + 1;
+        const startedAt = existing?.started_at ?? this.now();
+
+        this.sql.exec(
+          `INSERT INTO live_workflow_steps
+            (instance_id, step_name, kind, status, attempts, output, error, started_at, completed_at, duration_ms)
+           VALUES (?, ?, 'do', 'running', ?, NULL, NULL, ?, NULL, NULL)
+           ON CONFLICT(instance_id, step_name) DO UPDATE SET
+             status = 'running',
+             attempts = excluded.attempts,
+             error = NULL`,
+          row.id,
+          stepName,
+          attempt,
+          startedAt,
+        );
+
+        try {
+          const result = await runWithTimeout(fn, timeoutMs, stepName);
+          const serialized =
+            result === undefined
+              ? null
+              : serializeJsonPayload(result, `step "${stepName}" output`, this.context.limits.maxPayloadBytes);
+          const completedAt = this.now();
+          const durationMs = Math.max(0, completedAt - startedAt);
+          this.sql.exec(
+            `UPDATE live_workflow_steps
+             SET status = 'completed', output = ?, error = NULL, completed_at = ?, duration_ms = ?
+             WHERE instance_id = ? AND step_name = ?`,
+            serialized,
+            completedAt,
+            durationMs,
+            row.id,
+            stepName,
+          );
+          return (serialized === null ? undefined : safeParseJson(serialized, null)) as T;
+        } catch (err) {
+          if (err instanceof WorkflowSuspendSignal) throw err;
+          const isNonRetryable =
+            err instanceof NonRetryableError ||
+            Boolean(typeof err === "object" && err !== null && (err as { nonRetryable?: unknown }).nonRetryable);
+          const message = err instanceof Error ? err.message : String(err);
+
+          if (!isNonRetryable && attempt <= retryLimit) {
+            const delayMs = computeBackoffMs(retryBaseDelayMs, attempt, retryBackoff, MAX_WORKFLOW_RETRY_DELAY_MS);
+            const wakeAt = this.now() + delayMs;
+            this.sql.exec(
+              `UPDATE live_workflow_steps SET status = 'retrying', error = ? WHERE instance_id = ? AND step_name = ?`,
+              message,
+              row.id,
+              stepName,
+            );
+            suspendedSignal = new WorkflowSuspendSignal("retry", wakeAt);
+            throw suspendedSignal;
+          }
+
+          const completedAt = this.now();
+          const durationMs = Math.max(0, completedAt - startedAt);
+          this.sql.exec(
+            `UPDATE live_workflow_steps
+             SET status = 'failed', error = ?, completed_at = ?, duration_ms = ?
+             WHERE instance_id = ? AND step_name = ?`,
+            message,
+            completedAt,
+            durationMs,
+            row.id,
+            stepName,
+          );
+          throw err;
+        }
+      },
+
+      sleep: async (stepName: string, duration: number | DurationString): Promise<void> => {
+        ensureNotSuspended();
+        validateStepName(stepName);
+        const durationMs = parseDurationMs(duration, "sleep duration");
+
+        const existing = this.getWorkflowStepRow(row.id, stepName);
+        if (existing?.status === "completed") return;
+
+        const now = this.now();
+        let startedAt: number;
+        let wakeAt: number;
+
+        if (existing?.status === "sleeping" && existing.output) {
+          startedAt = existing.started_at;
+          const parsed = safeParseJson<{ wakeAt?: number }>(existing.output, {});
+          wakeAt = typeof parsed.wakeAt === "number" ? parsed.wakeAt : startedAt + durationMs;
+        } else {
+          startedAt = now;
+          wakeAt = now + durationMs;
+        }
+
+        if (now >= wakeAt) {
+          const durationActual = Math.max(0, now - startedAt);
+          this.sql.exec(
+            `INSERT INTO live_workflow_steps
+              (instance_id, step_name, kind, status, attempts, output, error, started_at, completed_at, duration_ms)
+             VALUES (?, ?, 'sleep', 'completed', 1, ?, NULL, ?, ?, ?)
+             ON CONFLICT(instance_id, step_name) DO UPDATE SET
+               status = 'completed', completed_at = excluded.completed_at, duration_ms = excluded.duration_ms`,
+            row.id,
+            stepName,
+            JSON.stringify({ wakeAt }),
+            startedAt,
+            now,
+            durationActual,
+          );
+          return;
+        }
+
+        this.sql.exec(
+          `INSERT INTO live_workflow_steps
+            (instance_id, step_name, kind, status, attempts, output, error, started_at, completed_at, duration_ms)
+           VALUES (?, ?, 'sleep', 'sleeping', 1, ?, NULL, ?, NULL, NULL)
+           ON CONFLICT(instance_id, step_name) DO UPDATE SET status = 'sleeping', output = excluded.output`,
+          row.id,
+          stepName,
+          JSON.stringify({ wakeAt }),
+          startedAt,
+        );
+        suspendedSignal = new WorkflowSuspendSignal("sleep", wakeAt);
+        throw suspendedSignal;
+      },
+
+      sleepUntil: async (stepName: string, timestamp: Date | number | string): Promise<void> => {
+        ensureNotSuspended();
+        validateStepName(stepName);
+
+        const targetTs =
+          timestamp instanceof Date
+            ? timestamp.getTime()
+            : typeof timestamp === "number"
+              ? Math.floor(timestamp)
+              : Date.parse(timestamp);
+        if (!Number.isFinite(targetTs)) {
+          throw new LiveError("invalid", "sleepUntil requires a valid Date, epoch ms, or ISO timestamp.");
+        }
+
+        const existing = this.getWorkflowStepRow(row.id, stepName);
+        if (existing?.status === "completed") return;
+
+        const now = this.now();
+        let startedAt: number;
+        let wakeAt: number;
+
+        if (existing?.status === "sleeping" && existing.output) {
+          startedAt = existing.started_at;
+          const parsed = safeParseJson<{ wakeAt?: number }>(existing.output, {});
+          wakeAt = typeof parsed.wakeAt === "number" ? parsed.wakeAt : targetTs;
+        } else {
+          startedAt = now;
+          wakeAt = targetTs;
+        }
+
+        if (now >= wakeAt) {
+          const durationActual = Math.max(0, now - startedAt);
+          this.sql.exec(
+            `INSERT INTO live_workflow_steps
+              (instance_id, step_name, kind, status, attempts, output, error, started_at, completed_at, duration_ms)
+             VALUES (?, ?, 'sleepUntil', 'completed', 1, ?, NULL, ?, ?, ?)
+             ON CONFLICT(instance_id, step_name) DO UPDATE SET
+               status = 'completed', completed_at = excluded.completed_at, duration_ms = excluded.duration_ms`,
+            row.id,
+            stepName,
+            JSON.stringify({ wakeAt }),
+            startedAt,
+            now,
+            durationActual,
+          );
+          return;
+        }
+
+        this.sql.exec(
+          `INSERT INTO live_workflow_steps
+            (instance_id, step_name, kind, status, attempts, output, error, started_at, completed_at, duration_ms)
+           VALUES (?, ?, 'sleepUntil', 'sleeping', 1, ?, NULL, ?, NULL, NULL)
+           ON CONFLICT(instance_id, step_name) DO UPDATE SET status = 'sleeping', output = excluded.output`,
+          row.id,
+          stepName,
+          JSON.stringify({ wakeAt }),
+          startedAt,
+        );
+        suspendedSignal = new WorkflowSuspendSignal("sleep", wakeAt);
+        throw suspendedSignal;
+      },
+
+      waitForEvent: async <T = unknown>(
+        stepName: string,
+        opts: { type: string; timeout?: number | DurationString },
+      ): Promise<{ type: string; payload: T; timestamp: Date }> => {
+        ensureNotSuspended();
+        validateStepName(stepName);
+        const eventType = typeof opts?.type === "string" ? opts.type.trim() : "";
+        if (!eventType) {
+          throw new LiveError("invalid", `waitForEvent(${JSON.stringify(stepName)}) requires a non-empty event type.`);
+        }
+
+        const existing = this.getWorkflowStepRow(row.id, stepName);
+        if (existing?.status === "completed") {
+          const stored = safeParseJson<{ type: string; payload: T; timestamp: number }>(existing.output ?? "{}", {
+            type: eventType,
+            payload: null as T,
+            timestamp: existing.completed_at ?? existing.started_at,
+          });
+          return { type: stored.type, payload: stored.payload, timestamp: new Date(stored.timestamp) };
+        }
+        if (existing?.status === "failed") {
+          throw new WorkflowEventTimeoutError(stepName, eventType, existing.error ?? undefined);
+        }
+
+        const now = this.now();
+        let startedAt: number;
+        let timeoutAt: number | null;
+        if (existing?.status === "waiting" && existing.output) {
+          startedAt = existing.started_at;
+          const parsed = safeParseJson<{ timeoutAt?: number | null }>(existing.output, {});
+          timeoutAt = typeof parsed.timeoutAt === "number" ? parsed.timeoutAt : null;
+        } else {
+          startedAt = now;
+          timeoutAt = opts.timeout !== undefined ? now + parseDurationMs(opts.timeout, "waitForEvent timeout") : null;
+        }
+
+        const ev = this.sql.exec<WorkflowEventRow>(
+          `SELECT * FROM live_workflow_events
+           WHERE instance_id = ? AND event_type = ? AND consumed_at IS NULL
+           ORDER BY id ASC LIMIT 1`,
+          row.id,
+          eventType,
+        )[0];
+
+        if (ev) {
+          this.sql.exec(`UPDATE live_workflow_events SET consumed_at = ? WHERE id = ?`, now, ev.id);
+          const payload = safeParseJson<T>(ev.payload, null as T);
+          const stored = { type: ev.event_type, payload, timestamp: ev.created_at };
+          const durationMs = Math.max(0, now - startedAt);
+          this.sql.exec(
+            `INSERT INTO live_workflow_steps
+              (instance_id, step_name, kind, status, attempts, output, error, started_at, completed_at, duration_ms)
+             VALUES (?, ?, 'waitForEvent', 'completed', 1, ?, NULL, ?, ?, ?)
+             ON CONFLICT(instance_id, step_name) DO UPDATE SET
+               status = 'completed', output = excluded.output, error = NULL,
+               completed_at = excluded.completed_at, duration_ms = excluded.duration_ms`,
+            row.id,
+            stepName,
+            JSON.stringify(stored),
+            startedAt,
+            now,
+            durationMs,
+          );
+          return { type: stored.type, payload: stored.payload, timestamp: new Date(stored.timestamp) };
+        }
+
+        if (timeoutAt !== null && now >= timeoutAt) {
+          const timeoutErr = new WorkflowEventTimeoutError(stepName, eventType);
+          const durationMs = Math.max(0, now - startedAt);
+          this.sql.exec(
+            `INSERT INTO live_workflow_steps
+              (instance_id, step_name, kind, status, attempts, output, error, started_at, completed_at, duration_ms)
+             VALUES (?, ?, 'waitForEvent', 'failed', 1, NULL, ?, ?, ?, ?)
+             ON CONFLICT(instance_id, step_name) DO UPDATE SET
+               status = 'failed', error = excluded.error,
+               completed_at = excluded.completed_at, duration_ms = excluded.duration_ms`,
+            row.id,
+            stepName,
+            timeoutErr.message,
+            startedAt,
+            now,
+            durationMs,
+          );
+          throw timeoutErr;
+        }
+
+        this.sql.exec(
+          `INSERT INTO live_workflow_steps
+            (instance_id, step_name, kind, status, attempts, output, error, started_at, completed_at, duration_ms)
+           VALUES (?, ?, 'waitForEvent', 'waiting', 1, ?, NULL, ?, NULL, NULL)
+           ON CONFLICT(instance_id, step_name) DO UPDATE SET status = 'waiting', output = excluded.output`,
+          row.id,
+          stepName,
+          JSON.stringify({ eventType, timeoutAt }),
+          startedAt,
+        );
+        suspendedSignal = new WorkflowSuspendSignal("wait", timeoutAt, eventType, stepName, timeoutAt);
+        throw suspendedSignal;
+      },
+    };
+
+    const event: WorkflowEvent<unknown> = {
+      instanceId: row.id,
+      workflowName: row.name,
+      payload: safeParseJson(row.params, null),
+      timestamp: new Date(row.created_at),
+    };
+
+    try {
+      const output = await handler(event, step);
+      if (suspendedSignal) throw suspendedSignal;
+
+      const current = this.getWorkflowRow(row.id);
+      if (!current || current.status === "terminated" || current.status === "paused") {
+        return "suspended";
+      }
+
+      const serializedOutput =
+        output === undefined
+          ? null
+          : serializeJsonPayload(output, "workflow output", this.context.limits.maxPayloadBytes);
+      const finishTs = this.now();
+      this.sql.exec(
+        `UPDATE live_workflow_instances
+         SET status = 'complete', output = ?, error = NULL, wake_at = NULL,
+             waiting_event_type = NULL, waiting_step_name = NULL, waiting_timeout_at = NULL,
+             completed_at = ?, updated_at = ?
+         WHERE id = ?`,
+        serializedOutput,
+        finishTs,
+        finishTs,
+        row.id,
+      );
+      const updated = this.getWorkflowRow(row.id);
+      if (updated) this.notifyWorkflowStatus(this.rowToWorkflowStatus(updated));
+      return "complete";
+    } catch (err) {
+      const current = this.getWorkflowRow(row.id);
+      if (!current || current.status === "terminated" || current.status === "paused") {
+        return "suspended";
+      }
+
+      const finishTs = this.now();
+      if (err instanceof WorkflowSuspendSignal) {
+        if (err.kind === "wait") {
+          this.sql.exec(
+            `UPDATE live_workflow_instances
+             SET status = 'waiting', wake_at = ?, waiting_event_type = ?,
+                 waiting_step_name = ?, waiting_timeout_at = ?, updated_at = ?
+             WHERE id = ?`,
+            err.waitingTimeoutAt,
+            err.waitingEventType,
+            err.waitingStepName,
+            err.waitingTimeoutAt,
+            finishTs,
+            row.id,
+          );
+        } else {
+          this.sql.exec(
+            `UPDATE live_workflow_instances
+             SET status = 'sleeping', wake_at = ?, waiting_event_type = NULL,
+                 waiting_step_name = NULL, waiting_timeout_at = NULL, updated_at = ?
+             WHERE id = ?`,
+            err.wakeAt,
+            finishTs,
+            row.id,
+          );
+        }
+        const updated = this.getWorkflowRow(row.id);
+        if (updated) this.notifyWorkflowStatus(this.rowToWorkflowStatus(updated));
+        return "suspended";
+      }
+
+      const message = err instanceof Error ? err.message : String(err);
+      this.sql.exec(
+        `UPDATE live_workflow_instances
+         SET status = 'errored', error = ?, wake_at = NULL, waiting_event_type = NULL,
+             waiting_step_name = NULL, waiting_timeout_at = NULL, completed_at = ?, updated_at = ?
+         WHERE id = ?`,
+        message,
+        finishTs,
+        finishTs,
+        row.id,
+      );
+      const updated = this.getWorkflowRow(row.id);
+      if (updated) this.notifyWorkflowStatus(this.rowToWorkflowStatus(updated));
+      return "errored";
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Stats
+  // -------------------------------------------------------------------------
+
+  getStats(): HubStats {
+    const sockets = this.sockets.list();
+    const topics: Record<string, number> = {};
+    for (const ws of sockets) {
+      const att = ws.getAttachment();
+      if (!att) continue;
+      for (const topic of att.topics) {
+        topics[topic] = (topics[topic] ?? 0) + 1;
+      }
+    }
+
+    const now = this.now();
+    const stateEntries =
+      this.sql.exec<{ c: number }>(
+        `SELECT COUNT(*) AS c FROM _live_kv WHERE key NOT LIKE '__rl:%' AND (expires_at IS NULL OR expires_at > ?)`,
+        now,
+      )[0]?.c ?? 0;
+    const pendingJobs =
+      this.sql.exec<{ c: number }>(
+        `SELECT COUNT(*) AS c FROM _live_jobs WHERE status IN ('scheduled', 'running')`,
+      )[0]?.c ?? 0;
+    const pendingQueueMessages =
+      this.sql.exec<{ c: number }>(
+        `SELECT COUNT(*) AS c FROM live_queue_messages WHERE status IN ('pending', 'processing')`,
+      )[0]?.c ?? 0;
+    const deadLetterMessages =
+      this.sql.exec<{ c: number }>(`SELECT COUNT(*) AS c FROM live_queue_dlq`)[0]?.c ?? 0;
+    const activeWorkflows =
+      this.sql.exec<{ c: number }>(
+        `SELECT COUNT(*) AS c FROM live_workflow_instances WHERE status IN ('queued', 'running', 'sleeping', 'waiting', 'paused')`,
+      )[0]?.c ?? 0;
+
+    return {
+      projectId: this.context.projectId,
+      projectSlug: this.context.projectSlug,
+      hub: this.context.hub,
+      connections: sockets.length,
+      subscribedTopics: Object.keys(topics).length,
+      topics,
+      stateEntries,
+      pendingJobs,
+      pendingQueueMessages,
+      deadLetterMessages,
+      activeWorkflows,
+      limits: { ...this.context.limits },
+    };
+  }
+
+  // -------------------------------------------------------------------------
+  // Internal RPC handler
+  // -------------------------------------------------------------------------
+
+  applyContextFromRequest(request: Request): void {
+    const raw = request.headers.get(INTERNAL_CONTEXT_HEADER);
+    if (!raw) return;
+    const parsed = safeParseJson<LiveHubRuntimeContext | null>(raw, null);
+    if (parsed && parsed.projectId && parsed.limits) {
+      this.setRuntimeContext(parsed, true);
+    }
+  }
+
+  private async readJsonBody<T>(request: Request, fallback?: T): Promise<T> {
+    const text = await request.text();
+    if (!text.trim()) {
+      if (fallback !== undefined) return fallback;
+      throw new LiveError("invalid", "Expected JSON request body.");
+    }
+    try {
+      return JSON.parse(text) as T;
+    } catch {
+      throw new LiveError("invalid", "Invalid JSON request body.");
+    }
+  }
+
+  async handleRpc(request: Request): Promise<Response> {
+    this.applyContextFromRequest(request);
+    const url = new URL(request.url);
+    const pathname = url.pathname;
+
+    try {
+      if (pathname === "/__live/stats" && request.method === "GET") {
+        return jsonResponse(this.getStats());
+      }
+      if (pathname === "/__live/publish" && request.method === "POST") {
+        const body = await this.readJsonBody<{ topic: string; event: string; payload?: unknown }>(request);
+        return jsonResponse(this.publish(body.topic, body.event, body.payload ?? null));
+      }
+      if (pathname === "/__live/invalidate" && request.method === "POST") {
+        const body = await this.readJsonBody<{ topics: string[] }>(request);
+        return jsonResponse(this.invalidate(body.topics));
+      }
+      if (pathname === "/__live/presence" && request.method === "GET") {
+        const topic = validateTopic(url.searchParams.get("topic") ?? "");
+        return jsonResponse({ peers: this.peersForTopic(topic) });
+      }
+      if (pathname === "/__live/state/get" && request.method === "POST") {
+        const body = await this.readJsonBody<{ key: string }>(request);
+        return jsonResponse({ entry: this.stateGet(body.key) });
+      }
+      if (pathname === "/__live/state/set" && request.method === "POST") {
+        const body = await this.readJsonBody<{
+          key: string;
+          value: unknown;
+          ttlMs?: number;
+          topic?: string;
+          event?: string;
+        }>(request);
+        return jsonResponse({ entry: this.stateSet(body.key, body.value, body) });
+      }
+      if (pathname === "/__live/state/delete" && request.method === "POST") {
+        const body = await this.readJsonBody<{ key: string; topic?: string; event?: string }>(request);
+        return jsonResponse(this.stateDelete(body.key, body));
+      }
+      if (pathname === "/__live/state/increment" && request.method === "POST") {
+        const body = await this.readJsonBody<{
+          key: string;
+          delta?: number;
+          ttlMs?: number;
+          topic?: string;
+          event?: string;
+        }>(request);
+        return jsonResponse({ entry: this.stateIncrement(body.key, body.delta ?? 1, body) });
+      }
+      if (pathname === "/__live/state/rate-limit" && request.method === "POST") {
+        const body = await this.readJsonBody<{ key: string; limit: number; windowMs: number }>(request);
+        return jsonResponse(this.stateRateLimit(body.key, body.limit, body.windowMs));
+      }
+      if (pathname === "/__live/state/log/append" && request.method === "POST") {
+        const body = await this.readJsonBody<{
+          key: string;
+          item: unknown;
+          maxItems?: number;
+          topic?: string;
+          event?: string;
+        }>(request);
+        return jsonResponse(this.stateAppendLog(body.key, body.item, body));
+      }
+      if (pathname === "/__live/state/log/get" && request.method === "POST") {
+        const body = await this.readJsonBody<{ key: string; limit?: number }>(request);
+        return jsonResponse({ entries: this.stateGetLog(body.key, body.limit) });
+      }
+      if (pathname === "/__live/state/list" && request.method === "POST") {
+        const body = await this.readJsonBody<{ prefix?: string; limit?: number }>(request, {});
+        return jsonResponse({ entries: this.stateList(body.prefix, body.limit) });
+      }
+      if (pathname === "/__live/jobs/schedule" && request.method === "POST") {
+        const body = await this.readJsonBody<{
+          id?: string;
+          name: string;
+          payload?: unknown;
+          runAt?: number;
+          delayMs?: number;
+          intervalMs?: number | null;
+          cron?: string | null;
+          maxAttempts?: number;
+          backoffMs?: number;
+          webhookUrl?: string | null;
+        }>(request);
+        const job = await this.scheduleJob(body);
+        return jsonResponse({ job });
+      }
+      if (pathname === "/__live/jobs/cancel" && request.method === "POST") {
+        const body = await this.readJsonBody<{ id: string }>(request);
+        return jsonResponse(await this.cancelJob(body.id));
+      }
+      if (pathname === "/__live/jobs/get" && request.method === "POST") {
+        const body = await this.readJsonBody<{ id: string }>(request);
+        return jsonResponse({ job: this.getJob(body.id) });
+      }
+      if (pathname === "/__live/jobs/list" && request.method === "POST") {
+        const body = await this.readJsonBody<{ status?: JobStatus; name?: string; limit?: number }>(request, {});
+        return jsonResponse({ jobs: this.listJobs(body) });
+      }
+      if (pathname === "/__live/queues/send" && request.method === "POST") {
+        const body = await this.readJsonBody<{
+          queue: string;
+          body: unknown;
+          delaySeconds?: number;
+          idempotencyKey?: string;
+          maxRetries?: number;
+          webhookUrl?: string | null;
+        }>(request);
+        return jsonResponse(await this.queueSend(body));
+      }
+      if (pathname === "/__live/queues/send-batch" && request.method === "POST") {
+        const body = await this.readJsonBody<{
+          queue: string;
+          items: Array<{ body: unknown; delaySeconds?: number; idempotencyKey?: string; webhookUrl?: string | null }>;
+          maxRetries?: number;
+          webhookUrl?: string | null;
+        }>(request);
+        return jsonResponse(await this.queueSendBatch(body));
+      }
+      if (pathname === "/__live/queues/stats" && request.method === "POST") {
+        const body = await this.readJsonBody<{ queue: string }>(request);
+        return jsonResponse(this.queueStats(body.queue));
+      }
+      if (pathname === "/__live/queues/dlq/list" && request.method === "POST") {
+        const body = await this.readJsonBody<{ queue: string; limit?: number }>(request);
+        return jsonResponse({ messages: this.queueListDeadLetters(body.queue, body.limit) });
+      }
+      if (pathname === "/__live/queues/dlq/replay" && request.method === "POST") {
+        const body = await this.readJsonBody<{ queue: string; id: string }>(request);
+        return jsonResponse({ replayed: await this.queueReplayDeadLetter(body.queue, body.id) });
+      }
+      if (pathname === "/__live/queues/dlq/replay-all" && request.method === "POST") {
+        const body = await this.readJsonBody<{ queue: string; limit?: number }>(request);
+        return jsonResponse(await this.queueReplayAllDeadLetters(body.queue, body.limit));
+      }
+      if (pathname === "/__live/queues/dlq/purge" && request.method === "POST") {
+        const body = await this.readJsonBody<{ queue: string }>(request);
+        return jsonResponse(this.queuePurgeDeadLetters(body.queue));
+      }
+      if (pathname === "/__live/workflows/create" && request.method === "POST") {
+        const body = await this.readJsonBody<{ id?: string; name: string; params?: unknown }>(request);
+        return jsonResponse(await this.workflowCreate(body));
+      }
+      if (pathname === "/__live/workflows/get" && request.method === "POST") {
+        const body = await this.readJsonBody<{ id: string }>(request);
+        return jsonResponse({ instance: this.workflowGet(body.id) });
+      }
+      if (pathname === "/__live/workflows/event" && request.method === "POST") {
+        const body = await this.readJsonBody<{ id: string; type: string; payload?: unknown }>(request);
+        return jsonResponse(await this.workflowSendEvent(body));
+      }
+      if (pathname === "/__live/workflows/pause" && request.method === "POST") {
+        const body = await this.readJsonBody<{ id: string }>(request);
+        return jsonResponse(await this.workflowPause(body.id));
+      }
+      if (pathname === "/__live/workflows/resume" && request.method === "POST") {
+        const body = await this.readJsonBody<{ id: string }>(request);
+        return jsonResponse(await this.workflowResume(body.id));
+      }
+      if (pathname === "/__live/workflows/terminate" && request.method === "POST") {
+        const body = await this.readJsonBody<{ id: string }>(request);
+        return jsonResponse(await this.workflowTerminate(body.id));
+      }
+
+      return errorResponse("not_found", "Unknown Durango Live endpoint.", 404);
+    } catch (err) {
+      if (err instanceof LiveError) {
+        return errorResponse(err.code, err.message, err.status);
+      }
+      const message = err instanceof Error ? err.message : "Durango Live error.";
+      return errorResponse("invalid", message, 400);
+    }
+  }
+}

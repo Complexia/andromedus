@@ -1,0 +1,924 @@
+import {
+  DurangoLiveError,
+  type AppendLogOptions,
+  type DeadLetterMessage,
+  type InvalidateResult,
+  type LiveErrorCode,
+  type LivePresencePeer,
+  type LiveRoutingOptions,
+  type LiveStateEntry,
+  type LiveUser,
+  type ProjectHubStats,
+  type PublishInput,
+  type PublishResult,
+  type QueueBatchItem,
+  type QueueSendBatchOptions,
+  type QueueSendOptions,
+  type QueueStats,
+  type RateLimitResult,
+  type ScheduleListFilter,
+  type ScheduleOptions,
+  type ScheduledJob,
+  type StateDeleteOptions,
+  type StateLogEntry,
+  type StateWriteOptions,
+  type WorkflowCreateOptions,
+  type WorkflowInstanceDetail,
+  type WorkflowInstanceStatus,
+} from "./types.js";
+
+const DEFAULT_TIMEOUT_MS = 15_000;
+const DEFAULT_TOKEN_EXPIRES_IN_SECONDS = 3_600;
+const DEFAULT_WEBHOOK_MAX_SKEW_SECONDS = 300;
+const textEncoder = new TextEncoder();
+
+export type FetchLike = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
+
+export interface DurangoLiveServerOptions {
+  /** Base Durango Live URL (e.g. "https://live.durango.sh" or "https://my-app.live.durango.sh"). */
+  url: string;
+  /** Project slug. When set and `url` does not already include `/v1/projects/`, targets `/v1/projects/:slug/...`. */
+  project?: string;
+  /** Project secret key (`dl_sec_...`) sent as `Authorization: Bearer <secretKey>`. */
+  secretKey: string;
+  /** Optional custom `fetch` implementation (defaults to `globalThis.fetch`). */
+  fetch?: FetchLike;
+  /** Request timeout in milliseconds (default `15_000`). */
+  timeoutMs?: number;
+}
+
+export interface DurangoLiveStateClient {
+  get: <T = unknown>(key: string, opts?: LiveRoutingOptions) => Promise<LiveStateEntry<T> | null>;
+  set: <T = unknown>(key: string, value: T, opts?: StateWriteOptions) => Promise<LiveStateEntry<T>>;
+  delete: (key: string, opts?: StateDeleteOptions) => Promise<{ deleted: boolean }>;
+  increment: (key: string, delta?: number, opts?: StateWriteOptions) => Promise<LiveStateEntry<number>>;
+  rateLimit: (
+    key: string,
+    opts: { limit: number; windowMs: number } & LiveRoutingOptions,
+  ) => Promise<RateLimitResult>;
+  appendLog: <T = unknown>(key: string, item: T, opts?: AppendLogOptions) => Promise<StateLogEntry<T>>;
+  getLog: <T = unknown>(
+    key: string,
+    opts?: { limit?: number } & LiveRoutingOptions,
+  ) => Promise<StateLogEntry<T>[]>;
+  list: <T = unknown>(
+    prefix?: string,
+    opts?: { limit?: number } & LiveRoutingOptions,
+  ) => Promise<LiveStateEntry<T>[]>;
+}
+
+export interface DurangoLiveSchedulerClient {
+  runAfter: <T = unknown>(
+    delayMs: number,
+    name: string,
+    payload?: T,
+    opts?: ScheduleOptions,
+  ) => Promise<ScheduledJob<T>>;
+  runAt: <T = unknown>(
+    when: Date | number,
+    name: string,
+    payload?: T,
+    opts?: ScheduleOptions,
+  ) => Promise<ScheduledJob<T>>;
+  every: <T = unknown>(
+    intervalMs: number,
+    name: string,
+    payload?: T,
+    opts?: ScheduleOptions,
+  ) => Promise<ScheduledJob<T>>;
+  cron: <T = unknown>(
+    expression: string,
+    name: string,
+    payload?: T,
+    opts?: ScheduleOptions,
+  ) => Promise<ScheduledJob<T>>;
+  cancel: (id: string, opts?: LiveRoutingOptions) => Promise<{ canceled: boolean }>;
+  get: <T = unknown>(id: string, opts?: LiveRoutingOptions) => Promise<ScheduledJob<T> | null>;
+  list: (filter?: ScheduleListFilter) => Promise<ScheduledJob[]>;
+}
+
+export interface DurangoLiveQueuesClient {
+  send: <T = unknown>(
+    queueName: string,
+    body: T,
+    opts?: QueueSendOptions,
+  ) => Promise<{ id: string; deduplicated: boolean }>;
+  sendBatch: <T = unknown>(
+    queueName: string,
+    items: Array<QueueBatchItem<T>>,
+    opts?: QueueSendBatchOptions,
+  ) => Promise<{ ids: string[]; deduplicated: number }>;
+  stats: (queueName: string, opts?: LiveRoutingOptions) => Promise<QueueStats>;
+  listDeadLetters: <T = unknown>(
+    queueName: string,
+    opts?: { limit?: number } & LiveRoutingOptions,
+  ) => Promise<DeadLetterMessage<T>[]>;
+  replayDeadLetter: (queueName: string, id: string, opts?: LiveRoutingOptions) => Promise<boolean>;
+  replayAllDeadLetters: (
+    queueName: string,
+    opts?: { limit?: number } & LiveRoutingOptions,
+  ) => Promise<{ replayed: number }>;
+  purgeDeadLetters: (queueName: string, opts?: LiveRoutingOptions) => Promise<{ purged: number }>;
+}
+
+export interface DurangoLiveWorkflowsClient {
+  create: <Params = unknown>(
+    name: string,
+    opts?: WorkflowCreateOptions<Params>,
+  ) => Promise<WorkflowInstanceStatus>;
+  get: <Params = unknown, Output = unknown>(
+    id: string,
+    opts?: LiveRoutingOptions,
+  ) => Promise<WorkflowInstanceDetail<Params, Output> | null>;
+  sendEvent: (
+    id: string,
+    event: { type: string; payload?: unknown },
+    opts?: LiveRoutingOptions,
+  ) => Promise<{ accepted: boolean }>;
+  pause: (id: string, opts?: LiveRoutingOptions) => Promise<WorkflowInstanceStatus>;
+  resume: (id: string, opts?: LiveRoutingOptions) => Promise<WorkflowInstanceStatus>;
+  terminate: (id: string, opts?: LiveRoutingOptions) => Promise<WorkflowInstanceStatus>;
+}
+
+function resolveApiBase(url: string, project?: string): string {
+  const clean = url.trim().replace(/\/+$/, "");
+  if (!clean) {
+    throw new DurangoLiveError("invalid", "DurangoLiveServer requires a non-empty `url`.");
+  }
+  const parsed = new URL(clean);
+  const path = parsed.pathname.replace(/\/+$/, "");
+
+  if (project && !path.includes("/v1/projects/")) {
+    parsed.pathname = `${path}/v1/projects/${encodeURIComponent(project)}`;
+  } else {
+    parsed.pathname = path;
+  }
+
+  return parsed.toString().replace(/\/+$/, "");
+}
+
+function mapHttpErrorCode(status: number, bodyCode?: string): LiveErrorCode {
+  if (
+    bodyCode === "unavailable" ||
+    bodyCode === "unauthorized" ||
+    bodyCode === "forbidden" ||
+    bodyCode === "invalid" ||
+    bodyCode === "not_found" ||
+    bodyCode === "conflict" ||
+    bodyCode === "payload_too_large" ||
+    bodyCode === "limit_exceeded" ||
+    bodyCode === "project_suspended" ||
+    bodyCode === "timeout" ||
+    bodyCode === "network" ||
+    bodyCode === "internal"
+  ) {
+    return bodyCode;
+  }
+  if (status === 401) return "unauthorized";
+  if (status === 403) return "forbidden";
+  if (status === 404) return "not_found";
+  if (status === 408) return "timeout";
+  if (status === 409) return "conflict";
+  if (status === 413) return "payload_too_large";
+  if (status === 429) return "limit_exceeded";
+  if (status === 503) return "unavailable";
+  if (status >= 500) return "internal";
+  return "invalid";
+}
+
+export class DurangoLiveServer {
+  readonly baseUrl: string;
+  private readonly secretKey: string;
+  private readonly fetchImpl: FetchLike;
+  private readonly timeoutMs: number;
+
+  readonly state: DurangoLiveStateClient;
+  readonly scheduler: DurangoLiveSchedulerClient;
+  readonly queues: DurangoLiveQueuesClient;
+  readonly workflows: DurangoLiveWorkflowsClient;
+
+  constructor(options: DurangoLiveServerOptions) {
+    if (!options?.secretKey || typeof options.secretKey !== "string") {
+      throw new DurangoLiveError("invalid", "DurangoLiveServer requires a non-empty `secretKey`.");
+    }
+    this.baseUrl = resolveApiBase(options.url, options.project);
+    this.secretKey = options.secretKey;
+    const resolvedFetch = options.fetch ?? globalThis.fetch?.bind(globalThis);
+    if (!resolvedFetch) {
+      throw new DurangoLiveError("unavailable", "No `fetch` implementation available. Pass `fetch` in options.");
+    }
+    this.fetchImpl = resolvedFetch;
+    this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+
+    this.state = {
+      get: async <T = unknown>(key: string, opts?: LiveRoutingOptions) => {
+        const res = await this.request<{ entry: LiveStateEntry<T> | null }>(
+          "POST",
+          "/state/get",
+          { key },
+          opts,
+        );
+        return res.entry;
+      },
+      set: async <T = unknown>(key: string, value: T, opts?: StateWriteOptions) => {
+        const res = await this.request<{ entry: LiveStateEntry<T> }>(
+          "POST",
+          "/state/set",
+          {
+            key,
+            value: value ?? null,
+            ttlMs: opts?.ttlMs,
+            topic: opts?.topic,
+            event: opts?.event,
+          },
+          opts,
+        );
+        return res.entry;
+      },
+      delete: (key: string, opts?: StateDeleteOptions) =>
+        this.request<{ deleted: boolean }>(
+          "POST",
+          "/state/delete",
+          {
+            key,
+            topic: opts?.topic,
+            event: opts?.event,
+          },
+          opts,
+        ),
+      increment: async (key: string, delta = 1, opts?: StateWriteOptions) => {
+        const res = await this.request<{ entry: LiveStateEntry<number> }>(
+          "POST",
+          "/state/increment",
+          {
+            key,
+            delta,
+            ttlMs: opts?.ttlMs,
+            topic: opts?.topic,
+            event: opts?.event,
+          },
+          opts,
+        );
+        return res.entry;
+      },
+      rateLimit: (key: string, opts: { limit: number; windowMs: number } & LiveRoutingOptions) =>
+        this.request<RateLimitResult>(
+          "POST",
+          "/state/rate-limit",
+          {
+            key,
+            limit: opts.limit,
+            windowMs: Math.floor(opts.windowMs),
+          },
+          opts,
+        ),
+      appendLog: <T = unknown>(key: string, item: T, opts?: AppendLogOptions) =>
+        this.request<StateLogEntry<T>>(
+          "POST",
+          "/state/log/append",
+          {
+            key,
+            item: item ?? null,
+            maxItems: opts?.maxItems,
+            topic: opts?.topic,
+            event: opts?.event,
+          },
+          opts,
+        ),
+      getLog: async <T = unknown>(key: string, opts?: { limit?: number } & LiveRoutingOptions) => {
+        const res = await this.request<{ entries: StateLogEntry<T>[] }>(
+          "POST",
+          "/state/log/get",
+          {
+            key,
+            limit: opts?.limit,
+          },
+          opts,
+        );
+        return res.entries;
+      },
+      list: async <T = unknown>(prefix = "", opts?: { limit?: number } & LiveRoutingOptions) => {
+        const res = await this.request<{ entries: LiveStateEntry<T>[] }>(
+          "POST",
+          "/state/list",
+          {
+            prefix,
+            limit: opts?.limit,
+          },
+          opts,
+        );
+        return res.entries;
+      },
+    };
+
+    const scheduleJob = async <T>(
+      payload: Record<string, unknown>,
+      opts?: ScheduleOptions,
+    ): Promise<ScheduledJob<T>> => {
+      const res = await this.request<{ job: ScheduledJob<T> }>(
+        "POST",
+        "/jobs/schedule",
+        {
+          ...payload,
+          id: opts?.id,
+          maxAttempts: opts?.maxAttempts,
+          backoffMs: opts?.backoffMs,
+          webhookUrl: opts?.webhookUrl,
+          webhookHeaders: opts?.webhookHeaders,
+        },
+        opts,
+      );
+      return res.job;
+    };
+
+    this.scheduler = {
+      runAfter: <T = unknown>(delayMs: number, name: string, payload?: T, opts?: ScheduleOptions) => {
+        if (!Number.isFinite(delayMs) || delayMs < 0) {
+          throw new DurangoLiveError("invalid", "runAfter delayMs must be a non-negative finite number.");
+        }
+        return scheduleJob<T>(
+          { name, payload: payload ?? null, runAt: Date.now() + Math.floor(delayMs) },
+          opts,
+        );
+      },
+      runAt: <T = unknown>(when: Date | number, name: string, payload?: T, opts?: ScheduleOptions) => {
+        const ts = when instanceof Date ? when.getTime() : when;
+        if (!Number.isFinite(ts)) {
+          throw new DurangoLiveError("invalid", "runAt requires a valid Date or epoch timestamp.");
+        }
+        return scheduleJob<T>({ name, payload: payload ?? null, runAt: Math.floor(ts) }, opts);
+      },
+      every: <T = unknown>(intervalMs: number, name: string, payload?: T, opts?: ScheduleOptions) => {
+        if (!Number.isFinite(intervalMs) || intervalMs <= 0) {
+          throw new DurangoLiveError("invalid", "every intervalMs must be a positive number.");
+        }
+        const interval = Math.floor(intervalMs);
+        return scheduleJob<T>(
+          { name, payload: payload ?? null, runAt: Date.now() + interval, intervalMs: interval },
+          opts,
+        );
+      },
+      cron: <T = unknown>(expression: string, name: string, payload?: T, opts?: ScheduleOptions) => {
+        if (!expression || typeof expression !== "string" || !expression.trim()) {
+          throw new DurangoLiveError("invalid", "cron requires a non-empty cron expression.");
+        }
+        return scheduleJob<T>(
+          { name, payload: payload ?? null, cron: expression.trim() },
+          opts,
+        );
+      },
+      cancel: (id: string, opts?: LiveRoutingOptions) =>
+        this.request<{ canceled: boolean }>("POST", "/jobs/cancel", { id }, opts),
+      get: async <T = unknown>(id: string, opts?: LiveRoutingOptions) => {
+        const res = await this.request<{ job: ScheduledJob<T> | null }>("POST", "/jobs/get", { id }, opts);
+        return res.job;
+      },
+      list: async (filter?: ScheduleListFilter) => {
+        const res = await this.request<{ jobs: ScheduledJob[] }>(
+          "POST",
+          "/jobs/list",
+          {
+            status: filter?.status,
+            name: filter?.name,
+            limit: filter?.limit,
+          },
+          filter,
+        );
+        return res.jobs;
+      },
+    };
+
+    this.queues = {
+      send: <T = unknown>(queueName: string, body: T, opts?: QueueSendOptions) =>
+        this.request<{ id: string; deduplicated: boolean }>(
+          "POST",
+          "/queues/send",
+          {
+            queue: queueName,
+            body: body ?? null,
+            delaySeconds: opts?.delaySeconds,
+            idempotencyKey: opts?.idempotencyKey,
+            maxRetries: opts?.maxRetries,
+            webhookUrl: opts?.webhookUrl,
+          },
+          opts,
+        ),
+      sendBatch: async <T = unknown>(
+        queueName: string,
+        items: Array<QueueBatchItem<T>>,
+        opts?: QueueSendBatchOptions,
+      ) => {
+        if (items.length === 0) {
+          return { ids: [], deduplicated: 0 };
+        }
+        return this.request<{ ids: string[]; deduplicated: number }>(
+          "POST",
+          "/queues/send-batch",
+          {
+            queue: queueName,
+            items: items.map((item) => ({
+              body: item.body ?? null,
+              delaySeconds: item.delaySeconds,
+              idempotencyKey: item.idempotencyKey,
+            })),
+            maxRetries: opts?.maxRetries,
+            webhookUrl: opts?.webhookUrl,
+          },
+          opts,
+        );
+      },
+      stats: (queueName: string, opts?: LiveRoutingOptions) =>
+        this.request<QueueStats>("POST", "/queues/stats", { queue: queueName }, opts),
+      listDeadLetters: async <T = unknown>(
+        queueName: string,
+        opts?: { limit?: number } & LiveRoutingOptions,
+      ) => {
+        const res = await this.request<{ messages: DeadLetterMessage<T>[] }>(
+          "POST",
+          "/queues/dlq/list",
+          { queue: queueName, limit: opts?.limit },
+          opts,
+        );
+        return res.messages;
+      },
+      replayDeadLetter: async (queueName: string, id: string, opts?: LiveRoutingOptions) => {
+        const res = await this.request<{ replayed: boolean }>(
+          "POST",
+          "/queues/dlq/replay",
+          { queue: queueName, id },
+          opts,
+        );
+        return res.replayed;
+      },
+      replayAllDeadLetters: (queueName: string, opts?: { limit?: number } & LiveRoutingOptions) =>
+        this.request<{ replayed: number }>(
+          "POST",
+          "/queues/dlq/replay-all",
+          { queue: queueName, limit: opts?.limit },
+          opts,
+        ),
+      purgeDeadLetters: (queueName: string, opts?: LiveRoutingOptions) =>
+        this.request<{ purged: number }>("POST", "/queues/dlq/purge", { queue: queueName }, opts),
+    };
+
+    this.workflows = {
+      create: <Params = unknown>(name: string, opts?: WorkflowCreateOptions<Params>) =>
+        this.request<WorkflowInstanceStatus>(
+          "POST",
+          "/workflows/create",
+          {
+            id: opts?.id,
+            name,
+            params: opts?.params ?? null,
+            webhookUrl: opts?.webhookUrl,
+          },
+          opts,
+        ),
+      get: async <Params = unknown, Output = unknown>(id: string, opts?: LiveRoutingOptions) => {
+        const res = await this.request<{ instance: WorkflowInstanceDetail<Params, Output> | null }>(
+          "POST",
+          "/workflows/get",
+          { id },
+          opts,
+        );
+        return res.instance;
+      },
+      sendEvent: (id: string, event: { type: string; payload?: unknown }, opts?: LiveRoutingOptions) =>
+        this.request<{ accepted: boolean }>(
+          "POST",
+          "/workflows/event",
+          {
+            id,
+            type: event.type,
+            payload: event.payload ?? null,
+          },
+          opts,
+        ),
+      pause: (id: string, opts?: LiveRoutingOptions) =>
+        this.request<WorkflowInstanceStatus>("POST", "/workflows/pause", { id }, opts),
+      resume: (id: string, opts?: LiveRoutingOptions) =>
+        this.request<WorkflowInstanceStatus>("POST", "/workflows/resume", { id }, opts),
+      terminate: (id: string, opts?: LiveRoutingOptions) =>
+        this.request<WorkflowInstanceStatus>("POST", "/workflows/terminate", { id }, opts),
+    };
+  }
+
+  publish<T = unknown>(
+    topic: string,
+    input: PublishInput<T>,
+    opts?: LiveRoutingOptions,
+  ): Promise<PublishResult> {
+    if (!topic) {
+      throw new DurangoLiveError("invalid", "publish requires a non-empty topic.");
+    }
+    if (!input?.event || !input.event.trim()) {
+      throw new DurangoLiveError("invalid", "publish requires a non-empty event name.");
+    }
+    return this.request<PublishResult>(
+      "POST",
+      "/publish",
+      { topic, event: input.event.trim(), payload: input.payload ?? null },
+      opts,
+    );
+  }
+
+  invalidate(topics: string | string[], opts?: LiveRoutingOptions): Promise<InvalidateResult> {
+    const list = Array.isArray(topics) ? topics : [topics];
+    if (list.length === 0) {
+      throw new DurangoLiveError("invalid", "invalidate requires at least one topic.");
+    }
+    return this.request<InvalidateResult>("POST", "/invalidate", { topics: list }, opts);
+  }
+
+  async presence<T = Record<string, unknown>>(
+    topic: string,
+    opts?: LiveRoutingOptions,
+  ): Promise<LivePresencePeer<T>[]> {
+    if (!topic) {
+      throw new DurangoLiveError("invalid", "presence requires a non-empty topic.");
+    }
+    const res = await this.request<{ peers: LivePresencePeer<T>[] }>(
+      "GET",
+      "/presence",
+      undefined,
+      opts,
+      { topic },
+    );
+    return res.peers;
+  }
+
+  stats(opts?: LiveRoutingOptions): Promise<ProjectHubStats> {
+    return this.request<ProjectHubStats>("GET", "/stats", undefined, opts);
+  }
+
+  private async request<T>(
+    method: "GET" | "POST",
+    path: string,
+    body?: Record<string, unknown>,
+    routing?: LiveRoutingOptions,
+    extraQuery?: Record<string, string | undefined>,
+  ): Promise<T> {
+    const target = new URL(`${this.baseUrl}${path}`);
+
+    if (routing?.hub) {
+      target.searchParams.set("hub", routing.hub);
+    }
+    if (routing?.shardKey) {
+      target.searchParams.set("shardKey", routing.shardKey);
+    }
+    if (extraQuery) {
+      for (const [k, v] of Object.entries(extraQuery)) {
+        if (v !== undefined) target.searchParams.set(k, v);
+      }
+    }
+
+    const headers: Record<string, string> = {
+      Authorization: `Bearer ${this.secretKey}`,
+      Accept: "application/json",
+    };
+
+    let serializedBody: string | undefined;
+    if (method === "POST") {
+      headers["Content-Type"] = "application/json";
+      const payload: Record<string, unknown> = { ...(body ?? {}) };
+      if (routing?.hub !== undefined) payload.hub = routing.hub;
+      if (routing?.shardKey !== undefined) payload.shardKey = routing.shardKey;
+      // Strip undefined keys for clean JSON payloads.
+      for (const key of Object.keys(payload)) {
+        if (payload[key] === undefined) delete payload[key];
+      }
+      serializedBody = JSON.stringify(payload);
+    }
+
+    const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+    const timer =
+      controller && this.timeoutMs > 0 && Number.isFinite(this.timeoutMs)
+        ? setTimeout(() => controller.abort(), this.timeoutMs)
+        : null;
+
+    let res: Response;
+    try {
+      res = await this.fetchImpl(target.toString(), {
+        method,
+        headers,
+        body: serializedBody,
+        signal: controller?.signal,
+      });
+    } catch (err) {
+      if (timer) clearTimeout(timer);
+      const isAbort = err instanceof Error && err.name === "AbortError";
+      throw new DurangoLiveError(
+        isAbort ? "timeout" : "network",
+        isAbort
+          ? `Durango Live request timed out after ${this.timeoutMs}ms (${method} ${path}).`
+          : `Durango Live network error: ${err instanceof Error ? err.message : String(err)}`,
+        { cause: err },
+      );
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+
+    const rawText = await res.text();
+    let parsed: unknown = {};
+    if (rawText) {
+      try {
+        parsed = JSON.parse(rawText);
+      } catch {
+        parsed = { message: rawText };
+      }
+    }
+
+    if (!res.ok) {
+      const errBody = (parsed && typeof parsed === "object" ? parsed : {}) as {
+        error?: string;
+        code?: string;
+        message?: string;
+        topic?: string;
+      };
+      const code = mapHttpErrorCode(res.status, errBody.code ?? errBody.error);
+      throw new DurangoLiveError(
+        code,
+        errBody.message ?? `Durango Live request failed (${res.status}).`,
+        { status: res.status, topic: errBody.topic, details: parsed },
+      );
+    }
+
+    return parsed as T;
+  }
+}
+
+/** Create a server-side Durango Live SDK instance. */
+export function createLiveServer(options: DurangoLiveServerOptions): DurangoLiveServer {
+  return new DurangoLiveServer(options);
+}
+
+// ---------------------------------------------------------------------------
+// Zero-dependency Web Crypto helpers: HS256 JWT minting & Webhook verification
+// ---------------------------------------------------------------------------
+
+function bytesToBase64Url(bytes: Uint8Array): string {
+  let base64: string;
+  if (typeof globalThis.btoa === "function") {
+    let binary = "";
+    const chunk = 0x8000;
+    for (let i = 0; i < bytes.length; i += chunk) {
+      binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+    }
+    base64 = globalThis.btoa(binary);
+  } else if (typeof Buffer !== "undefined") {
+    base64 = Buffer.from(bytes).toString("base64");
+  } else {
+    throw new DurangoLiveError("unavailable", "No base64 encoder available in this runtime.");
+  }
+  return base64.replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+}
+
+function bytesToHex(bytes: Uint8Array): string {
+  let out = "";
+  for (let i = 0; i < bytes.length; i++) {
+    out += bytes[i]!.toString(16).padStart(2, "0");
+  }
+  return out;
+}
+
+function hexToBytes(hex: string): Uint8Array | null {
+  const clean = hex.trim();
+  if (clean.length === 0 || clean.length % 2 !== 0 || !/^[0-9a-fA-F]+$/.test(clean)) {
+    return null;
+  }
+  const out = new Uint8Array(clean.length / 2);
+  for (let i = 0; i < out.length; i++) {
+    out[i] = Number.parseInt(clean.slice(i * 2, i * 2 + 2), 16);
+  }
+  return out;
+}
+
+function constantTimeEqual(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) {
+    diff |= a[i]! ^ b[i]!;
+  }
+  return diff === 0;
+}
+
+async function hmacSha256(secret: string, data: Uint8Array): Promise<Uint8Array> {
+  if (!globalThis.crypto?.subtle) {
+    throw new DurangoLiveError("unavailable", "Web Crypto API (`crypto.subtle`) is required.");
+  }
+  const key = await globalThis.crypto.subtle.importKey(
+    "raw",
+    textEncoder.encode(secret),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"],
+  );
+  const sig = await globalThis.crypto.subtle.sign("HMAC", key, data as BufferSource);
+  return new Uint8Array(sig);
+}
+
+export interface CreateClientTokenInput {
+  /** Shared HMAC-SHA256 signing secret (or your Durango Live JWT signing secret). */
+  secret: string;
+  /** Authenticated user identity embedded into the JWT. */
+  user: LiveUser;
+  /** Token lifetime in seconds (default `3600` = 1 hour). */
+  expiresInSeconds?: number;
+  /** Optional JWT `iss` claim. */
+  issuer?: string;
+  /** Optional JWT `aud` claim. */
+  audience?: string | string[];
+  /** Optional additional custom claims merged into the JWT payload. */
+  claims?: Record<string, unknown>;
+  /** Optional override for current epoch time in seconds (useful for deterministic tests). */
+  nowSeconds?: number;
+}
+
+/**
+ * Mint a short-lived HS256 JWT for `@durango/live` clients using pure Web Crypto (zero external deps).
+ * Runs in Node.js, Bun, Deno, Cloudflare Workers, and Vercel Edge.
+ */
+export async function createClientToken(input: CreateClientTokenInput): Promise<string> {
+  if (!input.secret) {
+    throw new DurangoLiveError("invalid", "createClientToken requires a non-empty `secret`.");
+  }
+  if (!input.user?.id) {
+    throw new DurangoLiveError("invalid", "createClientToken requires `user.id`.");
+  }
+  const expiresIn = input.expiresInSeconds ?? DEFAULT_TOKEN_EXPIRES_IN_SECONDS;
+  if (!Number.isFinite(expiresIn) || expiresIn <= 0) {
+    throw new DurangoLiveError("invalid", "expiresInSeconds must be a positive number.");
+  }
+
+  const now = Math.floor(input.nowSeconds ?? Date.now() / 1000);
+  const header = { alg: "HS256", typ: "JWT" };
+  const payload: Record<string, unknown> = {
+    ...(input.user.claims ?? {}),
+    ...(input.claims ?? {}),
+    sub: input.user.id,
+    iat: now,
+    exp: now + Math.floor(expiresIn),
+  };
+
+  if (input.user.email !== undefined) payload.email = input.user.email;
+  if (input.user.name !== undefined) payload.name = input.user.name;
+  if (input.user.image !== undefined) {
+    payload.picture = input.user.image;
+    payload.image = input.user.image;
+  }
+  if (input.user.roles !== undefined) payload.roles = input.user.roles;
+  if (input.issuer !== undefined) payload.iss = input.issuer;
+  if (input.audience !== undefined) payload.aud = input.audience;
+
+  const headerB64 = bytesToBase64Url(textEncoder.encode(JSON.stringify(header)));
+  const payloadB64 = bytesToBase64Url(textEncoder.encode(JSON.stringify(payload)));
+  const signingInput = `${headerB64}.${payloadB64}`;
+  const sigBytes = await hmacSha256(input.secret, textEncoder.encode(signingInput));
+  return `${signingInput}.${bytesToBase64Url(sigBytes)}`;
+}
+
+export interface SignWebhookPayloadInput {
+  secret: string;
+  timestamp: string | number;
+  rawBody: string | Uint8Array;
+}
+
+/** Compute a `v1=<hex>` HMAC-SHA256 webhook signature over `${timestamp}.${rawBody}`. */
+export async function signWebhookPayload(input: SignWebhookPayloadInput): Promise<string> {
+  const ts = String(input.timestamp).trim();
+  const bodyBytes =
+    typeof input.rawBody === "string" ? textEncoder.encode(input.rawBody) : input.rawBody;
+  const prefixBytes = textEncoder.encode(`${ts}.`);
+  const combined = new Uint8Array(prefixBytes.length + bodyBytes.length);
+  combined.set(prefixBytes, 0);
+  combined.set(bodyBytes, prefixBytes.length);
+  const mac = await hmacSha256(input.secret, combined);
+  return `v1=${bytesToHex(mac)}`;
+}
+
+export interface VerifyWebhookSignatureInput {
+  /** Project webhook signing secret. */
+  secret: string;
+  /** Value of the signature header (supports `"v1=<hex>"`, raw `"<hex>"`, or `"t=<ts>,v1=<hex>"`). */
+  signatureHeader: string | null | undefined;
+  /** Value of the timestamp header (Unix seconds or milliseconds; optional if embedded as `t=` in `signatureHeader`). */
+  timestampHeader?: string | null | undefined;
+  /** Raw, unparsed HTTP request body. */
+  rawBody: string | Uint8Array;
+  /** Maximum allowed clock skew / replay window in seconds (default `300`). */
+  maxSkewSeconds?: number;
+  /** Optional override for current epoch time in ms (useful for tests). */
+  nowMs?: number;
+}
+
+/**
+ * Constant-time HMAC-SHA256 verification helper for incoming Durango Live job/queue webhooks.
+ */
+export async function verifyWebhookSignature(input: VerifyWebhookSignatureInput): Promise<boolean> {
+  if (!input.secret || !input.signatureHeader) {
+    return false;
+  }
+
+  let timestampRaw = input.timestampHeader?.trim() || "";
+  const candidateHexes: string[] = [];
+
+  const header = input.signatureHeader.trim();
+  if (header.includes(",")) {
+    for (const part of header.split(",")) {
+      const [k, v] = part.trim().split("=");
+      if (!k || !v) continue;
+      if (k === "t" && !timestampRaw) {
+        timestampRaw = v.trim();
+      } else if (k === "v1") {
+        candidateHexes.push(v.trim());
+      }
+    }
+  } else if (header.startsWith("v1=")) {
+    candidateHexes.push(header.slice("v1=".length).trim());
+  } else if (header.startsWith("sha256=")) {
+    candidateHexes.push(header.slice("sha256=".length).trim());
+  } else {
+    candidateHexes.push(header);
+  }
+
+  if (!timestampRaw || candidateHexes.length === 0) {
+    return false;
+  }
+
+  const parsedTs = Number(timestampRaw);
+  if (!Number.isFinite(parsedTs) || parsedTs <= 0) {
+    return false;
+  }
+
+  const tsSeconds = parsedTs > 1e12 ? parsedTs / 1000 : parsedTs;
+  const nowSeconds = (input.nowMs ?? Date.now()) / 1000;
+  const maxSkew = input.maxSkewSeconds ?? DEFAULT_WEBHOOK_MAX_SKEW_SECONDS;
+  if (Math.abs(nowSeconds - tsSeconds) > maxSkew) {
+    return false;
+  }
+
+  const bodyBytes =
+    typeof input.rawBody === "string" ? textEncoder.encode(input.rawBody) : input.rawBody;
+  const prefixBytes = textEncoder.encode(`${timestampRaw}.`);
+  const combined = new Uint8Array(prefixBytes.length + bodyBytes.length);
+  combined.set(prefixBytes, 0);
+  combined.set(bodyBytes, prefixBytes.length);
+  const expected = await hmacSha256(input.secret, combined);
+
+  for (const hex of candidateHexes) {
+    const provided = hexToBytes(hex);
+    if (provided && constantTimeEqual(expected, provided)) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+export {
+  DurangoLiveServer as AndromedusServer,
+  createLiveServer as createAndromedusServer,
+  type DurangoLiveServerOptions as AndromedusServerOptions,
+};
+
+export {
+  DurangoLiveError,
+  DurangoLiveError as AndromedusError,
+  WEBHOOK_SIGNATURE_HEADER,
+  WEBHOOK_TIMESTAMP_HEADER,
+  errorCodeToStatus,
+} from "./types.js";
+export type {
+  AppendLogOptions,
+  BackoffStrategy,
+  DeadLetterMessage,
+  InvalidateResult,
+  JobStatus,
+  LiveErrorCode,
+  LivePresencePeer,
+  LiveRoutingOptions,
+  LiveStateEntry,
+  LiveTier,
+  LiveUser,
+  ProjectHubStats,
+  PublishInput,
+  PublishResult,
+  QueueBatchItem,
+  QueueSendBatchOptions,
+  QueueSendOptions,
+  QueueStats,
+  RateLimitResult,
+  ScheduleListFilter,
+  ScheduleOptions,
+  ScheduledJob,
+  StateDeleteOptions,
+  StateLogEntry,
+  StateWriteOptions,
+  WorkflowCreateOptions,
+  WorkflowInstanceDetail,
+  WorkflowInstanceStatus,
+  WorkflowStatus,
+  WorkflowStepKind,
+  WorkflowStepStatus,
+  WorkflowStepTrace,
+} from "./types.js";
