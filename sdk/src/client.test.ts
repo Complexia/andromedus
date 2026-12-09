@@ -1,13 +1,19 @@
 import { describe, expect, test } from "bun:test";
 import {
+  AndromedusError,
   DurangoLiveClient,
   DurangoLiveClientPool,
   DurangoLiveError,
   WS_SUBPROTOCOL_AUTH_PREFIX,
   WS_SUBPROTOCOL_PK_PREFIX,
   WS_SUBPROTOCOL_V1,
+  anyApi,
+  buildLiveHttpEndpoint,
   buildLiveWebSocketUrl,
+  createAndromedusClient,
   createLiveClient,
+  makeFunctionReference,
+  type ClientFetchLike,
   type LiveAuthState,
   type LiveConnectionStatus,
   type LiveEventMessage,
@@ -581,5 +587,191 @@ describe("DurangoLiveClient", () => {
     u3();
     pool.disconnectAll();
     expect(pool.size).toBe(0);
+  });
+});
+
+describe("buildLiveHttpEndpoint & Phase 2 Function RPC", () => {
+  test("buildLiveHttpEndpoint resolves path-routed, subdomain-routed, and ws/wss URLs", () => {
+    expect(buildLiveHttpEndpoint("https://api.andromedus.dev", "my-app", "/fn/query")).toBe(
+      "https://api.andromedus.dev/v1/projects/my-app/fn/query",
+    );
+    expect(buildLiveHttpEndpoint("wss://api.andromedus.dev", "my-app", "/fn/mutation")).toBe(
+      "https://api.andromedus.dev/v1/projects/my-app/fn/mutation",
+    );
+    expect(buildLiveHttpEndpoint("ws://127.0.0.1:8787/ws", undefined, "/fn/action")).toBe(
+      "http://127.0.0.1:8787/fn/action",
+    );
+    expect(buildLiveHttpEndpoint("https://my-app.api.andromedus.dev", undefined, "/fn/query")).toBe(
+      "https://my-app.api.andromedus.dev/fn/query",
+    );
+    expect(
+      buildLiveHttpEndpoint("https://api.andromedus.dev/v1/projects/my-app/ws", "my-app", "fn/query"),
+    ).toBe("https://api.andromedus.dev/v1/projects/my-app/fn/query");
+  });
+
+  test("executes query, queryWithMeta, mutation, and action with auth headers, hub/shardKey, and anyApi", async () => {
+    const requests: Array<{
+      url: string;
+      method: string;
+      headers: Record<string, string>;
+      body: unknown;
+    }> = [];
+
+    const mockFetch: ClientFetchLike = async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const headers: Record<string, string> = {};
+      if (init?.headers) {
+        new Headers(init.headers).forEach((v, k) => {
+          headers[k.toLowerCase()] = v;
+        });
+      }
+      const body = typeof init?.body === "string" ? JSON.parse(init.body) : undefined;
+      requests.push({ url, method: init?.method ?? "GET", headers, body });
+
+      if (url.includes("/fn/query")) {
+        return new Response(
+          JSON.stringify({
+            value: [{ _id: "t1", title: "Ship SDK" }],
+            tables: ["tasks", "users"],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.includes("/fn/mutation")) {
+        return new Response(
+          JSON.stringify({
+            value: { _id: "t2" },
+            invalidatedTables: ["tasks"],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.includes("/fn/action")) {
+        return new Response(JSON.stringify({ value: { summary: "All good" } }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response("Not found", { status: 404 });
+    };
+
+    const listTasks = makeFunctionReference<
+      "query",
+      { roomId: string },
+      Array<{ _id: string; title: string }>
+    >("tasks:list");
+    const listAll = makeFunctionReference<
+      "query",
+      Record<string, never>,
+      Array<{ _id: string; title: string }>
+    >("tasks:listAll");
+    const createTask = makeFunctionReference<"mutation", { title: string }, { _id: string }>(
+      "tasks:create",
+    );
+    const summarize = makeFunctionReference<"action", { id: string }, { summary: string }>(
+      "ai:summarize",
+    );
+
+    const client = createAndromedusClient({
+      url: "wss://api.andromedus.dev",
+      project: "acme",
+      publishableKey: "and_pub_123",
+      getToken: async () => "jwt-rpc-token",
+      hub: "room-1",
+      shardKey: "org_9",
+      fetch: mockFetch,
+      lifecycle: { subscribe: () => () => {} },
+    });
+
+    // 1. Typed query with required args
+    const tasks = await client.query(listTasks, { roomId: "r1" });
+    expect(tasks).toEqual([{ _id: "t1", title: "Ship SDK" }]);
+    expect(requests[0]!.url).toBe(
+      "https://api.andromedus.dev/v1/projects/acme/fn/query?hub=room-1&shardKey=org_9",
+    );
+    expect(requests[0]!.method).toBe("POST");
+    expect(requests[0]!.headers["x-andromedus-publishable-key"]).toBe("and_pub_123");
+    expect(requests[0]!.headers["authorization"]).toBe("Bearer jwt-rpc-token");
+    expect(requests[0]!.body).toEqual({
+      path: "tasks:list",
+      args: { roomId: "r1" },
+      hub: "room-1",
+      shardKey: "org_9",
+    });
+
+    // 2. Typed query with empty args (omitted)
+    await client.query(listAll);
+    expect(requests[1]!.body).toEqual({
+      path: "tasks:listAll",
+      args: {},
+      hub: "room-1",
+      shardKey: "org_9",
+    });
+
+    // 3. queryWithMeta + anyApi proxy path resolution
+    const meta = await client.queryWithMeta(anyApi.tasks.list, { roomId: "r2" });
+    expect(meta).toEqual({
+      value: [{ _id: "t1", title: "Ship SDK" }],
+      tables: ["tasks", "users"],
+    });
+    expect((requests[2]!.body as Record<string, unknown>).path).toBe("tasks:list");
+
+    // 4. Typed mutation
+    const created = await client.mutation(createTask, { title: "New Task" });
+    expect(created).toEqual({ _id: "t2" });
+    expect(requests[3]!.url).toContain("/fn/mutation");
+    expect((requests[3]!.body as Record<string, unknown>).path).toBe("tasks:create");
+
+    // 5. Typed action
+    const summary = await client.action(summarize, { id: "t2" });
+    expect(summary).toEqual({ summary: "All good" });
+    expect(requests[4]!.url).toContain("/fn/action");
+    expect((requests[4]!.body as Record<string, unknown>).path).toBe("ai:summarize");
+  });
+
+  test("maps 400, 401, and 409 function RPC responses to AndromedusError", async () => {
+    let mode: 400 | 401 | 409 = 400;
+    const mockFetch: ClientFetchLike = async () => {
+      if (mode === 400) {
+        return new Response(
+          JSON.stringify({ error: "invalid", message: "title: Expected string", issues: [{ path: "title" }] }),
+          { status: 400, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (mode === 401) {
+        return new Response(
+          JSON.stringify({ error: "unauthorized", message: "Sign-in required." }),
+          { status: 401, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(
+        JSON.stringify({ error: "conflict", message: "Unique email constraint violated." }),
+        { status: 409, headers: { "content-type": "application/json" } },
+      );
+    };
+
+    const client = createAndromedusClient({
+      url: "https://acme.api.andromedus.dev",
+      fetch: mockFetch,
+      lifecycle: { subscribe: () => () => {} },
+    });
+
+    for (const [status, expectedCode] of [
+      [400, "invalid"],
+      [401, "unauthorized"],
+      [409, "conflict"],
+    ] as const) {
+      mode = status;
+      try {
+        await client.mutation(anyApi.tasks.create, { title: 123 });
+        throw new Error(`Expected ${status} to throw`);
+      } catch (err) {
+        expect(err).toBeInstanceOf(AndromedusError);
+        const e = err as AndromedusError;
+        expect(e.status).toBe(status);
+        expect(e.code).toBe(expectedCode);
+        expect(e.details).toBeDefined();
+      }
+    }
   });
 });

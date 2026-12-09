@@ -53,15 +53,17 @@ describe("andromedus CLI", () => {
       const h = createTestIo(dir);
       expect(await runCli(["--help"], h.io)).toBe(0);
       const helpText = h.out.join("\n");
-      expect(helpText).toContain("andromedus v0.2.2");
+      expect(helpText).toContain("andromedus v0.3.0");
       expect(helpText).toContain("dev --cloud");
       expect(helpText).toContain("claim [token]");
+      expect(helpText).toContain("codegen [--dir <dir>] [--check]");
+      expect(helpText).toContain("deploy [--dir <dir>] [--preview <branch>] [--dry-run]");
       expect(helpText).toContain("state incr <key> [delta] [--by <n>] [--shard <key>]");
       expect(helpText).toContain("Console & API keys: https://andromedus.dev");
 
       const v = createTestIo(dir);
       expect(await runCli(["-v"], v.io)).toBe(0);
-      expect(v.out).toEqual(["0.2.2"]);
+      expect(v.out).toEqual(["0.3.0"]);
 
       const c = createTestIo(dir);
       expect(await runCli(["console"], c.io)).toBe(0);
@@ -549,6 +551,562 @@ describe("andromedus CLI", () => {
       expect(bothIo.err.join("\n")).toContain("Cannot specify both");
 
       expect(seenDeltas).toEqual([5, -2, 1]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("andromedus CLI — Phase 2 backend-as-code commands", () => {
+  test("init --backend scaffolds starter backend, andromedus.json, and supports custom --dir", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "andromedus-init-backend-"));
+    try {
+      const initIo = createTestIo(dir);
+      expect(await runCli(["init", "--backend", "--project", "todo-app", "--json"], initIo.io)).toBe(0);
+      const res = JSON.parse(initIo.out.join("\n"));
+      expect(res.ok).toBe(true);
+      expect(res.config).toEqual({
+        url: "https://api.andromedus.dev",
+        project: "todo-app",
+      });
+      expect(res.backend.createdFiles).toContain("schema.ts");
+      expect(res.backend.createdFiles).toContain("tasks.ts");
+      expect(res.backend.createdFiles).toContain("_generated/api.ts");
+      expect(res.backend.createdFiles).toContain("_generated/dataModel.ts");
+      expect(res.backend.createdFiles).toContain("_generated/server.ts");
+      expect(existsSync(join(dir, "andromedus", "schema.ts"))).toBe(true);
+      expect(existsSync(join(dir, "andromedus", "tasks.ts"))).toBe(true);
+
+      // Custom --dir writes functionsDir into andromedus.json
+      const dir2 = mkdtempSync(join(tmpdir(), "andromedus-init-custom-dir-"));
+      try {
+        const customIo = createTestIo(dir2);
+        expect(await runCli(["init", "--backend", "--dir", "backend", "--project", "custom-app"], customIo.io)).toBe(0);
+        const cfg = JSON.parse(readFileSync(join(dir2, "andromedus.json"), "utf8"));
+        expect(cfg.functionsDir).toBe("backend");
+        expect(existsSync(join(dir2, "backend", "schema.ts"))).toBe(true);
+        expect(customIo.out.join("\n")).toContain("Scaffolded backend");
+      } finally {
+        rmSync(dir2, { recursive: true, force: true });
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("codegen generates files and codegen --check exits 1 when stale", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "andromedus-codegen-cli-"));
+    try {
+      const initIo = createTestIo(dir);
+      expect(await runCli(["init", "--backend", "--project", "cg-app"], initIo.io)).toBe(0);
+
+      // Freshly scaffolded -> check passes
+      const checkOk = createTestIo(dir);
+      expect(await runCli(["codegen", "--check", "--json"], checkOk.io)).toBe(0);
+      expect(JSON.parse(checkOk.out.join("\n")).upToDate).toBe(true);
+
+      // Add a new function module -> check fails with exit 1
+      writeFileSync(
+        join(dir, "andromedus", "notes.ts"),
+        `import { query } from "./_generated/server";\nexport const ping = query({ args: {}, handler: async () => "pong" });\n`,
+        "utf8",
+      );
+
+      const checkStale = createTestIo(dir);
+      expect(await runCli(["codegen", "--check"], checkStale.io)).toBe(1);
+      expect(checkStale.err.join("\n")).toContain("_generated/api.ts");
+
+      // Regenerate -> check passes again
+      const genIo = createTestIo(dir);
+      expect(await runCli(["codegen", "--json"], genIo.io)).toBe(0);
+      const genParsed = JSON.parse(genIo.out.join("\n"));
+      expect(genParsed.changedFiles).toContain("_generated/api.ts");
+      expect(genParsed.moduleCount).toBe(2);
+
+      const checkOk2 = createTestIo(dir);
+      expect(await runCli(["codegen", "--check"], checkOk2.io)).toBe(0);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("dev --once runs codegen, loads functions, applies migrations, and exits 1 on module errors", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "andromedus-dev-once-"));
+    try {
+      const initIo = createTestIo(dir);
+      expect(await runCli(["init", "--backend", "--project", "once-app"], initIo.io)).toBe(0);
+
+      const onceOk = createTestIo(dir);
+      expect(await runCli(["dev", "--once", "--json"], onceOk.io)).toBe(0);
+      const parsed = JSON.parse(onceOk.out.join("\n"));
+      expect(parsed.ok).toBe(true);
+      expect(parsed.once).toBe(true);
+      expect(parsed.backend.tables).toEqual(["tasks"]);
+      expect(parsed.backend.counts.queries).toBeGreaterThanOrEqual(1);
+      expect(parsed.backend.counts.mutations).toBeGreaterThanOrEqual(3);
+      expect(parsed.backend.watching).toBe(false);
+      expect(existsSync(join(dir, ".andromedus", "dev.db"))).toBe(true);
+
+      // Introduce a broken module -> dev --once exits 1
+      writeFileSync(
+        join(dir, "andromedus", "broken.ts"),
+        `throw new Error("boom_at_import");\n`,
+        "utf8",
+      );
+      const onceFail = createTestIo(dir);
+      expect(await runCli(["dev", "--once", "--json"], onceFail.io)).toBe(1);
+      const failParsed = JSON.parse(onceFail.out.join("\n"));
+      expect(failParsed.ok).toBe(false);
+      expect(failParsed.backend.errors.length).toBeGreaterThan(0);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("env set/get/list/unset manages .andromedus/env.json, masks secrets, and isolates previews", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "andromedus-env-cmd-"));
+    try {
+      // Set via <KEY> <VALUE> and <KEY=VALUE>
+      const s1 = createTestIo(dir);
+      expect(await runCli(["env", "set", "OPENAI_API_KEY", "sk_test_secret_123"], s1.io)).toBe(0);
+      const s2 = createTestIo(dir);
+      expect(await runCli(["env", "set", "APP_MODE=staging"], s2.io)).toBe(0);
+
+      expect(existsSync(join(dir, ".andromedus", ".gitignore"))).toBe(true);
+      expect(existsSync(join(dir, ".andromedus", "env.json"))).toBe(true);
+
+      // Human list masks secret values by default
+      const listMasked = createTestIo(dir);
+      expect(await runCli(["env", "list"], listMasked.io)).toBe(0);
+      const maskedOut = listMasked.out.join("\n");
+      expect(maskedOut).toContain("OPENAI_API_KEY=");
+      expect(maskedOut).not.toContain("sk_test_secret_123");
+
+      // --reveal shows real values
+      const listRevealed = createTestIo(dir);
+      expect(await runCli(["env", "list", "--reveal"], listRevealed.io)).toBe(0);
+      expect(listRevealed.out.join("\n")).toContain("OPENAI_API_KEY=sk_test_secret_123");
+      expect(listRevealed.out.join("\n")).toContain("APP_MODE=staging");
+
+      // get returns exact value
+      const getIo = createTestIo(dir);
+      expect(await runCli(["env", "get", "OPENAI_API_KEY"], getIo.io)).toBe(0);
+      expect(getIo.out).toEqual(["sk_test_secret_123"]);
+
+      // Preview env is isolated from root env
+      const ps = createTestIo(dir);
+      expect(await runCli(["env", "set", "OPENAI_API_KEY", "sk_preview_999", "--preview", "feat/ai"], ps.io)).toBe(0);
+      expect(existsSync(join(dir, ".andromedus", "previews", "feat-ai", "env.json"))).toBe(true);
+
+      const pGet = createTestIo(dir);
+      expect(await runCli(["env", "get", "OPENAI_API_KEY", "--preview", "feat/ai"], pGet.io)).toBe(0);
+      expect(pGet.out).toEqual(["sk_preview_999"]);
+
+      // unset removes key
+      const u1 = createTestIo(dir);
+      expect(await runCli(["env", "unset", "APP_MODE", "--json"], u1.io)).toBe(0);
+      expect(JSON.parse(u1.out.join("\n")).removed).toBe(true);
+
+      const getMissing = createTestIo(dir);
+      expect(await runCli(["env", "get", "APP_MODE"], getMissing.io)).toBe(1);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("preview create/list/delete supports local branches, git HEAD auto-detect, and --cloud sandboxes", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "andromedus-preview-cli-"));
+    try {
+      // Simulate a git HEAD pointing to feat/realtime-sync
+      const { mkdirSync } = await import("node:fs");
+      mkdirSync(join(dir, ".git"), { recursive: true });
+      writeFileSync(join(dir, ".git", "HEAD"), "ref: refs/heads/feat/realtime-sync\n", "utf8");
+
+      // 1. Local preview auto-detecting git HEAD
+      const c1 = createTestIo(dir);
+      expect(await runCli(["preview", "create", "--json"], c1.io)).toBe(0);
+      const p1 = JSON.parse(c1.out.join("\n")).preview;
+      expect(p1.branch).toBe("feat/realtime-sync");
+      expect(p1.slug).toBe("feat-realtime-sync");
+      expect(p1.cloud).toBe(false);
+      expect(existsSync(join(dir, ".andromedus", "previews", "feat-realtime-sync", "preview.json"))).toBe(true);
+
+      // 2. Cloud preview via mocked /api/live/sandbox
+      let postedName = "";
+      const mockFetch = async (input: string | URL | Request, init?: RequestInit) => {
+        const url = String(input);
+        if (url.endsWith("/api/live/sandbox")) {
+          const body = JSON.parse(String(init?.body ?? "{}")) as { name: string };
+          postedName = body.name;
+          return new Response(
+            JSON.stringify({
+              project: {
+                id: "proj_prev_1",
+                slug: "app-pr-42",
+                name: body.name,
+                edgeUrl: "https://api.andromedus.dev",
+              },
+              credentials: {
+                publishableKey: "and_pub_prev_42",
+                secretKey: "and_sec_prev_42",
+                signingSecret: "and_jwt_prev_42",
+              },
+              claim: {
+                token: "clm_prev_42",
+                url: "https://andromedus.dev/claim/clm_prev_42",
+              },
+            }),
+            { status: 201, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response("not found", { status: 404 });
+      };
+
+      const c2 = createTestIo(dir);
+      expect(
+        await runCli(["preview", "create", "pr/42", "--cloud", "--project", "acme", "--json"], {
+          ...c2.io,
+          fetch: mockFetch,
+        }),
+      ).toBe(0);
+      expect(postedName).toBe("acme-pr-42");
+      const p2 = JSON.parse(c2.out.join("\n")).preview;
+      expect(p2.slug).toBe("pr-42");
+      expect(p2.cloud).toBe(true);
+      expect(p2.cloudSandbox.claim.url).toBe("https://andromedus.dev/claim/clm_prev_42");
+      expect(existsSync(join(dir, ".andromedus", "previews", "pr-42", "cloud.json"))).toBe(true);
+
+      // 3. List both previews
+      const listIo = createTestIo(dir);
+      expect(await runCli(["preview", "list", "--json"], listIo.io)).toBe(0);
+      const listed = JSON.parse(listIo.out.join("\n")).previews as Array<{ slug: string; cloud: boolean }>;
+      expect(listed.map((p) => p.slug)).toEqual(["feat-realtime-sync", "pr-42"]);
+
+      // 4. Delete one preview
+      const delIo = createTestIo(dir);
+      expect(await runCli(["preview", "delete", "pr/42", "--json"], delIo.io)).toBe(0);
+      expect(existsSync(join(dir, ".andromedus", "previews", "pr-42"))).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("full local workflow: fn list/run, schema diff/push/status, logs, export, preview dev env, and deploy", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "andromedus-phase2-cli-e2e-"));
+    try {
+      // 1. Scaffold backend & set project env var exposed on ctx.env
+      const initIo = createTestIo(dir);
+      expect(await runCli(["init", "--backend", "--project", "cli-live-app"], initIo.io)).toBe(0);
+
+      const envSetIo = createTestIo(dir);
+      expect(await runCli(["env", "set", "GREETING_PREFIX=HelloFromEnv"], envSetIo.io)).toBe(0);
+
+      // Add an env-reading query and a throwing mutation to test env injection + error logs
+      writeFileSync(
+        join(dir, "andromedus", "meta.ts"),
+        `import { v } from "andromedus/values";
+import { mutation, query } from "./_generated/server";
+
+export const greet = query({
+  args: { name: v.string() },
+  handler: async (ctx, { name }) => {
+    return (ctx.env.GREETING_PREFIX ?? "Hi") + ":" + name;
+  },
+});
+
+export const explode = mutation({
+  args: {},
+  handler: async () => {
+    throw new Error("expected_cli_failure");
+  },
+});
+`,
+        "utf8",
+      );
+      expect(await runCli(["codegen"], createTestIo(dir).io)).toBe(0);
+
+      // 2. `fn list` works locally even before any server starts
+      const localFnList = createTestIo(dir);
+      expect(await runCli(["fn", "list", "--json"], localFnList.io)).toBe(0);
+      const localManifest = JSON.parse(localFnList.out.join("\n"));
+      expect(localManifest.source).toBe("local");
+      expect(localManifest.manifest.queries.map((q: { path: string }) => q.path)).toContain("tasks:list");
+      expect(localManifest.manifest.queries.map((q: { path: string }) => q.path)).toContain("meta:greet");
+
+      // 3. `schema diff` works offline (against empty base) for both sqlite and postgres dialects
+      const diffPg = createTestIo(dir);
+      expect(await runCli(["schema", "diff", "--dialect", "postgres", "--json"], diffPg.io)).toBe(0);
+      const diffPgParsed = JSON.parse(diffPg.out.join("\n"));
+      expect(diffPgParsed.source).toBe("empty");
+      expect(diffPgParsed.statements.join("\n")).toContain("DOUBLE PRECISION");
+
+      // 4. `deploy --dry-run` validates and prints plan without network calls
+      const dryRunIo = createTestIo(dir);
+      expect(await runCli(["deploy", "--dry-run", "--json"], dryRunIo.io)).toBe(0);
+      const dryRun = JSON.parse(dryRunIo.out.join("\n"));
+      expect(dryRun.ok).toBe(true);
+      expect(dryRun.dryRun).toBe(true);
+      expect(dryRun.schema.tables).toEqual(["tasks"]);
+      expect(dryRun.counts.queries).toBe(2);
+
+      // 5. Start live local dev server via `andromedus dev --no-watch`
+      const ac = new AbortController();
+      let resolveStarted: (line: string) => void;
+      const startedPromise = new Promise<string>((r) => {
+        resolveStarted = r;
+      });
+      const devPromise = runCli(["dev", "--port", "0", "--no-watch", "--json"], {
+        cwd: dir,
+        env: {},
+        signal: ac.signal,
+        stdout: (line) => resolveStarted(line),
+        stderr: () => {},
+      });
+
+      const startup = JSON.parse(await startedPromise) as {
+        url: string;
+        project: string;
+        credentials: { secretKey: string };
+      };
+      const serverEnv = {
+        ANDROMEDUS_URL: startup.url,
+        ANDROMEDUS_PROJECT: startup.project,
+        ANDROMEDUS_SECRET_KEY: startup.credentials.secretKey,
+      };
+
+      try {
+        // 6. `fn list` from live server
+        const liveList = createTestIo(dir, serverEnv);
+        expect(await runCli(["fn", "list", "--json"], liveList.io)).toBe(0);
+        expect(JSON.parse(liveList.out.join("\n")).source).toBe("server");
+
+        // 7. `fn run` invokes query (reads .andromedus/env.json!) and mutation (auto-detecting kind)
+        const greetRun = createTestIo(dir, serverEnv);
+        expect(await runCli(["fn", "run", "meta:greet", '{"name":"Ada"}', "--json"], greetRun.io)).toBe(0);
+        const greetRes = JSON.parse(greetRun.out.join("\n"));
+        expect(greetRes.kind).toBe("query");
+        expect(greetRes.value).toBe("HelloFromEnv:Ada");
+
+        const createRun = createTestIo(dir, serverEnv);
+        expect(
+          await runCli(
+            ["fn", "run", "tasks:create", '{"title":"CLI Task","roomId":"main"}', "--json"],
+            createRun.io,
+          ),
+        ).toBe(0);
+        expect(JSON.parse(createRun.out.join("\n")).kind).toBe("mutation");
+
+        const listTasksRun = createTestIo(dir, serverEnv);
+        expect(await runCli(["fn", "run", "tasks:list", '{"roomId":"main"}', "--json"], listTasksRun.io)).toBe(0);
+        const listedTasks = JSON.parse(listTasksRun.out.join("\n")).value as Array<{ title: string }>;
+        expect(listedTasks.map((t) => t.title)).toEqual(["CLI Task"]);
+
+        // Trigger an error mutation so `logs --errors` has an error entry
+        const failRun = createTestIo(dir, serverEnv);
+        expect(await runCli(["fn", "run", "meta:explode", "{}", "--kind", "mutation"], failRun.io)).toBe(1);
+
+        // 8. `logs` and `logs --errors`
+        const allLogs = createTestIo(dir, serverEnv);
+        expect(await runCli(["logs", "--limit", "10", "--json"], allLogs.io)).toBe(0);
+        expect(JSON.parse(allLogs.out.join("\n")).logs.length).toBeGreaterThanOrEqual(4);
+
+        const errLogs = createTestIo(dir, serverEnv);
+        expect(await runCli(["logs", "--errors", "--json"], errLogs.io)).toBe(0);
+        const errEntries = JSON.parse(errLogs.out.join("\n")).logs as Array<{ path: string }>;
+        expect(errEntries.length).toBeGreaterThanOrEqual(1);
+        expect(errEntries.every((e) => e.path === "meta:explode")).toBe(true);
+
+        // 9. `schema status`, `schema diff` (with new column!), and `schema push`
+        const schemaStatus = createTestIo(dir, serverEnv);
+        expect(await runCli(["schema", "status", "--json"], schemaStatus.io)).toBe(0);
+        const statusBody = JSON.parse(schemaStatus.out.join("\n"));
+        expect(statusBody.version).toBe(1);
+        expect(statusBody.tables[0].name).toBe("tasks");
+        expect(statusBody.tables[0].rowCount).toBe(1);
+
+        // Add optional `priority` column to schema.ts
+        writeFileSync(
+          join(dir, "andromedus", "schema.ts"),
+          `import { defineSchema, defineTable } from "andromedus/schema";
+import { v } from "andromedus/values";
+
+export default defineSchema({
+  tasks: defineTable({
+    title: v.string(),
+    done: v.boolean(),
+    createdBy: v.optional(v.string()),
+    roomId: v.string(),
+    priority: v.optional(v.int()),
+  }).index("by_room", ["roomId"]),
+});
+`,
+          "utf8",
+        );
+
+        const diffLive = createTestIo(dir, serverEnv);
+        expect(await runCli(["schema", "diff", "--json"], diffLive.io)).toBe(0);
+        const diffLiveParsed = JSON.parse(diffLive.out.join("\n"));
+        expect(diffLiveParsed.source).toBe("remote");
+        expect(diffLiveParsed.statements.join("\n")).toContain('ADD COLUMN "priority"');
+
+        const pushIo = createTestIo(dir, serverEnv);
+        expect(await runCli(["schema", "push", "--json"], pushIo.io)).toBe(0);
+        const pushParsed = JSON.parse(pushIo.out.join("\n"));
+        expect(pushParsed.ok).toBe(true);
+        expect(pushParsed.appliedStatements.join("\n")).toContain("priority");
+
+        // 10. `deploy` (live local deploy: pushes schema + manifest)
+        const deployIo = createTestIo(dir, serverEnv);
+        expect(await runCli(["deploy", "--json"], deployIo.io)).toBe(0);
+        const deployParsed = JSON.parse(deployIo.out.join("\n"));
+        expect(deployParsed.ok).toBe(true);
+        expect(deployParsed.dryRun).toBe(false);
+        expect(deployParsed.manifestResult.version).toBeTruthy();
+
+        // 11. `export --out snapshot.json` from live server
+        const exportOutPath = join(dir, "backup", "snapshot.json");
+        const exportLive = createTestIo(dir, serverEnv);
+        expect(await runCli(["export", "--out", exportOutPath, "--json"], exportLive.io)).toBe(0);
+        const exportInfo = JSON.parse(exportLive.out.join("\n"));
+        expect(exportInfo.source).toBe("server");
+        const exportedFile = JSON.parse(readFileSync(exportOutPath, "utf8"));
+        expect(exportedFile.tables.tasks).toHaveLength(1);
+        expect(exportedFile.tables.tasks[0].title).toBe("CLI Task");
+      } finally {
+        ac.abort();
+        expect(await devPromise).toBe(0);
+      }
+
+      // 12. After server stops, `export` falls back directly to local `.andromedus/dev.db`!
+      const exportOffline = createTestIo(dir, {
+        ANDROMEDUS_URL: "http://127.0.0.1:1", // unreachable
+        ANDROMEDUS_PROJECT: "cli-live-app",
+        ANDROMEDUS_SECRET_KEY: "and_sec_dead",
+      });
+      expect(await runCli(["export"], exportOffline.io)).toBe(0);
+      const offlineSnap = JSON.parse(exportOffline.out.join("\n"));
+      expect(offlineSnap.tables.tasks).toHaveLength(1);
+      expect(offlineSnap.tables.tasks[0].title).toBe("CLI Task");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("dev --preview isolates DB, credentials, and preview env, and deploy --preview targets cloud preview", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "andromedus-preview-dev-"));
+    try {
+      expect(await runCli(["init", "--backend", "--project", "base-app"], createTestIo(dir).io)).toBe(0);
+      expect(await runCli(["env", "set", "GREETING=base"], createTestIo(dir).io)).toBe(0);
+      expect(await runCli(["env", "set", "GREETING=preview-branch", "--preview", "feat/x"], createTestIo(dir).io)).toBe(0);
+
+      writeFileSync(
+        join(dir, "andromedus", "envcheck.ts"),
+        `import { query } from "./_generated/server";
+export const greeting = query({
+  args: {},
+  handler: async (ctx) => ctx.env.GREETING ?? "missing",
+});
+`,
+        "utf8",
+      );
+      expect(await runCli(["codegen"], createTestIo(dir).io)).toBe(0);
+
+      // Run dev --preview feat/x --once --json -> creates isolated preview DB + credentials
+      const oncePrev = createTestIo(dir);
+      expect(await runCli(["dev", "--preview", "feat/x", "--once", "--json"], oncePrev.io)).toBe(0);
+      const prevInfo = JSON.parse(oncePrev.out.join("\n"));
+      expect(prevInfo.ok).toBe(true);
+      expect(prevInfo.preview).toBe("feat-x");
+      expect(prevInfo.dbPath).toContain(join(".andromedus", "previews", "feat-x", "dev.db"));
+      expect(existsSync(join(dir, ".andromedus", "previews", "feat-x", "local.json"))).toBe(true);
+      expect(existsSync(join(dir, ".andromedus", "local.json"))).toBe(false);
+
+      // Verify preview env override is injected into ctx.env during live dev --preview
+      const ac = new AbortController();
+      let resolveStart: (line: string) => void;
+      const startPromise = new Promise<string>((r) => {
+        resolveStart = r;
+      });
+      const devRun = runCli(["dev", "--preview", "feat/x", "--port", "0", "--no-watch", "--no-env", "--json"], {
+        cwd: dir,
+        env: {},
+        signal: ac.signal,
+        stdout: (line) => resolveStart(line),
+        stderr: () => {},
+      });
+      const started = JSON.parse(await startPromise) as {
+        url: string;
+        project: string;
+        credentials: { secretKey: string };
+      };
+      try {
+        const fnIo = createTestIo(dir, {
+          ANDROMEDUS_URL: started.url,
+          ANDROMEDUS_PROJECT: started.project,
+          ANDROMEDUS_SECRET_KEY: started.credentials.secretKey,
+        });
+        expect(await runCli(["fn", "run", "envcheck:greeting", "{}", "--json"], fnIo.io)).toBe(0);
+        expect(JSON.parse(fnIo.out.join("\n")).value).toBe("preview-branch");
+      } finally {
+        ac.abort();
+        expect(await devRun).toBe(0);
+      }
+
+      // Export directly from preview DB offline
+      const prevExport = createTestIo(dir);
+      expect(await runCli(["export", "--preview", "feat/x"], prevExport.io)).toBe(0);
+      const prevSnap = JSON.parse(prevExport.out.join("\n"));
+      expect(prevSnap.tables).toHaveProperty("tasks");
+
+      // Deploy to a cloud preview sandbox
+      const deployedUrls: string[] = [];
+      const mockFetch = async (input: string | URL | Request, init?: RequestInit) => {
+        const url = String(input);
+        deployedUrls.push(`${init?.method ?? "GET"} ${url}`);
+        if (url.endsWith("/api/live/sandbox")) {
+          return new Response(
+            JSON.stringify({
+              project: { id: "p_c1", slug: "base-app-pr-7", name: "base-app-pr-7", edgeUrl: "https://api.andromedus.dev" },
+              credentials: { publishableKey: "and_pub_c7", secretKey: "and_sec_c7", signingSecret: "and_jwt_c7" },
+              claim: { token: "clm_c7", url: "https://andromedus.dev/claim/clm_c7" },
+            }),
+            { status: 201, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (url.endsWith("/schema/apply")) {
+          return new Response(
+            JSON.stringify({ version: 1, appliedStatements: ["CREATE TABLE tasks"], warnings: [], destructiveChanges: [], tables: ["tasks"] }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (url.endsWith("/manifest")) {
+          return new Response(
+            JSON.stringify({ version: "v1", updatedAt: Date.now(), manifest: {} }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response("not found", { status: 404 });
+      };
+
+      expect(
+        await runCli(["preview", "create", "pr-7", "--cloud", "--json"], {
+          ...createTestIo(dir).io,
+          fetch: mockFetch,
+        }),
+      ).toBe(0);
+
+      const deployCloudPrev = createTestIo(dir);
+      expect(
+        await runCli(["deploy", "--preview", "pr-7", "--json"], {
+          ...deployCloudPrev.io,
+          fetch: mockFetch,
+        }),
+      ).toBe(0);
+      const deployRes = JSON.parse(deployCloudPrev.out.join("\n"));
+      expect(deployRes.ok).toBe(true);
+      expect(deployRes.target.project).toBe("base-app-pr-7");
+      expect(deployedUrls).toContain("POST https://api.andromedus.dev/v1/projects/base-app-pr-7/schema/apply");
+      expect(deployedUrls).toContain("POST https://api.andromedus.dev/v1/projects/base-app-pr-7/manifest");
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

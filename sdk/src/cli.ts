@@ -1,7 +1,33 @@
 #!/usr/bin/env node
-import { existsSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
-import { basename, join, resolve } from "node:path";
+import { randomBytes } from "node:crypto";
+import {
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import {
+  DEFAULT_FUNCTIONS_DIR,
+  resolveFunctionsDir,
+  runCodegen,
+  scaffoldBackendProject,
+} from "./codegen.js";
+import {
+  stageAndLoadFunctions,
+  type BackendCronManifestEntry,
+  type BackendFunctionManifestEntry,
+  type BackendHttpRouteManifestEntry,
+  type BackendManifest,
+  type BackendQueueManifestEntry,
+  type BackendReloadInfo,
+  type BackendWorkflowManifestEntry,
+  type StageAndLoadResult,
+} from "./dev-functions.js";
 import {
   detectProjectFrameworks,
   ensureAndromedusGitignore,
@@ -16,7 +42,29 @@ import {
   type WriteAndromedusEnvFileOptions,
   type WriteAndromedusEnvFileResult,
 } from "./dev-server.js";
-import { createClientToken, createLiveServer, type FetchLike } from "./server.js";
+import {
+  createDevStorage,
+  resolveJsonFallbackPath,
+  type DevExportSnapshot,
+} from "./dev-storage.js";
+import {
+  compileSchemaSql,
+  diffSchemas,
+  type SchemaDefinition,
+  type SchemaSnapshot,
+  type SqlDialect,
+  type TableSnapshot,
+} from "./schema.js";
+import {
+  AndromedusServer,
+  createClientToken,
+  createLiveServer,
+  type ApplySchemaResult,
+  type FetchLike,
+  type FunctionLogEntry,
+  type RuntimeSchemaSnapshot,
+} from "./server.js";
+import { AndromedusError } from "./types.js";
 
 export {
   detectProjectFrameworks,
@@ -36,7 +84,9 @@ export {
 const DEFAULT_EDGE_URL = "https://api.andromedus.dev";
 const DEFAULT_CONTROL_URL = "https://andromedus.dev";
 const CONSOLE_URL = "https://andromedus.dev";
-const CLI_VERSION = "0.2.2";
+const CLI_VERSION = "0.3.0";
+
+const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
 const BOOLEAN_FLAGS = new Set([
   "help",
@@ -48,11 +98,20 @@ const BOOLEAN_FLAGS = new Set([
   "no-env",
   "reset",
   "strict-port",
+  "backend",
+  "check",
+  "once",
+  "no-watch",
+  "errors",
+  "reveal",
+  "dry-run",
+  "all",
 ]);
 
 export interface AndromedusConfigFile {
   url?: string;
   project?: string;
+  functionsDir?: string;
 }
 
 export interface CloudSandboxProject {
@@ -86,6 +145,16 @@ export interface CloudSandboxRecord {
   claim: CloudSandboxClaim;
   limits?: Record<string, unknown>;
   createdAt?: string;
+}
+
+export interface PreviewRecord {
+  branch: string;
+  slug: string;
+  createdAt: string;
+  dbPath: string;
+  envPath: string;
+  cloud: boolean;
+  cloudSandbox?: CloudSandboxRecord | null;
 }
 
 interface ClaimStatusResponse {
@@ -195,7 +264,7 @@ export function parseDotEnv(content: string): Record<string, string> {
     if (eq <= 0) continue;
 
     const key = line.slice(0, eq).trim();
-    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) continue;
+    if (!ENV_KEY_RE.test(key)) continue;
 
     const rawVal = line.slice(eq + 1).trim();
     let value: string;
@@ -326,6 +395,420 @@ function saveCachedCloudSandbox(cwd: string, record: CloudSandboxRecord): string
   return path;
 }
 
+// ---------------------------------------------------------------------------
+// Project env (.andromedus/env.json) & preview branch helpers
+// ---------------------------------------------------------------------------
+
+function previewsRootDir(cwd: string): string {
+  return resolve(cwd, ".andromedus", "previews");
+}
+
+function previewDirPath(cwd: string, branchOrSlug: string): { slug: string; dir: string } {
+  const slug = sanitizeProjectSlug(branchOrSlug);
+  return { slug, dir: join(previewsRootDir(cwd), slug) };
+}
+
+function envStorePath(cwd: string, previewBranch?: string): { path: string; previewSlug: string | null } {
+  if (previewBranch) {
+    const { slug, dir } = previewDirPath(cwd, previewBranch);
+    return { path: join(dir, "env.json"), previewSlug: slug };
+  }
+  return { path: resolve(cwd, ".andromedus", "env.json"), previewSlug: null };
+}
+
+function readJsonEnvStore(filePath: string): Record<string, string> {
+  if (!existsSync(filePath)) return {};
+  try {
+    const parsed = JSON.parse(readFileSync(filePath, "utf8")) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    const out: Record<string, string> = {};
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      if (typeof v === "string") {
+        out[k] = v;
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function writeJsonEnvStore(cwd: string, filePath: string, vars: Record<string, string>): void {
+  ensureAndromedusGitignore(cwd);
+  mkdirSync(dirname(filePath), { recursive: true });
+  const sorted: Record<string, string> = {};
+  for (const key of Object.keys(vars).sort()) {
+    sorted[key] = vars[key]!;
+  }
+  writeFileSync(filePath, `${JSON.stringify(sorted, null, 2)}\n`, "utf8");
+}
+
+function loadProjectFunctionEnv(
+  cwd: string,
+  baseEnv: Record<string, string | undefined>,
+  previewBranch?: string,
+): Record<string, string | undefined> {
+  const projectVars = readJsonEnvStore(resolve(cwd, ".andromedus", "env.json"));
+  const previewVars = previewBranch
+    ? readJsonEnvStore(envStorePath(cwd, previewBranch).path)
+    : {};
+  return {
+    ...baseEnv,
+    ...projectVars,
+    ...previewVars,
+  };
+}
+
+function loadOrCreatePreviewCredentials(
+  cwd: string,
+  previewSlug: string,
+  projectOverride?: string,
+): LocalDevCredentials {
+  const { dir } = previewDirPath(cwd, previewSlug);
+  const credPath = join(dir, "local.json");
+  let existing: Partial<LocalDevCredentials> | null = null;
+  if (existsSync(credPath)) {
+    try {
+      const parsed = JSON.parse(readFileSync(credPath, "utf8")) as Partial<LocalDevCredentials>;
+      if (parsed && typeof parsed === "object") {
+        existing = parsed;
+      }
+    } catch {
+      existing = null;
+    }
+  }
+
+  const baseProject =
+    projectOverride ??
+    loadConfigFile(cwd)?.config.project ??
+    basename(resolve(cwd)) ??
+    "local-app";
+  const project = sanitizeProjectSlug(
+    projectOverride ?? existing?.project ?? `${baseProject}-${previewSlug}`,
+  );
+
+  const credentials: LocalDevCredentials = {
+    project,
+    projectId: existing?.projectId ?? `local_${project}`,
+    publishableKey: existing?.publishableKey ?? `and_pub_local_${randomBytes(16).toString("hex")}`,
+    secretKey: existing?.secretKey ?? `and_sec_local_${randomBytes(24).toString("hex")}`,
+    signingSecret: existing?.signingSecret ?? `and_jwt_local_${randomBytes(24).toString("hex")}`,
+    createdAt: existing?.createdAt ?? new Date().toISOString(),
+  };
+
+  ensureAndromedusGitignore(cwd);
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(credPath, `${JSON.stringify(credentials, null, 2)}\n`, "utf8");
+  return credentials;
+}
+
+function loadPreviewCloudSandbox(cwd: string, previewBranch: string): CloudSandboxRecord | null {
+  const { dir } = previewDirPath(cwd, previewBranch);
+  const path = join(dir, "cloud.json");
+  if (!existsSync(path)) return null;
+  try {
+    const parsed = JSON.parse(readFileSync(path, "utf8")) as CloudSandboxRecord;
+    if (!parsed || typeof parsed !== "object" || !parsed.project?.slug || !parsed.credentials) {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function detectGitBranch(cwd: string): string | null {
+  let current = resolve(cwd);
+  for (let depth = 0; depth < 8; depth += 1) {
+    const gitEntry = join(current, ".git");
+    if (existsSync(gitEntry)) {
+      let gitDir = gitEntry;
+      try {
+        const content = readFileSync(gitEntry, "utf8").trim();
+        const match = /^gitdir:\s*(.+)$/i.exec(content);
+        if (match?.[1]) {
+          gitDir = isAbsolute(match[1]) ? match[1] : resolve(current, match[1]);
+        }
+      } catch {
+        // `.git` is a directory, not a file
+      }
+      const headPath = join(gitDir, "HEAD");
+      if (existsSync(headPath)) {
+        try {
+          const head = readFileSync(headPath, "utf8").trim();
+          const refMatch = /^ref:\s*refs\/heads\/(.+)$/.exec(head);
+          if (refMatch?.[1]) return refMatch[1].trim();
+        } catch {
+          return null;
+        }
+      }
+      return null;
+    }
+    const parent = dirname(current);
+    if (parent === current) break;
+    current = parent;
+  }
+  return null;
+}
+
+function ensurePreviewMetadata(
+  cwd: string,
+  branch: string,
+  cloudRecord?: CloudSandboxRecord | null,
+): PreviewRecord {
+  const { slug, dir } = previewDirPath(cwd, branch);
+  ensureAndromedusGitignore(cwd);
+  mkdirSync(dir, { recursive: true });
+
+  const metaPath = join(dir, "preview.json");
+  let existing: Partial<PreviewRecord> | null = null;
+  if (existsSync(metaPath)) {
+    try {
+      existing = JSON.parse(readFileSync(metaPath, "utf8")) as Partial<PreviewRecord>;
+    } catch {
+      existing = null;
+    }
+  }
+
+  const dbPath = join(dir, "dev.db");
+  const envPath = join(dir, "env.json");
+  if (!existsSync(envPath)) {
+    writeFileSync(envPath, "{}\n", "utf8");
+  }
+
+  const existingCloud = cloudRecord !== undefined ? cloudRecord : loadPreviewCloudSandbox(cwd, slug);
+  if (cloudRecord) {
+    writeFileSync(join(dir, "cloud.json"), `${JSON.stringify(cloudRecord, null, 2)}\n`, "utf8");
+  }
+
+  const record: PreviewRecord = {
+    branch: existing?.branch ?? branch,
+    slug,
+    createdAt: existing?.createdAt ?? new Date().toISOString(),
+    dbPath,
+    envPath,
+    cloud: Boolean(existingCloud),
+  };
+  writeFileSync(metaPath, `${JSON.stringify(record, null, 2)}\n`, "utf8");
+
+  return {
+    ...record,
+    ...(existingCloud ? { cloudSandbox: existingCloud } : {}),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Schema, manifest & function loading helpers
+// ---------------------------------------------------------------------------
+
+function buildManifestFromLoaded(functionsDir: string, loaded: StageAndLoadResult): BackendManifest {
+  const queries: BackendFunctionManifestEntry[] = [];
+  const mutations: BackendFunctionManifestEntry[] = [];
+  const actions: BackendFunctionManifestEntry[] = [];
+
+  for (const path of [...loaded.functions.keys()].sort()) {
+    const fn = loaded.functions.get(path)!;
+    const colonIdx = path.lastIndexOf(":");
+    const module = colonIdx >= 0 ? path.slice(0, colonIdx) : path;
+    const name = colonIdx >= 0 ? path.slice(colonIdx + 1) : path;
+    const entry: BackendFunctionManifestEntry = {
+      path,
+      module,
+      name,
+      kind: fn.kind,
+      visibility: fn.visibility,
+      argsSchema: fn.argsSchemaJson,
+      ...(fn.returnsSchemaJson !== undefined ? { returnsSchema: fn.returnsSchemaJson } : {}),
+    };
+    if (fn.kind === "query") queries.push(entry);
+    else if (fn.kind === "mutation") mutations.push(entry);
+    else actions.push(entry);
+  }
+
+  const httpRoutes: BackendHttpRouteManifestEntry[] = (loaded.httpRouter?.routes ?? []).map((r) => ({
+    method: r.method,
+    ...(r.path !== undefined ? { path: r.path } : {}),
+    ...(r.pathPrefix !== undefined ? { pathPrefix: r.pathPrefix } : {}),
+  }));
+
+  const crons: BackendCronManifestEntry[] = (loaded.cronRegistry?.list() ?? []).map((c) => ({
+    name: c.name,
+    schedule: c.schedule,
+    functionPath: c.functionPath,
+    args: c.args,
+  }));
+
+  const queues: BackendQueueManifestEntry[] = [...loaded.queues.values()]
+    .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
+    .map((q) => ({
+      name: q.name,
+      path: q.path,
+      ...(q.def.maxRetries !== undefined ? { maxRetries: q.def.maxRetries } : {}),
+      ...(q.def.maxBatchSize !== undefined ? { maxBatchSize: q.def.maxBatchSize } : {}),
+      ...(q.def.backoff !== undefined ? { backoff: q.def.backoff } : {}),
+      ...(q.def.deadLetterQueue !== undefined ? { deadLetterQueue: q.def.deadLetterQueue } : {}),
+    }));
+
+  const workflows: BackendWorkflowManifestEntry[] = [...loaded.workflows.values()]
+    .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
+    .map((w) => ({
+      name: w.name,
+      path: w.path,
+      argsSchema: w.def.argsSchemaJson,
+      ...(w.def.returnsSchemaJson !== undefined ? { returnsSchema: w.def.returnsSchemaJson } : {}),
+    }));
+
+  const tables = loaded.schema ? Object.keys(loaded.schema.tables).sort() : [];
+  const version = `v${Date.now()}`;
+
+  return {
+    version,
+    reloadedAt: Date.now(),
+    functionsDir,
+    hasSchema: loaded.schema !== null,
+    tables,
+    queries,
+    mutations,
+    actions,
+    httpRoutes,
+    crons,
+    queues,
+    workflows,
+    errors: loaded.errors,
+  };
+}
+
+async function loadLocalBackendSnapshot(
+  cwd: string,
+  configuredDir?: string,
+): Promise<{ functionsDir: string; loaded: StageAndLoadResult; manifest: BackendManifest }> {
+  const functionsDir = resolveFunctionsDir(cwd, configuredDir);
+  if (!functionsDir) {
+    throw new Error(
+      "No Andromedus functions directory found. Pass --dir <dir> or run `andromedus init --backend`.",
+    );
+  }
+  const revision = Date.now() + Math.floor(Math.random() * 1000);
+  const loaded = await stageAndLoadFunctions({ cwd, functionsDir, revision });
+  try {
+    const manifest = buildManifestFromLoaded(functionsDir, loaded);
+    return { functionsDir, loaded, manifest };
+  } finally {
+    try {
+      rmSync(loaded.revDir, { recursive: true, force: true });
+    } catch {
+      // Best-effort cleanup of temp staged revision dir
+    }
+  }
+}
+
+function normalizeSchemaSnapshot(
+  raw: SchemaSnapshot | RuntimeSchemaSnapshot | null | undefined,
+): SchemaSnapshot | null {
+  if (!raw || typeof raw !== "object" || !raw.tables) return null;
+  if (Array.isArray(raw.tables)) {
+    const tables: Record<string, TableSnapshot> = {};
+    for (const t of raw.tables) {
+      if (t && typeof t === "object" && typeof t.name === "string") {
+        tables[t.name] = t;
+      }
+    }
+    return { version: 1, tables };
+  }
+  return {
+    version: 1,
+    tables: raw.tables as Record<string, TableSnapshot>,
+  };
+}
+
+async function applySchemaCompatible(
+  server: AndromedusServer,
+  schema: SchemaDefinition<any>,
+  secretKey: string,
+  fetchImpl?: FetchLike,
+): Promise<ApplySchemaResult> {
+  try {
+    return await server.schema.apply(schema);
+  } catch (err) {
+    // Local dev-server expects `tables` as Record<string, TableSnapshot>, whereas
+    // cloud edge runtime expects `tables` as TableSnapshot[] (sent by server.schema.apply).
+    if (
+      err instanceof AndromedusError &&
+      err.code === "invalid" &&
+      /tables.*object/i.test(err.message)
+    ) {
+      const fetchFn = fetchImpl ?? globalThis.fetch;
+      if (!fetchFn) throw err;
+      const res = await fetchFn(`${server.baseUrl}/schema/apply`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${secretKey}`,
+        },
+        body: JSON.stringify({ snapshot: schema.toSnapshot() }),
+      });
+      const parsed = await safeParseJsonResponse<Record<string, unknown>>(res);
+      if (!res.ok) {
+        const detail =
+          (typeof parsed?.message === "string" && parsed.message) ||
+          (typeof parsed?.error === "string" && parsed.error) ||
+          `HTTP ${res.status}`;
+        throw new AndromedusError("invalid", detail, { status: res.status });
+      }
+      return (parsed ?? {
+        version: 1,
+        appliedStatements: [],
+        warnings: [],
+        destructiveChanges: [],
+        tables: [],
+      }) as unknown as ApplySchemaResult;
+    }
+    throw err;
+  }
+}
+
+function formatDestructiveItem(item: unknown): string {
+  if (typeof item === "string") return item;
+  if (item && typeof item === "object" && typeof (item as { detail?: unknown }).detail === "string") {
+    return (item as { detail: string }).detail;
+  }
+  return JSON.stringify(item);
+}
+
+function manifestCounts(manifest: Record<string, unknown>) {
+  const arrLen = (key: string): number => (Array.isArray(manifest[key]) ? (manifest[key] as unknown[]).length : 0);
+  return {
+    tables: arrLen("tables"),
+    queries: arrLen("queries"),
+    mutations: arrLen("mutations"),
+    actions: arrLen("actions"),
+    httpRoutes: arrLen("httpRoutes"),
+    crons: arrLen("crons"),
+    queues: arrLen("queues"),
+    workflows: arrLen("workflows"),
+    errors: arrLen("errors"),
+  };
+}
+
+function formatManifestSummaryLines(manifest: BackendManifest, watching?: boolean): string[] {
+  const lines: string[] = [
+    `  Functions dir:   ${manifest.functionsDir}`,
+    `  Schema tables:   ${manifest.tables.length > 0 ? manifest.tables.join(", ") : "(none)"}`,
+    `  Functions:       ${manifest.queries.length} queries, ${manifest.mutations.length} mutations, ${manifest.actions.length} actions`,
+    `  HTTP / Crons:    ${manifest.httpRoutes.length} http routes, ${manifest.crons.length} crons, ${manifest.queues.length} queues, ${manifest.workflows.length} workflows`,
+  ];
+  if (watching !== undefined) {
+    lines.push(`  Watcher:         ${watching ? "active" : "disabled"}`);
+  }
+  if (manifest.errors.length > 0) {
+    lines.push(`  Load errors:     ${manifest.errors.length}`);
+    for (const err of manifest.errors) {
+      lines.push(`    - ${err.file}: ${err.message}`);
+    }
+  }
+  return lines;
+}
+
 function isTimestampExpired(iso: string | null | undefined): boolean {
   if (!iso) return false;
   const ts = Date.parse(iso);
@@ -373,7 +856,19 @@ function resolveRuntimeConfig(flags: Record<string, string | boolean>, io: CliIo
     envString(io.env, "ANDROMEDUS_JWT_SECRET") ??
     envString(io.env, "DURANGO_LIVE_JWT_SECRET");
 
-  return { url, project, secretKey, publishableKey, jwtSecret, configPath: file?.path ?? null };
+  const functionsDir =
+    flagString(flags, "dir") ??
+    file?.config.functionsDir;
+
+  return {
+    url,
+    project,
+    secretKey,
+    publishableKey,
+    jwtSecret,
+    functionsDir,
+    configPath: file?.path ?? null,
+  };
 }
 
 function parseJsonArg(raw: string, label: string): unknown {
@@ -403,14 +898,37 @@ function printHelp(stdout: (line: string) => void): void {
       "  andromedus <command> [options]",
       "",
       "Zero-account quickstart:",
-      "  dev [--port <n>] [--host <host>] [--project <slug>]    Start a local Andromedus dev server (no account)",
+      "  init [--backend] [--dir <dir>] [--project <slug>]      Initialize andromedus.json (and starter backend)",
+      "       [--url <url>] [--force]",
+      "  dev [--port <n>] [--host <host>] [--project <slug>]    Start local dev server with functions & hot reload",
+      "      [--dir <dir>] [--once] [--no-watch] [--preview <branch>]",
       "      [--db <path>] [--env-file <path>] [--no-env] [--reset] [--strict-port]",
       "  dev --cloud [--new] [--name <name>] [--env-file <path>] Provision a free temporary cloud sandbox + claim URL",
       "      [--control-url <url>] [--no-env]",
       "  claim [token] [--control-url <url>]                    Inspect claim status for your cloud sandbox",
       "",
-      "Project & runtime commands:",
-      "  init [--project <slug>] [--url <url>] [--force]        Create andromedus.json in this project",
+      "Backend-as-code (Phase 2):",
+      "  codegen [--dir <dir>] [--check]                        Generate typed _generated/{api,dataModel,server}.ts",
+      "  fn list [--dir <dir>]                                  List deployed or local queries, mutations, actions & routes",
+      "  fn run <path> [json-args] [--kind query|mutation|action]",
+      "                                                         Invoke a backend function directly",
+      "  schema diff [--dir <dir>] [--dialect sqlite|postgres]  Diff local schema.ts against target database",
+      "  schema push [--dir <dir>]                              Apply local schema.ts migrations to target server",
+      "  schema status                                          Show applied schema version & table row counts",
+      "  logs [--limit <n>] [--kind <kind>] [--path <fn>] [--errors]",
+      "                                                         Inspect recent function execution logs",
+      "  env list [--preview <branch>] [--reveal]               List project or preview environment variables",
+      "  env get <KEY> [--preview <branch>]                     Read a project or preview environment variable",
+      "  env set <KEY> <VALUE> | <KEY=VALUE> [--preview <branch>]",
+      "                                                         Set a project or preview environment variable",
+      "  env unset <KEY> [--preview <branch>]                   Remove a project or preview environment variable",
+      "  export [--out <file>] [--preview <branch>]             Export tables, schema & KV snapshot as JSON",
+      "  preview create [branch] [--cloud] [--control-url <url>] Create an isolated local or cloud preview branch",
+      "  preview list                                           List preview environments",
+      "  preview delete <branch>                                Delete a preview environment",
+      "  deploy [--dir <dir>] [--preview <branch>] [--dry-run]  Validate, codegen, and deploy schema & manifest",
+      "",
+      "Runtime primitives & ops:",
       "  status                                                 Show resolved project & environment config",
       "  health [--url <url>]                                   Ping the Andromedus edge runtime (/healthz)",
       "  console                                                Print the Andromedus web console URL",
@@ -476,6 +994,10 @@ async function waitForShutdown(signal?: AbortSignal): Promise<void> {
   });
 }
 
+// ---------------------------------------------------------------------------
+// Command handlers
+// ---------------------------------------------------------------------------
+
 async function runLocalDevCommand(flags: Record<string, string | boolean>, io: CliIo, asJson: boolean): Promise<number> {
   const portRaw = flagString(flags, "port");
   let port: number | undefined;
@@ -488,26 +1010,78 @@ async function runLocalDevCommand(flags: Record<string, string | boolean>, io: C
 
   const host = flagString(flags, "host");
   const project = flagString(flags, "project");
-  const dbPath = flagString(flags, "db");
+  const explicitDbPath = flagString(flags, "db");
   const envFile = flagString(flags, "env-file");
   const noEnv = flags["no-env"] === true;
   const reset = flags.reset === true;
   const strictPort = flags["strict-port"] === true;
+  const once = flags.once === true;
+  const noWatch = flags["no-watch"] === true;
+  const previewBranch = flagString(flags, "preview");
+  const explicitDir = flagString(flags, "dir");
+  const configFunctionsDir = loadConfigFile(io.cwd)?.config.functionsDir;
+  const functionsDirOpt = explicitDir ?? configFunctionsDir;
+
+  if (explicitDir) {
+    const resolvedExplicit = resolveFunctionsDir(io.cwd, explicitDir);
+    if (!resolvedExplicit) {
+      throw new Error(`Functions directory not found: ${resolve(io.cwd, explicitDir)}`);
+    }
+  }
+
+  let dbPath = explicitDbPath;
+  let previewSlug: string | null = null;
+  let previewCredentials: LocalDevCredentials | undefined;
+  let persistCredentials: boolean | undefined;
+
+  if (previewBranch) {
+    const meta = ensurePreviewMetadata(io.cwd, previewBranch);
+    previewSlug = meta.slug;
+    if (!dbPath) {
+      dbPath = meta.dbPath;
+    }
+    previewCredentials = loadOrCreatePreviewCredentials(io.cwd, meta.slug, project);
+    persistCredentials = false;
+  }
+
+  const functionEnv = loadProjectFunctionEnv(io.cwd, io.env, previewBranch);
+  const watchFunctions = !once && !noWatch;
+
+  const onFunctionsReload = (info: BackendReloadInfo) => {
+    if (asJson) return;
+    const filesLabel = info.changedFiles.length > 0 ? info.changedFiles.join(", ") : "functions";
+    const summary = `${info.manifest.queries.length}q/${info.manifest.mutations.length}m/${info.manifest.actions.length}a`;
+    io.stdout(`[andromedus] Reloaded ${filesLabel} (${info.manifest.version}) · ${summary}`);
+    for (const err of info.manifest.errors) {
+      io.stderr(`[andromedus] Reload error in ${err.file}: ${err.message}`);
+    }
+  };
 
   const devServer = await startLocalDevServer({
     cwd: io.cwd,
-    port,
+    port: once ? (port ?? 0) : port,
     host,
-    project,
+    project: previewCredentials?.project ?? project,
     dbPath,
     reset,
     strictPort,
+    persistCredentials,
+    credentials: previewCredentials,
+    tickIntervalMs: once ? 0 : undefined,
     fetch: io.fetch,
+    functionsDir: functionsDirOpt,
+    watchFunctions,
+    onFunctionsReload,
+    functionEnv,
   });
 
   try {
+    const manifest = devServer.backend ? devServer.backend.getManifest() : null;
+    const loadErrors = manifest?.errors ?? [];
+    const hasErrors = loadErrors.length > 0;
+
     let envResult: WriteAndromedusEnvFileResult | null = null;
-    if (!noEnv) {
+    if (!noEnv && (!once || envFile !== undefined)) {
       envResult = writeAndromedusEnvFile({
         cwd: io.cwd,
         envFile,
@@ -520,17 +1094,25 @@ async function runLocalDevCommand(flags: Record<string, string | boolean>, io: C
       });
     }
 
-    const configResult = writeConfigFile(
-      io.cwd,
-      { url: devServer.url, project: devServer.project },
-      true,
-    );
+    const configResult = once
+      ? { path: resolve(io.cwd, "andromedus.json"), written: false }
+      : writeConfigFile(
+          io.cwd,
+          {
+            url: devServer.url,
+            project: devServer.project,
+            ...(explicitDir && explicitDir !== DEFAULT_FUNCTIONS_DIR ? { functionsDir: explicitDir } : {}),
+          },
+          true,
+        );
 
     if (asJson) {
       io.stdout(
         JSON.stringify({
-          ok: true,
+          ok: !hasErrors,
           mode: "local",
+          once,
+          preview: previewSlug,
           url: devServer.url,
           wsUrl: devServer.wsUrl,
           host: devServer.host,
@@ -547,21 +1129,47 @@ async function runLocalDevCommand(flags: Record<string, string | boolean>, io: C
           frameworks: envResult?.frameworks ?? [],
           configFile: configResult.path,
           configCreated: configResult.written,
+          backend: manifest
+            ? {
+                functionsDir: manifest.functionsDir,
+                version: manifest.version,
+                watching: watchFunctions,
+                tables: manifest.tables,
+                counts: manifestCounts(manifest as unknown as Record<string, unknown>),
+                errors: manifest.errors,
+                manifest,
+              }
+            : null,
         }),
       );
     } else {
+      const header = once
+        ? "Andromedus one-shot sync complete"
+        : previewSlug
+          ? `Andromedus local dev server running (preview: ${previewSlug})`
+          : "Andromedus local dev server running (no account required)";
       const lines = [
-        `Andromedus local dev server running (no account required)`,
+        header,
         "",
         `  HTTP URL:        ${devServer.url}`,
         `  WebSocket URL:   ${devServer.wsUrl}`,
         `  Project:         ${devServer.project}`,
         `  Storage:         ${devServer.dbPath} (${devServer.storageBackend})`,
-        "",
-        `  Publishable key: ${devServer.credentials.publishableKey}`,
-        `  Secret key:      ${devServer.credentials.secretKey}`,
-        `  JWT secret:      ${devServer.credentials.signingSecret}`,
       ];
+      if (previewSlug) {
+        lines.push(`  Preview branch:  ${previewSlug}`);
+      }
+      if (manifest) {
+        lines.push("", ...formatManifestSummaryLines(manifest, watchFunctions));
+      }
+      if (!once) {
+        lines.push(
+          "",
+          `  Publishable key: ${devServer.credentials.publishableKey}`,
+          `  Secret key:      ${devServer.credentials.secretKey}`,
+          `  JWT secret:      ${devServer.credentials.signingSecret}`,
+        );
+      }
       if (envResult) {
         const fwSuffix = envResult.frameworks.length > 0 ? ` (${envResult.frameworks.join(", ")})` : "";
         lines.push("", `  Updated env:     ${envResult.path}${fwSuffix}`);
@@ -569,8 +1177,19 @@ async function runLocalDevCommand(flags: Record<string, string | boolean>, io: C
       if (configResult.written) {
         lines.push(`  Created config:  ${configResult.path}`);
       }
-      lines.push("", "Ready. Press Ctrl+C to stop.");
+      if (!once) {
+        lines.push("", "Ready. Press Ctrl+C to stop.");
+      }
       io.stdout(lines.join("\n"));
+      if (hasErrors) {
+        for (const err of loadErrors) {
+          io.stderr(`Error: ${err.file}: ${err.message}`);
+        }
+      }
+    }
+
+    if (once) {
+      return hasErrors ? 1 : 0;
     }
 
     await waitForShutdown(io.signal);
@@ -578,6 +1197,45 @@ async function runLocalDevCommand(flags: Record<string, string | boolean>, io: C
   } finally {
     await devServer.close();
   }
+}
+
+async function provisionCloudSandbox(
+  controlUrl: string,
+  sandboxName: string,
+  fetchFn: FetchLike,
+): Promise<CloudSandboxRecord> {
+  const res = await fetchFn(`${controlUrl}/api/live/sandbox`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Accept: "application/json",
+    },
+    body: JSON.stringify({ name: sandboxName }),
+  });
+
+  const parsed = await safeParseJsonResponse<{
+    project?: CloudSandboxProject;
+    credentials?: CloudSandboxCredentials;
+    claim?: CloudSandboxClaim;
+    limits?: Record<string, unknown>;
+    error?: string;
+    message?: string;
+  }>(res);
+
+  if (!res.ok || !parsed?.project || !parsed?.credentials || !parsed?.claim) {
+    const detail = parsed?.message ?? parsed?.error ?? `HTTP ${res.status}`;
+    throw new Error(`Failed to provision cloud sandbox at ${controlUrl}/api/live/sandbox: ${detail}`);
+  }
+
+  return {
+    controlUrl,
+    status: "claimable",
+    project: parsed.project,
+    credentials: parsed.credentials,
+    claim: parsed.claim,
+    limits: parsed.limits,
+    createdAt: new Date().toISOString(),
+  };
 }
 
 async function runCloudDevCommand(flags: Record<string, string | boolean>, io: CliIo, asJson: boolean): Promise<number> {
@@ -637,38 +1295,7 @@ async function runCloudDevCommand(flags: Record<string, string | boolean>, io: C
 
   if (!record) {
     const sandboxName = customName ?? (basename(resolve(io.cwd)) || "andromedus-sandbox");
-    const res = await fetchFn(`${controlUrl}/api/live/sandbox`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Accept: "application/json",
-      },
-      body: JSON.stringify({ name: sandboxName }),
-    });
-
-    const parsed = await safeParseJsonResponse<{
-      project?: CloudSandboxProject;
-      credentials?: CloudSandboxCredentials;
-      claim?: CloudSandboxClaim;
-      limits?: Record<string, unknown>;
-      error?: string;
-      message?: string;
-    }>(res);
-
-    if (!res.ok || !parsed?.project || !parsed?.credentials || !parsed?.claim) {
-      const detail = parsed?.message ?? parsed?.error ?? `HTTP ${res.status}`;
-      throw new Error(`Failed to provision cloud sandbox at ${controlUrl}/api/live/sandbox: ${detail}`);
-    }
-
-    record = {
-      controlUrl,
-      status: "claimable",
-      project: parsed.project,
-      credentials: parsed.credentials,
-      claim: parsed.claim,
-      limits: parsed.limits,
-      createdAt: new Date().toISOString(),
-    };
+    record = await provisionCloudSandbox(controlUrl, sandboxName, fetchFn);
     saveCachedCloudSandbox(io.cwd, record);
   }
 
@@ -825,6 +1452,922 @@ async function runClaimCommand(
   return 0;
 }
 
+async function runCodegenCommand(flags: Record<string, string | boolean>, io: CliIo, asJson: boolean): Promise<number> {
+  const cfg = resolveRuntimeConfig(flags, io);
+  const fnDir = resolveFunctionsDir(io.cwd, cfg.functionsDir);
+  if (!fnDir) {
+    throw new Error(
+      "No Andromedus functions directory found. Pass --dir <dir> or run `andromedus init --backend`.",
+    );
+  }
+  const check = flags.check === true;
+  const result = runCodegen(fnDir, { check });
+
+  if (asJson) {
+    io.stdout(JSON.stringify({ ok: !check || result.upToDate, check, ...result }, null, 2));
+  } else if (check) {
+    if (result.upToDate) {
+      io.stdout(`Codegen up to date (${result.files.length} files in ${result.dir}).`);
+    } else {
+      io.stderr(`Codegen out of date in ${result.dir}:`);
+      for (const file of result.changedFiles) {
+        io.stderr(`  - ${file}`);
+      }
+    }
+  } else if (result.changedFiles.length === 0) {
+    io.stdout(`Codegen up to date (${result.moduleCount} modules in ${result.dir}).`);
+  } else {
+    io.stdout(`Generated ${result.changedFiles.length} file(s) in ${result.dir}:`);
+    for (const file of result.changedFiles) {
+      io.stdout(`  - ${file}`);
+    }
+  }
+
+  return check && !result.upToDate ? 1 : 0;
+}
+
+async function runFnCommand(
+  sub: string | undefined,
+  arg1: string | undefined,
+  arg2: string | undefined,
+  flags: Record<string, string | boolean>,
+  io: CliIo,
+  asJson: boolean,
+): Promise<number> {
+  const cfg = resolveRuntimeConfig(flags, io);
+
+  if (sub === "list") {
+    let manifest: Record<string, unknown> | null = null;
+    let source: "server" | "local" = "server";
+
+    if (cfg.project && cfg.secretKey) {
+      try {
+        const server = createLiveServer({
+          url: cfg.url,
+          project: cfg.project,
+          secretKey: cfg.secretKey,
+          fetch: io.fetch,
+        });
+        manifest = await server.fn.manifest();
+        source = "server";
+      } catch {
+        manifest = null;
+      }
+    }
+
+    if (!manifest) {
+      const localDir = resolveFunctionsDir(io.cwd, cfg.functionsDir);
+      if (!localDir) {
+        throw new Error(
+          "Could not fetch manifest from server and no local functions directory was found. Start `andromedus dev`, configure credentials, or pass --dir <dir>.",
+        );
+      }
+      const local = await loadLocalBackendSnapshot(io.cwd, cfg.functionsDir);
+      manifest = local.manifest as unknown as Record<string, unknown>;
+      source = "local";
+    }
+
+    if (asJson) {
+      io.stdout(JSON.stringify({ ok: true, source, manifest }, null, 2));
+      return 0;
+    }
+
+    const queries = Array.isArray(manifest.queries) ? (manifest.queries as BackendFunctionManifestEntry[]) : [];
+    const mutations = Array.isArray(manifest.mutations) ? (manifest.mutations as BackendFunctionManifestEntry[]) : [];
+    const actions = Array.isArray(manifest.actions) ? (manifest.actions as BackendFunctionManifestEntry[]) : [];
+    const httpRoutes = Array.isArray(manifest.httpRoutes) ? (manifest.httpRoutes as BackendHttpRouteManifestEntry[]) : [];
+    const crons = Array.isArray(manifest.crons) ? (manifest.crons as BackendCronManifestEntry[]) : [];
+    const queues = Array.isArray(manifest.queues) ? (manifest.queues as BackendQueueManifestEntry[]) : [];
+    const workflows = Array.isArray(manifest.workflows) ? (manifest.workflows as BackendWorkflowManifestEntry[]) : [];
+
+    const lines: string[] = [`Andromedus functions (${source})`];
+    const pushSection = (title: string, items: string[]) => {
+      lines.push("", `${title} (${items.length}):`);
+      if (items.length === 0) {
+        lines.push("  (none)");
+      } else {
+        for (const item of items) lines.push(`  • ${item}`);
+      }
+    };
+
+    pushSection("Queries", queries.map((q) => `${q.path}${q.visibility === "internal" ? " [internal]" : ""}`));
+    pushSection("Mutations", mutations.map((m) => `${m.path}${m.visibility === "internal" ? " [internal]" : ""}`));
+    pushSection("Actions", actions.map((a) => `${a.path}${a.visibility === "internal" ? " [internal]" : ""}`));
+    pushSection(
+      "HTTP Routes",
+      httpRoutes.map((r) => `${r.method} ${r.path ?? `${r.pathPrefix ?? ""}*`}`),
+    );
+    pushSection(
+      "Crons",
+      crons.map((c) =>
+        `${c.name} -> ${c.functionPath} (${c.schedule.type === "interval" ? `every ${c.schedule.intervalMs}ms` : c.schedule.expression})`,
+      ),
+    );
+    if (queues.length > 0) {
+      pushSection("Queues", queues.map((q) => `${q.name} (${q.path})`));
+    }
+    if (workflows.length > 0) {
+      pushSection("Workflows", workflows.map((w) => `${w.name} (${w.path})`));
+    }
+
+    io.stdout(lines.join("\n"));
+    return 0;
+  }
+
+  if (sub === "run") {
+    if (!arg1) {
+      throw new Error("Usage: andromedus fn run <path> [json-args] [--kind query|mutation|action]");
+    }
+    const rawArgs = arg2 ?? flagString(flags, "args");
+    const parsedArgs = rawArgs !== undefined ? parseJsonArg(rawArgs, "[json-args]") : {};
+    if (parsedArgs === null || typeof parsedArgs !== "object" || Array.isArray(parsedArgs)) {
+      throw new Error("Function arguments must be a JSON object.");
+    }
+    const fnArgs = parsedArgs as Record<string, unknown>;
+    const server = requireServerClient(flags, io);
+
+    let kind = flagString(flags, "kind") as "query" | "mutation" | "action" | undefined;
+    if (kind !== undefined && kind !== "query" && kind !== "mutation" && kind !== "action") {
+      throw new Error(`Invalid --kind ${JSON.stringify(kind)}. Expected "query", "mutation", or "action".`);
+    }
+
+    let resolvedPath = arg1;
+    if (!kind) {
+      const manifest = await server.fn.manifest();
+      const candidates = [arg1];
+      if (!arg1.includes(":") && arg1.includes(".")) {
+        const lastDot = arg1.lastIndexOf(".");
+        candidates.push(`${arg1.slice(0, lastDot)}:${arg1.slice(lastDot + 1)}`);
+      }
+      const matchInList = (list: unknown): string | null => {
+        if (!Array.isArray(list)) return null;
+        for (const item of list) {
+          if (item && typeof item === "object" && typeof (item as { path?: unknown }).path === "string") {
+            const p = (item as { path: string }).path;
+            if (candidates.includes(p)) return p;
+          }
+        }
+        return null;
+      };
+
+      const matchedQ = matchInList(manifest.queries);
+      const matchedM = matchInList(manifest.mutations);
+      const matchedA = matchInList(manifest.actions);
+      if (matchedQ) {
+        kind = "query";
+        resolvedPath = matchedQ;
+      } else if (matchedM) {
+        kind = "mutation";
+        resolvedPath = matchedM;
+      } else if (matchedA) {
+        kind = "action";
+        resolvedPath = matchedA;
+      } else if (Array.isArray(manifest.functions)) {
+        for (const item of manifest.functions as Array<{ path?: string; kind?: string }>) {
+          if (item.path && candidates.includes(item.path)) {
+            if (item.kind === "query" || item.kind === "mutation" || item.kind === "action") {
+              kind = item.kind;
+              resolvedPath = item.path;
+              break;
+            }
+          }
+        }
+      }
+
+      if (!kind) {
+        throw new Error(
+          `Function ${JSON.stringify(arg1)} was not found in the server manifest. Pass --kind query|mutation|action to invoke explicitly.`,
+        );
+      }
+    }
+
+    const value = await server.fn[kind](resolvedPath, fnArgs);
+    if (asJson) {
+      io.stdout(JSON.stringify({ ok: true, kind, path: resolvedPath, value }, null, 2));
+    } else {
+      io.stdout(JSON.stringify(value, null, 2));
+    }
+    return 0;
+  }
+
+  throw new Error("Unknown fn subcommand. Use: list or run.");
+}
+
+async function runSchemaCommand(
+  sub: string | undefined,
+  flags: Record<string, string | boolean>,
+  io: CliIo,
+  asJson: boolean,
+): Promise<number> {
+  const cfg = resolveRuntimeConfig(flags, io);
+
+  if (sub === "diff") {
+    const dialectRaw = flagString(flags, "dialect") ?? "sqlite";
+    if (dialectRaw !== "sqlite" && dialectRaw !== "postgres") {
+      throw new Error(`Invalid --dialect ${JSON.stringify(dialectRaw)}. Expected "sqlite" or "postgres".`);
+    }
+    const dialect: SqlDialect = dialectRaw;
+
+    const local = await loadLocalBackendSnapshot(io.cwd, cfg.functionsDir);
+    if (!local.loaded.schema) {
+      const schemaErr = local.loaded.errors.find((e) => e.file.startsWith("schema."));
+      if (schemaErr) {
+        throw new Error(`Failed to load ${schemaErr.file}: ${schemaErr.message}`);
+      }
+      throw new Error(`No schema.ts found in ${local.functionsDir}.`);
+    }
+
+    let previousSnapshot: SchemaSnapshot | null = null;
+    let source: "remote" | "empty" = "empty";
+    if (cfg.project && cfg.secretKey) {
+      try {
+        const server = createLiveServer({
+          url: cfg.url,
+          project: cfg.project,
+          secretKey: cfg.secretKey,
+          fetch: io.fetch,
+        });
+        const current = await server.schema.get();
+        previousSnapshot = normalizeSchemaSnapshot(current.snapshot);
+        if (previousSnapshot) source = "remote";
+      } catch {
+        previousSnapshot = null;
+      }
+    }
+
+    const diff = diffSchemas(previousSnapshot, local.loaded.schema.toSnapshot(), dialect);
+
+    if (asJson) {
+      io.stdout(JSON.stringify({ ok: true, dialect, source, ...diff }, null, 2));
+      return 0;
+    }
+
+    const lines: string[] = [`Schema diff (${dialect}, base: ${source})`];
+    if (diff.statements.length === 0 && diff.destructiveChanges.length === 0) {
+      lines.push("  (no schema changes)");
+    } else {
+      if (diff.statements.length > 0) {
+        lines.push("", "SQL statements:");
+        for (const stmt of diff.statements) {
+          lines.push(`  ${stmt};`);
+        }
+      }
+      if (diff.warnings.length > 0) {
+        lines.push("", "Warnings:");
+        for (const w of diff.warnings) {
+          lines.push(`  ! ${w}`);
+        }
+      }
+      if (diff.destructiveChanges.length > 0) {
+        lines.push("", `Destructive changes skipped (${diff.destructiveChanges.length}):`);
+        for (const d of diff.destructiveChanges) {
+          lines.push(`  ✗ ${d.detail}`);
+        }
+      }
+    }
+    io.stdout(lines.join("\n"));
+    return 0;
+  }
+
+  if (sub === "push") {
+    const local = await loadLocalBackendSnapshot(io.cwd, cfg.functionsDir);
+    if (!local.loaded.schema) {
+      const schemaErr = local.loaded.errors.find((e) => e.file.startsWith("schema."));
+      if (schemaErr) {
+        throw new Error(`Failed to load ${schemaErr.file}: ${schemaErr.message}`);
+      }
+      throw new Error(`No schema.ts found in ${local.functionsDir}.`);
+    }
+    const server = requireServerClient(flags, io);
+    const result = await applySchemaCompatible(server, local.loaded.schema, cfg.secretKey!, io.fetch);
+
+    if (asJson) {
+      io.stdout(JSON.stringify({ ok: true, ...result }, null, 2));
+      return 0;
+    }
+
+    const lines = [
+      `Schema applied (version ${result.version})`,
+      `  Tables:     ${result.tables.length > 0 ? result.tables.join(", ") : "(none)"}`,
+      `  Statements: ${result.appliedStatements.length}`,
+    ];
+    for (const stmt of result.appliedStatements) {
+      lines.push(`    ${stmt};`);
+    }
+    if (result.warnings.length > 0) {
+      lines.push("", "  Warnings:");
+      for (const w of result.warnings) lines.push(`    ! ${w}`);
+    }
+    if (result.destructiveChanges.length > 0) {
+      lines.push("", "  Destructive changes skipped:");
+      for (const d of result.destructiveChanges) lines.push(`    ✗ ${formatDestructiveItem(d)}`);
+    }
+    io.stdout(lines.join("\n"));
+    return 0;
+  }
+
+  if (sub === "status") {
+    const server = requireServerClient(flags, io);
+    const info = await server.schema.get();
+    if (asJson) {
+      io.stdout(JSON.stringify({ ok: true, ...info }, null, 2));
+      return 0;
+    }
+
+    const lines = [
+      `Schema version: ${info.version}`,
+      `Updated at:     ${info.updatedAt ? new Date(info.updatedAt).toISOString() : "(never)"}`,
+      `Tables (${info.tables.length}):`,
+    ];
+    if (info.tables.length === 0) {
+      lines.push("  (none)");
+    } else {
+      for (const t of info.tables) {
+        const meta: string[] = [`${t.rowCount} row(s)`];
+        if (typeof t.columns === "number") meta.push(`${t.columns} cols`);
+        if (typeof t.indexes === "number") meta.push(`${t.indexes} indexes`);
+        lines.push(`  • ${t.name} (${meta.join(", ")})`);
+      }
+    }
+    io.stdout(lines.join("\n"));
+    return 0;
+  }
+
+  throw new Error("Unknown schema subcommand. Use: diff, push, or status.");
+}
+
+function isLogEntryError(entry: FunctionLogEntry): boolean {
+  if ("ok" in entry && entry.ok === false) return true;
+  if (typeof entry.status === "string" && entry.status.toLowerCase() === "error") return true;
+  if (typeof entry.error === "string" && entry.error.length > 0) return true;
+  return false;
+}
+
+async function runLogsCommand(flags: Record<string, string | boolean>, io: CliIo, asJson: boolean): Promise<number> {
+  const limitRaw = flagString(flags, "limit");
+  let limit: number | undefined;
+  if (limitRaw !== undefined) {
+    limit = Number(limitRaw);
+    if (!Number.isInteger(limit) || limit <= 0) {
+      throw new Error(`Invalid --limit value ${JSON.stringify(limitRaw)}. Expected a positive integer.`);
+    }
+  }
+  const kind = flagString(flags, "kind");
+  const path = flagString(flags, "path");
+  const onlyErrors = flags.errors === true;
+
+  const server = requireServerClient(flags, io);
+  let logs = await server.fn.logs({
+    ...(limit !== undefined ? { limit: onlyErrors ? Math.max(limit * 4, 200) : limit } : {}),
+    ...(kind ? { kind } : {}),
+    ...(path ? { path } : {}),
+    ...(onlyErrors ? { status: "error" } : {}),
+  });
+
+  if (onlyErrors) {
+    logs = logs.filter(isLogEntryError);
+    if (limit !== undefined) {
+      logs = logs.slice(0, limit);
+    }
+  }
+
+  if (asJson) {
+    io.stdout(JSON.stringify({ ok: true, logs }, null, 2));
+    return 0;
+  }
+
+  if (logs.length === 0) {
+    io.stdout("(no logs)");
+    return 0;
+  }
+
+  for (const entry of logs) {
+    const ts = typeof entry.ts === "number" ? new Date(entry.ts).toISOString() : "";
+    const errored = isLogEntryError(entry);
+    const badge = errored ? "ERR" : "OK ";
+    const dur = typeof entry.durationMs === "number" ? `${entry.durationMs}ms` : "-";
+    const errSuffix = errored && entry.error ? ` — ${entry.error}` : "";
+    io.stdout(`${ts} [${badge}] ${entry.kind.padEnd(10)} ${entry.path} (${dur})${errSuffix}`);
+  }
+  return 0;
+}
+
+function maskEnvValue(value: string): string {
+  return value.length === 0 ? "(empty)" : "••••••••";
+}
+
+async function runEnvCommand(
+  sub: string | undefined,
+  arg1: string | undefined,
+  arg2: string | undefined,
+  flags: Record<string, string | boolean>,
+  io: CliIo,
+  asJson: boolean,
+): Promise<number> {
+  const previewBranch = flagString(flags, "preview");
+  const { path: filePath, previewSlug } = envStorePath(io.cwd, previewBranch);
+
+  if (sub === "list") {
+    const vars = readJsonEnvStore(filePath);
+    const reveal = flags.reveal === true;
+    const keys = Object.keys(vars).sort();
+    const displayMap: Record<string, string> = {};
+    for (const k of keys) {
+      displayMap[k] = reveal ? vars[k]! : maskEnvValue(vars[k]!);
+    }
+
+    if (asJson) {
+      io.stdout(
+        JSON.stringify(
+          {
+            ok: true,
+            preview: previewSlug,
+            path: filePath,
+            revealed: reveal,
+            keys,
+            env: displayMap,
+          },
+          null,
+          2,
+        ),
+      );
+      return 0;
+    }
+
+    if (keys.length === 0) {
+      io.stdout(previewSlug ? `(no env variables set for preview "${previewSlug}")` : "(no env variables set)");
+      return 0;
+    }
+    for (const k of keys) {
+      io.stdout(`${k}=${displayMap[k]!}`);
+    }
+    return 0;
+  }
+
+  if (sub === "get") {
+    if (!arg1) {
+      throw new Error("Usage: andromedus env get <KEY> [--preview <branch>]");
+    }
+    const vars = readJsonEnvStore(filePath);
+    if (!Object.prototype.hasOwnProperty.call(vars, arg1)) {
+      throw new Error(`Environment variable ${JSON.stringify(arg1)} is not set.`);
+    }
+    const value = vars[arg1]!;
+    if (asJson) {
+      io.stdout(JSON.stringify({ ok: true, preview: previewSlug, key: arg1, value }, null, 2));
+    } else {
+      io.stdout(value);
+    }
+    return 0;
+  }
+
+  if (sub === "set") {
+    if (!arg1) {
+      throw new Error("Usage: andromedus env set <KEY> <VALUE> (or <KEY=VALUE>) [--preview <branch>]");
+    }
+    let key: string;
+    let value: string;
+    if (arg2 !== undefined) {
+      key = arg1;
+      value = arg2;
+    } else {
+      const eq = arg1.indexOf("=");
+      if (eq <= 0) {
+        throw new Error("Usage: andromedus env set <KEY> <VALUE> (or <KEY=VALUE>) [--preview <branch>]");
+      }
+      key = arg1.slice(0, eq);
+      value = arg1.slice(eq + 1);
+    }
+    if (!ENV_KEY_RE.test(key)) {
+      throw new Error(`Invalid environment variable name ${JSON.stringify(key)}.`);
+    }
+    const vars = readJsonEnvStore(filePath);
+    vars[key] = value;
+    writeJsonEnvStore(io.cwd, filePath, vars);
+
+    if (asJson) {
+      io.stdout(JSON.stringify({ ok: true, preview: previewSlug, path: filePath, key }, null, 2));
+    } else {
+      const scope = previewSlug ? ` (preview: ${previewSlug})` : "";
+      io.stdout(`Set ${key}${scope} in ${filePath}`);
+    }
+    return 0;
+  }
+
+  if (sub === "unset") {
+    if (!arg1) {
+      throw new Error("Usage: andromedus env unset <KEY> [--preview <branch>]");
+    }
+    const vars = readJsonEnvStore(filePath);
+    const removed = Object.prototype.hasOwnProperty.call(vars, arg1);
+    if (removed) {
+      delete vars[arg1];
+      writeJsonEnvStore(io.cwd, filePath, vars);
+    }
+    if (asJson) {
+      io.stdout(JSON.stringify({ ok: true, preview: previewSlug, path: filePath, key: arg1, removed }, null, 2));
+    } else {
+      io.stdout(removed ? `Unset ${arg1}` : `${arg1} was not set`);
+    }
+    return 0;
+  }
+
+  throw new Error("Unknown env subcommand. Use: list, get, set, or unset.");
+}
+
+async function runExportCommand(flags: Record<string, string | boolean>, io: CliIo, asJson: boolean): Promise<number> {
+  const outArg = flagString(flags, "out");
+  const previewBranch = flagString(flags, "preview");
+  const cfg = resolveRuntimeConfig(flags, io);
+  const fetchFn = io.fetch ?? globalThis.fetch;
+
+  let snapshot: DevExportSnapshot | Record<string, unknown> | null = null;
+  let source: "server" | "local-db" = "server";
+
+  const tryFetchExport = async (url: string, project: string, secretKey: string): Promise<boolean> => {
+    if (!fetchFn) return false;
+    try {
+      const server = createLiveServer({ url, project, secretKey, fetch: fetchFn });
+      const res = await fetchFn(`${server.baseUrl}/export`, {
+        method: "GET",
+        headers: {
+          Accept: "application/json",
+          Authorization: `Bearer ${secretKey}`,
+        },
+      });
+      if (!res.ok) return false;
+      const parsed = await safeParseJsonResponse<Record<string, unknown>>(res);
+      if (!parsed) return false;
+      snapshot = parsed;
+      source = "server";
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  if (previewBranch) {
+    const cloudPreview = loadPreviewCloudSandbox(io.cwd, previewBranch);
+    if (cloudPreview && !flagString(flags, "url")) {
+      const edgeUrl = (cloudPreview.project.edgeUrl || cloudPreview.project.endpointUrl || DEFAULT_EDGE_URL).replace(/\/+$/, "");
+      await tryFetchExport(edgeUrl, cloudPreview.project.slug, cloudPreview.credentials.secretKey);
+    }
+  } else if (cfg.project && cfg.secretKey) {
+    await tryFetchExport(cfg.url, cfg.project, cfg.secretKey);
+  }
+
+  if (!snapshot) {
+    const dbPath = previewBranch
+      ? join(previewDirPath(io.cwd, previewBranch).dir, "dev.db")
+      : resolve(io.cwd, ".andromedus", "dev.db");
+    const jsonFallback = resolveJsonFallbackPath(dbPath);
+    if (!existsSync(dbPath) && !existsSync(jsonFallback)) {
+      throw new Error(
+        previewBranch
+          ? `No exportable server or local database found for preview ${JSON.stringify(previewBranch)} (expected ${dbPath}).`
+          : `No reachable server and no local database found at ${dbPath}.`,
+      );
+    }
+    const storage = await createDevStorage({ dbPath, backend: "auto" });
+    try {
+      snapshot = storage.exportSnapshot();
+      source = "local-db";
+    } finally {
+      storage.close();
+    }
+  }
+
+  const formatted = JSON.stringify(snapshot, null, 2);
+
+  if (outArg) {
+    const outPath = isAbsolute(outArg) ? outArg : resolve(io.cwd, outArg);
+    mkdirSync(dirname(outPath), { recursive: true });
+    writeFileSync(outPath, `${formatted}\n`, "utf8");
+    const tableNames =
+      snapshot && typeof snapshot === "object" && "tables" in snapshot && snapshot.tables && typeof snapshot.tables === "object"
+        ? Object.keys(snapshot.tables as Record<string, unknown>).sort()
+        : [];
+    if (asJson) {
+      io.stdout(JSON.stringify({ ok: true, out: outPath, source, tables: tableNames }, null, 2));
+    } else {
+      io.stdout(`Exported snapshot (${source}) to ${outPath} (${tableNames.length} table(s))`);
+    }
+    return 0;
+  }
+
+  io.stdout(formatted);
+  return 0;
+}
+
+async function runPreviewCommand(
+  sub: string | undefined,
+  arg1: string | undefined,
+  flags: Record<string, string | boolean>,
+  io: CliIo,
+  asJson: boolean,
+): Promise<number> {
+  if (sub === "create") {
+    const rawBranch = arg1 ?? detectGitBranch(io.cwd);
+    if (!rawBranch) {
+      throw new Error(
+        "Missing branch name and could not detect git HEAD. Usage: andromedus preview create <branch> [--cloud]",
+      );
+    }
+
+    const useCloud = flags.cloud === true;
+    const slug = sanitizeProjectSlug(rawBranch);
+    let cloudRecord: CloudSandboxRecord | null = null;
+
+    if (useCloud) {
+      const fetchFn = io.fetch ?? globalThis.fetch;
+      if (!fetchFn) {
+        throw new Error("No `fetch` implementation available in this runtime.");
+      }
+      const controlUrl = resolveControlUrl(flags, io);
+      const baseProject =
+        flagString(flags, "project") ??
+        loadConfigFile(io.cwd)?.config.project ??
+        basename(resolve(io.cwd)) ??
+        "andromedus";
+      const sandboxName = `${baseProject}-${slug}`;
+      cloudRecord = await provisionCloudSandbox(controlUrl, sandboxName, fetchFn);
+    }
+
+    const record = ensurePreviewMetadata(io.cwd, rawBranch, cloudRecord);
+
+    if (asJson) {
+      io.stdout(JSON.stringify({ ok: true, preview: record }, null, 2));
+      return 0;
+    }
+
+    const lines = [
+      `Created preview "${record.slug}" (branch: ${record.branch})`,
+      `  DB path:   ${record.dbPath}`,
+      `  Env path:  ${record.envPath}`,
+    ];
+    if (record.cloudSandbox) {
+      const edgeUrl = (
+        record.cloudSandbox.project.edgeUrl ||
+        record.cloudSandbox.project.endpointUrl ||
+        DEFAULT_EDGE_URL
+      ).replace(/\/+$/, "");
+      lines.push(
+        `  Cloud URL: ${edgeUrl}`,
+        `  Project:   ${record.cloudSandbox.project.slug}`,
+        `  Claim URL: ${record.cloudSandbox.claim.url}`,
+      );
+    } else {
+      lines.push("", `Run locally with: andromedus dev --preview ${record.slug}`);
+    }
+    io.stdout(lines.join("\n"));
+    return 0;
+  }
+
+  if (sub === "list") {
+    const root = previewsRootDir(io.cwd);
+    const previews: PreviewRecord[] = [];
+    if (existsSync(root)) {
+      const entries = readdirSync(root, { withFileTypes: true }).sort((a, b) =>
+        a.name < b.name ? -1 : a.name > b.name ? 1 : 0,
+      );
+      for (const entry of entries) {
+        if (!entry.isDirectory()) continue;
+        const dir = join(root, entry.name);
+        const metaPath = join(dir, "preview.json");
+        let meta: Partial<PreviewRecord> = {};
+        if (existsSync(metaPath)) {
+          try {
+            meta = JSON.parse(readFileSync(metaPath, "utf8")) as Partial<PreviewRecord>;
+          } catch {
+            meta = {};
+          }
+        }
+        const cloudSandbox = loadPreviewCloudSandbox(io.cwd, entry.name);
+        previews.push({
+          branch: meta.branch ?? entry.name,
+          slug: meta.slug ?? entry.name,
+          createdAt: meta.createdAt ?? "",
+          dbPath: meta.dbPath ?? join(dir, "dev.db"),
+          envPath: meta.envPath ?? join(dir, "env.json"),
+          cloud: Boolean(cloudSandbox),
+          ...(cloudSandbox ? { cloudSandbox } : {}),
+        });
+      }
+    }
+
+    if (asJson) {
+      io.stdout(JSON.stringify({ ok: true, previews }, null, 2));
+      return 0;
+    }
+
+    if (previews.length === 0) {
+      io.stdout("(no previews)");
+      return 0;
+    }
+
+    for (const p of previews) {
+      const modeLabel = p.cloudSandbox
+        ? `cloud (${p.cloudSandbox.project.slug})`
+        : "local";
+      io.stdout(`• ${p.slug} [branch: ${p.branch}] — ${modeLabel}`);
+    }
+    return 0;
+  }
+
+  if (sub === "delete") {
+    if (!arg1) {
+      throw new Error("Usage: andromedus preview delete <branch>");
+    }
+    const { slug, dir } = previewDirPath(io.cwd, arg1);
+    if (!existsSync(dir)) {
+      throw new Error(`Preview ${JSON.stringify(slug)} does not exist.`);
+    }
+    rmSync(dir, { recursive: true, force: true });
+    if (asJson) {
+      io.stdout(JSON.stringify({ ok: true, branch: arg1, slug, deleted: true }, null, 2));
+    } else {
+      io.stdout(`Deleted preview "${slug}".`);
+    }
+    return 0;
+  }
+
+  throw new Error("Unknown preview subcommand. Use: create, list, or delete.");
+}
+
+async function runDeployCommand(flags: Record<string, string | boolean>, io: CliIo, asJson: boolean): Promise<number> {
+  const cfg = resolveRuntimeConfig(flags, io);
+  const dryRun = flags["dry-run"] === true;
+  const previewBranch = flagString(flags, "preview");
+
+  const fnDir = resolveFunctionsDir(io.cwd, cfg.functionsDir);
+  if (!fnDir) {
+    throw new Error(
+      "No Andromedus functions directory found. Pass --dir <dir> or run `andromedus init --backend`.",
+    );
+  }
+
+  const codegen = runCodegen(fnDir);
+  const local = await loadLocalBackendSnapshot(io.cwd, fnDir);
+
+  if (local.loaded.errors.length > 0) {
+    if (asJson) {
+      io.stdout(
+        JSON.stringify(
+          {
+            ok: false,
+            dryRun,
+            functionsDir: fnDir,
+            errors: local.loaded.errors,
+          },
+          null,
+          2,
+        ),
+      );
+    } else {
+      io.stderr(`Deploy aborted: ${local.loaded.errors.length} error(s) loading backend modules:`);
+      for (const err of local.loaded.errors) {
+        io.stderr(`  - ${err.file}: ${err.message}`);
+      }
+    }
+    return 1;
+  }
+
+  let targetUrl = cfg.url;
+  let targetProject = cfg.project;
+  let targetSecretKey = cfg.secretKey;
+  let previewSlug: string | null = null;
+
+  if (previewBranch) {
+    previewSlug = sanitizeProjectSlug(previewBranch);
+    const cloudPreview = loadPreviewCloudSandbox(io.cwd, previewBranch);
+    if (cloudPreview) {
+      targetUrl = (
+        flagString(flags, "url") ??
+        cloudPreview.project.edgeUrl ??
+        cloudPreview.project.endpointUrl ??
+        DEFAULT_EDGE_URL
+      ).replace(/\/+$/, "");
+      targetProject = flagString(flags, "project") ?? cloudPreview.project.slug;
+      targetSecretKey = flagString(flags, "secret-key") ?? cloudPreview.credentials.secretKey;
+    }
+  }
+
+  const schemaSnapshot = local.loaded.schema ? local.loaded.schema.toSnapshot() : null;
+  const counts = manifestCounts(local.manifest as unknown as Record<string, unknown>);
+
+  if (dryRun) {
+    const sqlStatements = schemaSnapshot ? compileSchemaSql(schemaSnapshot, "sqlite") : [];
+    const plan = {
+      ok: true,
+      dryRun: true,
+      preview: previewSlug,
+      target: {
+        url: targetUrl,
+        project: targetProject ?? null,
+      },
+      codegen,
+      counts,
+      schema: {
+        tables: local.manifest.tables,
+        statements: sqlStatements,
+      },
+      manifest: local.manifest,
+    };
+
+    if (asJson) {
+      io.stdout(JSON.stringify(plan, null, 2));
+    } else {
+      const lines = [
+        "Andromedus deploy dry-run",
+        "",
+        `  Target URL:      ${targetUrl}`,
+        `  Project:         ${targetProject ?? "(not configured)"}`,
+      ];
+      if (previewSlug) lines.push(`  Preview:         ${previewSlug}`);
+      lines.push(
+        "",
+        ...formatManifestSummaryLines(local.manifest),
+        "",
+        `  Schema SQL (${sqlStatements.length} statement(s)):`,
+      );
+      if (sqlStatements.length === 0) {
+        lines.push("    (none)");
+      } else {
+        for (const stmt of sqlStatements) {
+          lines.push(`    ${stmt};`);
+        }
+      }
+      io.stdout(lines.join("\n"));
+    }
+    return 0;
+  }
+
+  if (!targetProject) {
+    throw new Error(
+      "Missing project slug for deploy. Pass --project <slug>, set ANDROMEDUS_PROJECT, or run `andromedus init`.",
+    );
+  }
+  if (!targetSecretKey) {
+    throw new Error(
+      `Missing server API key for deploy. Pass --secret-key <key> or set ANDROMEDUS_SECRET_KEY (get one at ${CONSOLE_URL}).`,
+    );
+  }
+
+  const server = createLiveServer({
+    url: targetUrl,
+    project: targetProject,
+    secretKey: targetSecretKey,
+    fetch: io.fetch,
+  });
+
+  let schemaResult: ApplySchemaResult | null = null;
+  if (local.loaded.schema) {
+    schemaResult = await applySchemaCompatible(server, local.loaded.schema, targetSecretKey, io.fetch);
+  }
+
+  const manifestResult = await server.manifest.set(
+    local.manifest as unknown as Record<string, unknown>,
+    local.manifest.version,
+  );
+
+  if (asJson) {
+    io.stdout(
+      JSON.stringify(
+        {
+          ok: true,
+          dryRun: false,
+          preview: previewSlug,
+          target: { url: targetUrl, project: targetProject },
+          codegen,
+          counts,
+          schemaResult,
+          manifestResult,
+        },
+        null,
+        2,
+      ),
+    );
+  } else {
+    const lines = [
+      `Deployed to ${targetProject} (${targetUrl})`,
+      ...(previewSlug ? [`  Preview:         ${previewSlug}`] : []),
+      `  Version:         ${manifestResult.version}`,
+      ...(schemaResult
+        ? [
+            `  Schema version:  ${schemaResult.version} (${schemaResult.appliedStatements.length} statement(s), ${schemaResult.tables.length} table(s))`,
+          ]
+        : []),
+      ...formatManifestSummaryLines(local.manifest),
+    ];
+    io.stdout(lines.join("\n"));
+  }
+  return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Main CLI entry
+// ---------------------------------------------------------------------------
+
 export async function runCli(argv: readonly string[], customIo?: Partial<CliIo>): Promise<number> {
   const baseIo: CliIo = {
     stdout: customIo?.stdout ?? ((line) => process.stdout.write(`${line}\n`)),
@@ -870,21 +2413,83 @@ export async function runCli(argv: readonly string[], customIo?: Partial<CliIo>)
       return 0;
     }
 
+    if (cmd === "codegen") {
+      return await runCodegenCommand(flags, io, asJson);
+    }
+
+    if (cmd === "fn") {
+      return await runFnCommand(sub, arg1, arg2, flags, io, asJson);
+    }
+
+    if (cmd === "schema") {
+      return await runSchemaCommand(sub, flags, io, asJson);
+    }
+
+    if (cmd === "logs") {
+      return await runLogsCommand(flags, io, asJson);
+    }
+
+    if (cmd === "env") {
+      return await runEnvCommand(sub, arg1, arg2, flags, io, asJson);
+    }
+
+    if (cmd === "export") {
+      return await runExportCommand(flags, io, asJson);
+    }
+
+    if (cmd === "preview") {
+      return await runPreviewCommand(sub, arg1, flags, io, asJson);
+    }
+
+    if (cmd === "deploy") {
+      return await runDeployCommand(flags, io, asJson);
+    }
+
     if (cmd === "init") {
       const targetPath = resolve(io.cwd, "andromedus.json");
-      if (existsSync(targetPath) && flags.force !== true) {
+      const force = flags.force === true;
+      if (existsSync(targetPath) && !force) {
         throw new Error("andromedus.json already exists. Pass --force to overwrite.");
       }
       const cfg = resolveRuntimeConfig(flags, io);
+      const dirFlag = flagString(flags, "dir");
+      const withBackend = flags.backend === true;
+
       const nextConfig: AndromedusConfigFile = {
         url: cfg.url,
         project: flagString(flags, "project") ?? cfg.project ?? "my-app",
+        ...(withBackend && dirFlag && dirFlag !== DEFAULT_FUNCTIONS_DIR ? { functionsDir: dirFlag } : {}),
       };
       writeFileSync(targetPath, `${JSON.stringify(nextConfig, null, 2)}\n`, "utf8");
+
+      const backendResult = withBackend
+        ? scaffoldBackendProject(io.cwd, { dir: dirFlag, force })
+        : null;
+
       if (asJson) {
-        io.stdout(JSON.stringify({ ok: true, path: targetPath, config: nextConfig }, null, 2));
+        io.stdout(
+          JSON.stringify(
+            {
+              ok: true,
+              path: targetPath,
+              config: nextConfig,
+              ...(backendResult ? { backend: backendResult } : {}),
+            },
+            null,
+            2,
+          ),
+        );
       } else {
         io.stdout(`Created ${targetPath}`);
+        if (backendResult) {
+          io.stdout(`Scaffolded backend in ${backendResult.functionsDir}:`);
+          for (const f of backendResult.createdFiles) {
+            io.stdout(`  + ${f}`);
+          }
+          for (const f of backendResult.skippedFiles) {
+            io.stdout(`  · ${f} (kept existing)`);
+          }
+        }
         io.stdout("");
         io.stdout("Next steps:");
         io.stdout("  • Local dev (no account):  bunx andromedus dev");
@@ -897,10 +2502,12 @@ export async function runCli(argv: readonly string[], customIo?: Partial<CliIo>)
 
     if (cmd === "status") {
       const cfg = resolveRuntimeConfig(flags, io);
+      const detectedFnDir = resolveFunctionsDir(io.cwd, cfg.functionsDir);
       const summary = {
         url: cfg.url,
         project: cfg.project ?? null,
         configFile: cfg.configPath,
+        functionsDir: detectedFnDir,
         hasPublishableKey: Boolean(cfg.publishableKey),
         hasSecretKey: Boolean(cfg.secretKey),
         hasJwtSecret: Boolean(cfg.jwtSecret),
@@ -916,6 +2523,9 @@ export async function runCli(argv: readonly string[], customIo?: Partial<CliIo>)
         io.stdout(`Secret key:      ${summary.hasSecretKey ? "configured" : "not set"}`);
         io.stdout(`JWT secret:      ${summary.hasJwtSecret ? "configured" : "not set"}`);
         io.stdout(`Console:         ${summary.consoleUrl}`);
+        if (summary.functionsDir) {
+          io.stdout(`Functions dir:   ${summary.functionsDir}`);
+        }
       }
       return 0;
     }

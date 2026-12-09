@@ -3,6 +3,7 @@ export {
   AndromedusClientPool,
   DurangoLiveClient,
   DurangoLiveClientPool,
+  buildLiveHttpEndpoint,
   buildLiveWebSocketUrl,
   createAndromedusClient,
   createAndromedusClientPool,
@@ -10,9 +11,11 @@ export {
   createLiveClientPool,
   type AndromedusClientOptions,
   type AuthListener,
+  type ClientFetchLike,
   type DurangoLiveClientOptions,
   type ErrorListener,
   type EventListener,
+  type OptionalArgsTuple,
   type PresenceHandle,
   type PresenceListener,
   type ResyncListener,
@@ -20,6 +23,22 @@ export {
   type SubscribeHandlers,
   type TokenProvider,
 } from "./client.js";
+
+export {
+  FUNCTION_REF_SYMBOL,
+  anyApi,
+  getFunctionPath,
+  isFunctionReference,
+  makeFunctionReference,
+  type AnyApi,
+  type FunctionArgs,
+  type FunctionKind,
+  type FunctionReference,
+  type FunctionReturnType,
+  type FunctionVisibility,
+} from "./functions.js";
+
+export type { Id } from "./values.js";
 
 export {
   AndromedusError,

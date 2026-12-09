@@ -226,6 +226,15 @@ const POST_WORKFLOW_ROUTES = new Set([
   "/workflows/terminate",
 ]);
 
+const POST_DB_SCHEMA_MANIFEST_ROUTES = new Set([
+  "/schema/apply",
+  "/manifest",
+  "/db/query",
+  "/db/mutate",
+]);
+
+const GET_SCHEMA_MANIFEST_ROUTES = new Set(["/schema", "/manifest"]);
+
 export async function handleWorkerFetch(
   request: Request,
   env: LiveEnv,
@@ -607,6 +616,31 @@ export async function handleWorkerFetch(
         workflowId = validateWorkflowId(body.id.trim());
       }
       const hub = `wf:${workflowId}`;
+      const res = await forwardRpc(env, project, hub, "POST", `/__live${route.subpath}`, body);
+      return attachCorsToResponse(res, corsHeaders);
+    }
+
+    // GET /schema, /manifest
+    if (GET_SCHEMA_MANIFEST_ROUTES.has(route.subpath) && request.method === "GET") {
+      const hub = resolveHubName({
+        hub: url.searchParams.get("hub"),
+        shardKey: url.searchParams.get("shardKey"),
+        shardConfig: project.shardConfig,
+        maxShards: project.limits.maxShards,
+      });
+      const res = await forwardRpc(env, project, hub, "GET", `/__live${route.subpath}`);
+      return attachCorsToResponse(res, corsHeaders);
+    }
+
+    // POST /schema/apply, /manifest, /db/query, /db/mutate
+    if (POST_DB_SCHEMA_MANIFEST_ROUTES.has(route.subpath) && request.method === "POST") {
+      const body = await readOptionalJsonObject(request);
+      const hub = resolveHubName({
+        hub: typeof body.hub === "string" ? body.hub : undefined,
+        shardKey: typeof body.shardKey === "string" ? body.shardKey : undefined,
+        shardConfig: project.shardConfig,
+        maxShards: project.limits.maxShards,
+      });
       const res = await forwardRpc(env, project, hub, "POST", `/__live${route.subpath}`, body);
       return attachCorsToResponse(res, corsHeaders);
     }

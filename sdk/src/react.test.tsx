@@ -5,13 +5,21 @@ import { act, useState } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
 import {
+  AndromedusProvider,
   DurangoLiveProvider,
+  makeFunctionReference,
+  useLiveAction,
   useLiveAuth,
   useLiveEvent,
+  useLiveMutation,
   useLiveQuery,
   useLiveStatus,
   usePresence,
+  type ClientFetchLike,
+  type LiveActionHandle,
+  type LiveMutationHandle,
 } from "./react.js";
+import { AndromedusError } from "./types.js";
 import type {
   LiveEventMessage,
   ServerLiveMessage,
@@ -363,5 +371,319 @@ describe("React hooks & SSR", () => {
     });
 
     expect(container.textContent).toBe("Ada v2|1|Ada");
+  });
+
+  test("Phase 2 useLiveQuery(fnRef, args) fetches via RPC, auto-subscribes to __fn:table:* & __fn:reload, and refetches on invalidation", async () => {
+    const container = setupDom();
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false, staleTime: 60_000 } },
+    });
+
+    const listTasks = makeFunctionReference<
+      "query",
+      { roomId: string },
+      Array<{ _id: string; title: string }>
+    >("tasks:list");
+
+    const tasksState = [{ _id: "t1", title: "Alpha" }];
+    let rpcCalls = 0;
+    const mockFetch: ClientFetchLike = async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const body = typeof init?.body === "string" ? JSON.parse(init.body) : {};
+      expect(url).toContain("/fn/query");
+      expect(body.path).toBe("tasks:list");
+      expect(body.args).toEqual({ roomId: "r1" });
+      rpcCalls += 1;
+      return new Response(
+        JSON.stringify({ value: [...tasksState], tables: ["tasks"] }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    };
+
+    function TaskList() {
+      const q = useLiveQuery(listTasks, { roomId: "r1" });
+      return (
+        <div id="tasks">
+          {q.liveStatus}|{(q.data ?? []).map((t) => t.title).join(",")}
+        </div>
+      );
+    }
+
+    activeRoot = createRoot(container);
+    await act(async () => {
+      activeRoot!.render(
+        <QueryClientProvider client={queryClient}>
+          <AndromedusProvider
+            url="https://api.andromedus.dev"
+            project="demo"
+            publishableKey="and_pub_1"
+            WebSocket={MockReactWebSocket}
+            fetch={mockFetch}
+            lifecycle={{ subscribe: () => () => {} }}
+            pingIntervalMs={0}
+            idleCloseMs={0}
+          >
+            <TaskList />
+          </AndromedusProvider>
+        </QueryClientProvider>,
+      );
+      await flushUpdates();
+    });
+
+    expect(rpcCalls).toBe(1);
+    expect(MockReactWebSocket.instances).toHaveLength(1);
+    const ws = MockReactWebSocket.instances[0]!;
+
+    await act(async () => {
+      ws.simulateOpen();
+      await flushUpdates();
+    });
+
+    expect(container.textContent).toBe("connected|Alpha");
+    const subscribedTopics = (ws.sentJson() as Array<{ type: string; topic?: string }>)
+      .filter((m) => m.type === "subscribe")
+      .map((m) => m.topic);
+    expect(subscribedTopics).toContain("__fn:reload");
+    expect(subscribedTopics).toContain("__fn:table:tasks");
+
+    // Server invalidation on __fn:table:tasks triggers automatic refetch!
+    tasksState.push({ _id: "t2", title: "Beta" });
+    await act(async () => {
+      ws.simulateServerMessage({
+        type: "event",
+        topic: "__fn:table:tasks",
+        seq: 1,
+        kind: "invalidate",
+        event: "invalidate",
+        payload: null,
+        ts: Date.now(),
+      });
+      await flushUpdates();
+    });
+
+    expect(rpcCalls).toBe(2);
+    expect(container.textContent).toBe("connected|Alpha,Beta");
+
+    // Hot-reload invalidation on __fn:reload also refetches
+    tasksState.push({ _id: "t3", title: "Gamma" });
+    await act(async () => {
+      ws.simulateServerMessage({
+        type: "event",
+        topic: "__fn:reload",
+        seq: 1,
+        kind: "invalidate",
+        event: "reload",
+        payload: null,
+        ts: Date.now(),
+      });
+      await flushUpdates();
+    });
+
+    expect(rpcCalls).toBe(3);
+    expect(container.textContent).toBe("connected|Alpha,Beta,Gamma");
+  });
+
+  test('Phase 2 useLiveQuery(fnRef, "skip") skips fetch and WebSocket subscription cleanly', async () => {
+    const container = setupDom();
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    const listTasks = makeFunctionReference<
+      "query",
+      { roomId: string },
+      Array<{ _id: string; title: string }>
+    >("tasks:list");
+
+    let rpcCalls = 0;
+    const mockFetch: ClientFetchLike = async () => {
+      rpcCalls += 1;
+      return new Response(JSON.stringify({ value: [], tables: ["tasks"] }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    };
+
+    function SkippedView() {
+      const q = useLiveQuery(listTasks, "skip");
+      return (
+        <div id="skipped">
+          {q.fetchStatus}|{q.data === undefined ? "none" : "has"}
+        </div>
+      );
+    }
+
+    activeRoot = createRoot(container);
+    await act(async () => {
+      activeRoot!.render(
+        <QueryClientProvider client={queryClient}>
+          <AndromedusProvider
+            url="https://api.andromedus.dev"
+            project="demo"
+            WebSocket={MockReactWebSocket}
+            fetch={mockFetch}
+            lifecycle={{ subscribe: () => () => {} }}
+            pingIntervalMs={0}
+          >
+            <SkippedView />
+          </AndromedusProvider>
+        </QueryClientProvider>,
+      );
+      await flushUpdates();
+    });
+
+    expect(rpcCalls).toBe(0);
+    expect(MockReactWebSocket.instances).toHaveLength(0);
+    expect(container.textContent).toBe("idle|none");
+  });
+
+  test("Phase 2 useLiveMutation and useLiveAction support direct await, .mutate(), isPending, error, and reset()", async () => {
+    const container = setupDom();
+    const queryClient = new QueryClient();
+
+    const createTaskRef = makeFunctionReference<"mutation", { title: string }, { _id: string }>(
+      "tasks:create",
+    );
+    const summarizeRef = makeFunctionReference<"action", { id: string }, { summary: string }>(
+      "ai:summarize",
+    );
+
+    let failNextMutation = false;
+    let resolveDeferred: ((res: Response) => void) | null = null;
+    const mockFetch: ClientFetchLike = async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const body = typeof init?.body === "string" ? JSON.parse(init.body) : {};
+
+      if (url.includes("/fn/mutation")) {
+        if (failNextMutation) {
+          failNextMutation = false;
+          return new Response(
+            JSON.stringify({ error: "invalid", message: "Title cannot be empty" }),
+            { status: 400, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (body.args?.title === "Deferred") {
+          return new Promise<Response>((resolve) => {
+            resolveDeferred = resolve;
+          });
+        }
+        return new Response(JSON.stringify({ value: { _id: `id_${body.args?.title}` } }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+
+      if (url.includes("/fn/action")) {
+        return new Response(
+          JSON.stringify({ value: { summary: `Summary of ${body.args?.id}` } }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+
+      return new Response("Not found", { status: 404 });
+    };
+
+    const hookEvents: string[] = [];
+    let latestMut!: LiveMutationHandle<{ title: string }, { _id: string }>;
+    let latestAct!: LiveActionHandle<{ id: string }, { summary: string }>;
+
+    function Controls() {
+      const createTask = useLiveMutation(createTaskRef, {
+        onSuccess: (data) => {
+          hookEvents.push(`success:${data._id}`);
+        },
+        onError: (err) => {
+          hookEvents.push(`error:${err.code}`);
+        },
+        onSettled: () => {
+          hookEvents.push("settled");
+        },
+      });
+      const summarize = useLiveAction(summarizeRef);
+      latestMut = createTask;
+      latestAct = summarize;
+
+      return (
+        <div id="ctrl">
+          {String(createTask.isPending)}|{createTask.data?._id ?? "none"}|
+          {createTask.error?.message ?? "ok"}|{summarize.data?.summary ?? "no-sum"}
+        </div>
+      );
+    }
+
+    activeRoot = createRoot(container);
+    await act(async () => {
+      activeRoot!.render(
+        <QueryClientProvider client={queryClient}>
+          <AndromedusProvider
+            url="https://api.andromedus.dev"
+            project="demo"
+            WebSocket={MockReactWebSocket}
+            fetch={mockFetch}
+            lifecycle={{ subscribe: () => () => {} }}
+            pingIntervalMs={0}
+          >
+            <Controls />
+          </AndromedusProvider>
+        </QueryClientProvider>,
+      );
+      await flushUpdates();
+    });
+
+    expect(container.textContent).toBe("false|none|ok|no-sum");
+
+    // 1. Convex-style direct await
+    let created!: { _id: string };
+    await act(async () => {
+      created = await latestMut({ title: "First" });
+    });
+    expect(created).toEqual({ _id: "id_First" });
+    expect(container.textContent).toBe("false|id_First|ok|no-sum");
+    expect(hookEvents).toEqual(["success:id_First", "settled"]);
+
+    // 2. TanStack-style .mutate() with pending state
+    await act(async () => {
+      latestMut.mutate({ title: "Deferred" });
+      await flushUpdates();
+    });
+    expect(latestMut.isPending).toBe(true);
+    expect(container.textContent).toContain("true|");
+
+    await act(async () => {
+      resolveDeferred!(
+        new Response(JSON.stringify({ value: { _id: "id_Deferred" } }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      );
+      await flushUpdates();
+    });
+    expect(latestMut.isPending).toBe(false);
+    expect(latestMut.data).toEqual({ _id: "id_Deferred" });
+
+    // 3. Error handling & reset()
+    failNextMutation = true;
+    await act(async () => {
+      latestMut.mutate({ title: "" });
+      await flushUpdates();
+    });
+    expect(latestMut.error).toBeInstanceOf(AndromedusError);
+    expect(latestMut.error?.code).toBe("invalid");
+    expect(container.textContent).toContain("Title cannot be empty");
+    expect(hookEvents).toContain("error:invalid");
+
+    await act(async () => {
+      latestMut.reset();
+    });
+    expect(latestMut.error).toBeNull();
+    expect(latestMut.data).toBeUndefined();
+
+    // 4. useLiveAction direct await
+    let summary!: { summary: string };
+    await act(async () => {
+      summary = await latestAct({ id: "t42" });
+    });
+    expect(summary).toEqual({ summary: "Summary of t42" });
+    expect(container.textContent).toBe("false|none|ok|Summary of t42");
   });
 });

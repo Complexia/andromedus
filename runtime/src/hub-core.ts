@@ -7,6 +7,13 @@ import {
   verifyJwt,
 } from "./auth";
 import { resolveProjectLimits } from "./limits";
+import {
+  diffAndCompileSqliteSchema,
+  validateSchemaSnapshot,
+  validateTableName,
+  validateUserSqlQuery,
+  type SchemaSnapshot,
+} from "./schema-sql";
 import { DEFAULT_HUB } from "./sharding";
 import {
   INTERNAL_CONTEXT_HEADER,
@@ -71,16 +78,20 @@ const MAX_BACKOFF_MS = 60 * 60_000;
 const META_CONTEXT_KEY = "runtime_context";
 
 const IDENT_RE = /^[A-Za-z0-9][A-Za-z0-9:_./-]{0,127}$/;
+const TOPIC_RE = /^[A-Za-z0-9_][A-Za-z0-9:_./-]{0,127}$/;
 const QUEUE_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9:_.-]{0,79}$/;
 const WORKFLOW_ID_RE = /^[A-Za-z0-9][A-Za-z0-9:_.-]{0,89}$/;
 const DURATION_RE =
   /^\s*(\d+(?:\.\d+)?)\s*(ms|milliseconds?|s|secs?|seconds?|m|mins?|minutes?|h|hrs?|hours?|d|days?|w|weeks?)\s*$/i;
+const MAX_DB_MUTATE_STATEMENTS = 100;
+const MAX_DB_PARAMS_PER_STATEMENT = 500;
+const MAX_MANIFEST_VERSION_LENGTH = 128;
 
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
 
 export function validateTopic(topic: string): string {
-  if (typeof topic !== "string" || topic.length === 0 || topic.length > MAX_TOPIC_LENGTH || !IDENT_RE.test(topic)) {
+  if (typeof topic !== "string" || topic.length === 0 || topic.length > MAX_TOPIC_LENGTH || !TOPIC_RE.test(topic)) {
     throw new LiveError(
       "invalid",
       `Invalid topic ${JSON.stringify(topic)}: use 1-${MAX_TOPIC_LENGTH} chars from A-Z, a-z, 0-9, :, _, -, ., /.`,
@@ -864,6 +875,22 @@ export class StandaloneLiveHubCore {
     this.sql.exec(`
       CREATE INDEX IF NOT EXISTS live_workflow_events_lookup
       ON live_workflow_events(instance_id, event_type, consumed_at, id)
+    `);
+    this.sql.exec(`
+      CREATE TABLE IF NOT EXISTS _live_app_schema (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        version INTEGER NOT NULL,
+        snapshot_json TEXT NOT NULL,
+        updated_at INTEGER NOT NULL
+      )
+    `);
+    this.sql.exec(`
+      CREATE TABLE IF NOT EXISTS _live_app_manifest (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        version TEXT NOT NULL,
+        manifest_json TEXT NOT NULL,
+        updated_at INTEGER NOT NULL
+      )
     `);
 
     this.schemaInitialized = true;
@@ -3104,6 +3131,312 @@ export class StandaloneLiveHubCore {
   }
 
   // -------------------------------------------------------------------------
+  // Phase 2: App Schema, Manifest & Edge SQLite DB
+  // -------------------------------------------------------------------------
+
+  private normalizeSqlParams(params: unknown): unknown[] {
+    if (params === undefined || params === null) return [];
+    if (!Array.isArray(params)) {
+      throw new LiveError("invalid", "SQL params must be an array.");
+    }
+    if (params.length > MAX_DB_PARAMS_PER_STATEMENT) {
+      throw new LiveError("invalid", `SQL params exceed max limit (${MAX_DB_PARAMS_PER_STATEMENT}).`);
+    }
+    return params.map((value, idx) => {
+      if (value === undefined || value === null) return null;
+      if (typeof value === "string") return value;
+      if (typeof value === "number") {
+        if (!Number.isFinite(value)) {
+          throw new LiveError("invalid", `SQL parameter at index ${idx} must be a finite number.`);
+        }
+        return value;
+      }
+      if (typeof value === "boolean") return value ? 1 : 0;
+      if (value instanceof Uint8Array) return value;
+      throw new LiveError(
+        "invalid",
+        `Unsupported SQL parameter at index ${idx}: expected string, number, boolean, null, or Uint8Array.`,
+      );
+    });
+  }
+
+  applySchema(snapshot: SchemaSnapshot): {
+    version: number;
+    appliedStatements: string[];
+    warnings: string[];
+    destructiveChanges: string[];
+    tables: string[];
+  } {
+    const validated = validateSchemaSnapshot(snapshot);
+    const previousRow = this.sql.exec<{
+      version: number;
+      snapshot_json: string;
+      updated_at: number;
+    }>(`SELECT version, snapshot_json, updated_at FROM _live_app_schema WHERE id = 1`)[0];
+
+    const previousSnapshot = previousRow
+      ? safeParseJson<SchemaSnapshot | null>(previousRow.snapshot_json, null)
+      : null;
+
+    const diff = diffAndCompileSqliteSchema(previousSnapshot, validated);
+    const nextVersion = (previousRow?.version ?? 0) + 1;
+    const persistedSnapshot: SchemaSnapshot = { ...validated, version: nextVersion };
+    const serialized = serializeJsonPayload(
+      persistedSnapshot,
+      "schema snapshot",
+      this.context.limits.maxPayloadBytes,
+    );
+
+    for (const stmt of diff.statements) {
+      try {
+        this.sql.exec(stmt);
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        throw new LiveError("invalid", `Failed to apply schema DDL (${stmt}): ${message}`);
+      }
+    }
+
+    const updatedAt = this.now();
+    this.sql.exec(
+      `INSERT INTO _live_app_schema (id, version, snapshot_json, updated_at)
+       VALUES (1, ?, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET
+         version = excluded.version,
+         snapshot_json = excluded.snapshot_json,
+         updated_at = excluded.updated_at`,
+      nextVersion,
+      serialized,
+      updatedAt,
+    );
+
+    return {
+      version: nextVersion,
+      appliedStatements: diff.statements,
+      warnings: diff.warnings,
+      destructiveChanges: diff.destructiveChanges,
+      tables: diff.tables,
+    };
+  }
+
+  getSchema(): {
+    version: number;
+    snapshot: SchemaSnapshot | null;
+    updatedAt: number | null;
+    tables: Array<{ name: string; rowCount: number; columns: number; indexes: number }>;
+  } {
+    const row = this.sql.exec<{
+      version: number;
+      snapshot_json: string;
+      updated_at: number;
+    }>(`SELECT version, snapshot_json, updated_at FROM _live_app_schema WHERE id = 1`)[0];
+
+    if (!row) {
+      return {
+        version: 0,
+        snapshot: null,
+        updatedAt: null,
+        tables: [],
+      };
+    }
+
+    const snapshot = safeParseJson<SchemaSnapshot | null>(row.snapshot_json, null);
+    const tables: Array<{ name: string; rowCount: number; columns: number; indexes: number }> = [];
+
+    if (snapshot && Array.isArray(snapshot.tables)) {
+      for (const table of snapshot.tables) {
+        let rowCount = 0;
+        try {
+          const safeName = validateTableName(table.name);
+          const countRows = this.sql.exec<{ c: number }>(`SELECT COUNT(*) AS c FROM "${safeName}"`);
+          rowCount = Number(countRows[0]?.c ?? 0);
+        } catch {
+          rowCount = 0;
+        }
+        tables.push({
+          name: table.name,
+          rowCount,
+          columns: table.columns.length,
+          indexes: table.indexes.length,
+        });
+      }
+    }
+
+    return {
+      version: row.version,
+      snapshot,
+      updatedAt: row.updated_at,
+      tables,
+    };
+  }
+
+  setManifest(
+    manifest: Record<string, unknown>,
+    version?: string,
+  ): {
+    version: string;
+    updatedAt: number;
+    manifest: Record<string, unknown>;
+  } {
+    if (!manifest || typeof manifest !== "object" || Array.isArray(manifest)) {
+      throw new LiveError("invalid", "manifest must be a JSON object.");
+    }
+
+    const updatedAt = this.now();
+    let resolvedVersion: string;
+    if (version !== undefined) {
+      if (
+        typeof version !== "string" ||
+        version.trim().length === 0 ||
+        version.trim().length > MAX_MANIFEST_VERSION_LENGTH
+      ) {
+        throw new LiveError(
+          "invalid",
+          `Manifest version must be a non-empty string (max ${MAX_MANIFEST_VERSION_LENGTH} chars).`,
+        );
+      }
+      resolvedVersion = version.trim();
+    } else if (typeof manifest.version === "string" && manifest.version.trim().length > 0) {
+      resolvedVersion = manifest.version.trim().slice(0, MAX_MANIFEST_VERSION_LENGTH);
+    } else {
+      resolvedVersion = `v${updatedAt}`;
+    }
+
+    const serialized = serializeJsonPayload(manifest, "manifest", this.context.limits.maxPayloadBytes);
+    this.sql.exec(
+      `INSERT INTO _live_app_manifest (id, version, manifest_json, updated_at)
+       VALUES (1, ?, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET
+         version = excluded.version,
+         manifest_json = excluded.manifest_json,
+         updated_at = excluded.updated_at`,
+      resolvedVersion,
+      serialized,
+      updatedAt,
+    );
+
+    return {
+      version: resolvedVersion,
+      updatedAt,
+      manifest,
+    };
+  }
+
+  getManifest(): {
+    version: string | null;
+    updatedAt: number | null;
+    manifest: Record<string, unknown> | null;
+  } {
+    const row = this.sql.exec<{
+      version: string;
+      manifest_json: string;
+      updated_at: number;
+    }>(`SELECT version, manifest_json, updated_at FROM _live_app_manifest WHERE id = 1`)[0];
+
+    if (!row) {
+      return {
+        version: null,
+        updatedAt: null,
+        manifest: null,
+      };
+    }
+
+    return {
+      version: row.version,
+      updatedAt: row.updated_at,
+      manifest: safeParseJson<Record<string, unknown> | null>(row.manifest_json, null),
+    };
+  }
+
+  dbQuery(sql: string, params?: unknown[]): { rows: Record<string, unknown>[]; tables: string[] } {
+    const validated = validateUserSqlQuery(sql, "read");
+    const normalizedParams = this.normalizeSqlParams(params);
+    try {
+      const rows = this.sql.exec<Record<string, unknown>>(validated.sql, ...normalizedParams);
+      return { rows, tables: validated.tables };
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      throw new LiveError("invalid", `SQL query error: ${message}`);
+    }
+  }
+
+  dbMutate(
+    statements: Array<{ sql: string; params?: unknown[] }>,
+    invalidateTables?: string[],
+  ): {
+    results: Array<{ rows: Record<string, unknown>[]; tables: string[] }>;
+    invalidatedTables: string[];
+  } {
+    if (!Array.isArray(statements) || statements.length === 0) {
+      throw new LiveError("invalid", "db/mutate requires a non-empty statements array.");
+    }
+    if (statements.length > MAX_DB_MUTATE_STATEMENTS) {
+      throw new LiveError("invalid", `db/mutate exceeds max statements per call (${MAX_DB_MUTATE_STATEMENTS}).`);
+    }
+
+    const prepared: Array<{ sql: string; params: unknown[]; tables: string[]; mutatedTables: string[] }> = [];
+    for (let i = 0; i < statements.length; i++) {
+      const entry = statements[i];
+      if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+        throw new LiveError("invalid", `Statement at index ${i} must be an object with a sql string.`);
+      }
+      const validated = validateUserSqlQuery(entry.sql, "write");
+      const params = this.normalizeSqlParams(entry.params);
+      prepared.push({
+        sql: validated.sql,
+        params,
+        tables: validated.tables,
+        mutatedTables: validated.mutatedTables,
+      });
+    }
+
+    const extraTables: string[] = [];
+    if (invalidateTables !== undefined) {
+      if (!Array.isArray(invalidateTables)) {
+        throw new LiveError("invalid", "invalidateTables must be an array of table names.");
+      }
+      for (const t of invalidateTables) {
+        extraTables.push(validateTableName(t));
+      }
+    }
+
+    const results: Array<{ rows: Record<string, unknown>[]; tables: string[] }> = [];
+    for (let i = 0; i < prepared.length; i++) {
+      const stmt = prepared[i]!;
+      try {
+        const rows = this.sql.exec<Record<string, unknown>>(stmt.sql, ...stmt.params);
+        results.push({ rows, tables: stmt.tables });
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        throw new LiveError("invalid", `SQL mutation error at statement ${i}: ${message}`);
+      }
+    }
+
+    const invalidatedTables: string[] = [];
+    const seen = new Set<string>();
+    const addTable = (name: string) => {
+      const lower = name.toLowerCase();
+      if (!seen.has(lower)) {
+        seen.add(lower);
+        invalidatedTables.push(name);
+      }
+    };
+    for (const stmt of prepared) {
+      for (const table of stmt.mutatedTables) {
+        addTable(table);
+      }
+    }
+    for (const table of extraTables) {
+      addTable(table);
+    }
+
+    if (invalidatedTables.length > 0) {
+      this.invalidate(invalidatedTables.map((table) => `__fn:table:${table}`));
+    }
+
+    return { results, invalidatedTables };
+  }
+
+  // -------------------------------------------------------------------------
   // Stats
   // -------------------------------------------------------------------------
 
@@ -3344,6 +3677,31 @@ export class StandaloneLiveHubCore {
       if (pathname === "/__live/workflows/terminate" && request.method === "POST") {
         const body = await this.readJsonBody<{ id: string }>(request);
         return jsonResponse(await this.workflowTerminate(body.id));
+      }
+      if (pathname === "/__live/schema/apply" && request.method === "POST") {
+        const body = await this.readJsonBody<{ snapshot: SchemaSnapshot }>(request);
+        return jsonResponse(this.applySchema(body.snapshot));
+      }
+      if (pathname === "/__live/schema" && request.method === "GET") {
+        return jsonResponse(this.getSchema());
+      }
+      if (pathname === "/__live/manifest" && request.method === "POST") {
+        const body = await this.readJsonBody<{ manifest: Record<string, unknown>; version?: string }>(request);
+        return jsonResponse(this.setManifest(body.manifest, body.version));
+      }
+      if (pathname === "/__live/manifest" && request.method === "GET") {
+        return jsonResponse(this.getManifest());
+      }
+      if (pathname === "/__live/db/query" && request.method === "POST") {
+        const body = await this.readJsonBody<{ sql: string; params?: unknown[] }>(request);
+        return jsonResponse(this.dbQuery(body.sql, body.params));
+      }
+      if (pathname === "/__live/db/mutate" && request.method === "POST") {
+        const body = await this.readJsonBody<{
+          statements: Array<{ sql: string; params?: unknown[] }>;
+          invalidateTables?: string[];
+        }>(request);
+        return jsonResponse(this.dbMutate(body.statements, body.invalidateTables));
       }
 
       return errorResponse("not_found", "Unknown Durango Live endpoint.", 404);

@@ -1,0 +1,1518 @@
+import {
+  AndromedusError,
+  type AppendLogOptions,
+  type BackoffStrategy,
+  type InvalidateResult,
+  type LivePresencePeer,
+  type LiveRoutingOptions,
+  type LiveStateEntry,
+  type LiveUser,
+  type PublishInput,
+  type PublishResult,
+  type QueueBatchItem,
+  type QueueSendBatchOptions,
+  type QueueSendOptions,
+  type RateLimitResult,
+  type ScheduleOptions,
+  type ScheduledJob,
+  type StateDeleteOptions,
+  type StateLogEntry,
+  type StateWriteOptions,
+  type WorkflowCreateOptions,
+  type WorkflowInstanceDetail,
+  type WorkflowInstanceStatus,
+} from "./types.js";
+import type {
+  Doc,
+  GenericDataModel,
+  TableNamesInDataModel,
+} from "./schema.js";
+import {
+  validatorToJsonSchema,
+  type ArgsValidator,
+  type Id,
+  type Infer,
+  type StandardSchemaV1,
+  type Validator,
+} from "./values.js";
+
+// ---------------------------------------------------------------------------
+// Symbols & core function reference types
+// ---------------------------------------------------------------------------
+
+export const FUNCTION_REF_SYMBOL: unique symbol = Symbol.for(
+  "andromedus.functionRef",
+) as never;
+export const REGISTERED_FN_SYMBOL: unique symbol = Symbol.for(
+  "andromedus.registeredFn",
+) as never;
+export const HTTP_ROUTER_SYMBOL: unique symbol = Symbol.for(
+  "andromedus.httpRouter",
+) as never;
+export const CRON_REGISTRY_SYMBOL: unique symbol = Symbol.for(
+  "andromedus.cronRegistry",
+) as never;
+
+export type FunctionKind = "query" | "mutation" | "action";
+export type FunctionVisibility = "public" | "internal";
+
+export interface FunctionReference<
+  Kind extends FunctionKind = FunctionKind,
+  Visibility extends FunctionVisibility = "public",
+  Args = any,
+  Return = any,
+> {
+  readonly [FUNCTION_REF_SYMBOL]: true;
+  readonly _path: string;
+  readonly _kind?: Kind;
+  readonly _visibility?: Visibility;
+  readonly _args?: Args;
+  readonly _return?: Return;
+}
+
+export type FunctionArgs<Ref extends FunctionReference<any, any, any, any>> =
+  Ref extends FunctionReference<any, any, infer Args, any> ? Args : never;
+
+export type FunctionReturnType<Ref extends FunctionReference<any, any, any, any>> =
+  Ref extends FunctionReference<any, any, any, infer Return> ? Return : never;
+
+export function makeFunctionReference<
+  Kind extends FunctionKind = FunctionKind,
+  Args = Record<string, unknown>,
+  Return = unknown,
+  Visibility extends FunctionVisibility = "public",
+>(path: string): FunctionReference<Kind, Visibility, Args, Return> {
+  if (typeof path !== "string" || path.trim().length === 0) {
+    throw new AndromedusError(
+      "invalid",
+      "makeFunctionReference() requires a non-empty function path (e.g. \"tasks:list\").",
+    );
+  }
+  return Object.freeze({
+    [FUNCTION_REF_SYMBOL]: true as const,
+    _path: path.trim(),
+  }) as FunctionReference<Kind, Visibility, Args, Return>;
+}
+
+export function isFunctionReference(
+  value: unknown,
+): value is FunctionReference<any, any, any, any> {
+  if (typeof value !== "object" || value === null) return false;
+  const record = value as Record<PropertyKey, unknown>;
+  return record[FUNCTION_REF_SYMBOL] === true && typeof record._path === "string";
+}
+
+export function getFunctionPath(
+  ref: FunctionReference<any, any, any, any> | string,
+): string {
+  if (typeof ref === "string") {
+    const trimmed = ref.trim();
+    if (!trimmed) {
+      throw new AndromedusError("invalid", "Function path must be a non-empty string.");
+    }
+    return trimmed;
+  }
+  if (isFunctionReference(ref)) {
+    return ref._path;
+  }
+  throw new AndromedusError(
+    "invalid",
+    "Expected a FunctionReference or function path string.",
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Recursive `anyApi` Proxy
+// ---------------------------------------------------------------------------
+
+function formatProxyPath(segments: readonly string[]): string {
+  if (segments.length === 0) return "";
+  if (segments.length === 1) return segments[0]!;
+  const modulePath = segments.slice(0, -1).join("/");
+  const exportName = segments[segments.length - 1]!;
+  return `${modulePath}:${exportName}`;
+}
+
+const NODE_INSPECT_CUSTOM = Symbol.for("nodejs.util.inspect.custom");
+
+function createApiProxy(segments: readonly string[]): AnyApi {
+  const path = formatProxyPath(segments);
+  const isRef = segments.length >= 2;
+  const target: Record<PropertyKey, unknown> = {};
+
+  return new Proxy(target, {
+    get(_target, prop) {
+      if (prop === FUNCTION_REF_SYMBOL) {
+        return isRef ? true : undefined;
+      }
+      if (prop === "_path") {
+        return path;
+      }
+      if (prop === "then" || prop === "catch" || prop === "finally") {
+        return undefined;
+      }
+      if (
+        prop === "$$typeof" ||
+        prop === "__esModule" ||
+        prop === "asymmetricMatch" ||
+        prop === "nodeType" ||
+        prop === "constructor"
+      ) {
+        return undefined;
+      }
+      if (prop === "toJSON") {
+        return () => path;
+      }
+      if (prop === "toString" || prop === Symbol.toPrimitive) {
+        return () => path;
+      }
+      if (prop === Symbol.toStringTag) {
+        return "AndromedusFunctionReference";
+      }
+      if (prop === "inspect" || prop === NODE_INSPECT_CUSTOM) {
+        return () => `FunctionReference(${path || "<root>"})`;
+      }
+      if (typeof prop === "symbol") {
+        return undefined;
+      }
+      return createApiProxy([...segments, prop]);
+    },
+    has(_target, prop) {
+      if (prop === FUNCTION_REF_SYMBOL) return isRef;
+      if (prop === "_path") return isRef;
+      return false;
+    },
+  }) as unknown as AnyApi;
+}
+
+export type AnyApi = Record<string, any>;
+
+export const anyApi: AnyApi = createApiProxy([]);
+
+// ---------------------------------------------------------------------------
+// Module API & visibility filtering types
+// ---------------------------------------------------------------------------
+
+export type RegisteredFunctionToReference<Fn> =
+  Fn extends RegisteredFunction<infer Kind, infer Vis, infer Args, infer Return>
+    ? FunctionReference<Kind, Vis, Args, Return>
+    : never;
+
+type ModuleExportsToRefs<Mod> = {
+  [K in keyof Mod as RegisteredFunctionToReference<Mod[K]> extends never
+    ? never
+    : K]: RegisteredFunctionToReference<Mod[K]>;
+};
+
+type ExpandModulePath<Path extends string, Value> =
+  Path extends `${infer Head}/${infer Tail}`
+    ? { [K in Head]: ExpandModulePath<Tail, Value> }
+    : { [K in Path]: Value };
+
+type UnionToIntersection<U> = (U extends any ? (k: U) => void : never) extends (
+  k: infer I,
+) => void
+  ? I
+  : never;
+
+type MergeApiTree<T> =
+  T extends FunctionReference<any, any, any, any>
+    ? T
+    : T extends Record<string, any>
+      ? { [K in keyof T]: MergeApiTree<T[K]> }
+      : T;
+
+export type ApiFromModules<
+  Modules extends Record<string, Record<string, unknown>>,
+> = MergeApiTree<
+  UnionToIntersection<
+    {
+      [K in keyof Modules & string]: ExpandModulePath<
+        K,
+        ModuleExportsToRefs<Modules[K]>
+      >;
+    }[keyof Modules & string]
+  >
+>;
+
+type FilterApiBranch<T, Vis extends FunctionVisibility> =
+  T extends FunctionReference<any, infer V, any, any>
+    ? V extends Vis
+      ? T
+      : never
+    : T extends Record<string, any>
+      ? {
+          [K in keyof T as FilterApiBranch<T[K], Vis> extends never
+            ? never
+            : keyof FilterApiBranch<T[K], Vis> extends never
+              ? never
+              : K]: FilterApiBranch<T[K], Vis>;
+        }
+      : never;
+
+export type FilterApi<Api, Visibility extends FunctionVisibility> = FilterApiBranch<
+  Api,
+  Visibility
+>;
+
+// ---------------------------------------------------------------------------
+// Query AST: IndexRangeBuilder, FilterBuilder, FilterExpression
+// ---------------------------------------------------------------------------
+
+export type IndexRangeOp =
+  | { readonly op: "eq"; readonly field: string; readonly value: unknown }
+  | { readonly op: "gt"; readonly field: string; readonly value: unknown }
+  | { readonly op: "gte"; readonly field: string; readonly value: unknown }
+  | { readonly op: "lt"; readonly field: string; readonly value: unknown }
+  | { readonly op: "lte"; readonly field: string; readonly value: unknown };
+
+export interface IndexRangeBuilder {
+  readonly clauses: readonly IndexRangeOp[];
+  eq(field: string, value: unknown): IndexRangeBuilder;
+  gt(field: string, value: unknown): IndexRangeBuilder;
+  gte(field: string, value: unknown): IndexRangeBuilder;
+  lt(field: string, value: unknown): IndexRangeBuilder;
+  lte(field: string, value: unknown): IndexRangeBuilder;
+}
+
+export function createIndexRangeBuilder(
+  clauses: readonly IndexRangeOp[] = [],
+): IndexRangeBuilder {
+  const frozen = Object.freeze([...clauses]);
+  return Object.freeze({
+    clauses: frozen,
+    eq: (field: string, value: unknown) =>
+      createIndexRangeBuilder([...frozen, { op: "eq", field, value }]),
+    gt: (field: string, value: unknown) =>
+      createIndexRangeBuilder([...frozen, { op: "gt", field, value }]),
+    gte: (field: string, value: unknown) =>
+      createIndexRangeBuilder([...frozen, { op: "gte", field, value }]),
+    lt: (field: string, value: unknown) =>
+      createIndexRangeBuilder([...frozen, { op: "lt", field, value }]),
+    lte: (field: string, value: unknown) =>
+      createIndexRangeBuilder([...frozen, { op: "lte", field, value }]),
+  });
+}
+
+export type FilterValueExpr =
+  | { readonly type: "field"; readonly path: string }
+  | { readonly type: "literal"; readonly value: unknown };
+
+export type FilterExpression =
+  | { readonly type: "eq"; readonly left: FilterValueExpr; readonly right: FilterValueExpr }
+  | { readonly type: "neq"; readonly left: FilterValueExpr; readonly right: FilterValueExpr }
+  | { readonly type: "gt"; readonly left: FilterValueExpr; readonly right: FilterValueExpr }
+  | { readonly type: "gte"; readonly left: FilterValueExpr; readonly right: FilterValueExpr }
+  | { readonly type: "lt"; readonly left: FilterValueExpr; readonly right: FilterValueExpr }
+  | { readonly type: "lte"; readonly left: FilterValueExpr; readonly right: FilterValueExpr }
+  | { readonly type: "in"; readonly left: FilterValueExpr; readonly values: readonly unknown[] }
+  | { readonly type: "contains"; readonly left: FilterValueExpr; readonly value: string }
+  | { readonly type: "startsWith"; readonly left: FilterValueExpr; readonly value: string }
+  | { readonly type: "isNull"; readonly expr: FilterValueExpr }
+  | { readonly type: "isNotNull"; readonly expr: FilterValueExpr }
+  | { readonly type: "and"; readonly clauses: readonly FilterExpression[] }
+  | { readonly type: "or"; readonly clauses: readonly FilterExpression[] }
+  | { readonly type: "not"; readonly expr: FilterExpression };
+
+export interface FilterBuilder {
+  field(path: string): FilterValueExpr;
+  literal(value: unknown): FilterValueExpr;
+  eq(left: FilterValueExpr | string, right: unknown): FilterExpression;
+  neq(left: FilterValueExpr | string, right: unknown): FilterExpression;
+  gt(left: FilterValueExpr | string, right: unknown): FilterExpression;
+  gte(left: FilterValueExpr | string, right: unknown): FilterExpression;
+  lt(left: FilterValueExpr | string, right: unknown): FilterExpression;
+  lte(left: FilterValueExpr | string, right: unknown): FilterExpression;
+  in(left: FilterValueExpr | string, values: readonly unknown[]): FilterExpression;
+  contains(left: FilterValueExpr | string, value: string): FilterExpression;
+  startsWith(left: FilterValueExpr | string, value: string): FilterExpression;
+  isNull(expr: FilterValueExpr | string): FilterExpression;
+  isNotNull(expr: FilterValueExpr | string): FilterExpression;
+  and(...clauses: FilterExpression[]): FilterExpression;
+  or(...clauses: FilterExpression[]): FilterExpression;
+  not(expr: FilterExpression): FilterExpression;
+}
+
+function isFilterValueExpr(value: unknown): value is FilterValueExpr {
+  if (typeof value !== "object" || value === null) return false;
+  const obj = value as Record<string, unknown>;
+  if (obj.type === "field" && typeof obj.path === "string" && Object.keys(obj).length === 2) {
+    return true;
+  }
+  if (obj.type === "literal" && "value" in obj && Object.keys(obj).length === 2) {
+    return true;
+  }
+  return false;
+}
+
+function toFieldExpr(expr: FilterValueExpr | string): FilterValueExpr {
+  if (typeof expr === "string") {
+    return { type: "field", path: expr };
+  }
+  return expr;
+}
+
+function toRightExpr(value: unknown): FilterValueExpr {
+  if (isFilterValueExpr(value)) {
+    return value;
+  }
+  return { type: "literal", value };
+}
+
+export function createFilterBuilder(): FilterBuilder {
+  const builder: FilterBuilder = {
+    field: (path: string): FilterValueExpr => ({ type: "field", path }),
+    literal: (value: unknown): FilterValueExpr => ({ type: "literal", value }),
+    eq: (left, right) => ({
+      type: "eq",
+      left: toFieldExpr(left),
+      right: toRightExpr(right),
+    }),
+    neq: (left, right) => ({
+      type: "neq",
+      left: toFieldExpr(left),
+      right: toRightExpr(right),
+    }),
+    gt: (left, right) => ({
+      type: "gt",
+      left: toFieldExpr(left),
+      right: toRightExpr(right),
+    }),
+    gte: (left, right) => ({
+      type: "gte",
+      left: toFieldExpr(left),
+      right: toRightExpr(right),
+    }),
+    lt: (left, right) => ({
+      type: "lt",
+      left: toFieldExpr(left),
+      right: toRightExpr(right),
+    }),
+    lte: (left, right) => ({
+      type: "lte",
+      left: toFieldExpr(left),
+      right: toRightExpr(right),
+    }),
+    in: (left, values) => ({
+      type: "in",
+      left: toFieldExpr(left),
+      values: [...values],
+    }),
+    contains: (left, value) => ({
+      type: "contains",
+      left: toFieldExpr(left),
+      value,
+    }),
+    startsWith: (left, value) => ({
+      type: "startsWith",
+      left: toFieldExpr(left),
+      value,
+    }),
+    isNull: (expr) => ({
+      type: "isNull",
+      expr: toFieldExpr(expr),
+    }),
+    isNotNull: (expr) => ({
+      type: "isNotNull",
+      expr: toFieldExpr(expr),
+    }),
+    and: (...clauses) => ({
+      type: "and",
+      clauses,
+    }),
+    or: (...clauses) => ({
+      type: "or",
+      clauses,
+    }),
+    not: (expr) => ({
+      type: "not",
+      expr,
+    }),
+  };
+  return Object.freeze(builder);
+}
+
+// ---------------------------------------------------------------------------
+// DatabaseReader, DatabaseWriter & TableQueryBuilder
+// ---------------------------------------------------------------------------
+
+export interface PaginateOptions {
+  limit: number;
+  cursor?: string | null;
+}
+
+export interface PaginateResult<TDoc> {
+  items: TDoc[];
+  nextCursor: string | null;
+  isDone: boolean;
+}
+
+export interface TableQueryBuilder<TDoc extends Record<string, unknown>> {
+  withIndex(
+    indexName: string,
+    range?: (q: IndexRangeBuilder) => IndexRangeBuilder,
+  ): TableQueryBuilder<TDoc>;
+  filter(predicate: (q: FilterBuilder) => FilterExpression): TableQueryBuilder<TDoc>;
+  where(match: Partial<TDoc>): TableQueryBuilder<TDoc>;
+  order(direction: "asc" | "desc", field?: keyof TDoc & string): TableQueryBuilder<TDoc>;
+  take(n: number): Promise<TDoc[]>;
+  first(): Promise<TDoc | null>;
+  unique(): Promise<TDoc | null>;
+  collect(): Promise<TDoc[]>;
+  count(): Promise<number>;
+  paginate(opts: PaginateOptions): Promise<PaginateResult<TDoc>>;
+}
+
+export interface DatabaseReader<DM extends GenericDataModel = GenericDataModel> {
+  get<T extends TableNamesInDataModel<DM>>(
+    table: T,
+    id: Id<T> | string,
+  ): Promise<Doc<DM, T> | null>;
+  query<T extends TableNamesInDataModel<DM>>(table: T): TableQueryBuilder<Doc<DM, T>>;
+  sql<Row extends Record<string, unknown> = Record<string, unknown>>(
+    statement: string,
+    params?: readonly unknown[],
+  ): Promise<Row[]>;
+}
+
+export interface DatabaseWriter<DM extends GenericDataModel = GenericDataModel>
+  extends DatabaseReader<DM> {
+  insert<T extends TableNamesInDataModel<DM>>(
+    table: T,
+    value: Omit<Doc<DM, T>, "_id" | "_creationTime"> & { _id?: Id<T> | string },
+  ): Promise<Id<T>>;
+  patch<T extends TableNamesInDataModel<DM>>(
+    table: T,
+    id: Id<T> | string,
+    value: Partial<Omit<Doc<DM, T>, "_id" | "_creationTime">>,
+  ): Promise<void>;
+  replace<T extends TableNamesInDataModel<DM>>(
+    table: T,
+    id: Id<T> | string,
+    value: Omit<Doc<DM, T>, "_id" | "_creationTime">,
+  ): Promise<void>;
+  delete<T extends TableNamesInDataModel<DM>>(
+    table: T,
+    id: Id<T> | string,
+  ): Promise<boolean>;
+}
+
+// ---------------------------------------------------------------------------
+// Function execution contexts
+// ---------------------------------------------------------------------------
+
+export interface FunctionAuthCtx {
+  getUser(): LiveUser | null;
+  requireUser(): LiveUser;
+}
+
+export interface FunctionStateCtx {
+  get<T = unknown>(
+    key: string,
+    opts?: LiveRoutingOptions,
+  ): Promise<LiveStateEntry<T> | null>;
+  set<T = unknown>(
+    key: string,
+    value: T,
+    opts?: StateWriteOptions,
+  ): Promise<LiveStateEntry<T>>;
+  increment(
+    key: string,
+    delta?: number,
+    opts?: StateWriteOptions,
+  ): Promise<LiveStateEntry<number>>;
+  delete(key: string, opts?: StateDeleteOptions): Promise<{ deleted: boolean }>;
+  list<T = unknown>(
+    prefix?: string,
+    opts?: { limit?: number } & LiveRoutingOptions,
+  ): Promise<LiveStateEntry<T>[]>;
+  rateLimit(
+    key: string,
+    opts: { limit: number; windowMs: number } & LiveRoutingOptions,
+  ): Promise<RateLimitResult>;
+  appendLog<T = unknown>(
+    key: string,
+    item: T,
+    opts?: AppendLogOptions,
+  ): Promise<StateLogEntry<T>>;
+  getLog<T = unknown>(
+    key: string,
+    opts?: { limit?: number } & LiveRoutingOptions,
+  ): Promise<StateLogEntry<T>[]>;
+}
+
+export interface FunctionLiveCtx {
+  publish<T = unknown>(
+    topic: string,
+    input: PublishInput<T>,
+    opts?: LiveRoutingOptions,
+  ): Promise<PublishResult>;
+  invalidate(
+    topics: string | string[],
+    opts?: LiveRoutingOptions,
+  ): Promise<InvalidateResult>;
+  presence<T = Record<string, unknown>>(
+    topic: string,
+    opts?: LiveRoutingOptions,
+  ): Promise<LivePresencePeer<T>[]>;
+}
+
+type OptionalArgsTuple<Args> =
+  Record<string, never> extends Args ? [args?: Args] : [args: Args];
+
+export interface FunctionSchedulerCtx {
+  runAfter<Ref extends FunctionReference<"mutation" | "action", any, any, any>>(
+    delayMs: number,
+    fnRef: Ref,
+    ...rest: [args?: FunctionArgs<Ref>, opts?: ScheduleOptions]
+  ): Promise<ScheduledJob>;
+  runAfter(
+    delayMs: number,
+    fnPath: string,
+    args?: Record<string, unknown>,
+    opts?: ScheduleOptions,
+  ): Promise<ScheduledJob>;
+  runAt<Ref extends FunctionReference<"mutation" | "action", any, any, any>>(
+    when: Date | number,
+    fnRef: Ref,
+    ...rest: [args?: FunctionArgs<Ref>, opts?: ScheduleOptions]
+  ): Promise<ScheduledJob>;
+  runAt(
+    when: Date | number,
+    fnPath: string,
+    args?: Record<string, unknown>,
+    opts?: ScheduleOptions,
+  ): Promise<ScheduledJob>;
+  cancel(id: string, opts?: LiveRoutingOptions): Promise<{ canceled: boolean }>;
+}
+
+export interface FunctionQueuesCtx {
+  send<T = unknown>(
+    queueName: string,
+    body: T,
+    opts?: QueueSendOptions,
+  ): Promise<{ id: string; deduplicated: boolean }>;
+  sendBatch<T = unknown>(
+    queueName: string,
+    items: Array<QueueBatchItem<T>>,
+    opts?: QueueSendBatchOptions,
+  ): Promise<{ ids: string[]; deduplicated: number }>;
+}
+
+export interface FunctionWorkflowsCtx {
+  create<Params = unknown>(
+    name: string,
+    opts?: WorkflowCreateOptions<Params>,
+  ): Promise<WorkflowInstanceStatus>;
+  get<Params = unknown, Output = unknown>(
+    id: string,
+    opts?: LiveRoutingOptions,
+  ): Promise<WorkflowInstanceDetail<Params, Output> | null>;
+  sendEvent(
+    id: string,
+    event: { type: string; payload?: unknown },
+    opts?: LiveRoutingOptions,
+  ): Promise<{ accepted: boolean }>;
+}
+
+export interface BaseFunctionCtx {
+  auth: FunctionAuthCtx;
+  state: FunctionStateCtx;
+  live: FunctionLiveCtx;
+  scheduler: FunctionSchedulerCtx;
+  queues: FunctionQueuesCtx;
+  workflows: FunctionWorkflowsCtx;
+  env: Record<string, string | undefined>;
+}
+
+export interface QueryCtx<DM extends GenericDataModel = GenericDataModel>
+  extends BaseFunctionCtx {
+  db: DatabaseReader<DM>;
+}
+
+export interface MutationCtx<DM extends GenericDataModel = GenericDataModel>
+  extends BaseFunctionCtx {
+  db: DatabaseWriter<DM>;
+}
+
+export interface ActionCtx extends BaseFunctionCtx {
+  runQuery<Ref extends FunctionReference<"query", any, any, any>>(
+    ref: Ref,
+    ...args: OptionalArgsTuple<FunctionArgs<Ref>>
+  ): Promise<FunctionReturnType<Ref>>;
+  runMutation<Ref extends FunctionReference<"mutation", any, any, any>>(
+    ref: Ref,
+    ...args: OptionalArgsTuple<FunctionArgs<Ref>>
+  ): Promise<FunctionReturnType<Ref>>;
+  runAction<Ref extends FunctionReference<"action", any, any, any>>(
+    ref: Ref,
+    ...args: OptionalArgsTuple<FunctionArgs<Ref>>
+  ): Promise<FunctionReturnType<Ref>>;
+  fetch: typeof fetch;
+}
+
+export interface HttpActionCtx extends ActionCtx {
+  params: Record<string, string>;
+}
+
+// ---------------------------------------------------------------------------
+// Registered function, HTTP action, queue, and workflow artifacts
+// ---------------------------------------------------------------------------
+
+export interface RegisteredFunction<
+  Kind extends FunctionKind = FunctionKind,
+  Visibility extends FunctionVisibility = FunctionVisibility,
+  Args = any,
+  Return = any,
+> {
+  readonly [REGISTERED_FN_SYMBOL]: true;
+  readonly kind: Kind;
+  readonly visibility: Visibility;
+  readonly argsValidator: ArgsValidator | undefined;
+  readonly returnsValidator:
+    | Validator<any, any>
+    | StandardSchemaV1<any, any>
+    | undefined;
+  readonly argsSchemaJson: Record<string, unknown>;
+  readonly returnsSchemaJson?: Record<string, unknown>;
+  readonly handler: (ctx: any, args: Args) => Promise<Return> | Return;
+  readonly _args?: Args;
+  readonly _return?: Return;
+}
+
+export type HttpActionHandler = (
+  ctx: HttpActionCtx,
+  request: Request,
+) => Promise<Response> | Response;
+
+export interface RegisteredHttpAction {
+  readonly [REGISTERED_FN_SYMBOL]: true;
+  readonly kind: "httpAction";
+  readonly visibility: "public";
+  readonly argsValidator: undefined;
+  readonly returnsValidator: undefined;
+  readonly argsSchemaJson: Record<string, unknown>;
+  readonly handler: HttpActionHandler;
+}
+
+export interface QueueMessage<T = unknown> {
+  id: string;
+  body: T;
+  attempts: number;
+  timestamp: number;
+}
+
+export interface QueueDefinitionConfig<
+  BodyValidator extends Validator<any, any> | StandardSchemaV1<any, any> | undefined =
+    undefined,
+  Body = BodyValidator extends undefined
+    ? unknown
+    : Infer<Exclude<BodyValidator, undefined>>,
+> {
+  name?: string;
+  body?: BodyValidator;
+  maxRetries?: number;
+  maxBatchSize?: number;
+  backoff?: BackoffStrategy;
+  deadLetterQueue?: string;
+  handler: (ctx: ActionCtx, message: QueueMessage<Body>) => Promise<void> | void;
+}
+
+export interface RegisteredQueue<Body = any> {
+  readonly [REGISTERED_FN_SYMBOL]: true;
+  readonly kind: "queue";
+  readonly visibility: "internal";
+  readonly name?: string;
+  readonly argsValidator: Validator<any, any> | StandardSchemaV1<any, any> | undefined;
+  readonly returnsValidator: undefined;
+  readonly argsSchemaJson: Record<string, unknown>;
+  readonly maxRetries?: number;
+  readonly maxBatchSize?: number;
+  readonly backoff?: BackoffStrategy;
+  readonly deadLetterQueue?: string;
+  readonly handler: (ctx: ActionCtx, message: QueueMessage<Body>) => Promise<void> | void;
+}
+
+export interface WorkflowStepRetryOptions {
+  limit: number;
+  delayMs?: number;
+  backoff?: BackoffStrategy;
+}
+
+export interface WorkflowStepCtx {
+  do<T>(
+    name: string,
+    fn: () => Promise<T> | T,
+    opts?: { retries?: WorkflowStepRetryOptions; timeoutMs?: number },
+  ): Promise<T>;
+  sleep(name: string, durationMs: number): Promise<void>;
+  sleepUntil(name: string, timestamp: Date | number): Promise<void>;
+  waitForEvent<T = unknown>(
+    name: string,
+    opts: { type: string; timeoutMs?: number },
+  ): Promise<T>;
+}
+
+export interface WorkflowRunCtx extends ActionCtx {
+  instanceId: string;
+  step: WorkflowStepCtx;
+}
+
+export interface WorkflowDefinitionConfig<
+  ParamsValidator extends ArgsValidator | undefined = undefined,
+  Output = unknown,
+  Params = ParamsValidator extends undefined
+    ? Record<string, unknown>
+    : Infer<Exclude<ParamsValidator, undefined>>,
+> {
+  name?: string;
+  args?: ParamsValidator;
+  returns?: Validator<Output, any> | StandardSchemaV1<any, Output>;
+  handler: (ctx: WorkflowRunCtx, params: Params) => Promise<Output> | Output;
+}
+
+export interface RegisteredWorkflow<Params = any, Return = any> {
+  readonly [REGISTERED_FN_SYMBOL]: true;
+  readonly kind: "workflow";
+  readonly visibility: "internal";
+  readonly name?: string;
+  readonly argsValidator: ArgsValidator | undefined;
+  readonly returnsValidator:
+    | Validator<any, any>
+    | StandardSchemaV1<any, any>
+    | undefined;
+  readonly argsSchemaJson: Record<string, unknown>;
+  readonly returnsSchemaJson?: Record<string, unknown>;
+  readonly handler: (ctx: WorkflowRunCtx, params: Params) => Promise<Return> | Return;
+}
+
+// ---------------------------------------------------------------------------
+// Type guards for registered artifacts
+// ---------------------------------------------------------------------------
+
+export function isRegisteredArtifact(
+  value: unknown,
+): value is
+  | RegisteredFunction<any, any, any, any>
+  | RegisteredHttpAction
+  | RegisteredQueue<any>
+  | RegisteredWorkflow<any, any>
+  | CronRegistry
+  | HttpRouter {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    (value as Record<PropertyKey, unknown>)[REGISTERED_FN_SYMBOL] === true
+  );
+}
+
+export function isRegisteredFunction(
+  value: unknown,
+): value is RegisteredFunction<any, any, any, any> {
+  if (!isRegisteredArtifact(value)) return false;
+  return value.kind === "query" || value.kind === "mutation" || value.kind === "action";
+}
+
+export function isRegisteredHttpAction(
+  value: unknown,
+): value is RegisteredHttpAction {
+  return isRegisteredArtifact(value) && value.kind === "httpAction";
+}
+
+export function isRegisteredQueue(value: unknown): value is RegisteredQueue<any> {
+  return isRegisteredArtifact(value) && value.kind === "queue";
+}
+
+export function isRegisteredWorkflow(
+  value: unknown,
+): value is RegisteredWorkflow<any, any> {
+  return isRegisteredArtifact(value) && value.kind === "workflow";
+}
+
+export function isCronRegistry(value: unknown): value is CronRegistry {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    (value as Record<PropertyKey, unknown>)[CRON_REGISTRY_SYMBOL] === true
+  );
+}
+
+export function isHttpRouter(value: unknown): value is HttpRouter {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    (value as Record<PropertyKey, unknown>)[HTTP_ROUTER_SYMBOL] === true
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Function builder factory
+// ---------------------------------------------------------------------------
+
+export interface FunctionBuilder<
+  Ctx,
+  Kind extends FunctionKind,
+  Visibility extends FunctionVisibility,
+> {
+  <ArgsVal extends ArgsValidator, Output>(config: {
+    args: ArgsVal;
+    returns?: Validator<Output, any> | StandardSchemaV1<any, Output>;
+    handler: (ctx: Ctx, args: Infer<ArgsVal>) => Promise<Output> | Output;
+  }): RegisteredFunction<Kind, Visibility, Infer<ArgsVal>, Awaited<Output>>;
+
+  <Output>(config: {
+    args?: undefined;
+    returns?: Validator<Output, any> | StandardSchemaV1<any, Output>;
+    handler: (ctx: Ctx, args: Record<string, never>) => Promise<Output> | Output;
+  }): RegisteredFunction<Kind, Visibility, Record<string, never>, Awaited<Output>>;
+
+  <Output>(
+    handler: (ctx: Ctx, args: Record<string, never>) => Promise<Output> | Output,
+  ): RegisteredFunction<Kind, Visibility, Record<string, never>, Awaited<Output>>;
+}
+
+function makeFunctionBuilder<
+  Ctx,
+  Kind extends FunctionKind,
+  Visibility extends FunctionVisibility,
+>(kind: Kind, visibility: Visibility): FunctionBuilder<Ctx, Kind, Visibility> {
+  return ((
+    configOrHandler:
+      | {
+          args?: ArgsValidator;
+          returns?: Validator<any, any> | StandardSchemaV1<any, any>;
+          handler: (ctx: Ctx, args: any) => any;
+        }
+      | ((ctx: Ctx, args: any) => any),
+  ) => {
+    const config =
+      typeof configOrHandler === "function"
+        ? { handler: configOrHandler }
+        : configOrHandler;
+
+    if (!config || typeof config.handler !== "function") {
+      throw new AndromedusError(
+        "invalid",
+        `${visibility === "internal" ? `internal${capitalize(kind)}` : kind}() requires a \`handler\` function.`,
+      );
+    }
+
+    const argsValidator = config.args;
+    const returnsValidator = config.returns;
+    const argsSchemaJson = validatorToJsonSchema(argsValidator);
+    const returnsSchemaJson =
+      returnsValidator !== undefined
+        ? validatorToJsonSchema(returnsValidator)
+        : undefined;
+
+    return Object.freeze({
+      [REGISTERED_FN_SYMBOL]: true as const,
+      kind,
+      visibility,
+      argsValidator,
+      returnsValidator,
+      argsSchemaJson,
+      ...(returnsSchemaJson !== undefined ? { returnsSchemaJson } : {}),
+      handler: config.handler,
+    });
+  }) as FunctionBuilder<Ctx, Kind, Visibility>;
+}
+
+function capitalize(str: string): string {
+  return str.length > 0 ? str[0]!.toUpperCase() + str.slice(1) : str;
+}
+
+export function httpAction(
+  handlerOrConfig: HttpActionHandler | { handler: HttpActionHandler },
+): RegisteredHttpAction {
+  const handler =
+    typeof handlerOrConfig === "function"
+      ? handlerOrConfig
+      : handlerOrConfig?.handler;
+  if (typeof handler !== "function") {
+    throw new AndromedusError(
+      "invalid",
+      "httpAction() requires a handler function.",
+    );
+  }
+  return Object.freeze({
+    [REGISTERED_FN_SYMBOL]: true as const,
+    kind: "httpAction" as const,
+    visibility: "public" as const,
+    argsValidator: undefined,
+    returnsValidator: undefined,
+    argsSchemaJson: {},
+    handler,
+  });
+}
+
+export function defineQueue<
+  BodyValidator extends Validator<any, any> | StandardSchemaV1<any, any> | undefined =
+    undefined,
+  Body = BodyValidator extends undefined
+    ? unknown
+    : Infer<Exclude<BodyValidator, undefined>>,
+>(
+  config: QueueDefinitionConfig<BodyValidator, Body>,
+): RegisteredQueue<Body> {
+  if (!config || typeof config.handler !== "function") {
+    throw new AndromedusError(
+      "invalid",
+      "defineQueue() requires a `handler` function.",
+    );
+  }
+  const argsSchemaJson =
+    config.body !== undefined ? validatorToJsonSchema(config.body) : {};
+  return Object.freeze({
+    [REGISTERED_FN_SYMBOL]: true as const,
+    kind: "queue" as const,
+    visibility: "internal" as const,
+    ...(config.name !== undefined ? { name: config.name } : {}),
+    argsValidator: config.body,
+    returnsValidator: undefined,
+    argsSchemaJson,
+    ...(config.maxRetries !== undefined ? { maxRetries: config.maxRetries } : {}),
+    ...(config.maxBatchSize !== undefined ? { maxBatchSize: config.maxBatchSize } : {}),
+    ...(config.backoff !== undefined ? { backoff: config.backoff } : {}),
+    ...(config.deadLetterQueue !== undefined
+      ? { deadLetterQueue: config.deadLetterQueue }
+      : {}),
+    handler: config.handler,
+  });
+}
+
+export function defineWorkflow<
+  ParamsValidator extends ArgsValidator | undefined = undefined,
+  Output = unknown,
+  Params = ParamsValidator extends undefined
+    ? Record<string, unknown>
+    : Infer<Exclude<ParamsValidator, undefined>>,
+>(
+  config: WorkflowDefinitionConfig<ParamsValidator, Output, Params>,
+): RegisteredWorkflow<Params, Awaited<Output>> {
+  if (!config || typeof config.handler !== "function") {
+    throw new AndromedusError(
+      "invalid",
+      "defineWorkflow() requires a `handler` function.",
+    );
+  }
+  const argsSchemaJson = validatorToJsonSchema(config.args);
+  const returnsSchemaJson =
+    config.returns !== undefined ? validatorToJsonSchema(config.returns) : undefined;
+  return Object.freeze({
+    [REGISTERED_FN_SYMBOL]: true as const,
+    kind: "workflow" as const,
+    visibility: "internal" as const,
+    ...(config.name !== undefined ? { name: config.name } : {}),
+    argsValidator: config.args,
+    returnsValidator: config.returns,
+    argsSchemaJson,
+    ...(returnsSchemaJson !== undefined ? { returnsSchemaJson } : {}),
+    handler: config.handler as (
+      ctx: WorkflowRunCtx,
+      params: Params,
+    ) => Promise<Awaited<Output>> | Awaited<Output>,
+  });
+}
+
+export interface FunctionBuilders<DM extends GenericDataModel = GenericDataModel> {
+  query: FunctionBuilder<QueryCtx<DM>, "query", "public">;
+  mutation: FunctionBuilder<MutationCtx<DM>, "mutation", "public">;
+  action: FunctionBuilder<ActionCtx, "action", "public">;
+  httpAction: typeof httpAction;
+  internalQuery: FunctionBuilder<QueryCtx<DM>, "query", "internal">;
+  internalMutation: FunctionBuilder<MutationCtx<DM>, "mutation", "internal">;
+  internalAction: FunctionBuilder<ActionCtx, "action", "internal">;
+  defineQueue: typeof defineQueue;
+  defineWorkflow: typeof defineWorkflow;
+}
+
+export function createFunctionBuilders<
+  DM extends GenericDataModel = GenericDataModel,
+>(): FunctionBuilders<DM> {
+  return {
+    query: makeFunctionBuilder<QueryCtx<DM>, "query", "public">("query", "public"),
+    mutation: makeFunctionBuilder<MutationCtx<DM>, "mutation", "public">(
+      "mutation",
+      "public",
+    ),
+    action: makeFunctionBuilder<ActionCtx, "action", "public">("action", "public"),
+    httpAction,
+    internalQuery: makeFunctionBuilder<QueryCtx<DM>, "query", "internal">(
+      "query",
+      "internal",
+    ),
+    internalMutation: makeFunctionBuilder<MutationCtx<DM>, "mutation", "internal">(
+      "mutation",
+      "internal",
+    ),
+    internalAction: makeFunctionBuilder<ActionCtx, "action", "internal">(
+      "action",
+      "internal",
+    ),
+    defineQueue,
+    defineWorkflow,
+  };
+}
+
+const defaultBuilders = createFunctionBuilders<GenericDataModel>();
+
+export const query = defaultBuilders.query;
+export const mutation = defaultBuilders.mutation;
+export const action = defaultBuilders.action;
+export const internalQuery = defaultBuilders.internalQuery;
+export const internalMutation = defaultBuilders.internalMutation;
+export const internalAction = defaultBuilders.internalAction;
+
+// ---------------------------------------------------------------------------
+// Declarative Cron Registry (`cronJobs()`)
+// ---------------------------------------------------------------------------
+
+export interface CronIntervalInput {
+  seconds?: number;
+  minutes?: number;
+  hours?: number;
+}
+
+export type CronScheduleSpec =
+  | {
+      readonly type: "interval";
+      readonly intervalMs: number;
+      readonly seconds?: number;
+      readonly minutes?: number;
+      readonly hours?: number;
+    }
+  | {
+      readonly type: "hourly";
+      readonly minuteUTC: number;
+      readonly expression: string;
+    }
+  | {
+      readonly type: "daily";
+      readonly hourUTC: number;
+      readonly minuteUTC: number;
+      readonly expression: string;
+    }
+  | {
+      readonly type: "cron";
+      readonly expression: string;
+    };
+
+export interface CronJobSpec {
+  readonly name: string;
+  readonly schedule: CronScheduleSpec;
+  readonly functionPath: string;
+  readonly args: Record<string, unknown>;
+}
+
+export interface CronRegistry {
+  readonly [REGISTERED_FN_SYMBOL]: true;
+  readonly [CRON_REGISTRY_SYMBOL]: true;
+  readonly kind: "crons";
+  readonly visibility: "internal";
+  interval<Ref extends FunctionReference<"mutation" | "action", any, any, any>>(
+    name: string,
+    schedule: CronIntervalInput,
+    fnRef: Ref | string,
+    args?: FunctionArgs<Ref>,
+  ): CronRegistry;
+  hourly<Ref extends FunctionReference<"mutation" | "action", any, any, any>>(
+    name: string,
+    schedule: { minuteUTC: number },
+    fnRef: Ref | string,
+    args?: FunctionArgs<Ref>,
+  ): CronRegistry;
+  daily<Ref extends FunctionReference<"mutation" | "action", any, any, any>>(
+    name: string,
+    schedule: { hourUTC: number; minuteUTC: number },
+    fnRef: Ref | string,
+    args?: FunctionArgs<Ref>,
+  ): CronRegistry;
+  cron<Ref extends FunctionReference<"mutation" | "action", any, any, any>>(
+    name: string,
+    expression: string,
+    fnRef: Ref | string,
+    args?: FunctionArgs<Ref>,
+  ): CronRegistry;
+  list(): CronJobSpec[];
+}
+
+export function cronJobs(): CronRegistry {
+  const jobs: CronJobSpec[] = [];
+  const names = new Set<string>();
+
+  const register = (
+    name: string,
+    schedule: CronScheduleSpec,
+    fnRef: FunctionReference<"mutation" | "action", any, any, any> | string,
+    args?: Record<string, unknown>,
+  ): CronRegistry => {
+    const trimmedName = typeof name === "string" ? name.trim() : "";
+    if (!trimmedName) {
+      throw new AndromedusError("invalid", "Cron job name must be a non-empty string.");
+    }
+    if (names.has(trimmedName)) {
+      throw new AndromedusError(
+        "invalid",
+        `Duplicate cron job name "${trimmedName}".`,
+      );
+    }
+    const functionPath = getFunctionPath(fnRef);
+    names.add(trimmedName);
+    jobs.push(
+      Object.freeze({
+        name: trimmedName,
+        schedule: Object.freeze(schedule),
+        functionPath,
+        args: args ? { ...args } : {},
+      }),
+    );
+    return registry;
+  };
+
+  const registry: CronRegistry = {
+    [REGISTERED_FN_SYMBOL]: true as const,
+    [CRON_REGISTRY_SYMBOL]: true as const,
+    kind: "crons" as const,
+    visibility: "internal" as const,
+
+    interval(name, schedule, fnRef, args) {
+      const seconds = schedule.seconds ?? 0;
+      const minutes = schedule.minutes ?? 0;
+      const hours = schedule.hours ?? 0;
+      if (
+        !Number.isFinite(seconds) ||
+        !Number.isFinite(minutes) ||
+        !Number.isFinite(hours) ||
+        seconds < 0 ||
+        minutes < 0 ||
+        hours < 0
+      ) {
+        throw new AndromedusError(
+          "invalid",
+          `Cron interval for "${name}" must use non-negative finite numbers.`,
+        );
+      }
+      const intervalMs = Math.round((hours * 3600 + minutes * 60 + seconds) * 1000);
+      if (intervalMs <= 0) {
+        throw new AndromedusError(
+          "invalid",
+          `Cron interval for "${name}" must be greater than 0ms.`,
+        );
+      }
+      return register(
+        name,
+        {
+          type: "interval",
+          intervalMs,
+          ...(schedule.seconds !== undefined ? { seconds: schedule.seconds } : {}),
+          ...(schedule.minutes !== undefined ? { minutes: schedule.minutes } : {}),
+          ...(schedule.hours !== undefined ? { hours: schedule.hours } : {}),
+        },
+        fnRef,
+        args as Record<string, unknown> | undefined,
+      );
+    },
+
+    hourly(name, schedule, fnRef, args) {
+      const { minuteUTC } = schedule;
+      if (!Number.isInteger(minuteUTC) || minuteUTC < 0 || minuteUTC > 59) {
+        throw new AndromedusError(
+          "invalid",
+          `Cron hourly schedule for "${name}" requires integer minuteUTC in 0..59.`,
+        );
+      }
+      return register(
+        name,
+        {
+          type: "hourly",
+          minuteUTC,
+          expression: `${minuteUTC} * * * *`,
+        },
+        fnRef,
+        args as Record<string, unknown> | undefined,
+      );
+    },
+
+    daily(name, schedule, fnRef, args) {
+      const { hourUTC, minuteUTC } = schedule;
+      if (!Number.isInteger(hourUTC) || hourUTC < 0 || hourUTC > 23) {
+        throw new AndromedusError(
+          "invalid",
+          `Cron daily schedule for "${name}" requires integer hourUTC in 0..23.`,
+        );
+      }
+      if (!Number.isInteger(minuteUTC) || minuteUTC < 0 || minuteUTC > 59) {
+        throw new AndromedusError(
+          "invalid",
+          `Cron daily schedule for "${name}" requires integer minuteUTC in 0..59.`,
+        );
+      }
+      return register(
+        name,
+        {
+          type: "daily",
+          hourUTC,
+          minuteUTC,
+          expression: `${minuteUTC} ${hourUTC} * * *`,
+        },
+        fnRef,
+        args as Record<string, unknown> | undefined,
+      );
+    },
+
+    cron(name, expression, fnRef, args) {
+      const cleaned = typeof expression === "string" ? expression.trim() : "";
+      const fields = cleaned.split(/\s+/).filter(Boolean);
+      if (fields.length !== 5) {
+        throw new AndromedusError(
+          "invalid",
+          `Cron expression "${expression}" for "${name}" must have exactly 5 fields.`,
+        );
+      }
+      return register(
+        name,
+        {
+          type: "cron",
+          expression: fields.join(" "),
+        },
+        fnRef,
+        args as Record<string, unknown> | undefined,
+      );
+    },
+
+    list() {
+      return [...jobs];
+    },
+  };
+
+  return registry;
+}
+
+// ---------------------------------------------------------------------------
+// Declarative HTTP Router (`httpRouter()`)
+// ---------------------------------------------------------------------------
+
+export type HttpMethod =
+  | "GET"
+  | "POST"
+  | "PUT"
+  | "PATCH"
+  | "DELETE"
+  | "OPTIONS"
+  | "HEAD"
+  | "*";
+
+const VALID_HTTP_METHODS = new Set<string>([
+  "GET",
+  "POST",
+  "PUT",
+  "PATCH",
+  "DELETE",
+  "OPTIONS",
+  "HEAD",
+  "*",
+]);
+
+export type HttpRouteInput =
+  | {
+      path: string;
+      pathPrefix?: undefined;
+      method: HttpMethod;
+      handler: RegisteredHttpAction | HttpActionHandler;
+    }
+  | {
+      path?: undefined;
+      pathPrefix: string;
+      method: HttpMethod;
+      handler: RegisteredHttpAction | HttpActionHandler;
+    };
+
+export interface NormalizedHttpRoute {
+  readonly method: HttpMethod;
+  readonly path?: string;
+  readonly pathPrefix?: string;
+  readonly handler: RegisteredHttpAction;
+}
+
+export interface HttpRouteMatch {
+  readonly route: NormalizedHttpRoute;
+  readonly params: Record<string, string>;
+}
+
+export interface HttpRouter {
+  readonly [REGISTERED_FN_SYMBOL]: true;
+  readonly [HTTP_ROUTER_SYMBOL]: true;
+  readonly kind: "httpRouter";
+  readonly visibility: "public";
+  readonly routes: readonly NormalizedHttpRoute[];
+  route(spec: HttpRouteInput): HttpRouter;
+  match(method: string, pathname: string): HttpRouteMatch | null;
+}
+
+function normalizePathname(raw: string): string {
+  const withoutQuery = raw.split("?")[0] ?? raw;
+  const trimmed = withoutQuery.trim();
+  if (!trimmed) return "/";
+  const withLeading = trimmed.startsWith("/") ? trimmed : `/${trimmed}`;
+  if (withLeading.length > 1 && withLeading.endsWith("/")) {
+    return withLeading.slice(0, -1);
+  }
+  return withLeading;
+}
+
+function matchPathPattern(
+  pattern: string,
+  pathname: string,
+): Record<string, string> | null {
+  const normPattern = normalizePathname(pattern);
+  const normPath = normalizePathname(pathname);
+
+  if (!normPattern.includes(":")) {
+    return normPattern === normPath ? {} : null;
+  }
+
+  const patternSegs = normPattern.split("/");
+  const pathSegs = normPath.split("/");
+  if (patternSegs.length !== pathSegs.length) {
+    return null;
+  }
+
+  const params: Record<string, string> = {};
+  for (let i = 0; i < patternSegs.length; i++) {
+    const pSeg = patternSegs[i]!;
+    const vSeg = pathSegs[i]!;
+    if (pSeg.startsWith(":")) {
+      const paramName = pSeg.slice(1);
+      if (!paramName || !vSeg) return null;
+      params[paramName] = decodeURIComponent(vSeg);
+    } else if (pSeg !== vSeg) {
+      return null;
+    }
+  }
+  return params;
+}
+
+function matchesPrefix(prefix: string, pathname: string): boolean {
+  const normPath = normalizePathname(pathname);
+  const normPrefix = normalizePathname(prefix);
+  if (normPrefix === "/") return true;
+  if (normPath === normPrefix) return true;
+  return normPath.startsWith(`${normPrefix}/`);
+}
+
+export function httpRouter(): HttpRouter {
+  const routeList: NormalizedHttpRoute[] = [];
+
+  const router: HttpRouter = {
+    [REGISTERED_FN_SYMBOL]: true as const,
+    [HTTP_ROUTER_SYMBOL]: true as const,
+    kind: "httpRouter" as const,
+    visibility: "public" as const,
+    get routes(): readonly NormalizedHttpRoute[] {
+      return [...routeList];
+    },
+
+    route(spec: HttpRouteInput): HttpRouter {
+      const hasPath = typeof spec.path === "string" && spec.path.length > 0;
+      const hasPrefix =
+        typeof spec.pathPrefix === "string" && spec.pathPrefix.length > 0;
+      if (hasPath === hasPrefix) {
+        throw new AndromedusError(
+          "invalid",
+          "httpRouter().route() requires exactly one of `path` or `pathPrefix`.",
+        );
+      }
+      if (hasPath && !spec.path!.startsWith("/")) {
+        throw new AndromedusError(
+          "invalid",
+          `HTTP route path "${spec.path}" must start with "/".`,
+        );
+      }
+      if (hasPrefix && !spec.pathPrefix!.startsWith("/")) {
+        throw new AndromedusError(
+          "invalid",
+          `HTTP route pathPrefix "${spec.pathPrefix}" must start with "/".`,
+        );
+      }
+      const method = String(spec.method).toUpperCase();
+      if (!VALID_HTTP_METHODS.has(method)) {
+        throw new AndromedusError(
+          "invalid",
+          `Unsupported HTTP method "${spec.method}".`,
+        );
+      }
+      const handler = isRegisteredHttpAction(spec.handler)
+        ? spec.handler
+        : httpAction(spec.handler);
+
+      routeList.push(
+        Object.freeze({
+          method: method as HttpMethod,
+          ...(hasPath ? { path: spec.path } : {}),
+          ...(hasPrefix ? { pathPrefix: spec.pathPrefix } : {}),
+          handler,
+        }),
+      );
+      return router;
+    },
+
+    match(rawMethod: string, pathname: string): HttpRouteMatch | null {
+      const method = rawMethod.toUpperCase();
+      const methodMatches = (r: NormalizedHttpRoute) =>
+        r.method === method || r.method === "*";
+      const sortBySpecificity = (a: NormalizedHttpRoute, b: NormalizedHttpRoute) => {
+        if (a.method === method && b.method !== method) return -1;
+        if (b.method === method && a.method !== method) return 1;
+        return 0;
+      };
+
+      // 1. Exact static path matches
+      const staticExact = routeList
+        .filter((r) => r.path !== undefined && !r.path.includes(":") && methodMatches(r))
+        .sort(sortBySpecificity);
+      for (const r of staticExact) {
+        const params = matchPathPattern(r.path!, pathname);
+        if (params !== null) {
+          return { route: r, params };
+        }
+      }
+
+      // 2. Parameterized path matches (e.g. /webhooks/:provider)
+      const paramPaths = routeList
+        .filter((r) => r.path !== undefined && r.path.includes(":") && methodMatches(r))
+        .sort(sortBySpecificity);
+      for (const r of paramPaths) {
+        const params = matchPathPattern(r.path!, pathname);
+        if (params !== null) {
+          return { route: r, params };
+        }
+      }
+
+      // 3. Longest prefix match
+      const prefixMatches = routeList
+        .filter(
+          (r) =>
+            r.pathPrefix !== undefined &&
+            methodMatches(r) &&
+            matchesPrefix(r.pathPrefix, pathname),
+        )
+        .sort((a, b) => {
+          const lenDiff =
+            normalizePathname(b.pathPrefix!).length -
+            normalizePathname(a.pathPrefix!).length;
+          if (lenDiff !== 0) return lenDiff;
+          return sortBySpecificity(a, b);
+        });
+
+      const bestPrefix = prefixMatches[0];
+      if (bestPrefix) {
+        return { route: bestPrefix, params: {} };
+      }
+
+      return null;
+    },
+  };
+
+  return router;
+}

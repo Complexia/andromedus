@@ -8,10 +8,15 @@ import {
   LEGACY_WEBHOOK_TIMESTAMP_HEADER,
   WEBHOOK_SIGNATURE_HEADER,
   WEBHOOK_TIMESTAMP_HEADER,
+  anyApi,
   createAndromedusServer,
   createClientToken,
   createLiveServer,
+  defineSchema,
+  defineTable,
+  makeFunctionReference,
   signWebhookPayload,
+  v,
   verifyWebhookSignature,
   type FetchLike,
 } from "./server.js";
@@ -604,5 +609,220 @@ describe("verifyWebhookSignature", () => {
         nowMs,
       }),
     ).toBe(false);
+  });
+});
+
+describe("AndromedusServer Phase 2 namespaces (fn, schema, manifest, db)", () => {
+  test("covers live.fn.query, mutation, action, manifest, and logs", async () => {
+    const { fetchImpl, calls } = createMockFetch((req) => {
+      const path = new URL(req.url).pathname;
+      if (path.endsWith("/fn/query")) {
+        return jsonRes({ value: [{ _id: "t1", title: "Alpha" }], tables: ["tasks"] });
+      }
+      if (path.endsWith("/fn/mutation")) {
+        return jsonRes({ value: { _id: "t2" }, invalidatedTables: ["tasks"] });
+      }
+      if (path.endsWith("/fn/action")) {
+        return jsonRes({ value: { ok: true } });
+      }
+      if (path.endsWith("/fn/manifest")) {
+        return jsonRes({ version: "v1", functions: ["tasks:list", "tasks:create"] });
+      }
+      if (path.endsWith("/fn/logs")) {
+        return jsonRes({
+          logs: [
+            { id: "log_1", path: "tasks:list", kind: "query", status: "ok", durationMs: 3, ts: 1000 },
+          ],
+        });
+      }
+      return jsonRes({ error: "not_found" }, 404);
+    });
+
+    const live = createAndromedusServer({
+      url: "https://api.andromedus.dev",
+      project: "acme",
+      secretKey: "and_sec_phase2",
+      fetch: fetchImpl,
+    });
+
+    const listTasks = makeFunctionReference<
+      "query",
+      { roomId: string },
+      Array<{ _id: string; title: string }>
+    >("tasks:list");
+    const createTask = makeFunctionReference<"mutation", { title: string }, { _id: string }>(
+      "tasks:create",
+    );
+
+    const rows = await live.fn.query(listTasks, { roomId: "r1" }, { shardKey: "org_1" });
+    expect(rows).toEqual([{ _id: "t1", title: "Alpha" }]);
+    expect(calls[0]!.url).toBe("https://api.andromedus.dev/v1/projects/acme/fn/query?shardKey=org_1");
+    expect(calls[0]!.body).toEqual({
+      path: "tasks:list",
+      args: { roomId: "r1" },
+      shardKey: "org_1",
+    });
+
+    const created = await live.fn.mutation(createTask, { title: "Ship" });
+    expect(created).toEqual({ _id: "t2" });
+    expect(calls[1]!.body).toEqual({ path: "tasks:create", args: { title: "Ship" } });
+
+    const actRes = await live.fn.action<{ ok: boolean }>("ai:ping", { x: 1 });
+    expect(actRes).toEqual({ ok: true });
+    expect(calls[2]!.body).toEqual({ path: "ai:ping", args: { x: 1 } });
+
+    // Also works with anyApi proxy
+    await live.fn.query(anyApi.tasks.list, { roomId: "r2" });
+    expect((calls[3]!.body as Record<string, unknown>).path).toBe("tasks:list");
+
+    const fnManifest = await live.fn.manifest();
+    expect(fnManifest).toEqual({ version: "v1", functions: ["tasks:list", "tasks:create"] });
+    expect(calls[4]!.method).toBe("GET");
+    expect(calls[4]!.url).toBe("https://api.andromedus.dev/v1/projects/acme/fn/manifest");
+
+    const logs = await live.fn.logs({ path: "tasks:list", kind: "query", limit: 25, shardKey: "org_1" });
+    expect(logs).toHaveLength(1);
+    expect(logs[0]!.path).toBe("tasks:list");
+    expect(calls[5]!.method).toBe("GET");
+    expect(calls[5]!.url).toContain("/fn/logs?shardKey=org_1&path=tasks%3Alist&kind=query&limit=25");
+  });
+
+  test("covers live.schema.get & live.schema.apply (converting SchemaDefinition and SchemaSnapshot to runtime array format)", async () => {
+    const { fetchImpl, calls } = createMockFetch((req) => {
+      const path = new URL(req.url).pathname;
+      if (path.endsWith("/schema") && req.method === "GET") {
+        return jsonRes({
+          version: 2,
+          snapshot: { version: 2, tables: [] },
+          updatedAt: 1700000000000,
+          tables: [{ name: "tasks", rowCount: 4, columns: 2, indexes: 1 }],
+        });
+      }
+      if (path.endsWith("/schema/apply") && req.method === "POST") {
+        return jsonRes({
+          version: 1,
+          appliedStatements: ['CREATE TABLE IF NOT EXISTS "tasks" (...)'],
+          warnings: [],
+          destructiveChanges: [],
+          tables: ["tasks"],
+        });
+      }
+      return jsonRes({ error: "not_found" }, 404);
+    });
+
+    const live = createAndromedusServer({
+      url: "https://api.andromedus.dev",
+      project: "acme",
+      secretKey: "and_sec_schema",
+      fetch: fetchImpl,
+    });
+
+    const schema = defineSchema({
+      tasks: defineTable({
+        title: v.string(),
+        done: v.boolean(),
+      }).index("by_done", ["done"]),
+    });
+
+    // 1. Apply from SchemaDefinition
+    const appliedFromDef = await live.schema.apply(schema, { hub: "main" });
+    expect(appliedFromDef.tables).toEqual(["tasks"]);
+    expect(calls[0]!.url).toBe("https://api.andromedus.dev/v1/projects/acme/schema/apply?hub=main");
+    const sentBody1 = calls[0]!.body as { snapshot: { version: number; tables: unknown } };
+    expect(sentBody1.snapshot.version).toBe(1);
+    expect(Array.isArray(sentBody1.snapshot.tables)).toBe(true);
+    expect((sentBody1.snapshot.tables as Array<{ name: string }>)[0]!.name).toBe("tasks");
+
+    // 2. Apply from SchemaSnapshot (record map -> converted to array!)
+    const snap = schema.toSnapshot();
+    expect(Array.isArray(snap.tables)).toBe(false);
+    await live.schema.apply(snap);
+    const sentBody2 = calls[1]!.body as { snapshot: { version: number; tables: unknown } };
+    expect(Array.isArray(sentBody2.snapshot.tables)).toBe(true);
+    expect((sentBody2.snapshot.tables as Array<{ name: string }>)[0]!.name).toBe("tasks");
+
+    // 3. Get schema info
+    const info = await live.schema.get();
+    expect(info.version).toBe(2);
+    expect(info.tables[0]!.rowCount).toBe(4);
+    expect(calls[2]!.method).toBe("GET");
+    expect(calls[2]!.url).toBe("https://api.andromedus.dev/v1/projects/acme/schema");
+  });
+
+  test("covers live.manifest and live.db query/mutate endpoints", async () => {
+    const { fetchImpl, calls } = createMockFetch((req) => {
+      const path = new URL(req.url).pathname;
+      if (path.endsWith("/manifest") && req.method === "POST") {
+        return jsonRes({
+          version: "2026.01",
+          updatedAt: 1700000001000,
+          manifest: { functions: [{ path: "tasks:list", kind: "query" }] },
+        });
+      }
+      if (path.endsWith("/manifest") && req.method === "GET") {
+        return jsonRes({
+          version: "2026.01",
+          updatedAt: 1700000001000,
+          manifest: { functions: [{ path: "tasks:list", kind: "query" }] },
+        });
+      }
+      if (path.endsWith("/db/query") && req.method === "POST") {
+        return jsonRes({
+          rows: [{ _id: "t1", title: "Hello" }],
+          tables: ["tasks"],
+        });
+      }
+      if (path.endsWith("/db/mutate") && req.method === "POST") {
+        return jsonRes({
+          results: [{ rows: [], tables: ["tasks"] }],
+          invalidatedTables: ["tasks", "stats"],
+        });
+      }
+      return jsonRes({ error: "not_found" }, 404);
+    });
+
+    const live = createAndromedusServer({
+      url: "https://api.andromedus.dev",
+      project: "acme",
+      secretKey: "and_sec_db",
+      fetch: fetchImpl,
+    });
+
+    const setRes = await live.manifest.set(
+      { functions: [{ path: "tasks:list", kind: "query" }] },
+      "2026.01",
+    );
+    expect(setRes.version).toBe("2026.01");
+    expect(calls[0]!.body).toEqual({
+      manifest: { functions: [{ path: "tasks:list", kind: "query" }] },
+      version: "2026.01",
+    });
+
+    const getRes = await live.manifest.get();
+    expect(getRes.version).toBe("2026.01");
+    expect(calls[1]!.method).toBe("GET");
+
+    const qRes = await live.db.query<{ _id: string; title: string }>(
+      "SELECT _id, title FROM tasks WHERE done = ?",
+      [0],
+      { shardKey: "org_1" },
+    );
+    expect(qRes.rows).toEqual([{ _id: "t1", title: "Hello" }]);
+    expect(qRes.tables).toEqual(["tasks"]);
+    expect(calls[2]!.body).toEqual({
+      sql: "SELECT _id, title FROM tasks WHERE done = ?",
+      params: [0],
+      shardKey: "org_1",
+    });
+
+    const mRes = await live.db.mutate(
+      [{ sql: "UPDATE tasks SET done = 1 WHERE _id = ?", params: ["t1"] }],
+      ["stats"],
+    );
+    expect(mRes.invalidatedTables).toEqual(["tasks", "stats"]);
+    expect(calls[3]!.body).toEqual({
+      statements: [{ sql: "UPDATE tasks SET done = 1 WHERE _id = ?", params: ["t1"] }],
+      invalidateTables: ["stats"],
+    });
   });
 });

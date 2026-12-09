@@ -1,18 +1,21 @@
 # `andromedus`
 
-Universal, zero-lock-in realtime edge SDK and CLI for **Andromedus** ([andromedus.dev](https://andromedus.dev), powered by Durango): hibernatable WebSockets, zero-DB-read reactive queries on TanStack Query, live presence, atomic hot SQLite state, sharded queues, cron schedules, and durable workflows.
+Universal, zero-lock-in realtime edge backend SDK and CLI for **Andromedus** ([andromedus.dev](https://andromedus.dev), powered by Durango): typed backend-as-code functions (`schema.ts`, queries, transactional mutations, actions, HTTP routes, crons, queues, workflows), hibernatable WebSockets, automatic table-reactive queries on TanStack Query, live presence, and atomic hot SQLite state.
 
 Works across **browsers, Next.js, TanStack Start, Expo / React Native, Node.js, Bun, Deno, and Edge runtimes** with zero runtime dependencies.
 
 ## Zero-Account Quick Start
 
-Build and test immediately without creating an account:
+Build and test a full reactive backend immediately without creating an account:
 
 ```bash
-# 1. Local dev server (SQLite-backed HTTP + WebSockets on 127.0.0.1:8787 + auto .env.local)
+# 1. Scaffold andromedus.json + starter backend (andromedus/schema.ts, tasks.ts, _generated/*)
+bunx andromedus init --backend
+
+# 2. Start local SQLite dev server with auto codegen, hot reload, and auto .env.local
 bunx andromedus dev
 
-# 2. Or provision a free temporary edge sandbox on api.andromedus.dev + claim URL
+# 3. Or provision a free temporary edge sandbox on api.andromedus.dev + claim URL
 bunx andromedus dev --cloud
 bunx andromedus claim
 ```
@@ -36,38 +39,85 @@ Optional peer dependencies (only install what your runtime uses):
 | Import | Target |
 |---|---|
 | `andromedus` | Isomorphic core `AndromedusClient`, `createAndromedusClient`, `createLiveClient`, wire & domain types |
-| `andromedus/react` | `AndromedusProvider`, `DurangoLiveProvider`, `useLiveQuery`, `usePresence`, `useLiveEvent`, `useLiveStatus`, `useLiveAuth` |
+| `andromedus/react` | `AndromedusProvider`, `useLiveQuery`, `useLiveMutation`, `useLiveAction`, `usePresence`, `useLiveEvent`, `useLiveStatus`, `useLiveAuth`, `anyApi` |
 | `andromedus/react-native` | `createReactNativeLiveClient`, `createReactNativeAndromedusClient`, `createReactNativeLifecycle` (`AppState` + `NetInfo`) |
-| `andromedus/server` | `AndromedusServer`, `createLiveServer`, `createAndromedusServer`, `createClientToken` (HS256 JWT), `verifyWebhookSignature` |
+| `andromedus/server` | `AndromedusServer`, `createLiveServer`, `createClientToken` (HS256 JWT), `verifyWebhookSignature`, plus function builders (`query`, `mutation`, `action`, `httpRouter`, `cronJobs`, `defineQueue`, `defineWorkflow`) |
+| `andromedus/schema` | `defineSchema`, `defineTable`, SQLite/Postgres SQL compiler, forward migration differ (`diffSchemas`) |
+| `andromedus/values` | Zero-dep runtime validators (`v.string()`, `v.id()`, `v.object()`, etc.) + Standard Schema v1 (Zod, Valibot, ArkType) interoperability |
+| `andromedus/functions` | Typed function builders, `anyApi`, `makeFunctionReference`, and `ApiFromModules` types |
 | `andromedus/dev` | Programmatic local dev server (`startLocalDevServer`, `writeAndromedusEnvFile`) for tests and custom scripts |
 
-## CLI
+## Backend-as-Code
 
-The `andromedus` CLI ships inside this package and automatically loads `.env.local` (then `.env`) from the current directory (`CLI flags > process.env > .env.local > .env > andromedus.json`):
+### 1. Define Your Schema (`andromedus/schema.ts`)
 
-```bash
-# Zero-account local server & claimable cloud sandboxes
-bunx andromedus dev [--port 8787] [--project my-app] [--reset] [--json]
-bunx andromedus dev --cloud [--new] [--name "My App"] [--json]
-bunx andromedus claim [token] [--json]
+```ts
+import { defineSchema, defineTable } from "andromedus/schema";
+import { v } from "andromedus/values";
 
-# Project & runtime commands
-bunx andromedus init --project my-app
-bunx andromedus health
-bunx andromedus status
-bunx andromedus token mint --user usr_123 --name "Ada"
-bunx andromedus publish tasks:org_123 --event task.updated --payload '{"id":"tsk_1"}'
-bunx andromedus state get counter:visits
-bunx andromedus state incr counter:visits 5
-bunx andromedus queues send emails --payload '{"to":"ada@example.com"}'
+export default defineSchema({
+  tasks: defineTable({
+    title: v.string(),
+    done: v.boolean(),
+    createdBy: v.optional(v.string()),
+    roomId: v.string(),
+  }).index("by_room", ["roomId"]),
+});
 ```
 
-## Quick Start
+### 2. Write Typed Queries, Mutations & Actions (`andromedus/tasks.ts`)
 
-### 1. React + TanStack Query (SSR-Safe)
+Args accept built-in `v.*` shapes or any **Standard Schema v1** validator (Zod, Valibot, ArkType). Mutations execute transactionally and automatically broadcast `__fn:table:<table>` invalidations on commit:
+
+```ts
+import { v } from "andromedus/values";
+import { action, mutation, query } from "./_generated/server";
+import { api } from "./_generated/api";
+
+export const list = query({
+  args: { roomId: v.string() },
+  handler: async (ctx, { roomId }) =>
+    ctx.db
+      .query("tasks")
+      .withIndex("by_room", (q) => q.eq("roomId", roomId))
+      .order("desc", "_creationTime")
+      .collect(),
+});
+
+export const create = mutation({
+  args: { title: v.string(), roomId: v.string() },
+  handler: async (ctx, { title, roomId }) => {
+    const user = ctx.auth.getUser();
+    return ctx.db.insert("tasks", {
+      title,
+      done: false,
+      roomId,
+      ...(user ? { createdBy: user.id } : {}),
+    });
+  },
+});
+
+export const notifyRoom = action({
+  args: { roomId: v.string() },
+  handler: async (ctx, { roomId }) => {
+    const tasks = await ctx.runQuery(api.tasks.list, { roomId });
+    await ctx.live.publish(`room:${roomId}`, { event: "summary", payload: { count: tasks.length } });
+    return { count: tasks.length };
+  },
+});
+```
+
+### 3. React + TanStack Query (Auto-Reactive, Zero Manual Topics)
 
 ```tsx
-import { AndromedusProvider, useLiveQuery, usePresence } from "andromedus/react";
+import {
+  AndromedusProvider,
+  useLiveAction,
+  useLiveMutation,
+  useLiveQuery,
+  usePresence,
+} from "andromedus/react";
+import { api } from "../andromedus/_generated/api";
 
 export function Providers({ children, getToken }: { children: React.ReactNode; getToken?: () => Promise<string> }) {
   return (
@@ -82,29 +132,77 @@ export function Providers({ children, getToken }: { children: React.ReactNode; g
   );
 }
 
-export function TaskList({ orgId }: { orgId: string }) {
-  const { data: tasks, liveStatus } = useLiveQuery({
-    queryKey: ["tasks", orgId],
-    queryFn: () => fetch(`/api/orgs/${orgId}/tasks`).then((r) => r.json()),
-    topic: `tasks:${orgId}`,
-    shardKey: orgId,
-    onEvent: (prev, msg) =>
-      msg.event === "task.created" && prev ? [...prev, msg.payload] : undefined,
-  });
+export function TaskBoard({ roomId }: { roomId: string }) {
+  // Automatically tracks read tables (`tasks`) and updates live on any mutation
+  const { data: tasks = [], liveStatus } = useLiveQuery(api.tasks.list, { roomId });
+  const createTask = useLiveMutation(api.tasks.create);
+  const notifyRoom = useLiveAction(api.tasks.notifyRoom);
+  const { peers } = usePresence(`room:${roomId}`, { viewing: true });
 
-  const { peers } = usePresence(`tasks:${orgId}`, { viewing: true }, { shardKey: orgId });
-  return <div>{liveStatus} · {peers.length} online</div>;
+  return (
+    <div>
+      <button onClick={() => createTask({ roomId, title: "Ship Phase 2" })}>Add Task</button>
+      <button onClick={() => notifyRoom({ roomId })}>Notify ({peers.length} online · {liveStatus})</button>
+      <ul>{tasks.map((t) => <li key={t._id}>{t.title}</li>)}</ul>
+    </div>
+  );
 }
 ```
 
-### 2. Expo / React Native
+Manual topic mode (`useLiveQuery({ queryKey, queryFn, topic, onEvent })`) remains 100% supported for bring-your-own-database apps with zero-DB-read direct delta patching.
+
+## CLI Reference
+
+The `andromedus` CLI auto-loads `.env.local` (then `.env`) from the working directory (`CLI flags > process.env > .env.local > .env > andromedus.json`):
+
+```bash
+# Quickstart & dev server
+bunx andromedus init [--backend] [--dir <dir>] [--project <slug>] [--force]
+bunx andromedus dev [--port 8787] [--dir <dir>] [--once] [--no-watch] [--preview <branch>] [--reset] [--json]
+bunx andromedus dev --cloud [--new] [--name "My App"] [--json]
+bunx andromedus claim [token] [--json]
+
+# Backend-as-code workflow
+bunx andromedus codegen [--dir <dir>] [--check] [--json]
+bunx andromedus fn list [--dir <dir>] [--json]
+bunx andromedus fn run <path> [json-args] [--kind query|mutation|action] [--json]
+bunx andromedus schema diff [--dir <dir>] [--dialect sqlite|postgres] [--json]
+bunx andromedus schema push [--dir <dir>] [--json]
+bunx andromedus schema status [--json]
+bunx andromedus logs [--limit 50] [--kind mutation] [--path tasks:create] [--errors] [--json]
+bunx andromedus env list [--preview <branch>] [--reveal] [--json]
+bunx andromedus env get <KEY> [--preview <branch>] [--json]
+bunx andromedus env set <KEY> <VALUE> | <KEY=VALUE> [--preview <branch>] [--json]
+bunx andromedus env unset <KEY> [--preview <branch>] [--json]
+bunx andromedus export [--out snapshot.json] [--preview <branch>] [--json]
+bunx andromedus preview create [branch] [--cloud] [--json]
+bunx andromedus preview list [--json]
+bunx andromedus preview delete <branch> [--json]
+bunx andromedus deploy [--dir <dir>] [--preview <branch>] [--dry-run] [--json]
+
+# Runtime primitives & ops
+bunx andromedus status
+bunx andromedus health
+bunx andromedus console
+bunx andromedus token mint --user usr_123 --name "Ada"
+bunx andromedus publish tasks:org_123 --event task.updated --payload '{"id":"tsk_1"}'
+bunx andromedus state get counter:visits
+bunx andromedus state set counter:visits 1 --ttl-ms 60000
+bunx andromedus state incr counter:visits 5
+bunx andromedus state delete counter:visits
+bunx andromedus queues send emails --payload '{"to":"ada@example.com"}'
+bunx andromedus queues dlq emails
+```
+
+## Expo / React Native & Server SDK
 
 ```ts
+// Expo / React Native
 import { AppState } from "react-native";
 import NetInfo from "@react-native-community/netinfo";
 import { createReactNativeLiveClient } from "andromedus/react-native";
 
-export const live = createReactNativeLiveClient({
+export const liveClient = createReactNativeLiveClient({
   url: process.env.EXPO_PUBLIC_ANDROMEDUS_URL!,
   project: process.env.EXPO_PUBLIC_ANDROMEDUS_PROJECT!,
   publishableKey: process.env.EXPO_PUBLIC_ANDROMEDUS_PUBLISHABLE_KEY,
@@ -114,41 +212,24 @@ export const live = createReactNativeLiveClient({
 });
 ```
 
-### 3. Server SDK, JWT Minting & Webhook Verification
-
 ```ts
-import {
-  createLiveServer,
-  createClientToken,
-  verifyWebhookSignature,
-} from "andromedus/server";
+// Server SDK (Node, Bun, Edge Workers, Next.js Route Handlers)
+import { createClientToken, createLiveServer, verifyWebhookSignature } from "andromedus/server";
 
 const live = createLiveServer({
   url: process.env.ANDROMEDUS_URL!,
   project: process.env.ANDROMEDUS_PROJECT!,
-  secretKey: process.env.ANDROMEDUS_SECRET_KEY!, // and_sec_...
+  secretKey: process.env.ANDROMEDUS_SECRET_KEY!,
 });
 
-// Push a direct delta to subscribed clients with zero DB reads
-await live.publish(
-  "tasks:org_123",
-  { event: "task.created", payload: { id: "t_1", title: "Ship SDK" } },
-  { shardKey: "org_123" },
-);
+await live.fn.mutation("tasks:create", { roomId: "alpha", title: "Created from server" });
+await live.publish("tasks:org_123", { event: "task.created", payload: { id: "t_1" } }, { shardKey: "org_123" });
+await live.state.set("lock:job_1", { owner: "w1" }, { expectedVersion: 0, ttlMs: 30_000 });
 
-// Atomic hot state (with optimistic concurrency CAS) & rate limiting
-const created = await live.state.set("lock:job_1", { owner: "w1" }, { expectedVersion: 0, ttlMs: 30_000 });
-await live.state.set("lock:job_1", { owner: "w1", done: true }, { expectedVersion: created.version });
-const limit = await live.state.rateLimit("api:user_1", { limit: 100, windowMs: 60_000 });
-
-// Mint a short-lived client JWT (pure Web Crypto HS256, zero external deps)
 const token = await createClientToken({
   secret: process.env.ANDROMEDUS_JWT_SECRET!,
   user: { id: "u_1", email: "ada@example.com", name: "Ada" },
-  expiresInSeconds: 3600,
 });
-
-// Verify incoming webhook signatures (reads X-Andromedus-* with legacy X-Durango-Live-* fallback)
 const isValid = await verifyWebhookSignature({
   secret: process.env.ANDROMEDUS_JWT_SECRET!,
   headers: req.headers,

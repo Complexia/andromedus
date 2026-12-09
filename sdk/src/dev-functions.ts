@@ -1,0 +1,1988 @@
+// Local Andromedus Phase 2 backend function runtime, TypeScript transpiler/stager,
+// transactional mutation engine, HTTP router dispatcher, cron runner, and hot-reload watcher.
+
+import { randomUUID } from "node:crypto";
+import {
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  watch,
+  writeFileSync,
+  type FSWatcher,
+} from "node:fs";
+import { createRequire } from "node:module";
+import { dirname, join, posix, resolve } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { discoverFunctionFiles, runCodegen, type DiscoveredFunctionFiles } from "./codegen.js";
+import type { AppQueryPlan, DevStorage } from "./dev-storage.js";
+import {
+  createFilterBuilder,
+  createIndexRangeBuilder,
+  getFunctionPath,
+  isCronRegistry,
+  isHttpRouter,
+  isRegisteredFunction,
+  isRegisteredQueue,
+  isRegisteredWorkflow,
+  type ActionCtx,
+  type CronJobSpec,
+  type CronRegistry,
+  type CronScheduleSpec,
+  type DatabaseReader,
+  type DatabaseWriter,
+  type FilterBuilder,
+  type FilterExpression,
+  type FunctionKind,
+  type FunctionLiveCtx,
+  type FunctionQueuesCtx,
+  type FunctionReference,
+  type FunctionSchedulerCtx,
+  type FunctionStateCtx,
+  type FunctionVisibility,
+  type FunctionWorkflowsCtx,
+  type HttpActionCtx,
+  type HttpMethod,
+  type HttpRouter,
+  type IndexRangeBuilder,
+  type MutationCtx,
+  type PaginateOptions,
+  type PaginateResult,
+  type QueryCtx,
+  type QueueMessage,
+  type RegisteredFunction,
+  type RegisteredQueue,
+  type RegisteredWorkflow,
+  type TableQueryBuilder,
+} from "./functions.js";
+import {
+  isSchemaDefinition,
+  type SchemaDefinition,
+  type SchemaSnapshot,
+} from "./schema.js";
+import type { FetchLike } from "./server.js";
+import {
+  AndromedusError,
+  type BackoffStrategy,
+  type InvalidateResult,
+  type LivePresencePeer,
+  type LiveRoutingOptions,
+  type LiveUser,
+  type PublishInput,
+  type PublishResult,
+  type ScheduleOptions,
+  type ScheduledJob,
+} from "./types.js";
+import { validateArgs, validateReturn } from "./values.js";
+
+const MAX_EXECUTION_LOGS = 500;
+const DEFAULT_WATCH_DEBOUNCE_MS = 120;
+const STAGED_SOURCE_EXTS = [".ts", ".tsx", ".js", ".mjs"] as const;
+
+// ---------------------------------------------------------------------------
+// Public interfaces
+// ---------------------------------------------------------------------------
+
+export interface BackendLiveBridge {
+  publish(topic: string, input: PublishInput<any>, opts?: LiveRoutingOptions): Promise<PublishResult>;
+  invalidate(topics: string | string[], opts?: LiveRoutingOptions): Promise<InvalidateResult>;
+  presence(topic: string, opts?: LiveRoutingOptions): Promise<LivePresencePeer<any>[]>;
+  state: FunctionStateCtx;
+  scheduleJob(input: {
+    name: string;
+    payload: unknown;
+    runAt?: number;
+    delayMs?: number;
+    intervalMs?: number;
+    cron?: string;
+    id?: string;
+    opts?: ScheduleOptions;
+  }): Promise<ScheduledJob>;
+  cancelJob(id: string, opts?: LiveRoutingOptions): Promise<{ canceled: boolean }>;
+  queues: FunctionQueuesCtx;
+  workflows: FunctionWorkflowsCtx;
+}
+
+export interface BackendFunctionManifestEntry {
+  path: string;
+  module: string;
+  name: string;
+  kind: FunctionKind;
+  visibility: FunctionVisibility;
+  argsSchema: Record<string, unknown>;
+  returnsSchema?: Record<string, unknown>;
+}
+
+export interface BackendHttpRouteManifestEntry {
+  method: HttpMethod;
+  path?: string;
+  pathPrefix?: string;
+}
+
+export interface BackendCronManifestEntry {
+  name: string;
+  schedule: CronScheduleSpec;
+  functionPath: string;
+  args: Record<string, unknown>;
+}
+
+export interface BackendQueueManifestEntry {
+  name: string;
+  path: string;
+  maxRetries?: number;
+  maxBatchSize?: number;
+  backoff?: BackoffStrategy;
+  deadLetterQueue?: string;
+}
+
+export interface BackendWorkflowManifestEntry {
+  name: string;
+  path: string;
+  argsSchema: Record<string, unknown>;
+  returnsSchema?: Record<string, unknown>;
+}
+
+export interface BackendManifest {
+  version: string;
+  reloadedAt: number;
+  functionsDir: string;
+  hasSchema: boolean;
+  tables: string[];
+  queries: BackendFunctionManifestEntry[];
+  mutations: BackendFunctionManifestEntry[];
+  actions: BackendFunctionManifestEntry[];
+  httpRoutes: BackendHttpRouteManifestEntry[];
+  crons: BackendCronManifestEntry[];
+  queues: BackendQueueManifestEntry[];
+  workflows: BackendWorkflowManifestEntry[];
+  errors: Array<{ file: string; message: string }>;
+}
+
+export interface BackendExecutionLogEntry {
+  id: string;
+  ts: number;
+  kind: "query" | "mutation" | "action" | "httpAction" | "cron" | "queue" | "workflow";
+  path: string;
+  visibility?: FunctionVisibility;
+  userId: string | null;
+  durationMs: number;
+  ok: boolean;
+  error?: string;
+  errorCode?: string;
+  tables?: string[];
+}
+
+export interface BackendLogsFilter {
+  limit?: number;
+  kind?: BackendExecutionLogEntry["kind"];
+  path?: string;
+  onlyErrors?: boolean;
+}
+
+export interface BackendReloadInfo {
+  manifest: BackendManifest;
+  changedFiles: string[];
+}
+
+export interface BackendRuntimeOptions {
+  cwd: string;
+  functionsDir: string;
+  storage: DevStorage;
+  env?: Record<string, string | undefined>;
+  liveBridge: BackendLiveBridge;
+  watch?: boolean;
+  onReload?: (info: BackendReloadInfo) => void;
+  fetch?: FetchLike;
+  moduleAliases?: Record<string, string>;
+  debounceMs?: number;
+}
+
+export interface FunctionCallOptions {
+  user?: LiveUser | null;
+  allowInternal?: boolean;
+}
+
+export interface BackendQueryResult<T = unknown> {
+  value: T;
+  tables: string[];
+  durationMs: number;
+}
+
+export interface BackendMutationResult<T = unknown> {
+  value: T;
+  invalidatedTables: string[];
+  durationMs: number;
+}
+
+export interface BackendActionResult<T = unknown> {
+  value: T;
+  durationMs: number;
+}
+
+export interface InMemoryBackendRegistration {
+  schema?: SchemaDefinition<any>;
+  http?: HttpRouter;
+  crons?: CronRegistry;
+  modules?: Record<string, Record<string, unknown>>;
+}
+
+export interface StageAndLoadResult {
+  revDir: string;
+  discovered: DiscoveredFunctionFiles;
+  schema: SchemaDefinition<any> | null;
+  httpRouter: HttpRouter | null;
+  cronRegistry: CronRegistry | null;
+  functions: Map<string, RegisteredFunction<any, any, any, any>>;
+  queues: Map<string, { path: string; name: string; def: RegisteredQueue<any> }>;
+  workflows: Map<string, { path: string; name: string; def: RegisteredWorkflow<any, any> }>;
+  errors: Array<{ file: string; message: string }>;
+}
+
+// ---------------------------------------------------------------------------
+// TypeScript transpilation & import rewriting (zero runtime deps)
+// ---------------------------------------------------------------------------
+
+interface BunTranspilerLike {
+  transformSync(code: string): string;
+}
+
+interface TypeScriptLike {
+  ModuleKind: { ESNext: number };
+  ScriptTarget: { ES2022: number };
+  JsxEmit: { ReactJSX: number };
+  transpileModule(
+    input: string,
+    opts: { compilerOptions: Record<string, unknown> },
+  ): { outputText: string };
+}
+
+let cachedTsCompiler: TypeScriptLike | null | undefined;
+
+function getOptionalTypeScript(): TypeScriptLike | null {
+  if (cachedTsCompiler !== undefined) return cachedTsCompiler;
+  try {
+    const req = createRequire(import.meta.url);
+    const ts = req("typescript") as TypeScriptLike;
+    if (ts && typeof ts.transpileModule === "function") {
+      cachedTsCompiler = ts;
+      return ts;
+    }
+  } catch {
+    // TypeScript not installed in runtime environment
+  }
+  cachedTsCompiler = null;
+  return null;
+}
+
+function transpileSourceFile(
+  code: string,
+  relPosix: string,
+): { code: string; outExt: ".mjs" | ".ts" } {
+  const isTsx = relPosix.endsWith(".tsx");
+  const isTs = relPosix.endsWith(".ts");
+
+  if (!isTs && !isTsx) {
+    return { code, outExt: ".mjs" };
+  }
+
+  const bunCtor = (
+    globalThis as {
+      Bun?: { Transpiler?: new (opts: { loader: "ts" | "tsx" }) => BunTranspilerLike };
+    }
+  ).Bun?.Transpiler;
+
+  if (typeof bunCtor === "function") {
+    const transpiler = new bunCtor({ loader: isTsx ? "tsx" : "ts" });
+    return { code: transpiler.transformSync(code), outExt: ".mjs" };
+  }
+
+  const ts = getOptionalTypeScript();
+  if (ts) {
+    const result = ts.transpileModule(code, {
+      compilerOptions: {
+        module: ts.ModuleKind.ESNext,
+        target: ts.ScriptTarget.ES2022,
+        jsx: ts.JsxEmit.ReactJSX,
+        isolatedModules: true,
+        esModuleInterop: true,
+      },
+    });
+    return { code: result.outputText, outExt: ".mjs" };
+  }
+
+  // Node 22.18+ native type-stripping fallback
+  return { code, outExt: ".ts" };
+}
+
+function stripExt(relPosix: string): string {
+  for (const ext of STAGED_SOURCE_EXTS) {
+    if (relPosix.endsWith(ext)) return relPosix.slice(0, -ext.length);
+  }
+  return relPosix;
+}
+
+function collectAllStageFiles(functionsDir: string): string[] {
+  const root = resolve(functionsDir);
+  if (!existsSync(root)) return [];
+  const files: string[] = [];
+
+  const walk = (absDir: string, relPrefix: string) => {
+    const entries = readdirSync(absDir, { withFileTypes: true }).sort((a, b) =>
+      a.name < b.name ? -1 : a.name > b.name ? 1 : 0,
+    );
+    for (const entry of entries) {
+      if (entry.name.startsWith(".")) continue;
+      if (entry.isDirectory()) {
+        if (entry.name === "node_modules") continue;
+        const nextRel = relPrefix ? posix.join(relPrefix, entry.name) : entry.name;
+        walk(join(absDir, entry.name), nextRel);
+        continue;
+      }
+      if (!entry.isFile()) continue;
+      if (
+        entry.name.endsWith(".d.ts") ||
+        entry.name.endsWith(".d.mts") ||
+        /\.test\.[^.]+$/i.test(entry.name) ||
+        /\.spec\.[^.]+$/i.test(entry.name)
+      ) {
+        continue;
+      }
+      if (!STAGED_SOURCE_EXTS.some((ext) => entry.name.endsWith(ext))) continue;
+      files.push(relPrefix ? posix.join(relPrefix, entry.name) : entry.name);
+    }
+  };
+
+  walk(root, "");
+  return files;
+}
+
+function rewriteImportSpecifiers(
+  code: string,
+  currentStagedRel: string,
+  stagedLookup: Map<string, string>,
+  aliases: Record<string, string>,
+): string {
+  const currentDir = posix.dirname(currentStagedRel);
+
+  const resolveSpecifier = (spec: string): string => {
+    if (Object.prototype.hasOwnProperty.call(aliases, spec)) {
+      return aliases[spec]!;
+    }
+    if (!spec.startsWith("./") && !spec.startsWith("../")) {
+      return spec;
+    }
+
+    const joined = posix.normalize(currentDir === "." ? spec : posix.join(currentDir, spec));
+    const candidates = [
+      joined,
+      stripExt(joined),
+      `${stripExt(joined)}.ts`,
+      `${stripExt(joined)}.tsx`,
+      `${stripExt(joined)}.js`,
+      `${stripExt(joined)}.mjs`,
+      posix.join(joined, "index"),
+      posix.join(joined, "index.ts"),
+      posix.join(joined, "index.js"),
+    ];
+
+    for (const cand of candidates) {
+      const targetStaged = stagedLookup.get(cand);
+      if (targetStaged) {
+        let rel = posix.relative(currentDir === "." ? "" : currentDir, targetStaged);
+        if (!rel.startsWith("./") && !rel.startsWith("../")) {
+          rel = `./${rel}`;
+        }
+        return rel;
+      }
+    }
+
+    return spec;
+  };
+
+  // 1. `from "..."` / `from '...'`
+  let out = code.replace(
+    /(\bfrom\s*)(["'])([^"']+)\2/g,
+    (_m, prefix: string, quote: string, spec: string) =>
+      `${prefix}${quote}${resolveSpecifier(spec)}${quote}`,
+  );
+
+  // 2. Side-effect `import "..."` / `import '...'`
+  out = out.replace(
+    /(\bimport\s*)(["'])([^"']+)\2/g,
+    (_m, prefix: string, quote: string, spec: string) =>
+      `${prefix}${quote}${resolveSpecifier(spec)}${quote}`,
+  );
+
+  // 3. Dynamic `import("...")` / `import('...')`
+  out = out.replace(
+    /(\bimport\s*\(\s*)(["'])([^"']+)\2(\s*\))/g,
+    (_m, prefix: string, quote: string, spec: string, suffix: string) =>
+      `${prefix}${quote}${resolveSpecifier(spec)}${quote}${suffix}`,
+  );
+
+  return out;
+}
+
+let cachedServerExportsFunctions: boolean | null = null;
+
+async function buildDefaultModuleAliases(
+  cwd: string,
+  revDir: string,
+  explicitAliases?: Record<string, string>,
+): Promise<Record<string, string>> {
+  const aliases: Record<string, string> = {};
+
+  // Check if `<cwd>` already has `andromedus/schema` installed in node_modules
+  let hasInstalledPackage = false;
+  try {
+    const req = createRequire(join(resolve(cwd), "package.json"));
+    req.resolve("andromedus/schema");
+    req.resolve("andromedus/values");
+    req.resolve("andromedus/server");
+    hasInstalledPackage = true;
+  } catch {
+    hasInstalledPackage = false;
+  }
+
+  if (!hasInstalledPackage) {
+    const thisFile = fileURLToPath(import.meta.url);
+    const sdkDir = dirname(thisFile);
+    const sdkExt = thisFile.endsWith(".ts") ? ".ts" : ".js";
+
+    const schemaPath = join(sdkDir, `schema${sdkExt}`);
+    const valuesPath = join(sdkDir, `values${sdkExt}`);
+    const functionsPath = join(sdkDir, `functions${sdkExt}`);
+    const serverPath = join(sdkDir, `server${sdkExt}`);
+    const indexPath = join(sdkDir, `index${sdkExt}`);
+
+    if (existsSync(schemaPath)) aliases["andromedus/schema"] = pathToFileURL(schemaPath).href;
+    if (existsSync(valuesPath)) aliases["andromedus/values"] = pathToFileURL(valuesPath).href;
+    if (existsSync(functionsPath)) aliases["andromedus/functions"] = pathToFileURL(functionsPath).href;
+    if (existsSync(indexPath)) aliases["andromedus"] = pathToFileURL(indexPath).href;
+
+    if (existsSync(serverPath)) {
+      const serverUrl = pathToFileURL(serverPath).href;
+      if (cachedServerExportsFunctions === null) {
+        try {
+          const mod = (await import(serverUrl)) as Record<string, unknown>;
+          cachedServerExportsFunctions = typeof mod.createFunctionBuilders === "function";
+        } catch {
+          cachedServerExportsFunctions = false;
+        }
+      }
+
+      if (cachedServerExportsFunctions || !existsSync(functionsPath)) {
+        aliases["andromedus/server"] = serverUrl;
+      } else {
+        // Bridge server.ts + functions.ts cleanly if `server.ts` has not re-exported function builders yet.
+        const functionsUrl = pathToFileURL(functionsPath).href;
+        const shimPath = join(revDir, "__andromedus_server_shim.mjs");
+        const shimCode = [
+          `export * from ${JSON.stringify(functionsUrl)};`,
+          `export {`,
+          `  AndromedusServer,`,
+          `  DurangoLiveServer,`,
+          `  AndromedusError,`,
+          `  DurangoLiveError,`,
+          `  createClientToken,`,
+          `  createLiveServer,`,
+          `  errorCodeToStatus,`,
+          `  signWebhookPayload,`,
+          `  verifyWebhookSignature,`,
+          `} from ${JSON.stringify(serverUrl)};`,
+          ``,
+        ].join("\n");
+        writeFileSync(shimPath, shimCode, "utf8");
+        aliases["andromedus/server"] = pathToFileURL(shimPath).href;
+      }
+    }
+  }
+
+  if (explicitAliases) {
+    for (const [k, v] of Object.entries(explicitAliases)) {
+      aliases[k] = v;
+    }
+  }
+
+  return aliases;
+}
+
+/**
+ * Stage, transpile, rewrite imports, and dynamically import all files under `functionsDir`.
+ */
+export async function stageAndLoadFunctions(options: {
+  cwd: string;
+  functionsDir: string;
+  revision: number;
+  moduleAliases?: Record<string, string>;
+}): Promise<StageAndLoadResult> {
+  const cwd = resolve(options.cwd);
+  const functionsDir = resolve(options.functionsDir);
+  const buildRoot = join(cwd, ".andromedus", ".build");
+  const revDir = join(buildRoot, `rev-${options.revision}`);
+
+  mkdirSync(revDir, { recursive: true });
+  const pkgPath = join(buildRoot, "package.json");
+  if (!existsSync(pkgPath)) {
+    writeFileSync(pkgPath, '{"type":"module"}\n', "utf8");
+  }
+
+  const discovered = discoverFunctionFiles(functionsDir);
+  const aliases = await buildDefaultModuleAliases(cwd, revDir, options.moduleAliases);
+  const allRelFiles = collectAllStageFiles(functionsDir);
+
+  const errors: Array<{ file: string; message: string }> = [];
+  const transpiledEntries: Array<{ relPosix: string; stagedRel: string; code: string }> = [];
+  const stagedLookup = new Map<string, string>();
+
+  // Pass 1: Transpile every source file and build lookup table
+  for (const relPosix of allRelFiles) {
+    const srcPath = join(functionsDir, ...relPosix.split("/"));
+    try {
+      const raw = readFileSync(srcPath, "utf8");
+      const { code, outExt } = transpileSourceFile(raw, relPosix);
+      const base = stripExt(relPosix);
+      const stagedRel = `${base}${outExt}`;
+      transpiledEntries.push({ relPosix, stagedRel, code });
+
+      stagedLookup.set(relPosix, stagedRel);
+      stagedLookup.set(base, stagedRel);
+      stagedLookup.set(`${base}.js`, stagedRel);
+      stagedLookup.set(`${base}.mjs`, stagedRel);
+      stagedLookup.set(`${base}.ts`, stagedRel);
+      stagedLookup.set(`${base}.tsx`, stagedRel);
+    } catch (err) {
+      errors.push({
+        file: relPosix,
+        message: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  // Pass 2: Rewrite imports and write staged files
+  for (const entry of transpiledEntries) {
+    const rewritten = rewriteImportSpecifiers(entry.code, entry.stagedRel, stagedLookup, aliases);
+    const outPath = join(revDir, ...entry.stagedRel.split("/"));
+    mkdirSync(dirname(outPath), { recursive: true });
+    writeFileSync(outPath, rewritten, "utf8");
+  }
+
+  const importStaged = async (relPosix: string): Promise<Record<string, unknown> | null> => {
+    const stagedRel = stagedLookup.get(relPosix);
+    if (!stagedRel) return null;
+    const absOut = join(revDir, ...stagedRel.split("/"));
+    try {
+      return (await import(pathToFileURL(absOut).href)) as Record<string, unknown>;
+    } catch (err) {
+      errors.push({
+        file: relPosix,
+        message: err instanceof Error ? err.message : String(err),
+      });
+      return null;
+    }
+  };
+
+  let schema: SchemaDefinition<any> | null = null;
+  if (discovered.schemaFile) {
+    const mod = await importStaged(discovered.schemaFile);
+    if (mod) {
+      if (isSchemaDefinition(mod.default)) {
+        schema = mod.default;
+      } else {
+        errors.push({
+          file: discovered.schemaFile,
+          message: "schema file default export must be created with defineSchema().",
+        });
+      }
+    }
+  }
+
+  let httpRouter: HttpRouter | null = null;
+  if (discovered.httpFile) {
+    const mod = await importStaged(discovered.httpFile);
+    if (mod) {
+      if (isHttpRouter(mod.default)) {
+        httpRouter = mod.default;
+      } else {
+        errors.push({
+          file: discovered.httpFile,
+          message: "http file default export must be created with httpRouter().",
+        });
+      }
+    }
+  }
+
+  let cronRegistry: CronRegistry | null = null;
+  if (discovered.cronsFile) {
+    const mod = await importStaged(discovered.cronsFile);
+    if (mod) {
+      if (isCronRegistry(mod.default)) {
+        cronRegistry = mod.default;
+      } else {
+        errors.push({
+          file: discovered.cronsFile,
+          message: "crons file default export must be created with cronJobs().",
+        });
+      }
+    }
+  }
+
+  const functions = new Map<string, RegisteredFunction<any, any, any, any>>();
+  const queues = new Map<string, { path: string; name: string; def: RegisteredQueue<any> }>();
+  const workflows = new Map<string, { path: string; name: string; def: RegisteredWorkflow<any, any> }>();
+
+  for (const modInfo of discovered.modules) {
+    const mod = await importStaged(modInfo.relPath);
+    if (!mod) continue;
+    for (const [exportName, exportedVal] of Object.entries(mod)) {
+      const fnPath = `${modInfo.modulePath}:${exportName}`;
+      if (isRegisteredFunction(exportedVal)) {
+        functions.set(fnPath, exportedVal);
+      } else if (isRegisteredQueue(exportedVal)) {
+        const qName = exportedVal.name ?? fnPath;
+        queues.set(qName, { path: fnPath, name: qName, def: exportedVal });
+      } else if (isRegisteredWorkflow(exportedVal)) {
+        const wfName = exportedVal.name ?? fnPath;
+        workflows.set(wfName, { path: fnPath, name: wfName, def: exportedVal });
+      }
+    }
+  }
+
+  return {
+    revDir,
+    discovered,
+    schema,
+    httpRouter,
+    cronRegistry,
+    functions,
+    queues,
+    workflows,
+    errors,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Minimal cron next-run calculator (mirrors dev-server)
+// ---------------------------------------------------------------------------
+
+function parseCronField(field: string, min: number, max: number, normalize?: (v: number) => number): Set<number> {
+  const values = new Set<number>();
+  for (const part of field.split(",")) {
+    const [rangePart, stepPart] = part.split("/");
+    if (!rangePart) continue;
+    const step = stepPart === undefined ? 1 : Math.max(1, Number(stepPart) || 1);
+    let start: number;
+    let end: number;
+    if (rangePart === "*") {
+      start = min;
+      end = max;
+    } else if (rangePart.includes("-")) {
+      const [a, b] = rangePart.split("-");
+      start = Math.max(min, Number(a));
+      end = Math.min(max, Number(b));
+    } else {
+      start = Number(rangePart);
+      end = stepPart === undefined ? start : max;
+    }
+    for (let v = start; v <= end; v += step) {
+      if (v >= min && v <= max) {
+        values.add(normalize ? normalize(v) : v);
+      }
+    }
+  }
+  return values;
+}
+
+function computeNextCronRun(schedule: CronScheduleSpec, nowMs: number): number {
+  if (schedule.type === "interval") {
+    return nowMs + Math.max(1_000, schedule.intervalMs);
+  }
+  const fields = schedule.expression.trim().split(/\s+/);
+  if (fields.length !== 5) return nowMs + 60_000;
+  const [minF, hourF, domF, monF, dowF] = fields as [string, string, string, string, string];
+  const minutes = parseCronField(minF, 0, 59);
+  const hours = parseCronField(hourF, 0, 23);
+  const doms = parseCronField(domF, 1, 31);
+  const months = parseCronField(monF, 1, 12);
+  const dows = parseCronField(dowF, 0, 7, (v) => (v === 7 ? 0 : v));
+  const domWild = domF === "*";
+  const dowWild = dowF === "*";
+
+  const start = new Date(Math.floor(nowMs / 60_000) * 60_000 + 60_000);
+  const maxYear = start.getUTCFullYear() + 2;
+  let year = start.getUTCFullYear();
+  let month = start.getUTCMonth() + 1;
+  let day = start.getUTCDate();
+  let hour = start.getUTCHours();
+  let minute = start.getUTCMinutes();
+
+  while (year <= maxYear) {
+    if (!months.has(month)) {
+      month += 1;
+      if (month > 12) {
+        month = 1;
+        year += 1;
+      }
+      day = 1;
+      hour = 0;
+      minute = 0;
+      continue;
+    }
+    const daysInMonth = new Date(Date.UTC(year, month, 0)).getUTCDate();
+    if (day > daysInMonth) {
+      day = 1;
+      month += 1;
+      if (month > 12) {
+        month = 1;
+        year += 1;
+      }
+      hour = 0;
+      minute = 0;
+      continue;
+    }
+    const dow = new Date(Date.UTC(year, month - 1, day)).getUTCDay();
+    const dayOk =
+      domWild && dowWild
+        ? true
+        : domWild
+          ? dows.has(dow)
+          : dowWild
+            ? doms.has(day)
+            : doms.has(day) || dows.has(dow);
+    if (!dayOk) {
+      day += 1;
+      hour = 0;
+      minute = 0;
+      continue;
+    }
+    if (!hours.has(hour)) {
+      hour += 1;
+      if (hour > 23) {
+        hour = 0;
+        day += 1;
+      }
+      minute = 0;
+      continue;
+    }
+    if (!minutes.has(minute)) {
+      minute += 1;
+      if (minute > 59) {
+        minute = 0;
+        hour += 1;
+        if (hour > 23) {
+          hour = 0;
+          day += 1;
+        }
+      }
+      continue;
+    }
+    return Date.UTC(year, month - 1, day, hour, minute, 0, 0);
+  }
+  return nowMs + 60_000;
+}
+
+// ---------------------------------------------------------------------------
+// DatabaseReader & DatabaseWriter factories
+// ---------------------------------------------------------------------------
+
+function createTableQueryBuilder<TDoc extends Record<string, unknown>>(
+  storage: DevStorage,
+  table: string,
+  readTables: Set<string>,
+  initialPlan: AppQueryPlan = {},
+): TableQueryBuilder<TDoc> {
+  const clone = (nextPlan: AppQueryPlan): TableQueryBuilder<TDoc> =>
+    createTableQueryBuilder<TDoc>(storage, table, readTables, nextPlan);
+
+  const builder: TableQueryBuilder<TDoc> = {
+    withIndex(indexName: string, range?: (q: IndexRangeBuilder) => IndexRangeBuilder) {
+      const idxBuilder = range ? range(createIndexRangeBuilder()) : createIndexRangeBuilder();
+      return clone({
+        ...initialPlan,
+        index: { name: indexName, clauses: idxBuilder.clauses },
+      });
+    },
+
+    filter(predicate: (q: FilterBuilder) => FilterExpression) {
+      const nextExpr = predicate(createFilterBuilder());
+      const combined: FilterExpression = initialPlan.filter
+        ? { type: "and", clauses: [initialPlan.filter, nextExpr] }
+        : nextExpr;
+      return clone({
+        ...initialPlan,
+        filter: combined,
+      });
+    },
+
+    where(match: Partial<TDoc>) {
+      return clone({
+        ...initialPlan,
+        where: { ...(initialPlan.where ?? {}), ...(match as Record<string, unknown>) },
+      });
+    },
+
+    order(direction: "asc" | "desc", field?: keyof TDoc & string) {
+      return clone({
+        ...initialPlan,
+        order: { direction, ...(field !== undefined ? { field } : {}) },
+      });
+    },
+
+    async take(n: number): Promise<TDoc[]> {
+      readTables.add(table);
+      const res = storage.appQuery(table, { ...initialPlan, limit: n });
+      return res.items as TDoc[];
+    },
+
+    async first(): Promise<TDoc | null> {
+      readTables.add(table);
+      const res = storage.appQuery(table, { ...initialPlan, limit: 1 });
+      return (res.items[0] as TDoc | undefined) ?? null;
+    },
+
+    async unique(): Promise<TDoc | null> {
+      readTables.add(table);
+      const res = storage.appQuery(table, { ...initialPlan, limit: 2 });
+      if (res.items.length > 1) {
+        throw new AndromedusError(
+          "conflict",
+          `unique() expected at most 1 document in table "${table}", found ${res.totalCount ?? res.items.length}.`,
+          { status: 409 },
+        );
+      }
+      return (res.items[0] as TDoc | undefined) ?? null;
+    },
+
+    async collect(): Promise<TDoc[]> {
+      readTables.add(table);
+      const res = storage.appQuery(table, initialPlan);
+      return res.items as TDoc[];
+    },
+
+    async count(): Promise<number> {
+      readTables.add(table);
+      const res = storage.appQuery(table, { ...initialPlan, limit: 0 });
+      return res.totalCount ?? 0;
+    },
+
+    async paginate(opts: PaginateOptions): Promise<PaginateResult<TDoc>> {
+      readTables.add(table);
+      const res = storage.appQuery(table, {
+        ...initialPlan,
+        limit: opts.limit,
+        cursor: opts.cursor ?? null,
+      });
+      return {
+        items: res.items as TDoc[],
+        nextCursor: res.nextCursor,
+        isDone: res.isDone,
+      };
+    },
+  };
+
+  return builder;
+}
+
+function createDatabaseReader(
+  storage: DevStorage,
+  readTables: Set<string>,
+): DatabaseReader<any> {
+  return {
+    async get(table: string, id: string) {
+      readTables.add(table);
+      return storage.appGet(table, id);
+    },
+    query(table: string) {
+      return createTableQueryBuilder(storage, table, readTables);
+    },
+    async sql<Row extends Record<string, unknown> = Record<string, unknown>>(
+      statement: string,
+      params?: readonly unknown[],
+    ): Promise<Row[]> {
+      const res = storage.appSqlQuery(statement, params);
+      for (const t of res.tables) readTables.add(t);
+      return res.rows as Row[];
+    },
+  };
+}
+
+function isReadSqlStatement(sql: string): boolean {
+  const cleaned = sql
+    .replace(/--[^\n]*/g, " ")
+    .replace(/\/\*[\s\S]*?\*\//g, " ")
+    .trim();
+  const first = /^([A-Za-z]+)/.exec(cleaned)?.[1]?.toUpperCase() ?? "";
+  if (first === "SELECT") return true;
+  if (first === "WITH") {
+    return !/\b(INSERT|UPDATE|DELETE|REPLACE)\b/i.test(cleaned);
+  }
+  return false;
+}
+
+function createDatabaseWriter(
+  storage: DevStorage,
+  schema: SchemaDefinition<any> | null,
+  readTables: Set<string>,
+  writtenTables: Set<string>,
+): DatabaseWriter<any> {
+  const reader = createDatabaseReader(storage, readTables);
+
+  return {
+    ...reader,
+
+    async sql<Row extends Record<string, unknown> = Record<string, unknown>>(
+      statement: string,
+      params?: readonly unknown[],
+    ): Promise<Row[]> {
+      if (isReadSqlStatement(statement)) {
+        return reader.sql<Row>(statement, params);
+      }
+      const res = storage.appSqlMutate(statement, params);
+      for (const t of res.mutatedTables) writtenTables.add(t);
+      return res.rows as Row[];
+    },
+
+    async insert(table: string, value: Record<string, unknown>) {
+      const tableDef = schema?.tables[table];
+      let payload = value;
+      if (tableDef) {
+        const parsed = tableDef.validator.parse(value) as Record<string, unknown>;
+        payload = value._id !== undefined ? { ...parsed, _id: value._id } : parsed;
+      }
+      const inserted = storage.appInsert(table, payload);
+      writtenTables.add(table);
+      return inserted._id as any;
+    },
+
+    async patch(table: string, id: string, value: Record<string, unknown>) {
+      const updated = storage.appPatch(table, id, value);
+      const tableDef = schema?.tables[table];
+      if (tableDef) {
+        // Validate merged document inside the active transaction so invalid patches roll back cleanly.
+        const { _id: _omitId, _creationTime: _omitTime, ...rest } = updated;
+        tableDef.validator.parse(rest);
+      }
+      writtenTables.add(table);
+    },
+
+    async replace(table: string, id: string, value: Record<string, unknown>) {
+      const tableDef = schema?.tables[table];
+      const payload = tableDef ? (tableDef.validator.parse(value) as Record<string, unknown>) : value;
+      storage.appReplace(table, id, payload);
+      writtenTables.add(table);
+    },
+
+    async delete(table: string, id: string) {
+      const deleted = storage.appDelete(table, id);
+      if (deleted) {
+        writtenTables.add(table);
+      }
+      return deleted;
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// BackendRuntime
+// ---------------------------------------------------------------------------
+
+export class BackendRuntime {
+  readonly cwd: string;
+  readonly functionsDir: string;
+  private readonly storage: DevStorage;
+  private readonly env: Record<string, string | undefined>;
+  private readonly liveBridge: BackendLiveBridge;
+  private readonly onReload?: (info: BackendReloadInfo) => void;
+  private readonly fetchImpl: FetchLike;
+  private readonly moduleAliases?: Record<string, string>;
+  private readonly debounceMs: number;
+  private readonly watchEnabled: boolean;
+
+  private revision = 0;
+  private activeRevDir: string | null = null;
+  private currentSchema: SchemaDefinition<any> | null = null;
+  private currentHttpRouter: HttpRouter | null = null;
+  private currentCrons: CronJobSpec[] = [];
+  private cronNextRunAt = new Map<string, number>();
+  private functions = new Map<string, RegisteredFunction<any, any, any, any>>();
+  private queues = new Map<string, { path: string; name: string; def: RegisteredQueue<any> }>();
+  private workflows = new Map<string, { path: string; name: string; def: RegisteredWorkflow<any, any> }>();
+  private manifest: BackendManifest;
+  private logs: BackendExecutionLogEntry[] = [];
+
+  private watcher: FSWatcher | null = null;
+  private watchTimer: ReturnType<typeof setTimeout> | null = null;
+  private pendingWatchFiles = new Set<string>();
+  private reloadChain: Promise<void> = Promise.resolve();
+  private closed = false;
+
+  constructor(options: BackendRuntimeOptions) {
+    this.cwd = resolve(options.cwd);
+    this.functionsDir = resolve(options.functionsDir);
+    this.storage = options.storage;
+    this.env = options.env ?? process.env;
+    this.liveBridge = options.liveBridge;
+    this.onReload = options.onReload;
+    this.fetchImpl = options.fetch ?? globalThis.fetch.bind(globalThis);
+    this.moduleAliases = options.moduleAliases;
+    this.debounceMs = options.debounceMs ?? DEFAULT_WATCH_DEBOUNCE_MS;
+    this.watchEnabled = options.watch ?? false;
+
+    this.manifest = {
+      version: "0",
+      reloadedAt: 0,
+      functionsDir: this.functionsDir,
+      hasSchema: false,
+      tables: [],
+      queries: [],
+      mutations: [],
+      actions: [],
+      httpRoutes: [],
+      crons: [],
+      queues: [],
+      workflows: [],
+      errors: [],
+    };
+  }
+
+  /**
+   * Load (or reload) functions, schema, HTTP router, and crons from disk.
+   */
+  async load(): Promise<BackendManifest> {
+    const prevRevDir = this.activeRevDir;
+    const nextRev = ++this.revision;
+
+    const loaded = await stageAndLoadFunctions({
+      cwd: this.cwd,
+      functionsDir: this.functionsDir,
+      revision: nextRev,
+      moduleAliases: this.moduleAliases,
+    });
+
+    this.activeRevDir = loaded.revDir;
+
+    let tables: string[] = [];
+    if (loaded.schema) {
+      const snap: SchemaSnapshot = loaded.schema.toSnapshot();
+      const applied = this.storage.appApplySchema(snap);
+      tables = applied.tables;
+    } else {
+      tables = this.storage.appGetSchema().tables.map((t) => t.name);
+    }
+
+    this.currentSchema = loaded.schema;
+    this.currentHttpRouter = loaded.httpRouter;
+    this.functions = loaded.functions;
+    this.queues = loaded.queues;
+    this.workflows = loaded.workflows;
+    this.syncCrons(loaded.cronRegistry ? loaded.cronRegistry.list() : []);
+
+    this.manifest = this.buildManifest({
+      version: String(nextRev),
+      tables,
+      hasSchema: loaded.schema !== null,
+      errors: loaded.errors,
+    });
+
+    this.storage.appSetManifest(
+      this.manifest as unknown as Record<string, unknown>,
+      this.manifest.version,
+    );
+
+    // Clean up previous staged build directory
+    if (prevRevDir && prevRevDir !== loaded.revDir) {
+      try {
+        rmSync(prevRevDir, { recursive: true, force: true });
+      } catch {
+        // Ignore cleanup errors
+      }
+    }
+
+    if (this.watchEnabled && !this.watcher && !this.closed) {
+      this.startWatching();
+    }
+
+    return this.manifest;
+  }
+
+  /**
+   * Alias for `load()`, serialized through `reloadChain`.
+   */
+  async reload(): Promise<BackendManifest> {
+    let result: BackendManifest = this.manifest;
+    const run = async () => {
+      result = await this.load();
+    };
+    this.reloadChain = this.reloadChain.then(run, run);
+    await this.reloadChain;
+    return result;
+  }
+
+  /**
+   * Register schema, HTTP router, crons, and function modules directly in memory (great for unit tests).
+   */
+  registerModulesInMemory(reg: InMemoryBackendRegistration): BackendManifest {
+    const nextRev = ++this.revision;
+    let tables: string[] = [];
+    if (reg.schema) {
+      const applied = this.storage.appApplySchema(reg.schema.toSnapshot());
+      tables = applied.tables;
+      this.currentSchema = reg.schema;
+    } else {
+      tables = this.storage.appGetSchema().tables.map((t) => t.name);
+    }
+
+    this.currentHttpRouter = reg.http ?? null;
+    this.functions = new Map();
+    this.queues = new Map();
+    this.workflows = new Map();
+
+    if (reg.modules) {
+      for (const [modulePath, mod] of Object.entries(reg.modules)) {
+        for (const [exportName, val] of Object.entries(mod)) {
+          const fnPath = `${modulePath}:${exportName}`;
+          if (isRegisteredFunction(val)) {
+            this.functions.set(fnPath, val);
+          } else if (isRegisteredQueue(val)) {
+            const qName = val.name ?? fnPath;
+            this.queues.set(qName, { path: fnPath, name: qName, def: val });
+          } else if (isRegisteredWorkflow(val)) {
+            const wfName = val.name ?? fnPath;
+            this.workflows.set(wfName, { path: fnPath, name: wfName, def: val });
+          }
+        }
+      }
+    }
+
+    this.syncCrons(reg.crons ? reg.crons.list() : []);
+
+    this.manifest = this.buildManifest({
+      version: String(nextRev),
+      tables,
+      hasSchema: this.currentSchema !== null,
+      errors: [],
+    });
+
+    this.storage.appSetManifest(
+      this.manifest as unknown as Record<string, unknown>,
+      this.manifest.version,
+    );
+
+    return this.manifest;
+  }
+
+  private syncCrons(crons: CronJobSpec[]): void {
+    this.currentCrons = crons;
+    const now = Date.now();
+    const nextMap = new Map<string, number>();
+    for (const cron of crons) {
+      const existing = this.cronNextRunAt.get(cron.name);
+      nextMap.set(cron.name, existing ?? computeNextCronRun(cron.schedule, now));
+    }
+    this.cronNextRunAt = nextMap;
+  }
+
+  private buildManifest(info: {
+    version: string;
+    tables: string[];
+    hasSchema: boolean;
+    errors: Array<{ file: string; message: string }>;
+  }): BackendManifest {
+    const queries: BackendFunctionManifestEntry[] = [];
+    const mutations: BackendFunctionManifestEntry[] = [];
+    const actions: BackendFunctionManifestEntry[] = [];
+
+    const sortedPaths = [...this.functions.keys()].sort();
+    for (const path of sortedPaths) {
+      const fn = this.functions.get(path)!;
+      const colonIdx = path.lastIndexOf(":");
+      const module = colonIdx >= 0 ? path.slice(0, colonIdx) : path;
+      const name = colonIdx >= 0 ? path.slice(colonIdx + 1) : path;
+      const entry: BackendFunctionManifestEntry = {
+        path,
+        module,
+        name,
+        kind: fn.kind,
+        visibility: fn.visibility,
+        argsSchema: fn.argsSchemaJson,
+        ...(fn.returnsSchemaJson !== undefined ? { returnsSchema: fn.returnsSchemaJson } : {}),
+      };
+      if (fn.kind === "query") queries.push(entry);
+      else if (fn.kind === "mutation") mutations.push(entry);
+      else actions.push(entry);
+    }
+
+    const httpRoutes: BackendHttpRouteManifestEntry[] = (this.currentHttpRouter?.routes ?? []).map((r) => ({
+      method: r.method,
+      ...(r.path !== undefined ? { path: r.path } : {}),
+      ...(r.pathPrefix !== undefined ? { pathPrefix: r.pathPrefix } : {}),
+    }));
+
+    const crons: BackendCronManifestEntry[] = this.currentCrons.map((c) => ({
+      name: c.name,
+      schedule: c.schedule,
+      functionPath: c.functionPath,
+      args: c.args,
+    }));
+
+    const queues: BackendQueueManifestEntry[] = [...this.queues.values()]
+      .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
+      .map((q) => ({
+        name: q.name,
+        path: q.path,
+        ...(q.def.maxRetries !== undefined ? { maxRetries: q.def.maxRetries } : {}),
+        ...(q.def.maxBatchSize !== undefined ? { maxBatchSize: q.def.maxBatchSize } : {}),
+        ...(q.def.backoff !== undefined ? { backoff: q.def.backoff } : {}),
+        ...(q.def.deadLetterQueue !== undefined ? { deadLetterQueue: q.def.deadLetterQueue } : {}),
+      }));
+
+    const workflows: BackendWorkflowManifestEntry[] = [...this.workflows.values()]
+      .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
+      .map((w) => ({
+        name: w.name,
+        path: w.path,
+        argsSchema: w.def.argsSchemaJson,
+        ...(w.def.returnsSchemaJson !== undefined ? { returnsSchema: w.def.returnsSchemaJson } : {}),
+      }));
+
+    return {
+      version: info.version,
+      reloadedAt: Date.now(),
+      functionsDir: this.functionsDir,
+      hasSchema: info.hasSchema,
+      tables: info.tables,
+      queries,
+      mutations,
+      actions,
+      httpRoutes,
+      crons,
+      queues,
+      workflows,
+      errors: info.errors,
+    };
+  }
+
+  getManifest(): BackendManifest {
+    return this.manifest;
+  }
+
+  getLogs(filter?: BackendLogsFilter): BackendExecutionLogEntry[] {
+    let entries = this.logs;
+    if (filter?.kind) {
+      entries = entries.filter((e) => e.kind === filter.kind);
+    }
+    if (filter?.path) {
+      entries = entries.filter((e) => e.path === filter.path);
+    }
+    if (filter?.onlyErrors) {
+      entries = entries.filter((e) => !e.ok);
+    }
+    const limit =
+      typeof filter?.limit === "number" && Number.isFinite(filter.limit) && filter.limit > 0
+        ? Math.min(MAX_EXECUTION_LOGS, Math.floor(filter.limit))
+        : 100;
+    return entries.slice(-limit).reverse();
+  }
+
+  private recordLog(entry: Omit<BackendExecutionLogEntry, "id" | "ts">): void {
+    this.logs.push({
+      id: randomUUID(),
+      ts: Date.now(),
+      ...entry,
+    });
+    if (this.logs.length > MAX_EXECUTION_LOGS) {
+      this.logs.splice(0, this.logs.length - MAX_EXECUTION_LOGS);
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Context builders
+  // -------------------------------------------------------------------------
+
+  private buildSchedulerCtx(
+    buffer?: Array<() => Promise<void>>,
+  ): FunctionSchedulerCtx {
+    const scheduleFn = async (
+      timing: { delayMs?: number; runAt?: number },
+      fnRefOrPath: FunctionReference<any, any, any, any> | string,
+      args?: Record<string, unknown>,
+      opts?: ScheduleOptions,
+    ): Promise<ScheduledJob> => {
+      const fnPath = getFunctionPath(fnRefOrPath);
+      const jobId = opts?.id ?? randomUUID();
+      const now = Date.now();
+      const runAt =
+        timing.runAt !== undefined
+          ? timing.runAt
+          : now + Math.max(0, Math.floor(timing.delayMs ?? 0));
+      const payload = {
+        __andromedusFn: true,
+        path: fnPath,
+        args: args ?? {},
+      };
+
+      const doSchedule = async () => {
+        await this.liveBridge.scheduleJob({
+          id: jobId,
+          name: `__fn:${fnPath}`,
+          payload,
+          runAt,
+          opts,
+        });
+      };
+
+      if (buffer) {
+        buffer.push(doSchedule);
+        return {
+          id: jobId,
+          name: `__fn:${fnPath}`,
+          payload,
+          runAt,
+          status: "scheduled",
+          attempts: 0,
+          maxAttempts: opts?.maxAttempts ?? 3,
+          backoffMs: opts?.backoffMs ?? 1000,
+          intervalMs: null,
+          cron: null,
+          webhookUrl: null,
+          lastError: null,
+          createdAt: now,
+          updatedAt: now,
+        };
+      }
+
+      return this.liveBridge.scheduleJob({
+        id: jobId,
+        name: `__fn:${fnPath}`,
+        payload,
+        runAt,
+        opts,
+      });
+    };
+
+    const bridge = this.liveBridge;
+    return {
+      runAfter(delayMs: number, fnRefOrPath: any, args?: any, opts?: ScheduleOptions) {
+        return scheduleFn({ delayMs }, fnRefOrPath, args, opts);
+      },
+      runAt(when: Date | number, fnRefOrPath: any, args?: any, opts?: ScheduleOptions) {
+        const ts = when instanceof Date ? when.getTime() : when;
+        return scheduleFn({ runAt: ts }, fnRefOrPath, args, opts);
+      },
+      async cancel(id: string, opts?: LiveRoutingOptions) {
+        if (buffer) {
+          buffer.push(async () => {
+            await bridge.cancelJob(id, opts);
+          });
+          return { canceled: true };
+        }
+        return bridge.cancelJob(id, opts);
+      },
+    };
+  }
+
+  private buildLiveCtx(buffer?: Array<() => Promise<void>>): FunctionLiveCtx {
+    if (!buffer) {
+      return {
+        publish: (topic, input, opts) => this.liveBridge.publish(topic, input, opts),
+        invalidate: (topics, opts) => this.liveBridge.invalidate(topics, opts),
+        presence: (topic, opts) => this.liveBridge.presence(topic, opts),
+      };
+    }
+
+    const bridge = this.liveBridge;
+    return {
+      async publish(topic, input, opts) {
+        buffer.push(async () => {
+          await bridge.publish(topic, input, opts);
+        });
+        return { seq: 0, delivered: 0 };
+      },
+      async invalidate(topics, opts) {
+        buffer.push(async () => {
+          await bridge.invalidate(topics, opts);
+        });
+        return { seqs: {}, delivered: 0 };
+      },
+      presence: (topic, opts) => bridge.presence(topic, opts),
+    };
+  }
+
+  private buildAuthCtx(user: LiveUser | null) {
+    return {
+      getUser: () => user,
+      requireUser: () => {
+        if (!user) {
+          throw new AndromedusError("unauthorized", "Authentication required.", { status: 401 });
+        }
+        return user;
+      },
+    };
+  }
+
+  private buildActionCtx(user: LiveUser | null): ActionCtx {
+    const fetchFn = this.fetchImpl as unknown as typeof fetch;
+    return {
+      auth: this.buildAuthCtx(user),
+      state: this.liveBridge.state,
+      live: this.buildLiveCtx(),
+      scheduler: this.buildSchedulerCtx(),
+      queues: this.liveBridge.queues,
+      workflows: this.liveBridge.workflows,
+      env: { ...this.env },
+      fetch: fetchFn,
+      runQuery: async (ref: FunctionReference<any, any, any, any>, args?: any) => {
+        const path = getFunctionPath(ref);
+        const res = await this.runQuery(path, args ?? {}, { user, allowInternal: true });
+        return res.value as any;
+      },
+      runMutation: async (ref: FunctionReference<any, any, any, any>, args?: any) => {
+        const path = getFunctionPath(ref);
+        const res = await this.runMutation(path, args ?? {}, { user, allowInternal: true });
+        return res.value as any;
+      },
+      runAction: async (ref: FunctionReference<any, any, any, any>, args?: any) => {
+        const path = getFunctionPath(ref);
+        const res = await this.runAction(path, args ?? {}, { user, allowInternal: true });
+        return res.value as any;
+      },
+    };
+  }
+
+  private lookupFunction(
+    path: string,
+    expectedKind: FunctionKind,
+    allowInternal: boolean,
+  ): RegisteredFunction<any, any, any, any> {
+    const cleanPath = getFunctionPath(path);
+    const fn = this.functions.get(cleanPath);
+    if (!fn) {
+      throw new AndromedusError("not_found", `Function "${cleanPath}" not found.`, { status: 404 });
+    }
+    if (fn.kind !== expectedKind) {
+      throw new AndromedusError(
+        "invalid",
+        `Function "${cleanPath}" is a ${fn.kind}, not a ${expectedKind}.`,
+        { status: 400 },
+      );
+    }
+    if (fn.visibility === "internal" && !allowInternal) {
+      throw new AndromedusError(
+        "forbidden",
+        `Function "${cleanPath}" is internal and cannot be invoked publicly.`,
+        { status: 403 },
+      );
+    }
+    return fn;
+  }
+
+  // -------------------------------------------------------------------------
+  // Function execution: Query, Mutation, Action, HttpAction
+  // -------------------------------------------------------------------------
+
+  async runQuery<T = unknown>(
+    path: string,
+    rawArgs: unknown = {},
+    opts: FunctionCallOptions = {},
+  ): Promise<BackendQueryResult<T>> {
+    const start = Date.now();
+    const user = opts.user ?? null;
+    let fn: RegisteredFunction<any, any, any, any> | undefined;
+    const readTables = new Set<string>();
+
+    try {
+      fn = this.lookupFunction(path, "query", opts.allowInternal ?? false);
+      const args = await validateArgs(fn.argsValidator as any, rawArgs);
+
+      const ctx: QueryCtx<any> = {
+        db: createDatabaseReader(this.storage, readTables),
+        auth: this.buildAuthCtx(user),
+        state: this.liveBridge.state,
+        live: this.buildLiveCtx(),
+        scheduler: this.buildSchedulerCtx(),
+        queues: this.liveBridge.queues,
+        workflows: this.liveBridge.workflows,
+        env: { ...this.env },
+      };
+
+      const rawResult = await fn.handler(ctx, args);
+      const value = (await validateReturn(fn.returnsValidator as any, rawResult)) as T;
+      const durationMs = Date.now() - start;
+      const tables = [...readTables].sort();
+
+      this.recordLog({
+        kind: "query",
+        path,
+        visibility: fn.visibility,
+        userId: user?.id ?? null,
+        durationMs,
+        ok: true,
+        tables,
+      });
+
+      return { value, tables, durationMs };
+    } catch (err) {
+      const durationMs = Date.now() - start;
+      this.recordLog({
+        kind: "query",
+        path,
+        visibility: fn?.visibility,
+        userId: user?.id ?? null,
+        durationMs,
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+        errorCode: err instanceof AndromedusError ? err.code : "internal",
+        tables: [...readTables].sort(),
+      });
+      throw err;
+    }
+  }
+
+  async runMutation<T = unknown>(
+    path: string,
+    rawArgs: unknown = {},
+    opts: FunctionCallOptions = {},
+  ): Promise<BackendMutationResult<T>> {
+    const start = Date.now();
+    const user = opts.user ?? null;
+    let fn: RegisteredFunction<any, any, any, any> | undefined;
+    const readTables = new Set<string>();
+    const writtenTables = new Set<string>();
+    const pendingSideEffects: Array<() => Promise<void>> = [];
+
+    try {
+      fn = this.lookupFunction(path, "mutation", opts.allowInternal ?? false);
+      const args = await validateArgs(fn.argsValidator as any, rawArgs);
+
+      const liveCtx: FunctionLiveCtx = {
+        publish: async (topic, input, routing) => {
+          pendingSideEffects.push(async () => {
+            await this.liveBridge.publish(topic, input, routing);
+          });
+          return { seq: 0, delivered: 0 };
+        },
+        invalidate: async (topics, routing) => {
+          pendingSideEffects.push(async () => {
+            await this.liveBridge.invalidate(topics, routing);
+          });
+          return { seqs: {}, delivered: 0 };
+        },
+        presence: (topic, routing) => this.liveBridge.presence(topic, routing),
+      };
+
+      const ctx: MutationCtx<any> = {
+        db: createDatabaseWriter(this.storage, this.currentSchema, readTables, writtenTables),
+        auth: this.buildAuthCtx(user),
+        state: this.liveBridge.state,
+        live: liveCtx,
+        scheduler: this.buildSchedulerCtx(pendingSideEffects),
+        queues: this.liveBridge.queues,
+        workflows: this.liveBridge.workflows,
+        env: { ...this.env },
+      };
+
+      // Execute handler + return validation atomically inside a DB transaction.
+      // If anything throws, DB rolls back and ZERO side effects / invalidations are emitted!
+      const value = await this.storage.appRunInTransaction(async () => {
+        const rawResult = await fn!.handler(ctx, args);
+        return (await validateReturn(fn!.returnsValidator as any, rawResult)) as T;
+      });
+
+      // Transaction committed! Flush buffered side effects & table invalidations.
+      for (const effect of pendingSideEffects) {
+        await effect();
+      }
+
+      const invalidatedTables = [...writtenTables].sort();
+      if (invalidatedTables.length > 0) {
+        await this.liveBridge.invalidate(
+          invalidatedTables.map((t) => `__fn:table:${t}`),
+        );
+      }
+
+      const durationMs = Date.now() - start;
+      this.recordLog({
+        kind: "mutation",
+        path,
+        visibility: fn.visibility,
+        userId: user?.id ?? null,
+        durationMs,
+        ok: true,
+        tables: invalidatedTables,
+      });
+
+      return { value, invalidatedTables, durationMs };
+    } catch (err) {
+      const durationMs = Date.now() - start;
+      this.recordLog({
+        kind: "mutation",
+        path,
+        visibility: fn?.visibility,
+        userId: user?.id ?? null,
+        durationMs,
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+        errorCode: err instanceof AndromedusError ? err.code : "internal",
+        tables: [...writtenTables].sort(),
+      });
+      throw err;
+    }
+  }
+
+  async runAction<T = unknown>(
+    path: string,
+    rawArgs: unknown = {},
+    opts: FunctionCallOptions = {},
+  ): Promise<BackendActionResult<T>> {
+    const start = Date.now();
+    const user = opts.user ?? null;
+    let fn: RegisteredFunction<any, any, any, any> | undefined;
+
+    try {
+      fn = this.lookupFunction(path, "action", opts.allowInternal ?? false);
+      const args = await validateArgs(fn.argsValidator as any, rawArgs);
+      const ctx = this.buildActionCtx(user);
+
+      const rawResult = await fn.handler(ctx, args);
+      const value = (await validateReturn(fn.returnsValidator as any, rawResult)) as T;
+      const durationMs = Date.now() - start;
+
+      this.recordLog({
+        kind: "action",
+        path,
+        visibility: fn.visibility,
+        userId: user?.id ?? null,
+        durationMs,
+        ok: true,
+      });
+
+      return { value, durationMs };
+    } catch (err) {
+      const durationMs = Date.now() - start;
+      this.recordLog({
+        kind: "action",
+        path,
+        visibility: fn?.visibility,
+        userId: user?.id ?? null,
+        durationMs,
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+        errorCode: err instanceof AndromedusError ? err.code : "internal",
+      });
+      throw err;
+    }
+  }
+
+  async runHttpAction(
+    pathname: string,
+    request: Request,
+    opts: { user?: LiveUser | null } = {},
+  ): Promise<Response> {
+    const start = Date.now();
+    const user = opts.user ?? null;
+    const method = request.method.toUpperCase();
+    const logPath = `${method} ${pathname}`;
+
+    if (!this.currentHttpRouter) {
+      return new Response(
+        JSON.stringify({ error: "not_found", message: "No HTTP router configured." }),
+        { status: 404, headers: { "content-type": "application/json" } },
+      );
+    }
+
+    const match = this.currentHttpRouter.match(method, pathname);
+    if (!match) {
+      return new Response(
+        JSON.stringify({
+          error: "not_found",
+          message: `No HTTP route matched ${method} ${pathname}.`,
+        }),
+        { status: 404, headers: { "content-type": "application/json" } },
+      );
+    }
+
+    try {
+      const ctx: HttpActionCtx = {
+        ...this.buildActionCtx(user),
+        params: match.params,
+      };
+      const response = await match.route.handler.handler(ctx, request);
+      const durationMs = Date.now() - start;
+
+      this.recordLog({
+        kind: "httpAction",
+        path: logPath,
+        visibility: "public",
+        userId: user?.id ?? null,
+        durationMs,
+        ok: response.status < 500,
+      });
+
+      return response;
+    } catch (err) {
+      const durationMs = Date.now() - start;
+      const isKnown = err instanceof AndromedusError;
+      this.recordLog({
+        kind: "httpAction",
+        path: logPath,
+        visibility: "public",
+        userId: user?.id ?? null,
+        durationMs,
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+        errorCode: isKnown ? err.code : "internal",
+      });
+
+      const status = isKnown ? err.status || 400 : 500;
+      const code = isKnown ? err.code : "internal";
+      const message = err instanceof Error ? err.message : "HTTP action failed.";
+      return new Response(JSON.stringify({ error: code, message }), {
+        status,
+        headers: { "content-type": "application/json" },
+      });
+    }
+  }
+
+  /**
+   * Dispatch a scheduled function (called from `ctx.scheduler.runAfter`/`runAt` or crons).
+   */
+  async runScheduledFunction(path: string, args: Record<string, unknown> = {}): Promise<unknown> {
+    const cleanPath = getFunctionPath(path);
+    const fn = this.functions.get(cleanPath);
+    if (!fn) {
+      throw new AndromedusError("not_found", `Scheduled function "${cleanPath}" not found.`, {
+        status: 404,
+      });
+    }
+    if (fn.kind === "mutation") {
+      const res = await this.runMutation(cleanPath, args, { user: null, allowInternal: true });
+      return res.value;
+    }
+    if (fn.kind === "action") {
+      const res = await this.runAction(cleanPath, args, { user: null, allowInternal: true });
+      return res.value;
+    }
+    const res = await this.runQuery(cleanPath, args, { user: null, allowInternal: true });
+    return res.value;
+  }
+
+  /**
+   * Run any declared cron jobs whose scheduled execution time is <= `nowMs`.
+   */
+  async runDueCrons(nowMs = Date.now()): Promise<number> {
+    let ran = 0;
+    for (const cron of this.currentCrons) {
+      const nextAt = this.cronNextRunAt.get(cron.name);
+      if (nextAt === undefined || nextAt > nowMs) continue;
+      this.cronNextRunAt.set(cron.name, computeNextCronRun(cron.schedule, nowMs));
+      ran += 1;
+      const start = Date.now();
+      try {
+        await this.runScheduledFunction(cron.functionPath, cron.args);
+        this.recordLog({
+          kind: "cron",
+          path: cron.name,
+          visibility: "internal",
+          userId: null,
+          durationMs: Date.now() - start,
+          ok: true,
+        });
+      } catch (err) {
+        this.recordLog({
+          kind: "cron",
+          path: cron.name,
+          visibility: "internal",
+          userId: null,
+          durationMs: Date.now() - start,
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+          errorCode: err instanceof AndromedusError ? err.code : "internal",
+        });
+      }
+    }
+    return ran;
+  }
+
+  /**
+   * Manually trigger a declared cron job by name.
+   */
+  async triggerCron(name: string): Promise<unknown> {
+    const cron = this.currentCrons.find((c) => c.name === name);
+    if (!cron) {
+      throw new AndromedusError("not_found", `Cron job "${name}" not found.`, { status: 404 });
+    }
+    const start = Date.now();
+    try {
+      const value = await this.runScheduledFunction(cron.functionPath, cron.args);
+      this.recordLog({
+        kind: "cron",
+        path: cron.name,
+        visibility: "internal",
+        userId: null,
+        durationMs: Date.now() - start,
+        ok: true,
+      });
+      return value;
+    } catch (err) {
+      this.recordLog({
+        kind: "cron",
+        path: cron.name,
+        visibility: "internal",
+        userId: null,
+        durationMs: Date.now() - start,
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+        errorCode: err instanceof AndromedusError ? err.code : "internal",
+      });
+      throw err;
+    }
+  }
+
+  /**
+   * Execute a locally declared `defineQueue` consumer directly for a message.
+   */
+  async runQueueConsumer(queueName: string, message: QueueMessage<unknown>): Promise<void> {
+    const entry = this.queues.get(queueName);
+    if (!entry) {
+      throw new AndromedusError("not_found", `Queue consumer "${queueName}" not found.`, {
+        status: 404,
+      });
+    }
+    const start = Date.now();
+    try {
+      const validatedBody = entry.def.argsValidator
+        ? await validateReturn(entry.def.argsValidator as any, message.body)
+        : message.body;
+      const ctx = this.buildActionCtx(null);
+      await entry.def.handler(ctx, { ...message, body: validatedBody });
+      this.recordLog({
+        kind: "queue",
+        path: entry.name,
+        visibility: "internal",
+        userId: null,
+        durationMs: Date.now() - start,
+        ok: true,
+      });
+    } catch (err) {
+      this.recordLog({
+        kind: "queue",
+        path: entry.name,
+        visibility: "internal",
+        userId: null,
+        durationMs: Date.now() - start,
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+        errorCode: err instanceof AndromedusError ? err.code : "internal",
+      });
+      throw err;
+    }
+  }
+
+  hasQueueConsumer(queueName: string): boolean {
+    return this.queues.has(queueName);
+  }
+
+  // -------------------------------------------------------------------------
+  // File Watcher & Hot Reload
+  // -------------------------------------------------------------------------
+
+  startWatching(): void {
+    if (this.watcher || this.closed || !existsSync(this.functionsDir)) return;
+
+    const shouldIgnore = (filename: string | null): boolean => {
+      if (!filename) return false;
+      const normalized = filename.replace(/\\/g, "/");
+      if (normalized === "_generated" || normalized.startsWith("_generated/") || normalized.includes("/_generated/")) {
+        return true;
+      }
+      if (normalized.startsWith(".") || normalized.includes("/.")) return true;
+      if (normalized.includes("node_modules/")) return true;
+      if (/\.test\.[^.]+$/i.test(normalized) || /\.spec\.[^.]+$/i.test(normalized)) return true;
+      return false;
+    };
+
+    const flushReload = () => {
+      this.watchTimer = null;
+      if (this.closed) return;
+      const changedFiles = [...this.pendingWatchFiles].sort();
+      this.pendingWatchFiles.clear();
+
+      const task = async () => {
+        if (this.closed) return;
+        try {
+          runCodegen(this.functionsDir);
+          const manifest = await this.load();
+          try {
+            await this.liveBridge.publish("__fn:reload", {
+              event: "functions.reloaded",
+              payload: {
+                version: manifest.version,
+                reloadedAt: manifest.reloadedAt,
+                changedFiles,
+                errors: manifest.errors,
+              },
+            });
+          } catch {
+            // Best-effort live reload notification
+          }
+          this.onReload?.({ manifest, changedFiles });
+        } catch {
+          // Reload errors are captured on manifest / logs; keep watcher alive
+        }
+      };
+
+      this.reloadChain = this.reloadChain.then(task, task);
+    };
+
+    try {
+      this.watcher = watch(this.functionsDir, { recursive: true }, (_eventType, filename) => {
+        const name = typeof filename === "string" ? filename : null;
+        if (shouldIgnore(name)) return;
+        if (name) {
+          this.pendingWatchFiles.add(name.replace(/\\/g, "/"));
+        }
+        if (this.watchTimer) clearTimeout(this.watchTimer);
+        this.watchTimer = setTimeout(flushReload, this.debounceMs);
+        this.watchTimer.unref?.();
+      });
+      this.watcher.unref?.();
+    } catch {
+      // Fall back gracefully if OS does not support recursive fs.watch
+      this.watcher = null;
+    }
+  }
+
+  stopWatching(): void {
+    if (this.watchTimer) {
+      clearTimeout(this.watchTimer);
+      this.watchTimer = null;
+    }
+    if (this.watcher) {
+      try {
+        this.watcher.close();
+      } catch {
+        // Ignore close error
+      }
+      this.watcher = null;
+    }
+  }
+
+  close(): void {
+    if (this.closed) return;
+    this.closed = true;
+    this.stopWatching();
+    const buildRoot = join(this.cwd, ".andromedus", ".build");
+    if (existsSync(buildRoot)) {
+      try {
+        rmSync(buildRoot, { recursive: true, force: true });
+      } catch {
+        // Ignore cleanup errors
+      }
+    }
+  }
+}
+
+export function createBackendRuntime(options: BackendRuntimeOptions): BackendRuntime {
+  return new BackendRuntime(options);
+}

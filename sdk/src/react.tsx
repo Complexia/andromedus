@@ -20,9 +20,18 @@ import {
   DurangoLiveClient,
   DurangoLiveClientPool,
   type DurangoLiveClientOptions,
+  type OptionalArgsTuple,
   type PresenceHandle,
 } from "./client.js";
 import {
+  getFunctionPath,
+  isFunctionReference,
+  type FunctionArgs,
+  type FunctionReference,
+  type FunctionReturnType,
+} from "./functions.js";
+import {
+  AndromedusError,
   DurangoLiveError,
   type LiveAuthState,
   type LiveConnectionStatus,
@@ -88,15 +97,23 @@ export function DurangoLiveProvider(props: DurangoLiveProviderProps): ReactNode 
       ? (props as DurangoLiveClientOptions & { children: ReactNode })
       : null;
 
-  // Keep latest getToken / lifecycle / WebSocket / headers in refs so re-renders with inline
+  // Keep latest getToken / fetch / lifecycle / WebSocket / headers in refs so re-renders with inline
   // callbacks never tear down active WebSocket connections.
   const getTokenRef = useRef(configProps?.getToken);
   getTokenRef.current = configProps?.getToken;
+  const fetchRef = useRef(configProps?.fetch);
+  fetchRef.current = configProps?.fetch;
 
   const stableGetToken = useMemo(() => {
     if (!configProps?.getToken) return undefined;
     return () => getTokenRef.current?.() ?? null;
   }, [Boolean(configProps?.getToken)]);
+
+  const stableFetch = useMemo(() => {
+    if (!configProps?.fetch) return undefined;
+    return (input: string | URL | Request, init?: RequestInit) =>
+      fetchRef.current!(input, init);
+  }, [Boolean(configProps?.fetch)]);
 
   const ownedPool = useMemo(() => {
     if (!configProps) return null;
@@ -110,6 +127,7 @@ export function DurangoLiveProvider(props: DurangoLiveProviderProps): ReactNode 
       getToken: stableGetToken,
       tokenRefreshLeadMs: configProps.tokenRefreshLeadMs,
       WebSocket: configProps.WebSocket,
+      fetch: stableFetch,
       headers: configProps.headers,
       authTransport: configProps.authTransport,
       lifecycle: configProps.lifecycle,
@@ -259,6 +277,26 @@ export function useLiveEvent<T = unknown>(
   }, [client, enabled, topic]);
 }
 
+function stableSerialize(value: unknown): string {
+  if (value === null || value === undefined) return "null";
+  if (typeof value === "boolean" || typeof value === "number" || typeof value === "string") {
+    return JSON.stringify(value);
+  }
+  if (value instanceof Date) {
+    return JSON.stringify(value.toISOString());
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => stableSerialize(item)).join(",")}]`;
+  }
+  if (typeof value === "object") {
+    const entries = Object.entries(value as Record<string, unknown>)
+      .filter(([, v]) => v !== undefined)
+      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+    return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${stableSerialize(v)}`).join(",")}}`;
+  }
+  return JSON.stringify(String(value));
+}
+
 export interface UseLiveQueryOptions<
   TQueryFnData,
   TError = Error,
@@ -280,12 +318,23 @@ export interface UseLiveQueryOptions<
   ) => TQueryFnData | undefined;
 }
 
+export interface UseTypedLiveQueryOptions<TData = unknown>
+  extends Omit<
+      UseQueryOptions<TData, AndromedusError, TData, QueryKey>,
+      "queryKey" | "queryFn"
+    >,
+    LiveHookOptions {
+  /** Additional custom topics to subscribe to alongside auto-tracked tables and `__fn:reload`. */
+  topics?: readonly string[];
+}
+
 /**
  * Reactive live query on top of TanStack Query + Andromedus:
- * - Runs `queryFn` via TanStack Query with full caching, deduping, retries, and SSR hydration.
+ * - Phase 1 options mode: runs `queryFn` with direct-delta cache patching & topic invalidations.
+ * - Phase 2 function mode: pass a typed `FunctionReference` (`api.tasks.list`) and args (or `"skip"`),
+ *   and Andromedus automatically tracks read tables, subscribes to `__fn:table:<table>` + `__fn:reload`,
+ *   and refetches on live database mutations.
  * - Never opens a WebSocket during SSR; connects and subscribes cleanly after client mount.
- * - Direct deltas: if `onEvent` returns a value, updates the query cache with zero refetches.
- * - Invalidation pings & reconnect resyncs: automatically invalidates and refetches the query.
  */
 export function useLiveQuery<
   TQueryFnData,
@@ -294,34 +343,175 @@ export function useLiveQuery<
   TQueryKey extends QueryKey = QueryKey,
 >(
   options: UseLiveQueryOptions<TQueryFnData, TError, TData, TQueryKey>,
-): UseQueryResult<TData, TError> & { liveStatus: LiveConnectionStatus } {
-  const { topic, hub, shardKey, client: explicitClient, onEvent, ...queryOptions } = options;
+): UseQueryResult<TData, TError> & { liveStatus: LiveConnectionStatus };
+export function useLiveQuery<Ref extends FunctionReference<"query", "public", any, any>>(
+  fnRef: Ref,
+  args?: FunctionArgs<Ref> | "skip",
+  options?: UseTypedLiveQueryOptions<FunctionReturnType<Ref>>,
+): UseQueryResult<FunctionReturnType<Ref>, AndromedusError> & {
+  liveStatus: LiveConnectionStatus;
+};
+export function useLiveQuery(
+  firstArg:
+    | UseLiveQueryOptions<any, any, any, any>
+    | FunctionReference<"query", "public", any, any>,
+  secondArg?: unknown,
+  thirdArg?: UseTypedLiveQueryOptions<any>,
+): UseQueryResult<any, any> & { liveStatus: LiveConnectionStatus } {
+  const isFnMode = isFunctionReference(firstArg);
+  const fnOptions = isFnMode ? thirdArg : undefined;
+  const legacyOptions = !isFnMode ? (firstArg as UseLiveQueryOptions<any, any, any, any>) : undefined;
+
+  const hub = isFnMode ? fnOptions?.hub : legacyOptions?.hub;
+  const shardKey = isFnMode ? fnOptions?.shardKey : legacyOptions?.shardKey;
+  const explicitClient = isFnMode ? fnOptions?.client : legacyOptions?.client;
+
   const client = useLiveClient({ hub, shardKey, client: explicitClient });
   const queryClient = useQueryClient();
-  const query = useQuery<TQueryFnData, TError, TData, TQueryKey>(queryOptions);
+  const [trackedTables, setTrackedTables] = useState<string[]>([]);
+
+  const fnPath = isFnMode ? getFunctionPath(firstArg) : "";
+  const isSkipped = isFnMode && secondArg === "skip";
+  const fnArgs = isFnMode && !isSkipped ? (secondArg ?? {}) : undefined;
+  const serializedArgs = isFnMode ? (isSkipped ? "__skip__" : stableSerialize(fnArgs)) : "";
+
+  const prevFnPathRef = useRef(fnPath);
+  useEffect(() => {
+    if (prevFnPathRef.current !== fnPath) {
+      prevFnPathRef.current = fnPath;
+      setTrackedTables([]);
+    }
+  }, [fnPath]);
+
+  const fnQueryKey = useMemo<QueryKey>(
+    () => ["andromedus:fn", fnPath, serializedArgs],
+    [fnPath, serializedArgs],
+  );
+
+  const effectiveQueryKey: QueryKey = isFnMode ? fnQueryKey : legacyOptions!.queryKey;
+  const enabled = isFnMode
+    ? !isSkipped && fnOptions?.enabled !== false
+    : legacyOptions!.enabled !== false;
+
+  const isFnModeRef = useRef(isFnMode);
+  isFnModeRef.current = isFnMode;
+  const fnRefRef = useRef(isFnMode ? firstArg : null);
+  fnRefRef.current = isFnMode ? firstArg : null;
+  const fnArgsRef = useRef(fnArgs);
+  fnArgsRef.current = fnArgs;
+  const onEventRef = useRef(legacyOptions?.onEvent);
+  onEventRef.current = legacyOptions?.onEvent;
+  const queryKeyRef = useRef(effectiveQueryKey);
+  queryKeyRef.current = effectiveQueryKey;
+  const queryClientRef = useRef(queryClient);
+  queryClientRef.current = queryClient;
+
+  let resolvedQueryOptions: UseQueryOptions<any, any, any, QueryKey>;
+  if (isFnMode) {
+    const {
+      hub: _hub,
+      shardKey: _shardKey,
+      client: _client,
+      topics: _topics,
+      enabled: _enabled,
+      ...restFnQueryOptions
+    } = fnOptions ?? {};
+
+    resolvedQueryOptions = {
+      ...restFnQueryOptions,
+      queryKey: fnQueryKey,
+      enabled,
+      queryFn: async ({ signal }) => {
+        const res = await client.queryWithMeta(fnRefRef.current!, fnArgsRef.current as any, {
+          signal,
+        });
+        const nextTables = [...new Set(res.tables)].sort();
+        setTrackedTables((prev) => {
+          if (
+            prev.length === nextTables.length &&
+            prev.every((t, i) => t === nextTables[i])
+          ) {
+            return prev;
+          }
+          return nextTables;
+        });
+        return res.value;
+      },
+    };
+  } else {
+    const {
+      topic: _topic,
+      hub: _hub,
+      shardKey: _shardKey,
+      client: _client,
+      onEvent: _onEvent,
+      ...restLegacyQueryOptions
+    } = legacyOptions!;
+    resolvedQueryOptions = restLegacyQueryOptions;
+  }
+
+  const query = useQuery<any, any, any, QueryKey>(resolvedQueryOptions);
   const liveStatus = useLiveStatus({ client });
 
-  const onEventRef = useRef(onEvent);
-  onEventRef.current = onEvent;
-  const queryKeyRef = useRef(queryOptions.queryKey);
-  queryKeyRef.current = queryOptions.queryKey;
+  const legacyTopic = legacyOptions?.topic;
+  const extraTopicsKey = fnOptions?.topics ? fnOptions.topics.join("\0") : "";
+  const trackedTablesKey = trackedTables.join("\0");
 
   const topicKey = useMemo<string>(() => {
-    if (!topic) return "";
-    return typeof topic === "string" ? topic : topic.join("\0");
-  }, [topic]);
+    if (isFnMode) {
+      const topics = new Set<string>(["__fn:reload"]);
+      if (trackedTablesKey) {
+        for (const table of trackedTablesKey.split("\0")) {
+          if (table) topics.add(`__fn:table:${table}`);
+        }
+      }
+      if (extraTopicsKey) {
+        for (const t of extraTopicsKey.split("\0")) {
+          if (t) topics.add(t);
+        }
+      }
+      return [...topics].sort().join("\0");
+    }
+    if (!legacyTopic) return "";
+    return typeof legacyTopic === "string" ? legacyTopic : legacyTopic.join("\0");
+  }, [isFnMode, trackedTablesKey, extraTopicsKey, legacyTopic]);
 
-  const enabled = queryOptions.enabled !== false;
+  const activeSubsRef = useRef<{
+    client: DurangoLiveClient | null;
+    subs: Map<string, () => void>;
+  }>({ client: null, subs: new Map() });
 
   useEffect(() => {
-    if (!enabled || !topicKey) return;
-    const topics = topicKey.split("\0").filter(Boolean);
-    const unsubs = topics.map((t) =>
-      client.subscribe(t, {
+    const state = activeSubsRef.current;
+
+    const clearAll = () => {
+      for (const unsub of state.subs.values()) {
+        unsub();
+      }
+      state.subs.clear();
+    };
+
+    if (!enabled || !topicKey) {
+      clearAll();
+      state.client = client;
+      return;
+    }
+
+    if (state.client !== client) {
+      clearAll();
+      state.client = client;
+    }
+
+    const desiredTopics = new Set(topicKey.split("\0").filter(Boolean));
+
+    // Subscribe to newly added topics first so subscriber count never drops to zero mid-update.
+    for (const t of desiredTopics) {
+      if (state.subs.has(t)) continue;
+      const unsub = client.subscribe(t, {
         onEvent: (msg) => {
-          if (msg.kind === "delta" && onEventRef.current) {
+          if (!isFnModeRef.current && msg.kind === "delta" && onEventRef.current) {
             let handled = false;
-            queryClient.setQueryData<TQueryFnData>(queryKeyRef.current, (prev) => {
+            queryClientRef.current.setQueryData(queryKeyRef.current, (prev: unknown) => {
               const next = onEventRef.current?.(prev, msg);
               if (next !== undefined) {
                 handled = true;
@@ -331,20 +521,186 @@ export function useLiveQuery<
             });
             if (handled) return;
           }
-          void queryClient.invalidateQueries({ queryKey: queryKeyRef.current });
+          void queryClientRef.current.invalidateQueries({ queryKey: queryKeyRef.current });
         },
         onResync: () => {
-          void queryClient.invalidateQueries({ queryKey: queryKeyRef.current });
+          void queryClientRef.current.invalidateQueries({ queryKey: queryKeyRef.current });
         },
-      }),
-    );
+      });
+      state.subs.set(t, unsub);
+    }
 
+    for (const [t, unsub] of state.subs.entries()) {
+      if (!desiredTopics.has(t)) {
+        unsub();
+        state.subs.delete(t);
+      }
+    }
+  }, [client, enabled, topicKey]);
+
+  useEffect(() => {
     return () => {
-      for (const unsub of unsubs) unsub();
+      for (const unsub of activeSubsRef.current.subs.values()) {
+        unsub();
+      }
+      activeSubsRef.current.subs.clear();
     };
-  }, [client, enabled, queryClient, topicKey]);
+  }, []);
 
   return { ...query, liveStatus };
+}
+
+export interface UseLiveMutationOptions<Args = any, Return = any> extends LiveHookOptions {
+  onSuccess?: (data: Return, args: Args) => void | Promise<void>;
+  onError?: (error: AndromedusError, args: Args) => void | Promise<void>;
+  onSettled?: (
+    data: Return | undefined,
+    error: AndromedusError | null,
+    args: Args,
+  ) => void | Promise<void>;
+}
+
+export type LiveMutationHandle<Args, Return> = ((
+  ...args: OptionalArgsTuple<Args>
+) => Promise<Return>) & {
+  mutate: (...args: OptionalArgsTuple<Args>) => void;
+  mutateAsync: (...args: OptionalArgsTuple<Args>) => Promise<Return>;
+  isPending: boolean;
+  error: AndromedusError | null;
+  data: Return | undefined;
+  reset: () => void;
+};
+
+export type UseLiveActionOptions<Args = any, Return = any> = UseLiveMutationOptions<Args, Return>;
+export type LiveActionHandle<Args, Return> = LiveMutationHandle<Args, Return>;
+
+function useLiveCallable<Args, Return>(
+  kind: "mutation" | "action",
+  fnRef: FunctionReference<"mutation" | "action", "public", Args, Return>,
+  options?: UseLiveMutationOptions<Args, Return>,
+): LiveMutationHandle<Args, Return> {
+  const client = useLiveClient(options);
+  const [isPending, setIsPending] = useState(false);
+  const [error, setError] = useState<AndromedusError | null>(null);
+  const [data, setData] = useState<Return | undefined>(undefined);
+
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const inflightRef = useRef(0);
+  const fnRefRef = useRef(fnRef);
+  fnRefRef.current = fnRef;
+  const optionsRef = useRef(options);
+  optionsRef.current = options;
+
+  const mutateAsync = useCallback(
+    async (...args: OptionalArgsTuple<Args>): Promise<Return> => {
+      const argValue = args[0] as Args;
+      inflightRef.current += 1;
+      if (mountedRef.current) {
+        setIsPending(true);
+        setError(null);
+      }
+
+      try {
+        const result =
+          kind === "mutation"
+            ? await client.mutation(
+                fnRefRef.current as FunctionReference<"mutation", "public", Args, Return>,
+                ...(args as any),
+              )
+            : await client.action(
+                fnRefRef.current as FunctionReference<"action", "public", Args, Return>,
+                ...(args as any),
+              );
+
+        inflightRef.current = Math.max(0, inflightRef.current - 1);
+        if (mountedRef.current) {
+          setData(result);
+          setIsPending(inflightRef.current > 0);
+        }
+        await optionsRef.current?.onSuccess?.(result, argValue);
+        await optionsRef.current?.onSettled?.(result, null, argValue);
+        return result;
+      } catch (err) {
+        const liveErr =
+          err instanceof AndromedusError
+            ? err
+            : new AndromedusError(
+                "internal",
+                err instanceof Error ? err.message : String(err),
+                { cause: err },
+              );
+        inflightRef.current = Math.max(0, inflightRef.current - 1);
+        if (mountedRef.current) {
+          setError(liveErr);
+          setIsPending(inflightRef.current > 0);
+        }
+        await optionsRef.current?.onError?.(liveErr, argValue);
+        await optionsRef.current?.onSettled?.(undefined, liveErr, argValue);
+        throw liveErr;
+      }
+    },
+    [client, kind],
+  );
+
+  const mutate = useCallback(
+    (...args: OptionalArgsTuple<Args>): void => {
+      void mutateAsync(...args).catch(() => {
+        // Error is captured in hook state and forwarded to onError.
+      });
+    },
+    [mutateAsync],
+  );
+
+  const reset = useCallback(() => {
+    setError(null);
+    setData(undefined);
+  }, []);
+
+  return useMemo(() => {
+    const callable = ((...args: OptionalArgsTuple<Args>) =>
+      mutateAsync(...args)) as LiveMutationHandle<Args, Return>;
+    return Object.assign(callable, {
+      mutate,
+      mutateAsync,
+      isPending,
+      error,
+      data,
+      reset,
+    });
+  }, [mutate, mutateAsync, isPending, error, data, reset]);
+}
+
+/**
+ * Typed live mutation hook supporting both Convex-style direct invocation (`await createTask(args)`)
+ * and TanStack-style state/methods (`createTask.mutate(args)`, `createTask.isPending`, `createTask.error`).
+ */
+export function useLiveMutation<
+  Ref extends FunctionReference<"mutation", "public", any, any>,
+>(
+  fnRef: Ref,
+  options?: UseLiveMutationOptions<FunctionArgs<Ref>, FunctionReturnType<Ref>>,
+): LiveMutationHandle<FunctionArgs<Ref>, FunctionReturnType<Ref>> {
+  return useLiveCallable("mutation", fnRef, options);
+}
+
+/**
+ * Typed live action hook supporting both direct invocation (`await summarize(args)`)
+ * and state/methods (`summarize.mutate(args)`, `summarize.isPending`, `summarize.error`).
+ */
+export function useLiveAction<
+  Ref extends FunctionReference<"action", "public", any, any>,
+>(
+  fnRef: Ref,
+  options?: UseLiveActionOptions<FunctionArgs<Ref>, FunctionReturnType<Ref>>,
+): LiveActionHandle<FunctionArgs<Ref>, FunctionReturnType<Ref>> {
+  return useLiveCallable("action", fnRef, options);
 }
 
 /** Real-time presence for rooms, documents, or channels over the shared multiplexed WebSocket. SSR-safe. */
@@ -412,8 +768,19 @@ export {
   createLiveClient,
   createLiveClientPool,
   type AndromedusClientOptions,
+  type ClientFetchLike,
   type DurangoLiveClientOptions,
+  type OptionalArgsTuple,
 } from "./client.js";
+export {
+  anyApi,
+  getFunctionPath,
+  isFunctionReference,
+  makeFunctionReference,
+  type FunctionArgs,
+  type FunctionReference,
+  type FunctionReturnType,
+} from "./functions.js";
 export type {
   LiveAuthState,
   LiveConnectionStatus,

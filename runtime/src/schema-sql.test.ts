@@ -1,0 +1,470 @@
+import { Database } from "bun:sqlite";
+import { describe, expect, test } from "bun:test";
+import {
+  diffAndCompileSqliteSchema,
+  extractMutatedTables,
+  extractReferencedTables,
+  normalizeSchemaSnapshot,
+  validateColumnName,
+  validateIndexName,
+  validateSchemaSnapshot,
+  validateTableName,
+  validateUserSqlQuery,
+  type SchemaSnapshot,
+} from "./schema-sql";
+import { LiveError } from "./types";
+
+function expectLiveError(fn: () => unknown, code?: LiveError["code"]): LiveError {
+  try {
+    fn();
+  } catch (err) {
+    expect(err).toBeInstanceOf(LiveError);
+    if (code) {
+      expect((err as LiveError).code).toBe(code);
+    }
+    return err as LiveError;
+  }
+  throw new Error("Expected function to throw LiveError, but it succeeded.");
+}
+
+describe("Schema identifier and snapshot validation", () => {
+  test("accepts valid table, column, and index names", () => {
+    expect(validateTableName("todos")).toBe("todos");
+    expect(validateTableName("User_Profiles_2")).toBe("User_Profiles_2");
+    expect(validateTableName("a".repeat(63))).toBe("a".repeat(63));
+    expect(validateColumnName("createdBy")).toBe("createdBy");
+    expect(validateColumnName("dev_mode")).toBe("dev_mode");
+    expect(validateIndexName("by_user_and_time")).toBe("by_user_and_time");
+  });
+
+  test("rejects reserved prefixes, SQL reserved words, and invalid identifiers for table names", () => {
+    for (const bad of [
+      "_internal",
+      "_live_kv",
+      "sqlite_master",
+      "SQLITE_sequence",
+      "live_queue_jobs",
+      "live_workflow_runs",
+      "dev_seed",
+      "DEV_local",
+      "select",
+      "SELECT",
+      "table",
+      "index",
+      "where",
+      "from",
+      "order",
+      "group",
+      "limit",
+      "123abc",
+      "bad-name",
+      "has space",
+      "a".repeat(64),
+      "",
+    ]) {
+      expectLiveError(() => validateTableName(bad), "invalid");
+    }
+  });
+
+  test("rejects _id and _creationTime as user-defined columns and invalid index specs", () => {
+    expectLiveError(() => validateColumnName("_id"), "invalid");
+    expectLiveError(() => validateColumnName("_creationTime"), "invalid");
+    expectLiveError(() => validateColumnName("_creationtime"), "invalid");
+    expectLiveError(() => validateColumnName("_private"), "invalid");
+    expectLiveError(() => validateIndexName("1_bad"), "invalid");
+
+    // Allows indexing on system columns _id and _creationTime
+    const valid = validateSchemaSnapshot({
+      version: 1,
+      tables: [
+        {
+          name: "todos",
+          columns: [{ name: "userId", sqlType: "TEXT", optional: false, nullable: false }],
+          indexes: [{ name: "by_user_created", fields: ["userId", "_creationTime"] }],
+          searchIndexes: [{ name: "search_user", searchField: "userId" }],
+          vectorIndexes: [{ name: "vec_user", vectorField: "userId", dimensions: 1536 }],
+        },
+      ],
+    });
+    expect(valid.tables).toHaveLength(1);
+
+    // Rejects unknown column in index
+    expectLiveError(
+      () =>
+        validateSchemaSnapshot({
+          version: 1,
+          tables: [
+            {
+              name: "todos",
+              columns: [{ name: "title", sqlType: "TEXT", optional: false, nullable: false }],
+              indexes: [{ name: "by_missing", fields: ["missingCol"] }],
+            },
+          ],
+        }),
+      "invalid",
+    );
+
+    // Rejects duplicate columns (case-insensitive)
+    expectLiveError(
+      () =>
+        validateSchemaSnapshot({
+          version: 1,
+          tables: [
+            {
+              name: "todos",
+              columns: [
+                { name: "Title", sqlType: "TEXT", optional: false, nullable: false },
+                { name: "title", sqlType: "TEXT", optional: false, nullable: false },
+              ],
+              indexes: [],
+            },
+          ],
+        }),
+      "invalid",
+    );
+  });
+
+  test("normalizes record-map tables (SDK SchemaSnapshot format) to SchemaTableSpec[]", () => {
+    const normalized = normalizeSchemaSnapshot({
+      version: 1,
+      tables: {
+        tasks: {
+          name: "tasks",
+          columns: [
+            {
+              name: "title",
+              kind: "string",
+              sqlType: "TEXT",
+              optional: false,
+              nullable: false,
+              jsonSchema: { type: "string" },
+            },
+            {
+              name: "done",
+              kind: "boolean",
+              sqlType: "BOOLEAN",
+              optional: false,
+              nullable: false,
+              jsonSchema: { type: "boolean" },
+            },
+          ],
+          indexes: [{ name: "by_done", fields: ["done"], unique: false }],
+          searchIndexes: [],
+          vectorIndexes: [],
+        },
+        users: {
+          // Omitting `name` inside record-map entry falls back to the map key
+          columns: [{ name: "email", sqlType: "TEXT", optional: false, nullable: false }],
+          indexes: [{ name: "by_email", fields: ["email"], unique: true }],
+        },
+      },
+    });
+
+    expect(normalized.version).toBe(1);
+    expect(Array.isArray(normalized.tables)).toBe(true);
+    expect(normalized.tables.map((t) => t.name)).toEqual(["tasks", "users"]);
+    expect(normalized.tables[0]!.columns).toEqual([
+      { name: "title", sqlType: "TEXT", optional: false, nullable: false },
+      { name: "done", sqlType: "BOOLEAN", optional: false, nullable: false },
+    ]);
+
+    // Works seamlessly with diffAndCompileSqliteSchema directly
+    const diff = diffAndCompileSqliteSchema(null, {
+      version: 1,
+      tables: {
+        tasks: {
+          name: "tasks",
+          columns: [{ name: "title", sqlType: "TEXT", optional: false, nullable: false }],
+          indexes: [],
+        },
+      },
+    });
+    expect(diff.tables).toEqual(["tasks"]);
+    expect(diff.statements).toHaveLength(1);
+
+    // Rejects mismatched record key vs table.name
+    expectLiveError(
+      () =>
+        normalizeSchemaSnapshot({
+          version: 1,
+          tables: {
+            tasks: {
+              name: "other_name",
+              columns: [],
+              indexes: [],
+            },
+          },
+        }),
+      "invalid",
+    );
+  });
+});
+
+describe("diffAndCompileSqliteSchema", () => {
+  test("compiles CREATE TABLE and CREATE INDEX DDL and migrates existing rows safely on ALTER TABLE", () => {
+    const v1: SchemaSnapshot = {
+      version: 1,
+      tables: [
+        {
+          name: "todos",
+          columns: [
+            { name: "title", sqlType: "TEXT", optional: false, nullable: false },
+            { name: "done", sqlType: "BOOLEAN", optional: false, nullable: false },
+            { name: "notes", sqlType: "TEXT", optional: true, nullable: false },
+            { name: "meta", sqlType: "JSON", optional: false, nullable: true },
+          ],
+          indexes: [
+            { name: "by_done", fields: ["done"] },
+            { name: "uniq_title", fields: ["title"], unique: true },
+          ],
+        },
+      ],
+    };
+
+    const diff1 = diffAndCompileSqliteSchema(null, v1);
+    expect(diff1.warnings).toEqual([]);
+    expect(diff1.destructiveChanges).toEqual([]);
+    expect(diff1.tables).toEqual(["todos"]);
+    expect(diff1.statements).toEqual([
+      `CREATE TABLE IF NOT EXISTS "todos" ("_id" TEXT PRIMARY KEY NOT NULL, "_creationTime" REAL NOT NULL, "title" TEXT NOT NULL, "done" INTEGER NOT NULL, "notes" TEXT, "meta" TEXT)`,
+      `CREATE INDEX IF NOT EXISTS "idx_todos_by_done" ON "todos" ("done")`,
+      `CREATE UNIQUE INDEX IF NOT EXISTS "idx_todos_uniq_title" ON "todos" ("title")`,
+    ]);
+
+    // Execute DDL on real SQLite DB and insert a row
+    const db = new Database(":memory:");
+    for (const stmt of diff1.statements) db.exec(stmt);
+    db.query(`INSERT INTO "todos" ("_id", "_creationTime", "title", "done", "notes", "meta") VALUES (?, ?, ?, ?, ?, ?)`).run(
+      "todo_1",
+      1700000000000,
+      "Ship phase 2",
+      0,
+      null,
+      null,
+    );
+
+    // Re-applying identical schema produces no statements
+    const noopDiff = diffAndCompileSqliteSchema(v1, v1);
+    expect(noopDiff.statements).toEqual([]);
+    expect(noopDiff.warnings).toEqual([]);
+    expect(noopDiff.destructiveChanges).toEqual([]);
+
+    // Forward migration: add required column (with safe default), optional column, new index, and new table
+    const v2: SchemaSnapshot = {
+      version: 2,
+      tables: [
+        {
+          name: "todos",
+          columns: [
+            ...v1.tables[0]!.columns,
+            { name: "priority", sqlType: "INTEGER", optional: false, nullable: false },
+            { name: "payload", sqlType: "JSON", optional: false, nullable: false },
+            { name: "dueAt", sqlType: "REAL", optional: true, nullable: false },
+          ],
+          indexes: [
+            ...v1.tables[0]!.indexes,
+            { name: "by_priority", fields: ["priority", "_creationTime"] },
+          ],
+        },
+        {
+          name: "users",
+          columns: [{ name: "email", sqlType: "TEXT", optional: false, nullable: false }],
+          indexes: [{ name: "by_email", fields: ["email"], unique: true }],
+        },
+      ],
+    };
+
+    const diff2 = diffAndCompileSqliteSchema(v1, v2);
+    expect(diff2.destructiveChanges).toEqual([]);
+    expect(diff2.warnings).toHaveLength(2); // fallback defaults for priority and payload
+    expect(diff2.statements).toEqual([
+      `ALTER TABLE "todos" ADD COLUMN "priority" INTEGER NOT NULL DEFAULT 0`,
+      `ALTER TABLE "todos" ADD COLUMN "payload" TEXT NOT NULL DEFAULT 'null'`,
+      `ALTER TABLE "todos" ADD COLUMN "dueAt" REAL`,
+      `CREATE INDEX IF NOT EXISTS "idx_todos_by_priority" ON "todos" ("priority", "_creationTime")`,
+      `CREATE TABLE IF NOT EXISTS "users" ("_id" TEXT PRIMARY KEY NOT NULL, "_creationTime" REAL NOT NULL, "email" TEXT NOT NULL)`,
+      `CREATE UNIQUE INDEX IF NOT EXISTS "idx_users_by_email" ON "users" ("email")`,
+    ]);
+
+    // Existing row migrates cleanly with defaults
+    for (const stmt of diff2.statements) db.exec(stmt);
+    const migrated = db.query(`SELECT _id, title, priority, payload, dueAt FROM "todos"`).all() as Array<
+      Record<string, unknown>
+    >;
+    expect(migrated).toEqual([
+      { _id: "todo_1", title: "Ship phase 2", priority: 0, payload: "null", dueAt: null },
+    ]);
+  });
+
+  test("tracks destructive changes and warnings without auto-dropping tables, columns, or indexes", () => {
+    const prev: SchemaSnapshot = {
+      version: 1,
+      tables: [
+        {
+          name: "todos",
+          columns: [
+            { name: "title", sqlType: "TEXT", optional: false, nullable: false },
+            { name: "score", sqlType: "INTEGER", optional: false, nullable: false },
+            { name: "tag", sqlType: "TEXT", optional: true, nullable: false },
+            { name: "legacy", sqlType: "TEXT", optional: true, nullable: false },
+          ],
+          indexes: [
+            { name: "by_title", fields: ["title"] },
+            { name: "by_score", fields: ["score"] },
+          ],
+        },
+        {
+          name: "archived",
+          columns: [{ name: "body", sqlType: "TEXT", optional: false, nullable: false }],
+          indexes: [],
+        },
+      ],
+    };
+
+    const next: SchemaSnapshot = {
+      version: 2,
+      tables: [
+        {
+          name: "todos",
+          columns: [
+            // Loosened from required to optional -> warning
+            { name: "title", sqlType: "TEXT", optional: true, nullable: false },
+            // Type change INTEGER -> TEXT -> destructive
+            { name: "score", sqlType: "TEXT", optional: false, nullable: false },
+            // Tightened from optional to required -> destructive
+            { name: "tag", sqlType: "TEXT", optional: false, nullable: false },
+            // legacy removed -> destructive
+          ],
+          indexes: [
+            // by_title changed to unique -> destructive
+            { name: "by_title", fields: ["title"], unique: true },
+            // by_score removed -> destructive
+          ],
+        },
+        // archived table removed -> destructive
+      ],
+    };
+
+    const diff = diffAndCompileSqliteSchema(prev, next);
+    expect(diff.statements).toEqual([]);
+    expect(diff.warnings).toHaveLength(1);
+    expect(diff.warnings[0]).toContain("todos.title");
+    expect(diff.destructiveChanges).toHaveLength(6);
+    expect(diff.destructiveChanges.some((d) => d.includes('Table "archived"'))).toBe(true);
+    expect(diff.destructiveChanges.some((d) => d.includes("todos.legacy"))).toBe(true);
+    expect(diff.destructiveChanges.some((d) => d.includes("todos.score"))).toBe(true);
+    expect(diff.destructiveChanges.some((d) => d.includes("todos.tag"))).toBe(true);
+    expect(diff.destructiveChanges.some((d) => d.includes("todos.by_title"))).toBe(true);
+    expect(diff.destructiveChanges.some((d) => d.includes("todos.by_score"))).toBe(true);
+  });
+});
+
+describe("SQL safety guard & table extraction", () => {
+  test("allows safe read queries including CTEs, joins, string literals, comments, TRIM, and REPLACE()", () => {
+    const q1 = validateUserSqlQuery(
+      `SELECT t._id, REPLACE(t.title, 'a', 'b') AS t2, TRIM(' ' FROM t.title) AS trimmed
+       FROM todos t
+       INNER JOIN users u ON t.userId = u._id
+       WHERE t.title != 'DROP TABLE todos; PRAGMA user_version' -- safe literal
+       /* block comment */`,
+      "read",
+    );
+    expect(q1.tables).toEqual(["todos", "users"]);
+    expect(q1.mutatedTables).toEqual([]);
+
+    const q2 = validateUserSqlQuery(
+      `WITH recent AS (SELECT * FROM todos WHERE done = 0)
+       SELECT r._id, c.name FROM recent r, categories AS c WHERE r.categoryId = c._id;`,
+      "read",
+    );
+    expect(q2.tables).toEqual(["todos", "categories"]);
+    expect(q2.sql.endsWith(";")).toBe(false);
+
+    // User column starting with dev_ is allowed on a non-reserved table
+    const q3 = validateUserSqlQuery(`SELECT dev_mode FROM settings WHERE _id = ?`, "read");
+    expect(q3.tables).toEqual(["settings"]);
+  });
+
+  test("extracts mutated tables for INSERT, UPDATE, DELETE, REPLACE, and upsert without mistaking DO UPDATE SET", () => {
+    const ins = validateUserSqlQuery(
+      `INSERT INTO todos (_id, _creationTime, title) VALUES (?, ?, ?)
+       ON CONFLICT(_id) DO UPDATE SET title = excluded.title`,
+      "write",
+    );
+    expect(ins.mutatedTables).toEqual(["todos"]);
+    expect(ins.tables).toEqual(["todos"]);
+
+    const upd = validateUserSqlQuery(
+      `UPDATE todos SET done = 1 WHERE userId IN (SELECT _id FROM users WHERE active = 1)`,
+      "write",
+    );
+    expect(upd.mutatedTables).toEqual(["todos"]);
+    expect(upd.tables).toEqual(["todos", "users"]);
+
+    const del = validateUserSqlQuery(`DELETE FROM todos WHERE _id = ?`, "write");
+    expect(del.mutatedTables).toEqual(["todos"]);
+
+    expect(extractReferencedTables(`WITH c AS (SELECT _id FROM items) DELETE FROM items WHERE _id IN (SELECT _id FROM c)`)).toEqual([
+      "items",
+    ]);
+    expect(extractMutatedTables(`WITH c AS (SELECT _id FROM items) DELETE FROM items WHERE _id IN (SELECT _id FROM c)`)).toEqual([
+      "items",
+    ]);
+  });
+
+  test("rejects multi-statement queries, DDL/admin keywords, writes in read mode, and internal tables", () => {
+    // Multi-statement
+    expectLiveError(() => validateUserSqlQuery("SELECT 1; SELECT 2", "read"), "invalid");
+    expectLiveError(() => validateUserSqlQuery("SELECT * FROM todos; DROP TABLE todos", "write"), "invalid");
+    expectLiveError(() => validateUserSqlQuery("SELECT 1;;", "read"), "invalid");
+
+    // Forbidden DDL / admin
+    for (const badSql of [
+      "PRAGMA table_info(todos)",
+      "ATTACH DATABASE ':memory:' AS extra",
+      "DETACH DATABASE extra",
+      "VACUUM",
+      "DROP TABLE todos",
+      "ALTER TABLE todos ADD COLUMN x TEXT",
+      "CREATE TABLE hacked (id TEXT)",
+      "BEGIN TRANSACTION",
+      "SELECT load_extension('evil')",
+      "SELECT * FROM todos /* unclosed comment",
+    ]) {
+      expectLiveError(() => validateUserSqlQuery(badSql, "write"), "invalid");
+      expectLiveError(() => validateUserSqlQuery(badSql, "read"), "invalid");
+    }
+
+    // Write statements rejected in read mode
+    for (const writeSql of [
+      "INSERT INTO todos (_id, _creationTime, title) VALUES ('1', 1, 'a')",
+      "UPDATE todos SET done = 1",
+      "DELETE FROM todos",
+      "REPLACE INTO todos (_id, _creationTime, title) VALUES ('1', 1, 'a')",
+      "WITH x AS (SELECT _id FROM todos) DELETE FROM todos WHERE _id IN (SELECT _id FROM x)",
+    ]) {
+      expectLiveError(() => validateUserSqlQuery(writeSql, "read"), "invalid");
+    }
+
+    // Internal / reserved table access rejected in every quoting style
+    for (const internalSql of [
+      "SELECT * FROM _live_kv",
+      'SELECT * FROM "_live_kv"',
+      "SELECT * FROM `_live_events`",
+      "SELECT * FROM [_live_app_schema]",
+      "SELECT * FROM main._live_app_manifest",
+      "SELECT * FROM live_queue_messages",
+      "SELECT * FROM live_workflow_instances",
+      "SELECT * FROM sqlite_master",
+      "SELECT * FROM sqlite_schema",
+      "SELECT * FROM dev_internal",
+      "SELECT * FROM todos, dev_secret",
+      "SELECT * FROM pragma_table_info('todos')",
+      "SELECT * FROM temp.todos",
+      "WITH x AS (SELECT * FROM _live_kv) SELECT * FROM x",
+      "DELETE FROM _live_kv WHERE key = 'a'",
+    ]) {
+      expectLiveError(() => validateUserSqlQuery(internalSql, "write"), "forbidden");
+    }
+  });
+});

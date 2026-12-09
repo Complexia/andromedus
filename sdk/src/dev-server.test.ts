@@ -9,6 +9,7 @@ import {
   type LiveEventMessage,
   type LivePresencePeer,
 } from "./index.js";
+import { runCodegen } from "./codegen.js";
 import { startLocalDevServer } from "./dev-server.js";
 import { createClientToken, createLiveServer, verifyWebhookSignature } from "./server.js";
 import {
@@ -661,6 +662,373 @@ describe("Local Andromedus dev server (E2E with real SDK client & server)", () =
         expect(AndromedusError).toBe(DurangoLiveError);
       } finally {
         await dev.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("Phase 2 E2E: backend functions, HTTP actions, WS __fn:table invalidation, rollback, admin routes, and hot reload", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "andromedus-phase2-e2e-"));
+    try {
+      const fnDir = join(dir, "andromedus");
+      mkdirSync(fnDir, { recursive: true });
+
+      writeFileSync(
+        join(fnDir, "schema.ts"),
+        `import { defineSchema, defineTable } from "andromedus/schema";
+import { v } from "andromedus/values";
+
+export default defineSchema({
+  tasks: defineTable({
+    title: v.string(),
+    done: v.boolean(),
+    roomId: v.string(),
+    createdBy: v.optional(v.string()),
+  }).index("by_room", ["roomId"]),
+});
+`,
+      );
+
+      writeFileSync(
+        join(fnDir, "tasks.ts"),
+        `import { v } from "andromedus/values";
+import { action, internalMutation, mutation, query } from "./_generated/server";
+import { internal } from "./_generated/api";
+
+export const list = query({
+  args: { roomId: v.string() },
+  handler: async (ctx, { roomId }) => {
+    return ctx.db
+      .query("tasks")
+      .withIndex("by_room", (q) => q.eq("roomId", roomId))
+      .order("asc", "_creationTime")
+      .collect();
+  },
+});
+
+export const version = query({
+  args: {},
+  handler: async () => "v1",
+});
+
+export const create = mutation({
+  args: { title: v.string(), roomId: v.string(), fail: v.optional(v.boolean()) },
+  handler: async (ctx, { title, roomId, fail }) => {
+    const user = ctx.auth.getUser();
+    const id = await ctx.db.insert("tasks", {
+      title,
+      done: false,
+      roomId,
+      ...(user ? { createdBy: user.id } : {}),
+    });
+    await ctx.live.publish("room:" + roomId, { event: "task.added", payload: { id, title } });
+    if (fail) {
+      throw new Error("rollback_requested");
+    }
+    return id;
+  },
+});
+
+export const markAllDoneInternal = internalMutation({
+  args: { roomId: v.string() },
+  handler: async (ctx, { roomId }) => {
+    const rows = await ctx.db
+      .query("tasks")
+      .withIndex("by_room", (q) => q.eq("roomId", roomId))
+      .collect();
+    for (const row of rows) {
+      await ctx.db.patch("tasks", row._id, { done: true });
+    }
+    return rows.length;
+  },
+});
+
+export const completeRoom = action({
+  args: { roomId: v.string() },
+  handler: async (ctx, { roomId }) => {
+    const count = await ctx.runMutation(internal.tasks.markAllDoneInternal, { roomId });
+    return { completed: count };
+  },
+});
+`,
+      );
+
+      writeFileSync(
+        join(fnDir, "http.ts"),
+        `import { httpAction, httpRouter } from "andromedus/server";
+import { api } from "./_generated/api";
+
+const http = httpRouter();
+
+http.route({
+  path: "/rooms/:roomId/tasks",
+  method: "GET",
+  handler: httpAction(async (ctx) => {
+    const tasks = await ctx.runQuery(api.tasks.list, { roomId: ctx.params.roomId! });
+    return new Response(JSON.stringify({ roomId: ctx.params.roomId, tasks }), {
+      status: 200,
+      headers: { "content-type": "application/json", "x-custom": "andromedus-http" },
+    });
+  }),
+});
+
+http.route({
+  path: "/webhooks/echo",
+  method: "POST",
+  handler: httpAction(async (_ctx, req) => {
+    const text = await req.text();
+    return new Response(JSON.stringify({ echo: text, header: req.headers.get("x-hook-id") }), {
+      status: 201,
+      headers: { "content-type": "application/json" },
+    });
+  }),
+});
+
+export default http;
+`,
+      );
+
+      const cg = runCodegen(fnDir);
+      expect(cg.hasSchema).toBe(true);
+      expect(cg.moduleCount).toBe(1);
+
+      const reloads: string[] = [];
+      const dev = await startLocalDevServer({
+        cwd: dir,
+        port: 0,
+        project: "phase2-app",
+        dbPath: ":memory:",
+        persistCredentials: false,
+        tickIntervalMs: 0,
+        watchFunctions: true,
+        onFunctionsReload: (info) => reloads.push(info.manifest.version),
+      });
+
+      const base = `${dev.url}/v1/projects/${dev.project}`;
+      const pubHeaders = {
+        "content-type": "application/json",
+        "x-andromedus-publishable-key": dev.credentials.publishableKey,
+      };
+      const secHeaders = {
+        "content-type": "application/json",
+        authorization: `Bearer ${dev.credentials.secretKey}`,
+      };
+
+      // Subscribe WS client to `__fn:table:tasks`, `room:general`, and `__fn:reload`
+      const tableEvents: LiveEventMessage[] = [];
+      const roomEvents: LiveEventMessage[] = [];
+      const reloadEvents: LiveEventMessage[] = [];
+
+      const wsClient = createLiveClient({
+        url: dev.url,
+        project: dev.project,
+        publishableKey: dev.credentials.publishableKey,
+        pingIntervalMs: 0,
+      });
+      const unsubTable = wsClient.subscribe("__fn:table:tasks", {
+        onEvent: (e) => tableEvents.push(e),
+      });
+      const unsubRoom = wsClient.subscribe("room:general", {
+        onEvent: (e) => roomEvents.push(e),
+      });
+      const unsubReload = wsClient.subscribe("__fn:reload", {
+        onEvent: (e) => reloadEvents.push(e),
+      });
+
+      try {
+        expect(dev.backend).not.toBeNull();
+        await waitFor(() => wsClient.getStatus() === "connected");
+        // Small settle delay for all 3 subscriptions to register on server
+        await new Promise((r) => setTimeout(r, 40));
+
+        // 1. Authenticated user calls /fn/mutation -> inserts row + emits WS invalidation & room event
+        const userToken = await createClientToken({
+          secret: dev.credentials.signingSecret,
+          user: { id: "usr_ada", name: "Ada" },
+          expiresInSeconds: 3600,
+        });
+        const mutRes = await fetch(`${base}/fn/mutation`, {
+          method: "POST",
+          headers: { ...pubHeaders, authorization: `Bearer ${userToken}` },
+          body: JSON.stringify({ path: "tasks:create", args: { title: "Ship Phase 2", roomId: "general" } }),
+        });
+        expect(mutRes.status).toBe(200);
+        const mutBody = (await mutRes.json()) as { value: string; invalidatedTables: string[] };
+        expect(typeof mutBody.value).toBe("string");
+        expect(mutBody.invalidatedTables).toEqual(["tasks"]);
+
+        await waitFor(() => tableEvents.length === 1 && roomEvents.length === 1);
+        expect(tableEvents[0]!.kind).toBe("invalidate");
+        expect(tableEvents[0]!.topic).toBe("__fn:table:tasks");
+        expect(roomEvents[0]!.event).toBe("task.added");
+
+        // 2. /fn/query returns inserted row and read tables
+        const queryRes = await fetch(`${base}/fn/query`, {
+          method: "POST",
+          headers: pubHeaders,
+          body: JSON.stringify({ path: "tasks:list", args: { roomId: "general" } }),
+        });
+        expect(queryRes.status).toBe(200);
+        const queryBody = (await queryRes.json()) as {
+          value: Array<{ _id: string; title: string; done: boolean; createdBy?: string }>;
+          tables: string[];
+        };
+        expect(queryBody.tables).toEqual(["tasks"]);
+        expect(queryBody.value).toHaveLength(1);
+        expect(queryBody.value[0]!.title).toBe("Ship Phase 2");
+        expect(queryBody.value[0]!.done).toBe(false);
+        expect(queryBody.value[0]!.createdBy).toBe("usr_ada");
+
+        // 3. Thrown mutation rolls back DB AND emits ZERO WS broadcasts
+        const failRes = await fetch(`${base}/fn/mutation`, {
+          method: "POST",
+          headers: pubHeaders,
+          body: JSON.stringify({ path: "tasks:create", args: { title: "Ghost Task", roomId: "general", fail: true } }),
+        });
+        expect(failRes.status).toBe(500);
+
+        await new Promise((r) => setTimeout(r, 60));
+        expect(tableEvents).toHaveLength(1);
+        expect(roomEvents).toHaveLength(1);
+
+        const afterFailRes = await fetch(`${base}/fn/query`, {
+          method: "POST",
+          headers: pubHeaders,
+          body: JSON.stringify({ path: "tasks:list", args: { roomId: "general" } }),
+        });
+        const afterFailBody = (await afterFailRes.json()) as { value: unknown[] };
+        expect(afterFailBody.value).toHaveLength(1);
+
+        // 4. Internal mutation blocked for publishable key, allowed for action & secret key
+        const blockedRes = await fetch(`${base}/fn/mutation`, {
+          method: "POST",
+          headers: pubHeaders,
+          body: JSON.stringify({ path: "tasks:markAllDoneInternal", args: { roomId: "general" } }),
+        });
+        expect(blockedRes.status).toBe(403);
+
+        const actionRes = await fetch(`${base}/fn/action`, {
+          method: "POST",
+          headers: pubHeaders,
+          body: JSON.stringify({ path: "tasks:completeRoom", args: { roomId: "general" } }),
+        });
+        expect(actionRes.status).toBe(200);
+        expect(await actionRes.json()).toEqual({ value: { completed: 1 } });
+
+        await waitFor(() => tableEvents.length === 2);
+
+        // 5. Public HTTP actions (/http/*)
+        const httpGetRes = await fetch(`${base}/http/rooms/general/tasks`);
+        expect(httpGetRes.status).toBe(200);
+        expect(httpGetRes.headers.get("x-custom")).toBe("andromedus-http");
+        const httpGetBody = (await httpGetRes.json()) as { roomId: string; tasks: Array<{ done: boolean }> };
+        expect(httpGetBody.roomId).toBe("general");
+        expect(httpGetBody.tasks[0]!.done).toBe(true);
+
+        const httpPostRes = await fetch(`${base}/http/webhooks/echo`, {
+          method: "POST",
+          headers: { "x-hook-id": "hk_99" },
+          body: "raw-webhook-body",
+        });
+        expect(httpPostRes.status).toBe(201);
+        expect(await httpPostRes.json()).toEqual({ echo: "raw-webhook-body", header: "hk_99" });
+
+        // 6. Secret-key admin endpoints: /fn/manifest, /fn/logs, /schema, /db/query, /db/mutate, /export
+        const manifestRes = await fetch(`${base}/fn/manifest`, { headers: secHeaders });
+        expect(manifestRes.status).toBe(200);
+        const manifest = (await manifestRes.json()) as {
+          tables: string[];
+          queries: Array<{ path: string }>;
+          httpRoutes: Array<{ path?: string }>;
+        };
+        expect(manifest.tables).toEqual(["tasks"]);
+        expect(manifest.queries.map((q) => q.path)).toContain("tasks:list");
+        expect(manifest.httpRoutes).toHaveLength(2);
+
+        const logsRes = await fetch(`${base}/fn/logs?errors=true`, { headers: secHeaders });
+        expect(logsRes.status).toBe(200);
+        const logsBody = (await logsRes.json()) as { logs: Array<{ path: string; ok: boolean }> };
+        expect(logsBody.logs.some((l) => l.path === "tasks:create" && !l.ok)).toBe(true);
+
+        const schemaRes = await fetch(`${base}/schema`, { headers: secHeaders });
+        expect(schemaRes.status).toBe(200);
+        const schemaBody = (await schemaRes.json()) as { version: number; tables: Array<{ name: string; rowCount: number }> };
+        expect(schemaBody.version).toBe(1);
+        expect(schemaBody.tables).toEqual([{ name: "tasks", rowCount: 1 }]);
+
+        const sqlQueryRes = await fetch(`${base}/db/query`, {
+          method: "POST",
+          headers: secHeaders,
+          body: JSON.stringify({ sql: "SELECT title, done FROM tasks WHERE roomId = ?", params: ["general"] }),
+        });
+        expect(sqlQueryRes.status).toBe(200);
+        expect(await sqlQueryRes.json()).toEqual({
+          rows: [{ title: "Ship Phase 2", done: true }],
+          tables: ["tasks"],
+        });
+
+        const sqlMutateRes = await fetch(`${base}/db/mutate`, {
+          method: "POST",
+          headers: secHeaders,
+          body: JSON.stringify({ sql: "UPDATE tasks SET title = ? WHERE roomId = ?", params: ["Shipped!", "general"] }),
+        });
+        expect(sqlMutateRes.status).toBe(200);
+        const sqlMutateBody = (await sqlMutateRes.json()) as { changes: number; mutatedTables: string[] };
+        expect(sqlMutateBody.changes).toBe(1);
+        expect(sqlMutateBody.mutatedTables).toEqual(["tasks"]);
+        await waitFor(() => tableEvents.length === 3);
+
+        const exportRes = await fetch(`${base}/export`, { headers: secHeaders });
+        expect(exportRes.status).toBe(200);
+        const exportBody = (await exportRes.json()) as { tables: Record<string, Array<{ title: string }>> };
+        expect(exportBody.tables.tasks?.[0]?.title).toBe("Shipped!");
+
+        // 7. Hot-reload: edit tasks.ts and verify new query result + __fn:reload WS broadcast
+        const v1Res = await fetch(`${base}/fn/query`, {
+          method: "POST",
+          headers: pubHeaders,
+          body: JSON.stringify({ path: "tasks:version", args: {} }),
+        });
+        expect((await v1Res.json() as { value: string }).value).toBe("v1");
+
+        const updatedTasks = `import { v } from "andromedus/values";
+import { mutation, query } from "./_generated/server";
+
+export const list = query({
+  args: { roomId: v.string() },
+  handler: async (ctx, { roomId }) => ctx.db.query("tasks").withIndex("by_room", (q) => q.eq("roomId", roomId)).collect(),
+});
+
+export const version = query({
+  args: {},
+  handler: async () => "v2-hot-reloaded",
+});
+
+export const create = mutation({
+  args: { title: v.string(), roomId: v.string() },
+  handler: async (ctx, { title, roomId }) => ctx.db.insert("tasks", { title, done: false, roomId }),
+});
+`;
+        writeFileSync(join(fnDir, "tasks.ts"), updatedTasks);
+
+        await waitFor(() => reloads.length >= 1 && reloadEvents.length >= 1, 5_000);
+        expect(reloadEvents[0]!.topic).toBe("__fn:reload");
+        expect(reloadEvents[0]!.event).toBe("functions.reloaded");
+
+        const v2Res = await fetch(`${base}/fn/query`, {
+          method: "POST",
+          headers: pubHeaders,
+          body: JSON.stringify({ path: "tasks:version", args: {} }),
+        });
+        expect((await v2Res.json() as { value: string }).value).toBe("v2-hot-reloaded");
+      } finally {
+        unsubTable();
+        unsubRoom();
+        unsubReload();
+        wsClient.disconnect();
+        await dev.close();
+        expect(existsSync(join(dir, ".andromedus", ".build"))).toBe(false);
       }
     } finally {
       rmSync(dir, { recursive: true, force: true });

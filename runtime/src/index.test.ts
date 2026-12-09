@@ -27,8 +27,7 @@ function createSqliteBackend(): LiveSql {
   return {
     exec<T extends Record<string, unknown>>(query: string, ...params: unknown[]): T[] {
       const stmt = db.query(query);
-      const trimmed = query.trimStart().toUpperCase();
-      if (trimmed.startsWith("SELECT")) {
+      if (stmt.columnNames.length > 0) {
         return stmt.all(...(params as never[])) as T[];
       }
       stmt.run(...(params as never[]));
@@ -783,5 +782,287 @@ describe("Worker entrypoint routing, auth, CORS, cache invalidation, and Server 
       env,
     );
     expect(httpBearer.status).toBe(200);
+  });
+
+  test("handles Phase 2 Schema apply/migrate/get, Manifest round-trip, and Edge SQL db/query + db/mutate with __fn:table invalidation broadcasts", async () => {
+    const mockNs = createMockLiveHubNamespace();
+    const { config, pubKey, serverKey } = await makeProjectConfig({
+      allowedOrigins: ["https://app.acme.io"],
+      authConfig: { mode: "open", jwksUrl: null, issuer: null, audience: null, allowAnonymous: true },
+    });
+
+    const env: LiveEnv = {
+      LIVE_HUB: mockNs.namespace,
+      LIVE_DOMAIN: "api.andromedus.dev",
+      DURANGO_LIVE_STATIC_PROJECTS_JSON: JSON.stringify([config]),
+    };
+
+    const call = async (path: string, method: "GET" | "POST", body?: unknown, key = serverKey) => {
+      const headers = new Headers({ origin: "https://app.acme.io" });
+      if (key) headers.set("authorization", `Bearer ${key}`);
+      if (body !== undefined) headers.set("content-type", "application/json");
+      return handleWorkerFetch(
+        new Request(`https://api.andromedus.dev/v1/projects/acme${path}`, {
+          method,
+          headers,
+          body: body === undefined ? undefined : JSON.stringify(body),
+        }),
+        env,
+      );
+    };
+
+    // Auth guard: publishable key cannot call schema/manifest/db endpoints
+    for (const [path, method, body] of [
+      ["/schema", "GET", undefined],
+      ["/schema/apply", "POST", { snapshot: { version: 1, tables: [] } }],
+      ["/manifest", "GET", undefined],
+      ["/manifest", "POST", { manifest: {} }],
+      ["/db/query", "POST", { sql: "SELECT 1" }],
+      ["/db/mutate", "POST", { statements: [{ sql: "SELECT 1" }] }],
+    ] as const) {
+      const res = await call(path, method, body, pubKey);
+      expect(res.status).toBe(401);
+    }
+
+    // 1. Initial GET /schema and GET /manifest before anything is stored
+    const initialSchema = await call("/schema", "GET");
+    expect(initialSchema.status).toBe(200);
+    expect(await initialSchema.json()).toEqual({
+      version: 0,
+      snapshot: null,
+      updatedAt: null,
+      tables: [],
+    });
+
+    const initialManifest = await call("/manifest", "GET");
+    expect(initialManifest.status).toBe(200);
+    expect(await initialManifest.json()).toEqual({
+      version: null,
+      updatedAt: null,
+      manifest: null,
+    });
+
+    // 2. Reject reserved/internal table names on POST /schema/apply
+    const badSchemaRes = await call("/schema/apply", "POST", {
+      snapshot: {
+        version: 1,
+        tables: [
+          {
+            name: "_live_hacked",
+            columns: [{ name: "title", sqlType: "TEXT", optional: false, nullable: false }],
+            indexes: [],
+          },
+        ],
+      },
+    });
+    expect(badSchemaRes.status).toBe(400);
+    expect(await badSchemaRes.json()).toMatchObject({ error: "invalid" });
+
+    // 3. POST /schema/apply v1 creating todos table & index
+    const applyV1 = await call("/schema/apply", "POST", {
+      snapshot: {
+        version: 1,
+        tables: [
+          {
+            name: "todos",
+            columns: [
+              { name: "title", sqlType: "TEXT", optional: false, nullable: false },
+              { name: "done", sqlType: "BOOLEAN", optional: false, nullable: false },
+            ],
+            indexes: [{ name: "by_done", fields: ["done"] }],
+          },
+        ],
+      },
+    });
+    expect(applyV1.status).toBe(200);
+    const v1Body = (await applyV1.json()) as {
+      version: number;
+      appliedStatements: string[];
+      warnings: string[];
+      destructiveChanges: string[];
+      tables: string[];
+    };
+    expect(v1Body.version).toBe(1);
+    expect(v1Body.tables).toEqual(["todos"]);
+    expect(v1Body.appliedStatements).toHaveLength(2); // CREATE TABLE + CREATE INDEX
+    expect(v1Body.warnings).toEqual([]);
+    expect(v1Body.destructiveChanges).toEqual([]);
+
+    // 4. Connect a WebSocket client and subscribe to __fn:table:todos and __fn:table:summary
+    const wsRes = await handleWorkerFetch(
+      new Request(`https://api.andromedus.dev/v1/projects/acme/ws?publishableKey=${pubKey}`, {
+        headers: { upgrade: "websocket", origin: "https://app.acme.io" },
+      }),
+      env,
+    );
+    expect(wsRes.status).toBe(200);
+    const globalInst = mockNs.getInstance("proj:proj_acme:hub:global");
+    const ws = globalInst.sockets[0]!;
+    ws.sent = [];
+    await globalInst.core.onMessage(ws, JSON.stringify({ type: "subscribe", topic: "__fn:table:todos" }));
+    await globalInst.core.onMessage(ws, JSON.stringify({ type: "subscribe", topic: "__fn:table:summary" }));
+    expect(ws.sent.map((m) => JSON.parse(m))).toMatchObject([
+      { type: "subscribed", topic: "__fn:table:todos" },
+      { type: "subscribed", topic: "__fn:table:summary" },
+    ]);
+    ws.sent = [];
+
+    // 5. POST /db/mutate inserts rows, returns RETURNING rows, and broadcasts __fn:table:<table> invalidations
+    const mutRes = await call("/db/mutate", "POST", {
+      statements: [
+        {
+          sql: `INSERT INTO todos (_id, _creationTime, title, done) VALUES (?, ?, ?, ?) RETURNING _id, title, done`,
+          params: ["todo_1", 1750000000000, "Build Phase 2", false],
+        },
+        {
+          sql: `INSERT INTO todos (_id, _creationTime, title, done) VALUES (?, ?, ?, ?)`,
+          params: ["todo_2", 1750000001000, "Write tests", true],
+        },
+      ],
+      invalidateTables: ["summary"],
+    });
+    expect(mutRes.status).toBe(200);
+    const mutBody = (await mutRes.json()) as {
+      results: Array<{ rows: Array<Record<string, unknown>>; tables: string[] }>;
+      invalidatedTables: string[];
+    };
+    expect(mutBody.invalidatedTables).toEqual(["todos", "summary"]);
+    expect(mutBody.results).toHaveLength(2);
+    expect(mutBody.results[0]!.rows).toEqual([{ _id: "todo_1", title: "Build Phase 2", done: 0 }]);
+
+    // Verify WebSocket client received invalidate events for both __fn:table:todos and __fn:table:summary
+    const pushedEvents = ws.sent.map((raw) => JSON.parse(raw) as Record<string, unknown>);
+    expect(pushedEvents).toHaveLength(2);
+    expect(pushedEvents[0]).toMatchObject({
+      type: "event",
+      topic: "__fn:table:todos",
+      kind: "invalidate",
+      event: "invalidate",
+    });
+    expect(pushedEvents[1]).toMatchObject({
+      type: "event",
+      topic: "__fn:table:summary",
+      kind: "invalidate",
+      event: "invalidate",
+    });
+
+    // 6. Forward-migrate schema with a new required column (safe default) and optional column
+    const applyV2 = await call("/schema/apply", "POST", {
+      snapshot: {
+        version: 2,
+        tables: [
+          {
+            name: "todos",
+            columns: [
+              { name: "title", sqlType: "TEXT", optional: false, nullable: false },
+              { name: "done", sqlType: "BOOLEAN", optional: false, nullable: false },
+              { name: "priority", sqlType: "INTEGER", optional: false, nullable: false },
+              { name: "notes", sqlType: "TEXT", optional: true, nullable: false },
+            ],
+            indexes: [
+              { name: "by_done", fields: ["done"] },
+              { name: "by_priority", fields: ["priority"] },
+            ],
+          },
+        ],
+      },
+    });
+    expect(applyV2.status).toBe(200);
+    const v2Body = (await applyV2.json()) as {
+      version: number;
+      appliedStatements: string[];
+      warnings: string[];
+      destructiveChanges: string[];
+      tables: string[];
+    };
+    expect(v2Body.version).toBe(2);
+    expect(v2Body.appliedStatements).toHaveLength(3); // 2 ALTER TABLE + 1 CREATE INDEX
+    expect(v2Body.warnings).toHaveLength(1);
+    expect(v2Body.destructiveChanges).toEqual([]);
+
+    // 7. GET /schema returns version, snapshot, updatedAt, and accurate row counts
+    const schemaAfter = await call("/schema", "GET");
+    expect(schemaAfter.status).toBe(200);
+    const schemaBody = (await schemaAfter.json()) as {
+      version: number;
+      snapshot: { version: number; tables: unknown[] };
+      updatedAt: number;
+      tables: Array<{ name: string; rowCount: number; columns: number; indexes: number }>;
+    };
+    expect(schemaBody.version).toBe(2);
+    expect(schemaBody.snapshot.version).toBe(2);
+    expect(typeof schemaBody.updatedAt).toBe("number");
+    expect(schemaBody.tables).toEqual([{ name: "todos", rowCount: 2, columns: 4, indexes: 2 }]);
+
+    // 8. POST /db/query reads migrated rows cleanly (including CTE WITH ... SELECT)
+    const queryRes = await call("/db/query", "POST", {
+      sql: `WITH open_todos AS (SELECT _id, title, priority FROM todos WHERE done = ?)
+            SELECT * FROM open_todos ORDER BY _id ASC`,
+      params: [false],
+    });
+    expect(queryRes.status).toBe(200);
+    expect(await queryRes.json()).toEqual({
+      rows: [{ _id: "todo_1", title: "Build Phase 2", priority: 0 }],
+      tables: ["todos"],
+    });
+
+    // 9. Reject unsafe SQL across /db/query and /db/mutate
+    const dropRes = await call("/db/mutate", "POST", {
+      statements: [{ sql: "DROP TABLE todos" }],
+    });
+    expect(dropRes.status).toBe(400);
+    expect(await dropRes.json()).toMatchObject({ error: "invalid" });
+
+    const internalReadRes = await call("/db/query", "POST", {
+      sql: "SELECT * FROM _live_kv",
+    });
+    expect(internalReadRes.status).toBe(403);
+    expect(await internalReadRes.json()).toMatchObject({ error: "forbidden" });
+
+    const writeInReadRes = await call("/db/query", "POST", {
+      sql: "DELETE FROM todos WHERE _id = ?",
+      params: ["todo_1"],
+    });
+    expect(writeInReadRes.status).toBe(400);
+    expect(await writeInReadRes.json()).toMatchObject({ error: "invalid" });
+
+    const multiStmtRes = await call("/db/query", "POST", {
+      sql: "SELECT * FROM todos; SELECT * FROM todos",
+    });
+    expect(multiStmtRes.status).toBe(400);
+    expect(await multiStmtRes.json()).toMatchObject({ error: "invalid" });
+
+    // 10. POST /manifest and GET /manifest round-trip + payload size enforcement
+    const manifestPayload = {
+      functions: {
+        "todos/list": { type: "query", tables: ["todos"] },
+        "todos/create": { type: "mutation", tables: ["todos"] },
+      },
+      schemaVersion: 2,
+    };
+    const setManifestRes = await call("/manifest", "POST", {
+      version: "2026.12.09-1",
+      manifest: manifestPayload,
+    });
+    expect(setManifestRes.status).toBe(200);
+    const setManifestBody = (await setManifestRes.json()) as {
+      version: string;
+      updatedAt: number;
+      manifest: typeof manifestPayload;
+    };
+    expect(setManifestBody.version).toBe("2026.12.09-1");
+    expect(typeof setManifestBody.updatedAt).toBe("number");
+    expect(setManifestBody.manifest).toEqual(manifestPayload);
+
+    const getManifestRes = await call("/manifest", "GET");
+    expect(getManifestRes.status).toBe(200);
+    expect(await getManifestRes.json()).toEqual(setManifestBody);
+
+    // Oversized manifest rejected with 413 payload_too_large
+    const hugeManifestRes = await call("/manifest", "POST", {
+      manifest: { blob: "x".repeat(config.limits.maxPayloadBytes + 1024) },
+    });
+    expect(hugeManifestRes.status).toBe(413);
+    expect(await hugeManifestRes.json()).toMatchObject({ error: "payload_too_large" });
   });
 });

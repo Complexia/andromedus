@@ -1,4 +1,10 @@
 import {
+  getFunctionPath,
+  type FunctionArgs,
+  type FunctionReference,
+  type FunctionReturnType,
+} from "./functions.js";
+import {
   AndromedusError,
   WS_SUBPROTOCOL_AUTH_PREFIX,
   WS_SUBPROTOCOL_PK_PREFIX,
@@ -39,6 +45,20 @@ export type ErrorListener = (error: AndromedusError) => void;
 
 export type TokenProvider = () => string | null | Promise<string | null>;
 
+export type ClientFetchLike = (
+  input: string | URL | Request,
+  init?: RequestInit,
+) => Promise<Response>;
+
+export type OptionalArgsTuple<Args> =
+  [Args] extends [undefined | void]
+    ? [args?: Args]
+    : undefined extends Args
+      ? [args?: Args]
+      : Record<string, never> extends Args
+        ? [args?: Args]
+        : [args: Args];
+
 export interface AndromedusClientOptions {
   /** Base Andromedus URL (e.g. "https://api.andromedus.dev", "https://my-app.api.andromedus.dev", or custom URL). */
   url: string;
@@ -58,6 +78,8 @@ export interface AndromedusClientOptions {
   tokenRefreshLeadMs?: number;
   /** Pluggable WebSocket constructor (falls back to `globalThis.WebSocket`). */
   WebSocket?: WebSocketConstructor;
+  /** Optional custom `fetch` implementation for Phase 2 function RPC calls (defaults to `globalThis.fetch`). */
+  fetch?: ClientFetchLike;
   /** Extra WebSocket upgrade headers (for runtimes supporting custom WS headers, e.g. React Native / Node / Bun). */
   headers?: Record<string, string>;
   /**
@@ -200,6 +222,92 @@ function normalizeServerErrorCode(code: string | undefined): LiveErrorCode {
   }
 }
 
+function mapHttpStatusToErrorCode(status: number, bodyCode?: string): LiveErrorCode {
+  if (bodyCode) {
+    switch (bodyCode) {
+      case "unavailable":
+      case "unauthorized":
+      case "forbidden":
+      case "invalid":
+      case "not_found":
+      case "conflict":
+      case "payload_too_large":
+      case "limit_exceeded":
+      case "project_suspended":
+      case "timeout":
+      case "network":
+      case "internal":
+        return bodyCode;
+      case "auth_failed":
+      case "token_expired":
+      case "invalid_token":
+        return "unauthorized";
+    }
+  }
+  if (status === 401) return "unauthorized";
+  if (status === 403) return "forbidden";
+  if (status === 404) return "not_found";
+  if (status === 408) return "timeout";
+  if (status === 409) return "conflict";
+  if (status === 413) return "payload_too_large";
+  if (status === 429) return "limit_exceeded";
+  if (status === 503) return "unavailable";
+  if (status >= 500) return "internal";
+  return "invalid";
+}
+
+export function buildLiveHttpEndpoint(
+  baseUrl: string,
+  project: string | undefined,
+  subpath: string,
+): string {
+  const raw = baseUrl.trim();
+  if (!raw) {
+    throw new AndromedusError("invalid", "AndromedusClient requires a non-empty `url`.");
+  }
+
+  let parsed: URL;
+  if (/^(https?|wss?):\/\//i.test(raw)) {
+    parsed = new URL(raw);
+  } else if (raw.startsWith("/")) {
+    const g = globalThis as { location?: { origin?: string } };
+    const origin = g.location?.origin;
+    if (!origin) {
+      throw new AndromedusError(
+        "invalid",
+        `Relative URL ${JSON.stringify(raw)} requires a browser location. Pass an absolute URL such as "https://api.andromedus.dev".`,
+      );
+    }
+    parsed = new URL(raw, origin);
+  } else {
+    parsed = new URL(`https://${raw}`);
+  }
+
+  if (parsed.protocol === "wss:") {
+    parsed.protocol = "https:";
+  } else if (parsed.protocol === "ws:") {
+    parsed.protocol = "http:";
+  }
+
+  let basePath = parsed.pathname.replace(/\/+$/, "");
+  if (basePath === "/ws" || basePath.endsWith("/ws")) {
+    basePath = basePath.slice(0, -3);
+  }
+  if (project && !basePath.includes("/v1/projects/")) {
+    basePath = `${basePath}/v1/projects/${encodeURIComponent(project)}`;
+  }
+
+  const cleanSubpath = subpath.trim();
+  const normalizedSubpath = cleanSubpath
+    ? cleanSubpath.startsWith("/")
+      ? cleanSubpath
+      : `/${cleanSubpath}`
+    : "";
+
+  parsed.pathname = `${basePath}${normalizedSubpath}` || "/";
+  return parsed.toString();
+}
+
 export function buildLiveWebSocketUrl(options: {
   url: string;
   project?: string;
@@ -298,6 +406,7 @@ export class AndromedusClient {
   private readonly publishableKey?: string;
   private readonly customHeaders?: Record<string, string>;
   private readonly wsCtor?: WebSocketConstructor;
+  private readonly fetchImpl?: ClientFetchLike;
   private readonly tokenRefreshLeadMs: number;
   private readonly idleCloseMs: number;
   private readonly pingIntervalMs: number;
@@ -352,6 +461,7 @@ export class AndromedusClient {
     this.shardKey = options.shardKey;
     this.customHeaders = options.headers;
     this.wsCtor = options.WebSocket;
+    this.fetchImpl = options.fetch;
     this.currentToken = options.token ?? null;
     this.getTokenFn = options.getToken;
     this.authTransport = options.authTransport ?? (options.headers ? "header" : "subprotocol");
@@ -596,6 +706,174 @@ export class AndromedusClient {
           this.maybeScheduleIdleClose();
         }
       },
+    };
+  }
+
+  // -------------------------------------------------------------------------
+  // Phase 2 Typed Function RPC (query / mutation / action)
+  // -------------------------------------------------------------------------
+
+  async query<Ref extends FunctionReference<"query", "public", any, any>>(
+    ref: Ref,
+    ...args: OptionalArgsTuple<FunctionArgs<Ref>>
+  ): Promise<FunctionReturnType<Ref>> {
+    const res = await this.invokeFunction<FunctionReturnType<Ref>>("query", ref, args[0]);
+    return res.value;
+  }
+
+  async queryWithMeta<Ref extends FunctionReference<"query", "public", any, any>>(
+    ref: Ref,
+    args?: FunctionArgs<Ref>,
+    opts?: { signal?: AbortSignal },
+  ): Promise<{ value: FunctionReturnType<Ref>; tables: string[] }> {
+    const res = await this.invokeFunction<FunctionReturnType<Ref>>("query", ref, args, opts);
+    return {
+      value: res.value,
+      tables: res.tables ?? [],
+    };
+  }
+
+  async mutation<Ref extends FunctionReference<"mutation", "public", any, any>>(
+    ref: Ref,
+    ...args: OptionalArgsTuple<FunctionArgs<Ref>>
+  ): Promise<FunctionReturnType<Ref>> {
+    const res = await this.invokeFunction<FunctionReturnType<Ref>>("mutation", ref, args[0]);
+    return res.value;
+  }
+
+  async action<Ref extends FunctionReference<"action", "public", any, any>>(
+    ref: Ref,
+    ...args: OptionalArgsTuple<FunctionArgs<Ref>>
+  ): Promise<FunctionReturnType<Ref>> {
+    const res = await this.invokeFunction<FunctionReturnType<Ref>>("action", ref, args[0]);
+    return res.value;
+  }
+
+  private async invokeFunction<T>(
+    kind: "query" | "mutation" | "action",
+    fnRefOrPath: FunctionReference<any, any, any, any> | string,
+    args?: unknown,
+    opts?: { signal?: AbortSignal },
+  ): Promise<{ value: T; tables?: string[]; invalidatedTables?: string[] }> {
+    const path = getFunctionPath(fnRefOrPath);
+    const fetchFn = this.fetchImpl ?? globalThis.fetch?.bind(globalThis);
+    if (!fetchFn) {
+      throw new AndromedusError(
+        "unavailable",
+        "No `fetch` implementation available. Pass `fetch` in AndromedusClientOptions.",
+      );
+    }
+
+    let token = this.currentToken;
+    const expMs = decodeJwtExpMs(token);
+    const isExpired = expMs !== null && expMs <= Date.now();
+    if ((!token || isExpired) && this.getTokenFn) {
+      try {
+        token = (await this.getTokenFn()) ?? null;
+        this.currentToken = token;
+      } catch (err) {
+        throw err instanceof AndromedusError
+          ? err
+          : new AndromedusError(
+              "unauthorized",
+              err instanceof Error ? err.message : "Failed to fetch auth token.",
+              { cause: err },
+            );
+      }
+    }
+
+    const endpoint = new URL(buildLiveHttpEndpoint(this.url, this.project, `/fn/${kind}`));
+    if (this.hub && this.hub !== DEFAULT_HUB) {
+      endpoint.searchParams.set("hub", this.hub);
+    }
+    if (this.shardKey) {
+      endpoint.searchParams.set("shardKey", this.shardKey);
+    }
+
+    const headers: Record<string, string> = {
+      ...(this.customHeaders ?? {}),
+      "Content-Type": "application/json",
+      Accept: "application/json",
+    };
+    if (this.publishableKey) {
+      headers["X-Andromedus-Publishable-Key"] = this.publishableKey;
+    }
+    if (token) {
+      headers["Authorization"] = `Bearer ${token}`;
+    }
+
+    const payload: Record<string, unknown> = {
+      path,
+      args: args ?? {},
+    };
+    if (this.hub && this.hub !== DEFAULT_HUB) {
+      payload.hub = this.hub;
+    }
+    if (this.shardKey) {
+      payload.shardKey = this.shardKey;
+    }
+
+    let res: Response;
+    try {
+      res = await fetchFn(endpoint.toString(), {
+        method: "POST",
+        headers,
+        body: JSON.stringify(payload),
+        signal: opts?.signal,
+      });
+    } catch (err) {
+      const isAbort = err instanceof Error && err.name === "AbortError";
+      throw new AndromedusError(
+        isAbort ? "timeout" : "network",
+        isAbort
+          ? `Andromedus ${kind} "${path}" was aborted.`
+          : `Andromedus network error: ${err instanceof Error ? err.message : String(err)}`,
+        { cause: err },
+      );
+    }
+
+    const rawText = await res.text();
+    let parsed: unknown = {};
+    if (rawText) {
+      try {
+        parsed = JSON.parse(rawText);
+      } catch {
+        parsed = { message: rawText };
+      }
+    }
+
+    if (!res.ok) {
+      const errBody = (parsed && typeof parsed === "object" ? parsed : {}) as {
+        error?: string;
+        code?: string;
+        message?: string;
+      };
+      const code = mapHttpStatusToErrorCode(res.status, errBody.code ?? errBody.error);
+      throw new AndromedusError(
+        code,
+        errBody.message ?? `Andromedus ${kind} "${path}" failed (${res.status}).`,
+        { status: res.status, details: parsed },
+      );
+    }
+
+    const obj =
+      parsed && typeof parsed === "object" && !Array.isArray(parsed)
+        ? (parsed as Record<string, unknown>)
+        : null;
+    const value = (obj && "value" in obj ? obj.value : parsed) as T;
+    const tables =
+      obj && Array.isArray(obj.tables)
+        ? obj.tables.filter((t): t is string => typeof t === "string")
+        : undefined;
+    const invalidatedTables =
+      obj && Array.isArray(obj.invalidatedTables)
+        ? obj.invalidatedTables.filter((t): t is string => typeof t === "string")
+        : undefined;
+
+    return {
+      value,
+      ...(tables !== undefined ? { tables } : {}),
+      ...(invalidatedTables !== undefined ? { invalidatedTables } : {}),
     };
   }
 

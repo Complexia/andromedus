@@ -7,9 +7,18 @@ import { createServer, type IncomingMessage, type Server as HttpServer, type Ser
 import type { AddressInfo } from "node:net";
 import { basename, isAbsolute, join, resolve } from "node:path";
 import type { Duplex } from "node:stream";
+import { resolveFunctionsDir, runCodegen } from "./codegen.js";
+import {
+  createBackendRuntime,
+  type BackendLiveBridge,
+  type BackendLogsFilter,
+  type BackendReloadInfo,
+  type BackendRuntime,
+} from "./dev-functions.js";
 import {
   createDevStorage,
   resolveJsonFallbackPath,
+  type AppQueryPlan,
   type DevStorage,
   type DevStorageBackend,
   type StoredJobRow,
@@ -21,6 +30,7 @@ import {
   rejectWebSocketUpgrade,
   upgradeWebSocket,
 } from "./dev-ws.js";
+import type { SchemaSnapshot } from "./schema.js";
 import { signWebhookPayload, type FetchLike } from "./server.js";
 import {
   DurangoLiveError,
@@ -66,7 +76,7 @@ const DEFAULT_QUEUE_VISIBILITY_TIMEOUT_MS = 30_000;
 const RETAINED_FINISHED_JOBS = 200;
 const STALE_RUNNING_MS = 2 * 60_000;
 
-const IDENT_RE = /^[A-Za-z0-9][A-Za-z0-9:_./-]{0,127}$/;
+const IDENT_RE = /^[A-Za-z0-9_][A-Za-z0-9:_./-]{0,127}$/;
 const HUB_RE = /^[A-Za-z0-9][A-Za-z0-9:_.-]{0,95}$/;
 const QUEUE_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9:_.-]{0,79}$/;
 const WORKFLOW_ID_RE = /^[A-Za-z0-9][A-Za-z0-9:_.-]{0,89}$/;
@@ -120,6 +130,16 @@ export interface LocalDevServerOptions {
   tickIntervalMs?: number;
   /** Custom `fetch` implementation for outgoing signed webhooks. */
   fetch?: FetchLike;
+  /** Path to backend functions directory, or `false` to disable auto-detection. */
+  functionsDir?: string | false;
+  /** Watch backend functions directory and hot-reload on changes (default `false`). */
+  watchFunctions?: boolean;
+  /** Callback invoked when watched functions reload. */
+  onFunctionsReload?: (info: BackendReloadInfo) => void;
+  /** Environment variables exposed on `ctx.env` inside backend functions. */
+  functionEnv?: Record<string, string | undefined>;
+  /** Optional module specifier overrides when staging backend functions. */
+  moduleAliases?: Record<string, string>;
 }
 
 export interface LocalDevServer {
@@ -132,6 +152,8 @@ export interface LocalDevServer {
   readonly dbPath: string;
   readonly storageBackend: DevStorageBackend;
   readonly server: HttpServer | null;
+  /** Loaded Phase 2 local backend function runtime, or `null` if no functions directory was detected. */
+  readonly backend: BackendRuntime | null;
   /** Execute any due scheduled jobs and webhook-backed queue messages immediately. */
   runDueWork(): Promise<{ jobsRan: number; queuesRan: number }>;
   /** Gracefully close all WebSockets, background timers, HTTP server, and local storage. */
@@ -751,7 +773,7 @@ function getHeader(req: IncomingMessage, name: string): string | null {
 function buildCorsHeaders(origin: string | null): Record<string, string> {
   const headers: Record<string, string> = {
     "access-control-allow-origin": origin ?? "*",
-    "access-control-allow-methods": "GET, POST, OPTIONS",
+    "access-control-allow-methods": "GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS",
     "access-control-allow-headers":
       "Authorization, Content-Type, X-Andromedus-Key, X-Andromedus-Publishable-Key, X-Durango-Live-Key, X-Durango-Publishable-Key",
     "access-control-max-age": "86400",
@@ -764,7 +786,7 @@ function buildCorsHeaders(origin: string | null): Record<string, string> {
 }
 
 interface HttpResponseSink {
-  send(status: number, headers: Record<string, string>, body?: string): void;
+  send(status: number, headers: Record<string, string>, body?: string | Uint8Array): void;
 }
 
 function sendJson(res: HttpResponseSink, status: number, body: unknown, cors: Record<string, string>): void {
@@ -780,7 +802,7 @@ function sendJson(res: HttpResponseSink, status: number, body: unknown, cors: Re
   );
 }
 
-async function readNodeRequestText(req: IncomingMessage, maxBytes: number): Promise<string> {
+async function readNodeRequestBytes(req: IncomingMessage, maxBytes: number): Promise<Uint8Array> {
   const chunks: Buffer[] = [];
   let total = 0;
   for await (const chunk of req) {
@@ -791,7 +813,12 @@ async function readNodeRequestText(req: IncomingMessage, maxBytes: number): Prom
     }
     chunks.push(buf);
   }
-  return Buffer.concat(chunks, total).toString("utf8");
+  return new Uint8Array(Buffer.concat(chunks, total));
+}
+
+async function readNodeRequestText(req: IncomingMessage, maxBytes: number): Promise<string> {
+  const bytes = await readNodeRequestBytes(req, maxBytes);
+  return Buffer.from(bytes).toString("utf8");
 }
 
 function parseJsonBodyText(rawText: string, maxBytes: number): Record<string, unknown> {
@@ -1048,6 +1075,337 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
     }
     return { seqs, delivered };
   };
+
+  // -------------------------------------------------------------------------
+  // Phase 2: Backend functions runtime (auto-detected or explicitly configured)
+  // -------------------------------------------------------------------------
+
+  const resolveRoutingHub = (opts?: { hub?: string; shardKey?: string }): string =>
+    resolveHubName({
+      hub: opts?.hub ?? null,
+      shardKey: opts?.shardKey ?? null,
+      maxShards: limits.maxShards,
+    });
+
+  const liveBridge: BackendLiveBridge = {
+    async publish(topic, input, opts) {
+      const hub = resolveRoutingHub(opts);
+      return publishToHub(hub, topic, input.event, input.payload ?? null);
+    },
+    async invalidate(topics, opts) {
+      const hub = resolveRoutingHub(opts);
+      const list = Array.isArray(topics) ? topics : [topics];
+      return invalidateInHub(hub, list);
+    },
+    async presence(topic, opts) {
+      const hub = resolveRoutingHub(opts);
+      validateTopic(topic);
+      return peersForTopic(hub, topic);
+    },
+    state: {
+      async get<T = unknown>(key: string, opts?: { hub?: string; shardKey?: string }) {
+        const hub = resolveRoutingHub(opts);
+        const k = validateStateKey(key);
+        const row = storage.kvGet(hub, k, Date.now());
+        if (!row) return null;
+        return {
+          key: row.key,
+          value: safeParseJson<T>(row.value, null as unknown as T),
+          version: row.version,
+          expiresAt: row.expiresAt,
+          updatedAt: row.updatedAt,
+        };
+      },
+      async set<T = unknown>(key: string, value: T, opts?: { hub?: string; shardKey?: string; ttlMs?: number; expectedVersion?: number; topic?: string; event?: string }) {
+        const hub = resolveRoutingHub(opts);
+        const k = validateStateKey(key);
+        const now = Date.now();
+        const serialized = serializePayload(value ?? null, "value", limits.maxPayloadBytes);
+        const ttlMs = typeof opts?.ttlMs === "number" && opts.ttlMs > 0 ? Math.floor(opts.ttlMs) : null;
+        const row = storage.kvSet(hub, k, serialized, ttlMs !== null ? now + ttlMs : null, now, opts?.expectedVersion);
+        const entry: LiveStateEntry<T> = {
+          key: row.key,
+          value: safeParseJson<T>(row.value, null as unknown as T),
+          version: row.version,
+          expiresAt: row.expiresAt,
+          updatedAt: row.updatedAt,
+        };
+        if (opts?.topic) {
+          publishToHub(hub, opts.topic, opts.event ?? "state.updated", entry);
+        }
+        return entry;
+      },
+      async increment(key, delta = 1, opts) {
+        const hub = resolveRoutingHub(opts);
+        const k = validateStateKey(key);
+        const now = Date.now();
+        const existing = storage.kvGet(hub, k, now);
+        const existingVal = existing ? safeParseJson<unknown>(existing.value, 0) : 0;
+        const base = typeof existingVal === "number" && Number.isFinite(existingVal) ? existingVal : 0;
+        const next = base + delta;
+        const ttlMs = typeof opts?.ttlMs === "number" && opts.ttlMs > 0 ? Math.floor(opts.ttlMs) : null;
+        const row = storage.kvSet(hub, k, JSON.stringify(next), ttlMs !== null ? now + ttlMs : null, now);
+        const entry: LiveStateEntry<number> = {
+          key: row.key,
+          value: next,
+          version: row.version,
+          expiresAt: row.expiresAt,
+          updatedAt: row.updatedAt,
+        };
+        if (opts?.topic) {
+          publishToHub(hub, opts.topic, opts.event ?? "state.updated", entry);
+        }
+        return entry;
+      },
+      async delete(key, opts) {
+        const hub = resolveRoutingHub(opts);
+        const k = validateStateKey(key);
+        const deleted = storage.kvDelete(hub, k, Date.now());
+        if (deleted && opts?.topic) {
+          publishToHub(hub, opts.topic, opts.event ?? "state.deleted", { key: k });
+        }
+        return { deleted };
+      },
+      async list<T = unknown>(prefix = "", opts?: { limit?: number; hub?: string; shardKey?: string }) {
+        const hub = resolveRoutingHub(opts);
+        const limit = Math.max(1, Math.min(500, Math.floor(opts?.limit ?? 100)));
+        return storage.kvList(hub, prefix, limit, Date.now()).map((r) => ({
+          key: r.key,
+          value: safeParseJson<T>(r.value, null as unknown as T),
+          version: r.version,
+          expiresAt: r.expiresAt,
+          updatedAt: r.updatedAt,
+        }));
+      },
+      async rateLimit(key, opts) {
+        const hub = resolveRoutingHub(opts);
+        const k = validateStateKey(key);
+        const now = Date.now();
+        const rlKey = `__rl:${k}`;
+        const existingRow = storage.kvGet(hub, rlKey, now);
+        const parsed = existingRow ? safeParseJson<{ count?: unknown; resetAt?: unknown }>(existingRow.value, {}) : {};
+        const current =
+          typeof parsed.count === "number" && typeof parsed.resetAt === "number" && parsed.resetAt > now
+            ? { count: parsed.count, resetAt: parsed.resetAt }
+            : { count: 0, resetAt: now + Math.floor(opts.windowMs) };
+        if (current.count >= opts.limit) {
+          return { allowed: false, count: current.count, remaining: 0, resetAt: current.resetAt };
+        }
+        const nextCount = current.count + 1;
+        storage.kvSet(hub, rlKey, JSON.stringify({ count: nextCount, resetAt: current.resetAt }), current.resetAt, now);
+        return {
+          allowed: true,
+          count: nextCount,
+          remaining: Math.max(0, opts.limit - nextCount),
+          resetAt: current.resetAt,
+        };
+      },
+      async appendLog<T = unknown>(key: string, item: T, opts?: { maxItems?: number; hub?: string; shardKey?: string; topic?: string; event?: string }) {
+        const hub = resolveRoutingHub(opts);
+        const k = validateStateKey(key);
+        const ts = Date.now();
+        const maxItems = Math.max(1, Math.min(1000, Math.floor(opts?.maxItems ?? 100)));
+        const serialized = serializePayload(item ?? null, "item", limits.maxPayloadBytes);
+        const row = storage.logAppend(hub, k, serialized, ts, maxItems);
+        const entry: StateLogEntry<T> = {
+          id: row.id,
+          item: safeParseJson<T>(row.item, null as unknown as T),
+          ts: row.ts,
+        };
+        if (opts?.topic) {
+          publishToHub(hub, opts.topic, opts.event ?? "log.appended", entry);
+        }
+        return entry;
+      },
+      async getLog<T = unknown>(key: string, opts?: { limit?: number; hub?: string; shardKey?: string }) {
+        const hub = resolveRoutingHub(opts);
+        const k = validateStateKey(key);
+        const limit = Math.max(1, Math.min(1000, Math.floor(opts?.limit ?? 100)));
+        return storage.logGet(hub, k, limit).map((r) => ({
+          id: r.id,
+          item: safeParseJson<T>(r.item, null as unknown as T),
+          ts: r.ts,
+        }));
+      },
+    },
+    async scheduleJob(input) {
+      const hub = resolveRoutingHub(input.opts);
+      const name = validateJobName(input.name);
+      const serialized = serializePayload(input.payload ?? null, "payload", limits.maxPayloadBytes);
+      const now = Date.now();
+      const id = input.id ?? input.opts?.id ?? randomUUID();
+      const maxAttempts = Math.max(1, Math.min(10, Math.floor(input.opts?.maxAttempts ?? 3)));
+      const backoffMs = Math.max(100, Math.min(600_000, Math.floor(input.opts?.backoffMs ?? 1000)));
+      const runAt =
+        input.runAt !== undefined
+          ? Math.floor(input.runAt)
+          : input.delayMs !== undefined
+            ? now + Math.max(0, Math.floor(input.delayMs))
+            : now;
+      const stored = storage.jobUpsert({
+        hub,
+        id,
+        name,
+        payload: serialized,
+        runAt,
+        status: "scheduled",
+        attempts: 0,
+        maxAttempts,
+        backoffMs,
+        intervalMs: input.intervalMs ?? null,
+        cron: input.cron ?? null,
+        webhookUrl: input.opts?.webhookUrl ?? null,
+        webhookHeaders: input.opts?.webhookHeaders ? JSON.stringify(input.opts.webhookHeaders) : null,
+        lastError: null,
+        createdAt: now,
+        updatedAt: now,
+      });
+      return rowToJob(stored);
+    },
+    async cancelJob(id, opts) {
+      const hub = resolveRoutingHub(opts);
+      return { canceled: storage.jobCancel(hub, id, Date.now()) };
+    },
+    queues: {
+      async send(queueName, msgBody, opts) {
+        const queue = validateQueueName(queueName);
+        const hub = opts?.hub
+          ? validateHub(opts.hub)
+          : opts?.shardKey
+            ? resolveHubName({ shardKey: opts.shardKey, maxShards: limits.maxShards })
+            : `queue:${queue}`;
+        const now = Date.now();
+        const serialized = serializePayload(msgBody ?? null, "body", limits.maxPayloadBytes);
+        const idem = typeof opts?.idempotencyKey === "string" && opts.idempotencyKey.trim() ? opts.idempotencyKey.trim() : null;
+        if (idem) {
+          const existingId = storage.queueFindByIdempotencyKey(hub, queue, idem);
+          if (existingId) return { id: existingId, deduplicated: true };
+        }
+        const id = randomUUID();
+        const delayMs = typeof opts?.delaySeconds === "number" && Number.isFinite(opts.delaySeconds) ? Math.max(0, opts.delaySeconds) * 1000 : 0;
+        storage.queueInsert({
+          hub,
+          id,
+          queue,
+          body: serialized,
+          status: "pending",
+          attempts: 0,
+          maxRetries: Math.max(1, Math.min(MAX_QUEUE_RETRIES, Math.floor(opts?.maxRetries ?? DEFAULT_QUEUE_MAX_RETRIES))),
+          availableAt: now + Math.floor(delayMs),
+          lockedUntil: null,
+          idempotencyKey: idem,
+          webhookUrl: opts?.webhookUrl ?? null,
+          lastError: null,
+          createdAt: now,
+          updatedAt: now,
+        });
+        return { id, deduplicated: false };
+      },
+      async sendBatch(queueName, items, opts) {
+        const ids: string[] = [];
+        let deduplicated = 0;
+        for (const item of items) {
+          const r = await liveBridge.queues.send(queueName, item.body, {
+            ...opts,
+            delaySeconds: item.delaySeconds,
+            idempotencyKey: item.idempotencyKey,
+            webhookUrl: opts?.webhookUrl,
+          });
+          ids.push(r.id);
+          if (r.deduplicated) deduplicated += 1;
+        }
+        return { ids, deduplicated };
+      },
+    },
+    workflows: {
+      async create(name, opts) {
+        const validName = validateWorkflowName(name);
+        const id = opts?.id ? validateWorkflowId(opts.id) : randomUUID();
+        const hub = `wf:${id}`;
+        const now = Date.now();
+        const row: StoredWorkflowRow = {
+          hub,
+          id,
+          name: validName,
+          status: "queued",
+          params: serializePayload(opts?.params ?? null, "params", limits.maxPayloadBytes),
+          output: null,
+          error: null,
+          wakeAt: now,
+          waitingEventType: null,
+          waitingStepName: null,
+          waitingTimeoutAt: null,
+          createdAt: now,
+          updatedAt: now,
+          completedAt: null,
+        };
+        storage.workflowCreate(row);
+        return rowToWorkflowStatus(row);
+      },
+      async get<Params = unknown, Output = unknown>(id: string) {
+        const validId = validateWorkflowId(id);
+        const hub = `wf:${validId}`;
+        const row = storage.workflowGet(hub, validId);
+        if (!row) return null;
+        const steps: WorkflowStepTrace[] = storage.workflowGetSteps(hub, validId).map((s) => ({
+          name: s.stepName,
+          kind: s.kind,
+          status: s.status,
+          attempts: s.attempts,
+          error: s.error,
+          startedAt: s.startedAt,
+          completedAt: s.completedAt,
+          durationMs: s.durationMs,
+          ...(s.output !== null ? { output: safeParseJson(s.output, null) } : {}),
+        }));
+        return {
+          ...rowToWorkflowStatus(row),
+          params: safeParseJson<Params>(row.params, null as unknown as Params),
+          steps,
+        } as WorkflowInstanceDetail<Params, Output>;
+      },
+      async sendEvent(id, event) {
+        const validId = validateWorkflowId(id);
+        const hub = `wf:${validId}`;
+        const row = storage.workflowGet(hub, validId);
+        if (!row || row.status === "complete" || row.status === "errored" || row.status === "terminated") {
+          return { accepted: false };
+        }
+        const now = Date.now();
+        storage.workflowInsertEvent(
+          hub,
+          validId,
+          event.type,
+          serializePayload(event.payload ?? null, "event payload", limits.maxPayloadBytes),
+          now,
+        );
+        return { accepted: true };
+      },
+    },
+  };
+
+  let backend: BackendRuntime | null = null;
+  if (options.functionsDir !== false) {
+    const resolvedFnDir = resolveFunctionsDir(
+      cwd,
+      typeof options.functionsDir === "string" ? options.functionsDir : undefined,
+    );
+    if (resolvedFnDir) {
+      runCodegen(resolvedFnDir);
+      backend = createBackendRuntime({
+        cwd,
+        functionsDir: resolvedFnDir,
+        storage,
+        env: options.functionEnv ?? process.env,
+        liveBridge,
+        watch: options.watchFunctions ?? false,
+        onReload: options.onFunctionsReload,
+        fetch: fetchImpl,
+        moduleAliases: options.moduleAliases,
+      });
+      await backend.load();
+    }
+  }
 
   const effectiveUser = (conn: ConnectedSocket): { user: LiveUser | null; expired: boolean } => {
     if (!conn.user) return { user: null, expired: false };
@@ -1364,6 +1722,15 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
             if (!res.ok) {
               throw new Error(`Job webhook returned HTTP ${res.status}.`);
             }
+          } else if (
+            backend &&
+            job.payload &&
+            typeof job.payload === "object" &&
+            (job.payload as Record<string, unknown>).__andromedusFn === true &&
+            typeof (job.payload as Record<string, unknown>).path === "string"
+          ) {
+            const fnPayload = job.payload as { path: string; args?: Record<string, unknown> };
+            await backend.runScheduledFunction(fnPayload.path, fnPayload.args ?? {});
           }
 
           const finishTs = Date.now();
@@ -1535,6 +1902,9 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
           }
         }
       }
+      if (backend) {
+        jobsRan += await backend.runDueCrons(Date.now());
+      }
     } finally {
       workInFlight = false;
     }
@@ -1563,7 +1933,9 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
     method: string,
     url: URL,
     getHdr: (name: string) => string | null,
+    getAllHeaders: () => Headers,
     readText: () => Promise<string>,
+    readBytes: () => Promise<Uint8Array>,
     res: HttpResponseSink,
   ): Promise<void> => {
     const cors = buildCorsHeaders(getHdr("origin"));
@@ -1613,6 +1985,168 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
         { ...cors, upgrade: "websocket" },
       );
       return;
+    }
+
+    // -----------------------------------------------------------------------
+    // Phase 2: Public HTTP actions (`ALL /v1/projects/:slug/http/*`)
+    // -----------------------------------------------------------------------
+    if (route.subpath === "/http" || route.subpath.startsWith("/http/")) {
+      if (!backend) {
+        sendJson(res, 404, { error: "not_found", message: "No backend HTTP actions loaded." }, cors);
+        return;
+      }
+      const httpPath = route.subpath.slice("/http".length) || "/";
+      let user: LiveUser | null = null;
+      const bearer = extractBearer(getHdr("authorization") ?? undefined);
+      if (bearer && !constantTimeStringEqual(bearer, credentials.secretKey)) {
+        try {
+          user = verifyLocalHs256Jwt(bearer, credentials.signingSecret).user;
+        } catch {
+          // Ignore non-Andromedus bearer tokens so third-party webhooks work freely.
+        }
+      }
+      const reqHeaders = getAllHeaders();
+      const targetUrl = new URL(httpPath + url.search, url.origin);
+      const hasBody = method !== "GET" && method !== "HEAD";
+      const bodyBytes = hasBody ? await readBytes() : undefined;
+      const webReq = new Request(targetUrl.toString(), {
+        method,
+        headers: reqHeaders,
+        ...(hasBody && bodyBytes && bodyBytes.byteLength > 0 ? { body: Buffer.from(bodyBytes) } : {}),
+      });
+      const actionRes = await backend.runHttpAction(httpPath, webReq, { user });
+      const outHeaders: Record<string, string> = { ...cors };
+      actionRes.headers.forEach((value, key) => {
+        outHeaders[key.toLowerCase()] = value;
+      });
+      const resBytes = new Uint8Array(await actionRes.arrayBuffer());
+      outHeaders["content-length"] = String(resBytes.byteLength);
+      res.send(actionRes.status, outHeaders, resBytes);
+      return;
+    }
+
+    // -----------------------------------------------------------------------
+    // Phase 2: Public/Client or Secret-key RPC (`/fn/query`, `/fn/mutation`, `/fn/action`)
+    // -----------------------------------------------------------------------
+    if (
+      method === "POST" &&
+      (route.subpath === "/fn/query" ||
+        route.subpath === "/fn/mutation" ||
+        route.subpath === "/fn/action")
+    ) {
+      const explicitSecretHdr =
+        getHdr("x-andromedus-key") ?? getHdr("x-durango-live-key");
+      const explicitPubHdr =
+        getHdr("x-andromedus-publishable-key") ??
+        getHdr("x-durango-publishable-key") ??
+        url.searchParams.get("publishableKey")?.trim() ??
+        null;
+      const bearer = extractBearer(getHdr("authorization") ?? undefined);
+
+      let allowInternal = false;
+      let authenticated = false;
+      let user: LiveUser | null = null;
+
+      if (explicitSecretHdr) {
+        if (!constantTimeStringEqual(explicitSecretHdr, credentials.secretKey)) {
+          sendJson(res, 401, { error: "unauthorized", message: "Invalid secret key." }, cors);
+          return;
+        }
+        allowInternal = true;
+        authenticated = true;
+      }
+
+      if (explicitPubHdr) {
+        if (!constantTimeStringEqual(explicitPubHdr, credentials.publishableKey)) {
+          sendJson(res, 401, { error: "unauthorized", message: "Invalid publishable key." }, cors);
+          return;
+        }
+        authenticated = true;
+      }
+
+      if (bearer) {
+        if (constantTimeStringEqual(bearer, credentials.secretKey)) {
+          allowInternal = true;
+          authenticated = true;
+        } else if (constantTimeStringEqual(bearer, credentials.publishableKey)) {
+          authenticated = true;
+        } else {
+          try {
+            user = verifyLocalHs256Jwt(bearer, credentials.signingSecret).user;
+            authenticated = true;
+          } catch (err) {
+            const message = err instanceof Error ? err.message : "Invalid authentication token.";
+            sendJson(res, 401, { error: "unauthorized", message }, cors);
+            return;
+          }
+        }
+      }
+
+      if (!authenticated) {
+        sendJson(
+          res,
+          401,
+          { error: "unauthorized", message: "Valid publishable key, user token, or secret key required." },
+          cors,
+        );
+        return;
+      }
+
+      if (!backend) {
+        sendJson(res, 404, { error: "not_found", message: "No backend functions loaded." }, cors);
+        return;
+      }
+
+      try {
+        const maxBodyBytes = Math.max(limits.maxPayloadBytes * 2, 1024 * 1024);
+        const body = parseJsonBodyText(await readText(), maxBodyBytes);
+        const fnPath =
+          typeof body.path === "string"
+            ? body.path
+            : typeof body.function === "string"
+              ? body.function
+              : "";
+        if (!fnPath.trim()) {
+          throw new DurangoLiveError("invalid", "Function RPC request requires a non-empty `path` string.");
+        }
+        const fnArgs = body.args ?? {};
+
+        if (route.subpath === "/fn/query") {
+          const result = await backend.runQuery(fnPath, fnArgs, { user, allowInternal });
+          sendJson(res, 200, { value: result.value, tables: result.tables }, cors);
+          return;
+        }
+        if (route.subpath === "/fn/mutation") {
+          const result = await backend.runMutation(fnPath, fnArgs, { user, allowInternal });
+          sendJson(
+            res,
+            200,
+            { value: result.value, invalidatedTables: result.invalidatedTables },
+            cors,
+          );
+          return;
+        }
+        const result = await backend.runAction(fnPath, fnArgs, { user, allowInternal });
+        sendJson(res, 200, { value: result.value }, cors);
+        return;
+      } catch (err) {
+        if (err instanceof DurangoLiveError) {
+          sendJson(
+            res,
+            err.status || 400,
+            {
+              error: err.code,
+              message: err.message,
+              ...(err.details !== undefined ? { details: err.details } : {}),
+            },
+            cors,
+          );
+          return;
+        }
+        const message = err instanceof Error ? err.message : "Backend function execution failed.";
+        sendJson(res, 500, { error: "internal", message }, cors);
+        return;
+      }
     }
 
     // Server HTTP API authentication
@@ -1679,6 +2213,68 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
         return;
       }
 
+      // Phase 2 secret-key GET routes: manifest, logs, schema, export
+      if ((route.subpath === "/fn/manifest" || route.subpath === "/manifest") && method === "GET") {
+        if (backend) {
+          sendJson(res, 200, backend.getManifest(), cors);
+          return;
+        }
+        const stored = storage.appGetManifest();
+        sendJson(
+          res,
+          200,
+          stored.manifest ?? {
+            version: stored.version ?? "0",
+            reloadedAt: stored.updatedAt ?? 0,
+            functionsDir: null,
+            hasSchema: storage.appGetSchema().snapshot !== null,
+            tables: storage.appGetSchema().tables.map((t) => t.name),
+            queries: [],
+            mutations: [],
+            actions: [],
+            httpRoutes: [],
+            crons: [],
+            queues: [],
+            workflows: [],
+            errors: [],
+          },
+          cors,
+        );
+        return;
+      }
+
+      if (route.subpath === "/fn/logs" && method === "GET") {
+        const limitRaw = url.searchParams.get("limit");
+        const kindRaw = url.searchParams.get("kind");
+        const pathRaw = url.searchParams.get("path");
+        const errorsRaw = url.searchParams.get("errors");
+        const statusRaw = url.searchParams.get("status");
+        const levelRaw = url.searchParams.get("level");
+        const onlyErrors =
+          errorsRaw === "true" ||
+          errorsRaw === "1" ||
+          statusRaw === "error" ||
+          levelRaw === "error";
+        const filter: BackendLogsFilter = {
+          ...(limitRaw && Number.isFinite(Number(limitRaw)) ? { limit: Number(limitRaw) } : {}),
+          ...(kindRaw ? { kind: kindRaw as BackendLogsFilter["kind"] } : {}),
+          ...(pathRaw ? { path: pathRaw } : {}),
+          ...(onlyErrors ? { onlyErrors: true } : {}),
+        };
+        sendJson(res, 200, { logs: backend ? backend.getLogs(filter) : [] }, cors);
+        return;
+      }
+
+      if (route.subpath === "/schema" && method === "GET") {
+        sendJson(res, 200, storage.appGetSchema(), cors);
+        return;
+      }
+
+      if (route.subpath === "/export" && method === "GET") {
+        sendJson(res, 200, storage.exportSnapshot(), cors);
+        return;
+      }
+
       if (method !== "POST") {
         sendJson(res, 404, { error: "not_found", message: "Unknown Andromedus API route." }, cors);
         return;
@@ -1686,6 +2282,92 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
 
       const maxBodyBytes = Math.max(limits.maxPayloadBytes * 2, 1024 * 1024);
       const body = parseJsonBodyText(await readText(), maxBodyBytes);
+
+      // Phase 2 secret-key POST routes: manifest, schema/apply, db/query, db/mutate
+      if (route.subpath === "/manifest") {
+        const manifestObj =
+          body.manifest && typeof body.manifest === "object" && !Array.isArray(body.manifest)
+            ? (body.manifest as Record<string, unknown>)
+            : body;
+        const version = typeof body.version === "string" ? body.version : undefined;
+        const saved = storage.appSetManifest(manifestObj, version);
+        sendJson(res, 200, { ok: true, ...saved }, cors);
+        return;
+      }
+
+      if (route.subpath === "/schema/apply") {
+        const rawSnapshot =
+          body.snapshot && typeof body.snapshot === "object" && !Array.isArray(body.snapshot)
+            ? (body.snapshot as Record<string, unknown>)
+            : body;
+        if (!rawSnapshot.tables || typeof rawSnapshot.tables !== "object") {
+          throw new DurangoLiveError("invalid", "schema/apply requires a valid SchemaSnapshot with a `tables` object or array.");
+        }
+        let tablesMap: SchemaSnapshot["tables"];
+        if (Array.isArray(rawSnapshot.tables)) {
+          tablesMap = {};
+          for (const item of rawSnapshot.tables) {
+            if (!item || typeof item !== "object" || typeof (item as { name?: unknown }).name !== "string") {
+              throw new DurangoLiveError("invalid", "Every table entry in `tables` must be an object with a string `name`.");
+            }
+            const t = item as SchemaSnapshot["tables"][string];
+            tablesMap[t.name] = {
+              name: t.name,
+              columns: Array.isArray(t.columns) ? t.columns : [],
+              indexes: Array.isArray(t.indexes) ? t.indexes : [],
+              searchIndexes: Array.isArray(t.searchIndexes) ? t.searchIndexes : [],
+              vectorIndexes: Array.isArray(t.vectorIndexes) ? t.vectorIndexes : [],
+            };
+          }
+        } else {
+          tablesMap = rawSnapshot.tables as SchemaSnapshot["tables"];
+        }
+        const applied = storage.appApplySchema({
+          version: 1,
+          tables: tablesMap,
+        });
+        sendJson(res, 200, applied, cors);
+        return;
+      }
+
+      if (route.subpath === "/db/query") {
+        if (typeof body.sql === "string") {
+          const params = Array.isArray(body.params) ? body.params : [];
+          const result = storage.appSqlQuery(body.sql, params);
+          sendJson(res, 200, result, cors);
+          return;
+        }
+        if (typeof body.table === "string") {
+          const plan: AppQueryPlan = {
+            ...(body.index && typeof body.index === "object" ? { index: body.index as AppQueryPlan["index"] } : {}),
+            ...(body.filter && typeof body.filter === "object" ? { filter: body.filter as AppQueryPlan["filter"] } : {}),
+            ...(body.where && typeof body.where === "object" ? { where: body.where as Record<string, unknown> } : {}),
+            ...(body.order && typeof body.order === "object" ? { order: body.order as AppQueryPlan["order"] } : {}),
+            ...(typeof body.limit === "number" ? { limit: body.limit } : {}),
+            ...(typeof body.cursor === "string" || body.cursor === null ? { cursor: body.cursor } : {}),
+          };
+          const result = storage.appQuery(body.table, plan);
+          sendJson(res, 200, result, cors);
+          return;
+        }
+        throw new DurangoLiveError("invalid", "db/query requires either `sql` or `table`.");
+      }
+
+      if (route.subpath === "/db/mutate") {
+        if (typeof body.sql !== "string") {
+          throw new DurangoLiveError("invalid", "db/mutate requires a `sql` string.");
+        }
+        const params = Array.isArray(body.params) ? body.params : [];
+        const result = storage.appSqlMutate(body.sql, params);
+        if (result.mutatedTables.length > 0) {
+          invalidateInHub(
+            DEFAULT_HUB,
+            result.mutatedTables.map((t) => `__fn:table:${t}`),
+          );
+        }
+        sendJson(res, 200, result, cors);
+        return;
+      }
 
       // POST /publish
       if (route.subpath === "/publish") {
@@ -2587,7 +3269,10 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
               let response: Response | null = null;
               const sink: HttpResponseSink = {
                 send(status, headers, body) {
-                  response = new Response(body ?? null, { status, headers });
+                  response = new Response(body !== undefined ? (typeof body === "string" ? body : Buffer.from(body)) : null, {
+                    status,
+                    headers,
+                  });
                 },
               };
               try {
@@ -2595,7 +3280,9 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
                   req.method.toUpperCase(),
                   url,
                   (n) => req.headers.get(n),
+                  () => new Headers(req.headers),
                   () => req.text(),
+                  async () => new Uint8Array(await req.arrayBuffer()),
                   sink,
                 );
               } catch (err) {
@@ -2659,11 +3346,25 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
       };
       const url = new URL(req.url ?? "/", `http://${req.headers.host ?? `${host}:${requestedPort}`}`);
       const maxBodyBytes = Math.max(limits.maxPayloadBytes * 2, 1024 * 1024);
+      const buildNodeHeaders = (): Headers => {
+        const hdrs = new Headers();
+        for (const [k, v] of Object.entries(req.headers)) {
+          if (v === undefined) continue;
+          if (Array.isArray(v)) {
+            for (const item of v) hdrs.append(k, item);
+          } else {
+            hdrs.set(k, v);
+          }
+        }
+        return hdrs;
+      };
       void handleNormalizedHttp(
         (req.method ?? "GET").toUpperCase(),
         url,
         (name) => getHeader(req, name),
+        buildNodeHeaders,
         () => readNodeRequestText(req, maxBodyBytes),
+        () => readNodeRequestBytes(req, maxBodyBytes),
         sink,
       ).catch((err) => {
         if (!res.headersSent) {
@@ -2731,6 +3432,7 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
         nodeServer!.close(() => resolveClose());
       });
     }
+    backend?.close();
     storage.close();
   };
 
@@ -2748,6 +3450,7 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
     dbPath: storage.path,
     storageBackend: storage.backend,
     server: nodeServer,
+    backend,
     runDueWork,
     close,
   };

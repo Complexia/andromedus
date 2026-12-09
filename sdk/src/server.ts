@@ -1,4 +1,16 @@
 import {
+  getFunctionPath,
+  type FunctionArgs,
+  type FunctionReference,
+  type FunctionReturnType,
+} from "./functions.js";
+import {
+  isSchemaDefinition,
+  type SchemaDefinition,
+  type SchemaSnapshot,
+  type TableSnapshot,
+} from "./schema.js";
+import {
   AndromedusError,
   LEGACY_WEBHOOK_SIGNATURE_HEADER,
   LEGACY_WEBHOOK_TIMESTAMP_HEADER,
@@ -144,6 +156,171 @@ export interface AndromedusWorkflowsClient {
   terminate: (id: string, opts?: LiveRoutingOptions) => Promise<WorkflowInstanceStatus>;
 }
 
+export interface FunctionLogsFilter extends LiveRoutingOptions {
+  path?: string;
+  kind?: string;
+  level?: string;
+  status?: string;
+  limit?: number;
+  since?: number;
+}
+
+export interface FunctionLogEntry {
+  id?: string;
+  path: string;
+  kind: string;
+  status: string;
+  durationMs?: number;
+  error?: string | null;
+  ts: number;
+  [key: string]: unknown;
+}
+
+export interface AndromedusFunctionsClient {
+  query: {
+    <Ref extends FunctionReference<"query", any, any, any>>(
+      ref: Ref,
+      args?: FunctionArgs<Ref>,
+      opts?: LiveRoutingOptions,
+    ): Promise<FunctionReturnType<Ref>>;
+    <T = unknown>(
+      path: string,
+      args?: Record<string, unknown>,
+      opts?: LiveRoutingOptions,
+    ): Promise<T>;
+  };
+  mutation: {
+    <Ref extends FunctionReference<"mutation", any, any, any>>(
+      ref: Ref,
+      args?: FunctionArgs<Ref>,
+      opts?: LiveRoutingOptions,
+    ): Promise<FunctionReturnType<Ref>>;
+    <T = unknown>(
+      path: string,
+      args?: Record<string, unknown>,
+      opts?: LiveRoutingOptions,
+    ): Promise<T>;
+  };
+  action: {
+    <Ref extends FunctionReference<"action", any, any, any>>(
+      ref: Ref,
+      args?: FunctionArgs<Ref>,
+      opts?: LiveRoutingOptions,
+    ): Promise<FunctionReturnType<Ref>>;
+    <T = unknown>(
+      path: string,
+      args?: Record<string, unknown>,
+      opts?: LiveRoutingOptions,
+    ): Promise<T>;
+  };
+  manifest: (opts?: LiveRoutingOptions) => Promise<Record<string, unknown>>;
+  logs: (filter?: FunctionLogsFilter, opts?: LiveRoutingOptions) => Promise<FunctionLogEntry[]>;
+}
+
+export interface RuntimeSchemaSnapshot {
+  version: number;
+  tables: TableSnapshot[];
+}
+
+export type SchemaApplyInput =
+  | SchemaDefinition<any>
+  | SchemaSnapshot
+  | RuntimeSchemaSnapshot;
+
+export interface ServerSchemaTableInfo {
+  name: string;
+  rowCount: number;
+  columns: number;
+  indexes: number;
+}
+
+export interface ServerSchemaInfo {
+  version: number;
+  snapshot: RuntimeSchemaSnapshot | null;
+  updatedAt: number | null;
+  tables: ServerSchemaTableInfo[];
+}
+
+export interface ApplySchemaResult {
+  version: number;
+  appliedStatements: string[];
+  warnings: string[];
+  destructiveChanges: string[];
+  tables: string[];
+}
+
+export interface AndromedusSchemaClient {
+  get: (opts?: LiveRoutingOptions) => Promise<ServerSchemaInfo>;
+  apply: (
+    schemaOrSnapshot: SchemaApplyInput,
+    opts?: LiveRoutingOptions,
+  ) => Promise<ApplySchemaResult>;
+}
+
+export interface ServerManifestInfo {
+  version: string | null;
+  updatedAt: number | null;
+  manifest: Record<string, unknown> | null;
+}
+
+export interface SetManifestResult {
+  version: string;
+  updatedAt: number;
+  manifest: Record<string, unknown>;
+}
+
+export interface AndromedusManifestClient {
+  get: (opts?: LiveRoutingOptions) => Promise<ServerManifestInfo>;
+  set: (
+    manifest: Record<string, unknown>,
+    version?: string,
+    opts?: LiveRoutingOptions,
+  ) => Promise<SetManifestResult>;
+}
+
+export interface DbSqlStatement {
+  sql: string;
+  params?: unknown[];
+}
+
+export interface DbQueryResult<Row extends Record<string, unknown> = Record<string, unknown>> {
+  rows: Row[];
+  tables: string[];
+}
+
+export interface DbMutateResult {
+  results: Array<{ rows: Record<string, unknown>[]; tables: string[] }>;
+  invalidatedTables: string[];
+}
+
+export interface AndromedusDbClient {
+  query: <Row extends Record<string, unknown> = Record<string, unknown>>(
+    sql: string,
+    params?: unknown[],
+    opts?: LiveRoutingOptions,
+  ) => Promise<DbQueryResult<Row>>;
+  mutate: (
+    statements: DbSqlStatement[],
+    invalidateTables?: string[],
+    opts?: LiveRoutingOptions,
+  ) => Promise<DbMutateResult>;
+}
+
+function toRuntimeSchemaSnapshot(input: SchemaApplyInput): RuntimeSchemaSnapshot {
+  const snap = isSchemaDefinition(input) ? input.toSnapshot() : input;
+  if (!snap || typeof snap !== "object") {
+    throw new AndromedusError(
+      "invalid",
+      "schema.apply() requires a SchemaDefinition or SchemaSnapshot.",
+    );
+  }
+  const version = typeof snap.version === "number" ? snap.version : 1;
+  const tables = Array.isArray(snap.tables)
+    ? snap.tables
+    : Object.values(snap.tables as Record<string, TableSnapshot>);
+  return { version, tables };
+}
+
 function resolveApiBase(url: string, project?: string): string {
   const clean = url.trim().replace(/\/+$/, "");
   if (!clean) {
@@ -200,6 +377,10 @@ export class AndromedusServer {
   readonly scheduler: AndromedusSchedulerClient;
   readonly queues: AndromedusQueuesClient;
   readonly workflows: AndromedusWorkflowsClient;
+  readonly fn: AndromedusFunctionsClient;
+  readonly schema: AndromedusSchemaClient;
+  readonly manifest: AndromedusManifestClient;
+  readonly db: AndromedusDbClient;
 
   constructor(options: AndromedusServerOptions) {
     if (!options?.secretKey || typeof options.secretKey !== "string") {
@@ -505,6 +686,118 @@ export class AndromedusServer {
         this.request<WorkflowInstanceStatus>("POST", "/workflows/resume", { id }, opts),
       terminate: (id: string, opts?: LiveRoutingOptions) =>
         this.request<WorkflowInstanceStatus>("POST", "/workflows/terminate", { id }, opts),
+    };
+
+    const callFunction = async <T>(
+      kind: "query" | "mutation" | "action",
+      refOrPath: FunctionReference<any, any, any, any> | string,
+      args?: unknown,
+      opts?: LiveRoutingOptions,
+    ): Promise<T> => {
+      const path = getFunctionPath(refOrPath);
+      const res = await this.request<unknown>(
+        "POST",
+        `/fn/${kind}`,
+        { path, args: args ?? {} },
+        opts,
+      );
+      if (res && typeof res === "object" && !Array.isArray(res) && "value" in res) {
+        return (res as { value: T }).value;
+      }
+      return res as T;
+    };
+
+    this.fn = {
+      query: ((
+        refOrPath: FunctionReference<"query", any, any, any> | string,
+        args?: unknown,
+        opts?: LiveRoutingOptions,
+      ) => callFunction("query", refOrPath, args, opts)) as AndromedusFunctionsClient["query"],
+      mutation: ((
+        refOrPath: FunctionReference<"mutation", any, any, any> | string,
+        args?: unknown,
+        opts?: LiveRoutingOptions,
+      ) => callFunction("mutation", refOrPath, args, opts)) as AndromedusFunctionsClient["mutation"],
+      action: ((
+        refOrPath: FunctionReference<"action", any, any, any> | string,
+        args?: unknown,
+        opts?: LiveRoutingOptions,
+      ) => callFunction("action", refOrPath, args, opts)) as AndromedusFunctionsClient["action"],
+      manifest: (opts?: LiveRoutingOptions) =>
+        this.request<Record<string, unknown>>("GET", "/fn/manifest", undefined, opts),
+      logs: async (filter?: FunctionLogsFilter, opts?: LiveRoutingOptions) => {
+        const routing: LiveRoutingOptions = {
+          hub: opts?.hub ?? filter?.hub,
+          shardKey: opts?.shardKey ?? filter?.shardKey,
+        };
+        const res = await this.request<FunctionLogEntry[] | { logs: FunctionLogEntry[] }>(
+          "GET",
+          "/fn/logs",
+          undefined,
+          routing,
+          {
+            path: filter?.path,
+            kind: filter?.kind,
+            level: filter?.level,
+            status: filter?.status,
+            limit: filter?.limit !== undefined ? String(filter.limit) : undefined,
+            since: filter?.since !== undefined ? String(filter.since) : undefined,
+          },
+        );
+        return Array.isArray(res) ? res : (res.logs ?? []);
+      },
+    };
+
+    this.schema = {
+      get: (opts?: LiveRoutingOptions) =>
+        this.request<ServerSchemaInfo>("GET", "/schema", undefined, opts),
+      apply: (schemaOrSnapshot: SchemaApplyInput, opts?: LiveRoutingOptions) =>
+        this.request<ApplySchemaResult>(
+          "POST",
+          "/schema/apply",
+          { snapshot: toRuntimeSchemaSnapshot(schemaOrSnapshot) },
+          opts,
+        ),
+    };
+
+    this.manifest = {
+      get: (opts?: LiveRoutingOptions) =>
+        this.request<ServerManifestInfo>("GET", "/manifest", undefined, opts),
+      set: (manifest: Record<string, unknown>, version?: string, opts?: LiveRoutingOptions) =>
+        this.request<SetManifestResult>(
+          "POST",
+          "/manifest",
+          { manifest, version },
+          opts,
+        ),
+    };
+
+    this.db = {
+      query: <Row extends Record<string, unknown> = Record<string, unknown>>(
+        sql: string,
+        params?: unknown[],
+        opts?: LiveRoutingOptions,
+      ) =>
+        this.request<DbQueryResult<Row>>(
+          "POST",
+          "/db/query",
+          { sql, ...(params !== undefined ? { params } : {}) },
+          opts,
+        ),
+      mutate: (
+        statements: DbSqlStatement[],
+        invalidateTables?: string[],
+        opts?: LiveRoutingOptions,
+      ) =>
+        this.request<DbMutateResult>(
+          "POST",
+          "/db/mutate",
+          {
+            statements,
+            ...(invalidateTables !== undefined ? { invalidateTables } : {}),
+          },
+          opts,
+        ),
     };
   }
 
@@ -937,7 +1230,160 @@ export {
   type AndromedusSchedulerClient as DurangoLiveSchedulerClient,
   type AndromedusQueuesClient as DurangoLiveQueuesClient,
   type AndromedusWorkflowsClient as DurangoLiveWorkflowsClient,
+  type AndromedusFunctionsClient as DurangoLiveFunctionsClient,
+  type AndromedusSchemaClient as DurangoLiveSchemaClient,
+  type AndromedusManifestClient as DurangoLiveManifestClient,
+  type AndromedusDbClient as DurangoLiveDbClient,
 };
+
+export {
+  VALIDATOR_SYMBOL,
+  isStandardSchema,
+  isValidator,
+  isValidatorShape,
+  v,
+  validateArgs,
+  validateArgsSync,
+  validateReturn,
+  validatorToJsonSchema,
+  type ArgsValidator,
+  type Id,
+  type Infer,
+  type InferInput,
+  type InferShape,
+  type JsonPrimitive,
+  type JsonValue,
+  type OptionalKeys,
+  type RequiredKeys,
+  type SafeParseResult,
+  type Simplify,
+  type SqlColumnType,
+  type StandardSchemaIssue,
+  type StandardSchemaPathSegment,
+  type StandardSchemaResult,
+  type StandardSchemaV1,
+  type ValidationIssue,
+  type Validator,
+  type ValidatorKind,
+  type ValidatorShape,
+} from "./values.js";
+
+export {
+  SCHEMA_DEF_SYMBOL,
+  TABLE_DEF_SYMBOL,
+  compileSchemaSql,
+  defineSchema,
+  defineTable,
+  diffSchemas,
+  isSchemaDefinition,
+  isTableDefinition,
+  mapSqlColumnType,
+  validateColumnName,
+  validateTableName,
+  type ColumnSnapshot,
+  type DataModelFromSchema,
+  type Doc,
+  type DocumentFromTable,
+  type GenericDataModel,
+  type GenericTableInfo,
+  type IndexSpec,
+  type SchemaChange,
+  type SchemaChangeKind,
+  type SchemaDefinition,
+  type SchemaDiffResult,
+  type SchemaSnapshot,
+  type SearchIndexSpec,
+  type SqlDialect,
+  type SystemFields,
+  type TableDefinition,
+  type TableNamesInDataModel,
+  type TableSnapshot,
+  type VectorIndexSpec,
+} from "./schema.js";
+
+export {
+  CRON_REGISTRY_SYMBOL,
+  FUNCTION_REF_SYMBOL,
+  HTTP_ROUTER_SYMBOL,
+  REGISTERED_FN_SYMBOL,
+  action,
+  anyApi,
+  createFilterBuilder,
+  createFunctionBuilders,
+  createIndexRangeBuilder,
+  cronJobs,
+  defineQueue,
+  defineWorkflow,
+  getFunctionPath,
+  httpAction,
+  httpRouter,
+  internalAction,
+  internalMutation,
+  internalQuery,
+  isCronRegistry,
+  isFunctionReference,
+  isHttpRouter,
+  isRegisteredArtifact,
+  isRegisteredFunction,
+  isRegisteredHttpAction,
+  isRegisteredQueue,
+  isRegisteredWorkflow,
+  makeFunctionReference,
+  mutation,
+  query,
+  type ActionCtx,
+  type AnyApi,
+  type ApiFromModules,
+  type BaseFunctionCtx,
+  type CronIntervalInput,
+  type CronJobSpec,
+  type CronRegistry,
+  type CronScheduleSpec,
+  type DatabaseReader,
+  type DatabaseWriter,
+  type FilterApi,
+  type FilterBuilder,
+  type FilterExpression,
+  type FilterValueExpr,
+  type FunctionArgs,
+  type FunctionAuthCtx,
+  type FunctionBuilder,
+  type FunctionBuilders,
+  type FunctionKind,
+  type FunctionLiveCtx,
+  type FunctionQueuesCtx,
+  type FunctionReference,
+  type FunctionReturnType,
+  type FunctionSchedulerCtx,
+  type FunctionStateCtx,
+  type FunctionVisibility,
+  type FunctionWorkflowsCtx,
+  type HttpActionCtx,
+  type HttpActionHandler,
+  type HttpMethod,
+  type HttpRouteInput,
+  type HttpRouteMatch,
+  type HttpRouter,
+  type IndexRangeBuilder,
+  type IndexRangeOp,
+  type MutationCtx,
+  type NormalizedHttpRoute,
+  type PaginateOptions,
+  type PaginateResult,
+  type QueryCtx,
+  type QueueDefinitionConfig,
+  type QueueMessage,
+  type RegisteredFunction,
+  type RegisteredFunctionToReference,
+  type RegisteredHttpAction,
+  type RegisteredQueue,
+  type RegisteredWorkflow,
+  type TableQueryBuilder,
+  type WorkflowDefinitionConfig,
+  type WorkflowRunCtx,
+  type WorkflowStepCtx,
+  type WorkflowStepRetryOptions,
+} from "./functions.js";
 
 export {
   AndromedusError,

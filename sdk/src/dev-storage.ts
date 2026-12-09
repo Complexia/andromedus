@@ -2,10 +2,21 @@
 // Uses SQLite when available (`bun:sqlite` under Bun, `node:sqlite` `DatabaseSync` on Node 22.5+),
 // with automatic fallback to a persisted JSON file (`.andromedus/dev-state.json`) on Node 18-21.
 
+import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
+import type { FilterExpression, FilterValueExpr, IndexRangeOp } from "./functions.js";
 import {
+  diffSchemas,
+  validateTableName,
+  type ColumnSnapshot,
+  type SchemaChange,
+  type SchemaSnapshot,
+  type TableSnapshot,
+} from "./schema.js";
+import {
+  AndromedusError,
   DurangoLiveError,
   type JobStatus,
   type QueueStats,
@@ -132,6 +143,68 @@ export interface StoredWorkflowEventRow {
   consumedAt: number | null;
 }
 
+export interface AppApplySchemaResult {
+  version: number;
+  appliedStatements: string[];
+  warnings: string[];
+  destructiveChanges: SchemaChange[];
+  tables: string[];
+}
+
+export interface AppSchemaInfo {
+  version: number;
+  snapshot: SchemaSnapshot | null;
+  updatedAt: number | null;
+  tables: Array<{ name: string; rowCount: number }>;
+}
+
+export interface AppManifestRecord {
+  version: string;
+  updatedAt: number;
+  manifest: Record<string, unknown>;
+}
+
+export interface AppManifestInfo {
+  version: string | null;
+  updatedAt: number | null;
+  manifest: Record<string, unknown> | null;
+}
+
+export interface AppQueryPlan {
+  index?: { name: string; clauses: readonly IndexRangeOp[] };
+  filter?: FilterExpression;
+  where?: Record<string, unknown>;
+  order?: { direction: "asc" | "desc"; field?: string };
+  limit?: number;
+  cursor?: string | null;
+}
+
+export interface AppQueryResult {
+  items: Record<string, unknown>[];
+  nextCursor: string | null;
+  isDone: boolean;
+  totalCount?: number;
+}
+
+export interface AppSqlQueryResult {
+  rows: Record<string, unknown>[];
+  tables: string[];
+}
+
+export interface AppSqlMutateResult {
+  changes: number;
+  rows: Record<string, unknown>[];
+  mutatedTables: string[];
+}
+
+export interface DevExportSnapshot {
+  exportedAt: string;
+  storageBackend: DevStorageBackend;
+  schema: SchemaSnapshot | null;
+  tables: Record<string, Record<string, unknown>[]>;
+  kv: StoredKvRow[];
+}
+
 export interface DevStorage {
   readonly backend: DevStorageBackend;
   readonly path: string;
@@ -226,6 +299,22 @@ export interface DevStorage {
   ): void;
   workflowCountActive(hub: string): number;
 
+  // App tables, schema, manifest, transactions & export (Phase 2)
+  appApplySchema(snapshot: SchemaSnapshot): AppApplySchemaResult;
+  appGetSchema(): AppSchemaInfo;
+  appSetManifest(manifest: Record<string, unknown>, version?: string): AppManifestRecord;
+  appGetManifest(): AppManifestInfo;
+  appInsert(table: string, doc: Record<string, unknown>): Record<string, unknown>;
+  appGet(table: string, id: string): Record<string, unknown> | null;
+  appPatch(table: string, id: string, patch: Record<string, unknown>): Record<string, unknown>;
+  appReplace(table: string, id: string, doc: Record<string, unknown>): Record<string, unknown>;
+  appDelete(table: string, id: string): boolean;
+  appQuery(table: string, plan?: AppQueryPlan): AppQueryResult;
+  appSqlQuery(sql: string, params?: readonly unknown[]): AppSqlQueryResult;
+  appSqlMutate(sql: string, params?: readonly unknown[]): AppSqlMutateResult;
+  appRunInTransaction<T>(fn: () => Promise<T> | T): Promise<T>;
+  exportSnapshot(): DevExportSnapshot;
+
   close(): void;
 }
 
@@ -244,8 +333,498 @@ interface SqlDatabaseLike {
   close(): void;
 }
 
-function normalizeSqlParams(params: unknown[]): unknown[] {
+function normalizeSqlParams(params: readonly unknown[]): unknown[] {
   return params.map((p) => (p === undefined ? null : p));
+}
+
+// ---------------------------------------------------------------------------
+// Shared app-table helpers (serialization, query evaluation, SQL guards)
+// ---------------------------------------------------------------------------
+
+function quoteSqlIdent(ident: string): string {
+  return `"${ident.replace(/"/g, '""')}"`;
+}
+
+function serializeColumnValue(value: unknown, col: ColumnSnapshot | undefined): unknown {
+  if (value === undefined || value === null) return null;
+  if (!col) {
+    if (typeof value === "boolean") return value ? 1 : 0;
+    if (typeof value === "object") return JSON.stringify(value);
+    return value;
+  }
+  switch (col.sqlType) {
+    case "BOOLEAN":
+      return value ? 1 : 0;
+    case "JSON":
+      return JSON.stringify(value);
+    case "INTEGER":
+      return typeof value === "number" ? Math.trunc(value) : Number(value);
+    case "REAL":
+      return Number(value);
+    case "TEXT":
+      return typeof value === "string" ? value : String(value);
+  }
+}
+
+function deserializeSqlRow(
+  row: Record<string, unknown>,
+  tableSnap: TableSnapshot | undefined,
+): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  if (row._id !== undefined) out._id = String(row._id);
+  if (row._creationTime !== undefined) out._creationTime = Number(row._creationTime);
+
+  const knownCols = new Map<string, ColumnSnapshot>();
+  if (tableSnap) {
+    for (const col of tableSnap.columns) {
+      knownCols.set(col.name, col);
+    }
+  }
+
+  for (const [key, raw] of Object.entries(row)) {
+    if (key === "_id" || key === "_creationTime") continue;
+    const col = knownCols.get(key);
+    if (!col) {
+      if (raw !== null && raw !== undefined) {
+        out[key] = raw;
+      }
+      continue;
+    }
+
+    if (raw === null || raw === undefined) {
+      if (col.nullable) {
+        out[key] = null;
+      } else if (!col.optional) {
+        out[key] = null;
+      }
+      // If optional && !nullable, omit key so it is `undefined` in JS.
+      continue;
+    }
+
+    switch (col.sqlType) {
+      case "BOOLEAN":
+        out[key] = raw === 1 || raw === true || raw === "1" || raw === "true";
+        break;
+      case "JSON":
+        if (typeof raw === "string") {
+          try {
+            out[key] = JSON.parse(raw);
+          } catch {
+            out[key] = raw;
+          }
+        } else {
+          out[key] = raw;
+        }
+        break;
+      case "INTEGER":
+      case "REAL":
+        out[key] = Number(raw);
+        break;
+      case "TEXT":
+        out[key] = String(raw);
+        break;
+    }
+  }
+
+  return out;
+}
+
+function deepEqual(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (a === null || b === null || a === undefined || b === undefined) return false;
+  if (typeof a !== typeof b) return false;
+  if (typeof a !== "object") return false;
+  if (Array.isArray(a) || Array.isArray(b)) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) {
+      if (!deepEqual(a[i], b[i])) return false;
+    }
+    return true;
+  }
+  const aKeys = Object.keys(a as Record<string, unknown>);
+  const bKeys = Object.keys(b as Record<string, unknown>);
+  if (aKeys.length !== bKeys.length) return false;
+  for (const k of aKeys) {
+    if (!Object.prototype.hasOwnProperty.call(b, k)) return false;
+    if (!deepEqual((a as Record<string, unknown>)[k], (b as Record<string, unknown>)[k])) return false;
+  }
+  return true;
+}
+
+function compareSortValues(a: unknown, b: unknown): number {
+  const aNil = a === null || a === undefined;
+  const bNil = b === null || b === undefined;
+  if (aNil && bNil) return 0;
+  if (aNil) return -1;
+  if (bNil) return 1;
+  if (typeof a === "number" && typeof b === "number") {
+    return a < b ? -1 : a > b ? 1 : 0;
+  }
+  if (typeof a === "boolean" && typeof b === "boolean") {
+    return a === b ? 0 : a ? 1 : -1;
+  }
+  if (typeof a === "string" && typeof b === "string") {
+    return a < b ? -1 : a > b ? 1 : 0;
+  }
+  const aStr = typeof a === "string" ? a : JSON.stringify(a);
+  const bStr = typeof b === "string" ? b : JSON.stringify(b);
+  return aStr < bStr ? -1 : aStr > bStr ? 1 : 0;
+}
+
+function getFieldPath(doc: Record<string, unknown>, path: string): unknown {
+  if (!path.includes(".")) {
+    return doc[path];
+  }
+  const parts = path.split(".");
+  let cur: unknown = doc;
+  for (const part of parts) {
+    if (cur === null || cur === undefined || typeof cur !== "object") {
+      return undefined;
+    }
+    cur = (cur as Record<string, unknown>)[part];
+  }
+  return cur;
+}
+
+function evalFilterValue(doc: Record<string, unknown>, expr: FilterValueExpr): unknown {
+  if (expr.type === "field") return getFieldPath(doc, expr.path);
+  return expr.value;
+}
+
+function matchesComparison(op: "gt" | "gte" | "lt" | "lte", left: unknown, right: unknown): boolean {
+  if (left === null || left === undefined || right === null || right === undefined) {
+    return false;
+  }
+  const cmp = compareSortValues(left, right);
+  switch (op) {
+    case "gt":
+      return cmp > 0;
+    case "gte":
+      return cmp >= 0;
+    case "lt":
+      return cmp < 0;
+    case "lte":
+      return cmp <= 0;
+  }
+}
+
+function matchesFilterExpr(doc: Record<string, unknown>, expr: FilterExpression): boolean {
+  switch (expr.type) {
+    case "eq":
+      return deepEqual(evalFilterValue(doc, expr.left), evalFilterValue(doc, expr.right));
+    case "neq":
+      return !deepEqual(evalFilterValue(doc, expr.left), evalFilterValue(doc, expr.right));
+    case "gt":
+      return matchesComparison("gt", evalFilterValue(doc, expr.left), evalFilterValue(doc, expr.right));
+    case "gte":
+      return matchesComparison("gte", evalFilterValue(doc, expr.left), evalFilterValue(doc, expr.right));
+    case "lt":
+      return matchesComparison("lt", evalFilterValue(doc, expr.left), evalFilterValue(doc, expr.right));
+    case "lte":
+      return matchesComparison("lte", evalFilterValue(doc, expr.left), evalFilterValue(doc, expr.right));
+    case "in": {
+      const lhs = evalFilterValue(doc, expr.left);
+      return expr.values.some((v) => deepEqual(lhs, v));
+    }
+    case "contains": {
+      const lhs = evalFilterValue(doc, expr.left);
+      if (typeof lhs === "string") return lhs.includes(expr.value);
+      if (Array.isArray(lhs)) return lhs.some((v) => deepEqual(v, expr.value));
+      return false;
+    }
+    case "startsWith": {
+      const lhs = evalFilterValue(doc, expr.left);
+      return typeof lhs === "string" && lhs.startsWith(expr.value);
+    }
+    case "isNull": {
+      const val = evalFilterValue(doc, expr.expr);
+      return val === null || val === undefined;
+    }
+    case "isNotNull": {
+      const val = evalFilterValue(doc, expr.expr);
+      return val !== null && val !== undefined;
+    }
+    case "and":
+      return expr.clauses.every((c) => matchesFilterExpr(doc, c));
+    case "or":
+      return expr.clauses.some((c) => matchesFilterExpr(doc, c));
+    case "not":
+      return !matchesFilterExpr(doc, expr.expr);
+  }
+}
+
+function matchesIndexClauses(doc: Record<string, unknown>, clauses: readonly IndexRangeOp[]): boolean {
+  for (const clause of clauses) {
+    const val = getFieldPath(doc, clause.field);
+    if (clause.op === "eq") {
+      if (!deepEqual(val, clause.value)) return false;
+    } else if (!matchesComparison(clause.op, val, clause.value)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function matchesWhere(doc: Record<string, unknown>, where: Record<string, unknown>): boolean {
+  for (const [k, expected] of Object.entries(where)) {
+    const actual = getFieldPath(doc, k);
+    if (!deepEqual(actual, expected)) return false;
+  }
+  return true;
+}
+
+function encodeQueryCursor(offset: number): string {
+  return Buffer.from(JSON.stringify({ offset }), "utf8").toString("base64url");
+}
+
+function decodeQueryCursor(cursor: string | null | undefined): number {
+  if (!cursor) return 0;
+  try {
+    const parsed = JSON.parse(Buffer.from(cursor, "base64url").toString("utf8")) as {
+      offset?: unknown;
+    };
+    if (typeof parsed?.offset === "number" && Number.isInteger(parsed.offset) && parsed.offset >= 0) {
+      return parsed.offset;
+    }
+  } catch {
+    // Fall through to error
+  }
+  throw new AndromedusError("invalid", `Invalid pagination cursor: ${JSON.stringify(cursor)}.`);
+}
+
+function validateQueryIndex(
+  table: string,
+  tableSnap: TableSnapshot | undefined,
+  indexName: string,
+): readonly string[] | null {
+  if (indexName === "by_id") return ["_id"];
+  if (indexName === "by_creation_time") return ["_creationTime"];
+  if (!tableSnap) return null;
+  const spec = tableSnap.indexes.find((idx) => idx.name === indexName);
+  if (!spec) {
+    throw new AndromedusError(
+      "invalid",
+      `Index "${indexName}" does not exist on table "${table}".`,
+    );
+  }
+  return spec.fields;
+}
+
+function applyOrderAndPagination(
+  docs: Record<string, unknown>[],
+  plan: AppQueryPlan | undefined,
+  indexFields: readonly string[] | null,
+): AppQueryResult {
+  const direction = plan?.order?.direction ?? "asc";
+  const mult = direction === "desc" ? -1 : 1;
+  const explicitField = plan?.order?.field;
+
+  const sortFields: string[] = explicitField
+    ? [explicitField, "_creationTime", "_id"]
+    : indexFields && indexFields.length > 0
+      ? [...indexFields, "_creationTime", "_id"]
+      : ["_creationTime", "_id"];
+
+  const sorted = [...docs].sort((a, b) => {
+    for (const field of sortFields) {
+      const cmp = compareSortValues(getFieldPath(a, field), getFieldPath(b, field));
+      if (cmp !== 0) return cmp * mult;
+    }
+    return 0;
+  });
+
+  const totalCount = sorted.length;
+  const offset = decodeQueryCursor(plan?.cursor);
+
+  if (plan?.limit !== undefined) {
+    const limit = Math.floor(plan.limit);
+    if (!Number.isFinite(limit) || limit < 0) {
+      throw new AndromedusError("invalid", "Query limit must be a non-negative integer.");
+    }
+    const items = sorted.slice(offset, offset + limit);
+    const nextOffset = offset + items.length;
+    const isDone = nextOffset >= totalCount || limit === 0;
+    return {
+      items,
+      nextCursor: isDone ? null : encodeQueryCursor(nextOffset),
+      isDone,
+      totalCount,
+    };
+  }
+
+  return {
+    items: sorted.slice(offset),
+    nextCursor: null,
+    isDone: true,
+    totalCount,
+  };
+}
+
+function stripSqlCommentsAndLiterals(sql: string): string {
+  let out = "";
+  let i = 0;
+  const len = sql.length;
+  while (i < len) {
+    const ch = sql[i]!;
+    const next = i + 1 < len ? sql[i + 1] : "";
+    // Line comment
+    if (ch === "-" && next === "-") {
+      i += 2;
+      while (i < len && sql[i] !== "\n") i += 1;
+      out += " ";
+      continue;
+    }
+    // Block comment
+    if (ch === "/" && next === "*") {
+      i += 2;
+      while (i + 1 < len && !(sql[i] === "*" && sql[i + 1] === "/")) i += 1;
+      i = Math.min(len, i + 2);
+      out += " ";
+      continue;
+    }
+    // Single-quoted string literal
+    if (ch === "'") {
+      i += 1;
+      while (i < len) {
+        if (sql[i] === "'" && sql[i + 1] === "'") {
+          i += 2;
+          continue;
+        }
+        if (sql[i] === "'") {
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+      out += " '' ";
+      continue;
+    }
+    out += ch;
+    i += 1;
+  }
+  return out;
+}
+
+const INTERNAL_TABLE_RE = /["'`\[]?\b(?:dev_[a-zA-Z0-9_]*|sqlite_[a-zA-Z0-9_]*|_live_[a-zA-Z0-9_]*)\b["'`\]]?/i;
+const ADMIN_SQL_KEYWORDS_RE = /\b(PRAGMA|ATTACH|DETACH|VACUUM|REINDEX|LOAD_EXTENSION)\b/i;
+const DDL_OR_TX_KEYWORDS_RE = /\b(CREATE|DROP|ALTER|TRUNCATE|BEGIN|COMMIT|ROLLBACK|SAVEPOINT|RELEASE)\b/i;
+const WRITE_SQL_KEYWORDS_RE = /\b(INSERT|UPDATE|DELETE|REPLACE|UPSERT)\b/i;
+
+function normalizeExtractedTableIdent(raw: string): string {
+  return raw.replace(/^["'`\[]|["'`\]]$/g, "");
+}
+
+function validateAndAnalyzeAppSql(
+  rawSql: string,
+  mode: "query" | "mutate",
+  knownTables: Set<string>,
+): { sql: string; tables: string[]; hasReturning: boolean } {
+  if (typeof rawSql !== "string" || rawSql.trim().length === 0) {
+    throw new AndromedusError("invalid", "SQL statement must be a non-empty string.");
+  }
+
+  let trimmed = rawSql.trim();
+  if (trimmed.endsWith(";")) {
+    trimmed = trimmed.slice(0, -1).trim();
+  }
+  if (!trimmed) {
+    throw new AndromedusError("invalid", "SQL statement must be a non-empty string.");
+  }
+
+  const sanitized = stripSqlCommentsAndLiterals(trimmed).trim();
+
+  if (sanitized.includes(";")) {
+    throw new AndromedusError("forbidden", "Multiple SQL statements are not allowed.");
+  }
+  if (ADMIN_SQL_KEYWORDS_RE.test(sanitized)) {
+    throw new AndromedusError("forbidden", "Administrative SQL statements (PRAGMA/ATTACH/VACUUM) are not allowed.");
+  }
+  if (DDL_OR_TX_KEYWORDS_RE.test(sanitized)) {
+    throw new AndromedusError("forbidden", "DDL and explicit transaction statements are not allowed in app SQL.");
+  }
+  if (INTERNAL_TABLE_RE.test(sanitized)) {
+    throw new AndromedusError("forbidden", "Access to internal system tables is not allowed.");
+  }
+
+  const firstWord = /^([A-Za-z]+)/.exec(sanitized)?.[1]?.toUpperCase() ?? "";
+
+  if (mode === "query") {
+    if (firstWord !== "SELECT" && firstWord !== "WITH") {
+      throw new AndromedusError("forbidden", "Read-only SQL queries must start with SELECT or WITH.");
+    }
+    if (WRITE_SQL_KEYWORDS_RE.test(sanitized)) {
+      throw new AndromedusError("forbidden", "Write statements are not allowed in read-only SQL queries.");
+    }
+  } else {
+    if (
+      firstWord !== "INSERT" &&
+      firstWord !== "UPDATE" &&
+      firstWord !== "DELETE" &&
+      firstWord !== "REPLACE" &&
+      firstWord !== "WITH"
+    ) {
+      throw new AndromedusError(
+        "forbidden",
+        "SQL mutations must start with INSERT, UPDATE, DELETE, REPLACE, or WITH.",
+      );
+    }
+  }
+
+  const foundTables = new Set<string>();
+  const addCandidate = (raw: string | undefined) => {
+    if (!raw) return;
+    const name = normalizeExtractedTableIdent(raw);
+    if (!name || name.startsWith("(")) return;
+    if (INTERNAL_TABLE_RE.test(name)) {
+      throw new AndromedusError("forbidden", `Access to internal table "${name}" is not allowed.`);
+    }
+    if (knownTables.size === 0 || knownTables.has(name)) {
+      foundTables.add(name);
+    }
+  };
+
+  if (mode === "query") {
+    const tableRefRe = /\b(?:FROM|JOIN)\s+(["'`\[]?[A-Za-z_][A-Za-z0-9_]*["'`\]]?)/gi;
+    let m: RegExpExecArray | null;
+    while ((m = tableRefRe.exec(sanitized)) !== null) {
+      addCandidate(m[1]);
+    }
+  } else {
+    const writeTableRe =
+      /\b(?:INTO|UPDATE|DELETE\s+FROM)\s+(["'`\[]?[A-Za-z_][A-Za-z0-9_]*["'`\]]?)/gi;
+    let m: RegExpExecArray | null;
+    while ((m = writeTableRe.exec(sanitized)) !== null) {
+      addCandidate(m[1]);
+    }
+  }
+
+  return {
+    sql: trimmed,
+    tables: [...foundTables].sort(),
+    hasReturning: /\bRETURNING\b/i.test(sanitized),
+  };
+}
+
+function mapSqliteConstraintError(err: unknown, table: string): never {
+  const msg = err instanceof Error ? err.message : String(err);
+  if (/UNIQUE constraint failed/i.test(msg)) {
+    throw new AndromedusError("conflict", `Unique constraint violation on table "${table}": ${msg}`, {
+      status: 409,
+    });
+  }
+  if (/NOT NULL constraint failed/i.test(msg)) {
+    throw new AndromedusError("invalid", `Missing required column on table "${table}": ${msg}`, {
+      status: 400,
+    });
+  }
+  if (/no such table/i.test(msg)) {
+    throw new AndromedusError("not_found", `Table "${table}" does not exist.`, {
+      status: 404,
+    });
+  }
+  throw err instanceof AndromedusError
+    ? err
+    : new AndromedusError("invalid", msg, { status: 400 });
 }
 
 class SqliteDevStorage implements DevStorage {
@@ -253,6 +832,10 @@ class SqliteDevStorage implements DevStorage {
   readonly path: string;
   private readonly db: SqlDatabaseLike;
   private closed = false;
+  private cachedSchema: { version: number; snapshot: SchemaSnapshot | null; updatedAt: number | null } | null = null;
+  private readonly txLocal = new AsyncLocalStorage<boolean>();
+  private txQueue: Promise<void> = Promise.resolve();
+  private txSavepointSeq = 0;
 
   constructor(db: SqlDatabaseLike, backend: "bun:sqlite" | "node:sqlite", path: string) {
     this.db = db;
@@ -265,8 +848,8 @@ class SqliteDevStorage implements DevStorage {
     return this.db.prepare(sql).all(...normalizeSqlParams(params)) as T[];
   }
 
-  private run(sql: string, ...params: unknown[]): void {
-    this.db.prepare(sql).run(...normalizeSqlParams(params));
+  private run(sql: string, ...params: unknown[]): unknown {
+    return this.db.prepare(sql).run(...normalizeSqlParams(params));
   }
 
   private initSchema(): void {
@@ -420,6 +1003,20 @@ class SqliteDevStorage implements DevStorage {
       );
       CREATE INDEX IF NOT EXISTS dev_workflow_events_lookup
         ON dev_workflow_events(hub, instance_id, event_type, consumed_at, id);
+
+      CREATE TABLE IF NOT EXISTS dev_app_schema (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        version INTEGER NOT NULL,
+        snapshot TEXT NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS dev_app_manifest (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        version TEXT NOT NULL,
+        manifest TEXT NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
     `);
   }
 
@@ -1283,6 +1880,530 @@ class SqliteDevStorage implements DevStorage {
     );
   }
 
+  // -------------------------------------------------------------------------
+  // Phase 2: App tables, schema, manifest, transactions & export
+  // -------------------------------------------------------------------------
+
+  private readSchemaRecord(): { version: number; snapshot: SchemaSnapshot | null; updatedAt: number | null } {
+    if (this.cachedSchema !== null) {
+      return this.cachedSchema;
+    }
+    const row = this.all<{ version: number; snapshot: string; updated_at: number }>(
+      `SELECT version, snapshot, updated_at FROM dev_app_schema WHERE id = 1`,
+    )[0];
+    if (!row) {
+      this.cachedSchema = { version: 0, snapshot: null, updatedAt: null };
+      return this.cachedSchema;
+    }
+    try {
+      const parsed = JSON.parse(row.snapshot) as SchemaSnapshot;
+      this.cachedSchema = {
+        version: Number(row.version),
+        snapshot: parsed,
+        updatedAt: Number(row.updated_at),
+      };
+    } catch {
+      this.cachedSchema = { version: Number(row.version), snapshot: null, updatedAt: Number(row.updated_at) };
+    }
+    return this.cachedSchema;
+  }
+
+  private getTableSnapshot(table: string): TableSnapshot | undefined {
+    const rec = this.readSchemaRecord();
+    return rec.snapshot?.tables[table];
+  }
+
+  private ensureAppTableExists(table: string): TableSnapshot | undefined {
+    validateTableName(table);
+    const snap = this.getTableSnapshot(table);
+    if (snap) return snap;
+    const exists = this.all<{ name: string }>(
+      `SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?`,
+      table,
+    )[0];
+    if (!exists) {
+      throw new AndromedusError("not_found", `Table "${table}" does not exist.`, { status: 404 });
+    }
+    return undefined;
+  }
+
+  appApplySchema(snapshot: SchemaSnapshot): AppApplySchemaResult {
+    const prev = this.readSchemaRecord();
+    const diff = diffSchemas(prev.snapshot, snapshot, "sqlite");
+
+    for (const stmt of diff.statements) {
+      this.db.exec(stmt);
+    }
+
+    const prevJson = prev.snapshot ? JSON.stringify(prev.snapshot) : null;
+    const nextJson = JSON.stringify(snapshot);
+    const now = Date.now();
+    const nextVersion =
+      prev.snapshot === null
+        ? 1
+        : prevJson === nextJson
+          ? prev.version
+          : prev.version + 1;
+
+    this.run(
+      `INSERT INTO dev_app_schema (id, version, snapshot, updated_at)
+       VALUES (1, ?, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET
+         version = excluded.version,
+         snapshot = excluded.snapshot,
+         updated_at = excluded.updated_at`,
+      nextVersion,
+      nextJson,
+      now,
+    );
+    this.cachedSchema = { version: nextVersion, snapshot, updatedAt: now };
+
+    return {
+      version: nextVersion,
+      appliedStatements: diff.statements,
+      warnings: diff.warnings,
+      destructiveChanges: diff.destructiveChanges,
+      tables: Object.keys(snapshot.tables).sort(),
+    };
+  }
+
+  appGetSchema(): AppSchemaInfo {
+    const rec = this.readSchemaRecord();
+    const tableNames = rec.snapshot ? Object.keys(rec.snapshot.tables).sort() : [];
+    const tables = tableNames.map((name) => {
+      let rowCount = 0;
+      try {
+        const row = this.all<{ c: number }>(`SELECT COUNT(*) AS c FROM ${quoteSqlIdent(name)}`)[0];
+        rowCount = Number(row?.c ?? 0);
+      } catch {
+        rowCount = 0;
+      }
+      return { name, rowCount };
+    });
+    return {
+      version: rec.version,
+      snapshot: rec.snapshot,
+      updatedAt: rec.updatedAt,
+      tables,
+    };
+  }
+
+  appSetManifest(manifest: Record<string, unknown>, version?: string): AppManifestRecord {
+    const resolvedVersion =
+      typeof version === "string" && version.trim().length > 0
+        ? version.trim()
+        : typeof manifest.version === "string" && manifest.version.trim().length > 0
+          ? manifest.version.trim()
+          : String(Date.now());
+    const now = Date.now();
+    this.run(
+      `INSERT INTO dev_app_manifest (id, version, manifest, updated_at)
+       VALUES (1, ?, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET
+         version = excluded.version,
+         manifest = excluded.manifest,
+         updated_at = excluded.updated_at`,
+      resolvedVersion,
+      JSON.stringify(manifest),
+      now,
+    );
+    return {
+      version: resolvedVersion,
+      updatedAt: now,
+      manifest,
+    };
+  }
+
+  appGetManifest(): AppManifestInfo {
+    const row = this.all<{ version: string; manifest: string; updated_at: number }>(
+      `SELECT version, manifest, updated_at FROM dev_app_manifest WHERE id = 1`,
+    )[0];
+    if (!row) {
+      return { version: null, updatedAt: null, manifest: null };
+    }
+    try {
+      return {
+        version: row.version,
+        updatedAt: Number(row.updated_at),
+        manifest: JSON.parse(row.manifest) as Record<string, unknown>,
+      };
+    } catch {
+      return {
+        version: row.version,
+        updatedAt: Number(row.updated_at),
+        manifest: null,
+      };
+    }
+  }
+
+  appInsert(table: string, doc: Record<string, unknown>): Record<string, unknown> {
+    const tableSnap = this.ensureAppTableExists(table);
+    const id =
+      typeof doc._id === "string" && doc._id.trim().length > 0
+        ? doc._id.trim()
+        : randomUUID();
+    const creationTime =
+      typeof doc._creationTime === "number" && Number.isFinite(doc._creationTime)
+        ? doc._creationTime
+        : Date.now();
+
+    const cols: string[] = ["_id", "_creationTime"];
+    const values: unknown[] = [id, creationTime];
+
+    if (tableSnap) {
+      for (const col of tableSnap.columns) {
+        cols.push(col.name);
+        values.push(serializeColumnValue(doc[col.name], col));
+      }
+    } else {
+      for (const [k, v] of Object.entries(doc)) {
+        if (k === "_id" || k === "_creationTime") continue;
+        cols.push(k);
+        values.push(serializeColumnValue(v, undefined));
+      }
+    }
+
+    const colSql = cols.map(quoteSqlIdent).join(", ");
+    const placeholders = cols.map(() => "?").join(", ");
+
+    try {
+      this.run(
+        `INSERT INTO ${quoteSqlIdent(table)} (${colSql}) VALUES (${placeholders})`,
+        ...values,
+      );
+    } catch (err) {
+      mapSqliteConstraintError(err, table);
+    }
+
+    return this.appGet(table, id)!;
+  }
+
+  appGet(table: string, id: string): Record<string, unknown> | null {
+    const tableSnap = this.ensureAppTableExists(table);
+    const row = this.all<Record<string, unknown>>(
+      `SELECT * FROM ${quoteSqlIdent(table)} WHERE ${quoteSqlIdent("_id")} = ? LIMIT 1`,
+      id,
+    )[0];
+    if (!row) return null;
+    return deserializeSqlRow(row, tableSnap);
+  }
+
+  appPatch(table: string, id: string, patch: Record<string, unknown>): Record<string, unknown> {
+    const tableSnap = this.ensureAppTableExists(table);
+    const existing = this.appGet(table, id);
+    if (!existing) {
+      throw new AndromedusError(
+        "not_found",
+        `Document "${id}" not found in table "${table}".`,
+        { status: 404 },
+      );
+    }
+
+    const colMap = new Map<string, ColumnSnapshot>();
+    if (tableSnap) {
+      for (const col of tableSnap.columns) {
+        colMap.set(col.name, col);
+      }
+    }
+
+    const sets: string[] = [];
+    const params: unknown[] = [];
+
+    for (const [key, val] of Object.entries(patch)) {
+      if (key === "_id" || key === "_creationTime") continue;
+      if (tableSnap && !colMap.has(key)) continue;
+      sets.push(`${quoteSqlIdent(key)} = ?`);
+      params.push(serializeColumnValue(val, colMap.get(key)));
+    }
+
+    if (sets.length > 0) {
+      try {
+        this.run(
+          `UPDATE ${quoteSqlIdent(table)} SET ${sets.join(", ")} WHERE ${quoteSqlIdent("_id")} = ?`,
+          ...params,
+          id,
+        );
+      } catch (err) {
+        mapSqliteConstraintError(err, table);
+      }
+    }
+
+    return this.appGet(table, id)!;
+  }
+
+  appReplace(table: string, id: string, doc: Record<string, unknown>): Record<string, unknown> {
+    const tableSnap = this.ensureAppTableExists(table);
+    const existing = this.appGet(table, id);
+    if (!existing) {
+      throw new AndromedusError(
+        "not_found",
+        `Document "${id}" not found in table "${table}".`,
+        { status: 404 },
+      );
+    }
+
+    const sets: string[] = [];
+    const params: unknown[] = [];
+
+    if (tableSnap) {
+      for (const col of tableSnap.columns) {
+        sets.push(`${quoteSqlIdent(col.name)} = ?`);
+        params.push(serializeColumnValue(doc[col.name], col));
+      }
+    } else {
+      for (const [k, v] of Object.entries(doc)) {
+        if (k === "_id" || k === "_creationTime") continue;
+        sets.push(`${quoteSqlIdent(k)} = ?`);
+        params.push(serializeColumnValue(v, undefined));
+      }
+    }
+
+    if (sets.length > 0) {
+      try {
+        this.run(
+          `UPDATE ${quoteSqlIdent(table)} SET ${sets.join(", ")} WHERE ${quoteSqlIdent("_id")} = ?`,
+          ...params,
+          id,
+        );
+      } catch (err) {
+        mapSqliteConstraintError(err, table);
+      }
+    }
+
+    return this.appGet(table, id)!;
+  }
+
+  appDelete(table: string, id: string): boolean {
+    this.ensureAppTableExists(table);
+    const existing = this.all<{ _id: string }>(
+      `SELECT ${quoteSqlIdent("_id")} FROM ${quoteSqlIdent(table)} WHERE ${quoteSqlIdent("_id")} = ? LIMIT 1`,
+      id,
+    )[0];
+    if (!existing) return false;
+    this.run(
+      `DELETE FROM ${quoteSqlIdent(table)} WHERE ${quoteSqlIdent("_id")} = ?`,
+      id,
+    );
+    return true;
+  }
+
+  appQuery(table: string, plan?: AppQueryPlan): AppQueryResult {
+    const tableSnap = this.ensureAppTableExists(table);
+    const indexFields = plan?.index
+      ? validateQueryIndex(table, tableSnap, plan.index.name)
+      : null;
+
+    const colMap = new Map<string, ColumnSnapshot>();
+    if (tableSnap) {
+      for (const col of tableSnap.columns) {
+        colMap.set(col.name, col);
+      }
+    }
+
+    const isKnownColumn = (field: string): boolean =>
+      field === "_id" || field === "_creationTime" || colMap.has(field);
+
+    const whereClauses: string[] = [];
+    const params: unknown[] = [];
+    const residualIndexClauses: IndexRangeOp[] = [];
+    const residualWhere: Record<string, unknown> = {};
+
+    if (plan?.index) {
+      for (const clause of plan.index.clauses) {
+        if (!isKnownColumn(clause.field)) {
+          residualIndexClauses.push(clause);
+          continue;
+        }
+        const col = colMap.get(clause.field);
+        const sqlOp =
+          clause.op === "eq"
+            ? "="
+            : clause.op === "gt"
+              ? ">"
+              : clause.op === "gte"
+                ? ">="
+                : clause.op === "lt"
+                  ? "<"
+                  : "<=";
+        if (clause.op === "eq" && (clause.value === null || clause.value === undefined)) {
+          whereClauses.push(`${quoteSqlIdent(clause.field)} IS NULL`);
+        } else {
+          whereClauses.push(`${quoteSqlIdent(clause.field)} ${sqlOp} ?`);
+          params.push(serializeColumnValue(clause.value, col));
+        }
+      }
+    }
+
+    if (plan?.where) {
+      for (const [key, val] of Object.entries(plan.where)) {
+        if (!isKnownColumn(key) || colMap.get(key)?.sqlType === "JSON") {
+          residualWhere[key] = val;
+          continue;
+        }
+        if (val === null || val === undefined) {
+          whereClauses.push(`${quoteSqlIdent(key)} IS NULL`);
+        } else {
+          whereClauses.push(`${quoteSqlIdent(key)} = ?`);
+          params.push(serializeColumnValue(val, colMap.get(key)));
+        }
+      }
+    }
+
+    const sqlWhere = whereClauses.length > 0 ? ` WHERE ${whereClauses.join(" AND ")}` : "";
+    const rawRows = this.all<Record<string, unknown>>(
+      `SELECT * FROM ${quoteSqlIdent(table)}${sqlWhere}`,
+      ...params,
+    );
+
+    let docs = rawRows.map((r) => deserializeSqlRow(r, tableSnap));
+
+    if (residualIndexClauses.length > 0) {
+      docs = docs.filter((d) => matchesIndexClauses(d, residualIndexClauses));
+    }
+    if (Object.keys(residualWhere).length > 0) {
+      docs = docs.filter((d) => matchesWhere(d, residualWhere));
+    }
+    if (plan?.filter) {
+      const expr = plan.filter;
+      docs = docs.filter((d) => matchesFilterExpr(d, expr));
+    }
+
+    return applyOrderAndPagination(docs, plan, indexFields);
+  }
+
+  appSqlQuery(sql: string, params: readonly unknown[] = []): AppSqlQueryResult {
+    const rec = this.readSchemaRecord();
+    const knownTables = new Set(rec.snapshot ? Object.keys(rec.snapshot.tables) : []);
+    const analyzed = validateAndAnalyzeAppSql(sql, "query", knownTables);
+    const rawRows = this.all<Record<string, unknown>>(analyzed.sql, ...params);
+    const singleTableSnap =
+      analyzed.tables.length === 1 ? rec.snapshot?.tables[analyzed.tables[0]!] : undefined;
+    const rows = singleTableSnap
+      ? rawRows.map((r) => {
+          const out: Record<string, unknown> = {};
+          const colMap = new Map(singleTableSnap.columns.map((c) => [c.name, c]));
+          for (const [k, v] of Object.entries(r)) {
+            const col = colMap.get(k);
+            if (!col || v === null || v === undefined) {
+              out[k] = v;
+            } else if (col.sqlType === "BOOLEAN") {
+              out[k] = v === 1 || v === true || v === "1" || v === "true";
+            } else if (col.sqlType === "JSON" && typeof v === "string") {
+              try {
+                out[k] = JSON.parse(v);
+              } catch {
+                out[k] = v;
+              }
+            } else {
+              out[k] = v;
+            }
+          }
+          return out;
+        })
+      : rawRows;
+    return { rows, tables: analyzed.tables };
+  }
+
+  appSqlMutate(sql: string, params: readonly unknown[] = []): AppSqlMutateResult {
+    const rec = this.readSchemaRecord();
+    const knownTables = new Set(rec.snapshot ? Object.keys(rec.snapshot.tables) : []);
+    const analyzed = validateAndAnalyzeAppSql(sql, "mutate", knownTables);
+    if (analyzed.hasReturning) {
+      const rows = this.all<Record<string, unknown>>(analyzed.sql, ...params);
+      return { changes: rows.length, rows, mutatedTables: analyzed.tables };
+    }
+    const res = this.run(analyzed.sql, ...params) as { changes?: number } | undefined;
+    return {
+      changes: typeof res?.changes === "number" ? Number(res.changes) : 0,
+      rows: [],
+      mutatedTables: analyzed.tables,
+    };
+  }
+
+  async appRunInTransaction<T>(fn: () => Promise<T> | T): Promise<T> {
+    if (this.txLocal.getStore() === true) {
+      const sp = `sp_${++this.txSavepointSeq}`;
+      this.db.exec(`SAVEPOINT ${sp}`);
+      try {
+        const result = await fn();
+        this.db.exec(`RELEASE SAVEPOINT ${sp}`);
+        return result;
+      } catch (err) {
+        try {
+          this.db.exec(`ROLLBACK TO SAVEPOINT ${sp}`);
+          this.db.exec(`RELEASE SAVEPOINT ${sp}`);
+        } catch {
+          // Ignore rollback cleanup failure
+        }
+        throw err;
+      }
+    }
+
+    let releaseLock!: () => void;
+    const prev = this.txQueue;
+    this.txQueue = new Promise<void>((resolve) => {
+      releaseLock = resolve;
+    });
+    await prev;
+
+    try {
+      this.db.exec("BEGIN IMMEDIATE");
+      try {
+        const result = await this.txLocal.run(true, () => Promise.resolve(fn()));
+        this.db.exec("COMMIT");
+        return result;
+      } catch (err) {
+        try {
+          this.db.exec("ROLLBACK");
+        } catch {
+          // Ignore rollback cleanup failure
+        }
+        throw err;
+      }
+    } finally {
+      releaseLock();
+    }
+  }
+
+  exportSnapshot(): DevExportSnapshot {
+    const schemaInfo = this.appGetSchema();
+    const tables: Record<string, Record<string, unknown>[]> = {};
+    for (const t of schemaInfo.tables) {
+      tables[t.name] = this.appQuery(t.name).items;
+    }
+
+    const now = Date.now();
+    const kvRows = this.all<{
+      hub: string;
+      key: string;
+      value: string;
+      version: number;
+      expires_at: number | null;
+      updated_at: number;
+    }>(
+      `SELECT hub, key, value, version, expires_at, updated_at
+       FROM dev_kv
+       WHERE key NOT LIKE '__rl:%' AND (expires_at IS NULL OR expires_at > ?)
+       ORDER BY hub ASC, key ASC`,
+      now,
+    ).map((r) => ({
+      hub: r.hub,
+      key: r.key,
+      value: r.value,
+      version: Number(r.version),
+      expiresAt: r.expires_at === null ? null : Number(r.expires_at),
+      updatedAt: Number(r.updated_at),
+    }));
+
+    return {
+      exportedAt: new Date().toISOString(),
+      storageBackend: this.backend,
+      schema: schemaInfo.snapshot,
+      tables,
+      kv: kvRows,
+    };
+  }
+
   close(): void {
     if (this.closed) return;
     this.closed = true;
@@ -1312,6 +2433,9 @@ interface JsonStorageSnapshot {
   workflows: StoredWorkflowRow[];
   workflowSteps: StoredWorkflowStepRow[];
   workflowEvents: StoredWorkflowEventRow[];
+  appSchema: { version: number; snapshot: SchemaSnapshot | null; updatedAt: number | null };
+  appManifest: { version: string | null; updatedAt: number | null; manifest: Record<string, unknown> | null };
+  appTables: Record<string, Record<string, unknown>[]>;
 }
 
 function emptyJsonSnapshot(): JsonStorageSnapshot {
@@ -1329,6 +2453,9 @@ function emptyJsonSnapshot(): JsonStorageSnapshot {
     workflows: [],
     workflowSteps: [],
     workflowEvents: [],
+    appSchema: { version: 0, snapshot: null, updatedAt: null },
+    appManifest: { version: null, updatedAt: null, manifest: null },
+    appTables: {},
   };
 }
 
@@ -1349,6 +2476,9 @@ class JsonDevStorage implements DevStorage {
   readonly backend = "json" as const;
   readonly path: string;
   private data: JsonStorageSnapshot;
+  private readonly txLocal = new AsyncLocalStorage<boolean>();
+  private txQueue: Promise<void> = Promise.resolve();
+  private inTransaction = false;
 
   constructor(filePath: string) {
     this.path = filePath;
@@ -1370,7 +2500,7 @@ class JsonDevStorage implements DevStorage {
   }
 
   private persist(): void {
-    if (this.path === ":memory:") return;
+    if (this.path === ":memory:" || this.inTransaction) return;
     mkdirSync(dirname(this.path), { recursive: true });
     const tmp = `${this.path}.tmp`;
     writeFileSync(tmp, JSON.stringify(this.data), "utf8");
@@ -1839,6 +2969,356 @@ class JsonDevStorage implements DevStorage {
           w.status === "waiting" ||
           w.status === "paused"),
     ).length;
+  }
+
+  // -------------------------------------------------------------------------
+  // Phase 2: App tables, schema, manifest, transactions & export (JSON fallback)
+  // -------------------------------------------------------------------------
+
+  private ensureJsonTable(table: string): { rows: Record<string, unknown>[]; snap: TableSnapshot | undefined } {
+    validateTableName(table);
+    const snap = this.data.appSchema.snapshot?.tables[table];
+    const rows = this.data.appTables[table];
+    if (!rows) {
+      throw new AndromedusError("not_found", `Table "${table}" does not exist.`, { status: 404 });
+    }
+    return { rows, snap };
+  }
+
+  private assertJsonUniqueConstraints(
+    table: string,
+    snap: TableSnapshot | undefined,
+    rows: Record<string, unknown>[],
+    candidate: Record<string, unknown>,
+    ignoreId?: string,
+  ): void {
+    for (const existing of rows) {
+      if (ignoreId !== undefined && existing._id === ignoreId) continue;
+      if (existing._id === candidate._id) {
+        throw new AndromedusError("conflict", `Duplicate _id "${candidate._id}" on table "${table}".`, {
+          status: 409,
+        });
+      }
+      if (snap) {
+        for (const idx of snap.indexes) {
+          if (!idx.unique) continue;
+          const allMatch = idx.fields.every((f) => deepEqual(existing[f], candidate[f]));
+          const hasNonNull = idx.fields.some((f) => candidate[f] !== null && candidate[f] !== undefined);
+          if (allMatch && hasNonNull) {
+            throw new AndromedusError(
+              "conflict",
+              `Unique constraint violation on index "${idx.name}" of table "${table}".`,
+              { status: 409 },
+            );
+          }
+        }
+      }
+    }
+  }
+
+  appApplySchema(snapshot: SchemaSnapshot): AppApplySchemaResult {
+    const prev = this.data.appSchema;
+    const diff = diffSchemas(prev.snapshot, snapshot, "sqlite");
+
+    for (const tableName of Object.keys(snapshot.tables)) {
+      if (!this.data.appTables[tableName]) {
+        this.data.appTables[tableName] = [];
+      }
+    }
+
+    const prevJson = prev.snapshot ? JSON.stringify(prev.snapshot) : null;
+    const nextJson = JSON.stringify(snapshot);
+    const now = Date.now();
+    const nextVersion =
+      prev.snapshot === null
+        ? 1
+        : prevJson === nextJson
+          ? prev.version
+          : prev.version + 1;
+
+    this.data.appSchema = {
+      version: nextVersion,
+      snapshot: structuredClone(snapshot),
+      updatedAt: now,
+    };
+    this.persist();
+
+    return {
+      version: nextVersion,
+      appliedStatements: diff.statements,
+      warnings: diff.warnings,
+      destructiveChanges: diff.destructiveChanges,
+      tables: Object.keys(snapshot.tables).sort(),
+    };
+  }
+
+  appGetSchema(): AppSchemaInfo {
+    const rec = this.data.appSchema;
+    const tableNames = rec.snapshot ? Object.keys(rec.snapshot.tables).sort() : [];
+    return {
+      version: rec.version,
+      snapshot: rec.snapshot ? structuredClone(rec.snapshot) : null,
+      updatedAt: rec.updatedAt,
+      tables: tableNames.map((name) => ({
+        name,
+        rowCount: this.data.appTables[name]?.length ?? 0,
+      })),
+    };
+  }
+
+  appSetManifest(manifest: Record<string, unknown>, version?: string): AppManifestRecord {
+    const resolvedVersion =
+      typeof version === "string" && version.trim().length > 0
+        ? version.trim()
+        : typeof manifest.version === "string" && manifest.version.trim().length > 0
+          ? manifest.version.trim()
+          : String(Date.now());
+    const now = Date.now();
+    this.data.appManifest = {
+      version: resolvedVersion,
+      updatedAt: now,
+      manifest: structuredClone(manifest),
+    };
+    this.persist();
+    return {
+      version: resolvedVersion,
+      updatedAt: now,
+      manifest: structuredClone(manifest),
+    };
+  }
+
+  appGetManifest(): AppManifestInfo {
+    const rec = this.data.appManifest;
+    return {
+      version: rec.version,
+      updatedAt: rec.updatedAt,
+      manifest: rec.manifest ? structuredClone(rec.manifest) : null,
+    };
+  }
+
+  appInsert(table: string, doc: Record<string, unknown>): Record<string, unknown> {
+    const { rows, snap } = this.ensureJsonTable(table);
+    const id =
+      typeof doc._id === "string" && doc._id.trim().length > 0
+        ? doc._id.trim()
+        : randomUUID();
+    const creationTime =
+      typeof doc._creationTime === "number" && Number.isFinite(doc._creationTime)
+        ? doc._creationTime
+        : Date.now();
+
+    const record: Record<string, unknown> = { _id: id, _creationTime: creationTime };
+    if (snap) {
+      for (const col of snap.columns) {
+        const val = doc[col.name];
+        if (val === undefined) {
+          if (!col.optional && !col.nullable) {
+            throw new AndromedusError("invalid", `Missing required column "${col.name}" on table "${table}".`);
+          }
+          if (col.nullable && !col.optional) {
+            record[col.name] = null;
+          }
+        } else {
+          record[col.name] = structuredClone(val);
+        }
+      }
+    } else {
+      for (const [k, v] of Object.entries(doc)) {
+        if (k === "_id" || k === "_creationTime") continue;
+        if (v !== undefined) record[k] = structuredClone(v);
+      }
+    }
+
+    this.assertJsonUniqueConstraints(table, snap, rows, record);
+    rows.push(record);
+    this.persist();
+    return structuredClone(record);
+  }
+
+  appGet(table: string, id: string): Record<string, unknown> | null {
+    const { rows } = this.ensureJsonTable(table);
+    const found = rows.find((r) => r._id === id);
+    return found ? structuredClone(found) : null;
+  }
+
+  appPatch(table: string, id: string, patch: Record<string, unknown>): Record<string, unknown> {
+    const { rows, snap } = this.ensureJsonTable(table);
+    const idx = rows.findIndex((r) => r._id === id);
+    if (idx === -1) {
+      throw new AndromedusError(
+        "not_found",
+        `Document "${id}" not found in table "${table}".`,
+        { status: 404 },
+      );
+    }
+    const existing = rows[idx]!;
+    const next: Record<string, unknown> = structuredClone(existing);
+    const colNames = snap ? new Set(snap.columns.map((c) => c.name)) : null;
+
+    for (const [k, v] of Object.entries(patch)) {
+      if (k === "_id" || k === "_creationTime") continue;
+      if (colNames && !colNames.has(k)) continue;
+      if (v === undefined) {
+        delete next[k];
+      } else {
+        next[k] = structuredClone(v);
+      }
+    }
+
+    this.assertJsonUniqueConstraints(table, snap, rows, next, id);
+    rows[idx] = next;
+    this.persist();
+    return structuredClone(next);
+  }
+
+  appReplace(table: string, id: string, doc: Record<string, unknown>): Record<string, unknown> {
+    const { rows, snap } = this.ensureJsonTable(table);
+    const idx = rows.findIndex((r) => r._id === id);
+    if (idx === -1) {
+      throw new AndromedusError(
+        "not_found",
+        `Document "${id}" not found in table "${table}".`,
+        { status: 404 },
+      );
+    }
+    const existing = rows[idx]!;
+    const next: Record<string, unknown> = {
+      _id: existing._id,
+      _creationTime: existing._creationTime,
+    };
+
+    if (snap) {
+      for (const col of snap.columns) {
+        const val = doc[col.name];
+        if (val !== undefined) {
+          next[col.name] = structuredClone(val);
+        } else if (col.nullable && !col.optional) {
+          next[col.name] = null;
+        }
+      }
+    } else {
+      for (const [k, v] of Object.entries(doc)) {
+        if (k === "_id" || k === "_creationTime") continue;
+        if (v !== undefined) next[k] = structuredClone(v);
+      }
+    }
+
+    this.assertJsonUniqueConstraints(table, snap, rows, next, id);
+    rows[idx] = next;
+    this.persist();
+    return structuredClone(next);
+  }
+
+  appDelete(table: string, id: string): boolean {
+    const { rows } = this.ensureJsonTable(table);
+    const idx = rows.findIndex((r) => r._id === id);
+    if (idx === -1) return false;
+    rows.splice(idx, 1);
+    this.persist();
+    return true;
+  }
+
+  appQuery(table: string, plan?: AppQueryPlan): AppQueryResult {
+    const { rows, snap } = this.ensureJsonTable(table);
+    const indexFields = plan?.index
+      ? validateQueryIndex(table, snap, plan.index.name)
+      : null;
+
+    let docs = rows.map((r) => structuredClone(r));
+
+    if (plan?.index && plan.index.clauses.length > 0) {
+      const clauses = plan.index.clauses;
+      docs = docs.filter((d) => matchesIndexClauses(d, clauses));
+    }
+    if (plan?.where) {
+      const where = plan.where;
+      docs = docs.filter((d) => matchesWhere(d, where));
+    }
+    if (plan?.filter) {
+      const expr = plan.filter;
+      docs = docs.filter((d) => matchesFilterExpr(d, expr));
+    }
+
+    return applyOrderAndPagination(docs, plan, indexFields);
+  }
+
+  appSqlQuery(sql: string, _params: readonly unknown[] = []): AppSqlQueryResult {
+    const knownTables = new Set(
+      this.data.appSchema.snapshot ? Object.keys(this.data.appSchema.snapshot.tables) : [],
+    );
+    validateAndAnalyzeAppSql(sql, "query", knownTables);
+    throw new AndromedusError(
+      "unavailable",
+      "Raw SQL queries require SQLite storage (available on Bun and Node 22.5+).",
+      { status: 503 },
+    );
+  }
+
+  appSqlMutate(sql: string, _params: readonly unknown[] = []): AppSqlMutateResult {
+    const knownTables = new Set(
+      this.data.appSchema.snapshot ? Object.keys(this.data.appSchema.snapshot.tables) : [],
+    );
+    validateAndAnalyzeAppSql(sql, "mutate", knownTables);
+    throw new AndromedusError(
+      "unavailable",
+      "Raw SQL mutations require SQLite storage (available on Bun and Node 22.5+).",
+      { status: 503 },
+    );
+  }
+
+  async appRunInTransaction<T>(fn: () => Promise<T> | T): Promise<T> {
+    if (this.txLocal.getStore() === true) {
+      const snapshot = structuredClone(this.data);
+      try {
+        return await fn();
+      } catch (err) {
+        this.data = snapshot;
+        throw err;
+      }
+    }
+
+    let releaseLock!: () => void;
+    const prev = this.txQueue;
+    this.txQueue = new Promise<void>((resolve) => {
+      releaseLock = resolve;
+    });
+    await prev;
+
+    const snapshot = structuredClone(this.data);
+    this.inTransaction = true;
+    try {
+      const result = await this.txLocal.run(true, () => Promise.resolve(fn()));
+      this.inTransaction = false;
+      this.persist();
+      return result;
+    } catch (err) {
+      this.data = snapshot;
+      this.inTransaction = false;
+      throw err;
+    } finally {
+      releaseLock();
+    }
+  }
+
+  exportSnapshot(): DevExportSnapshot {
+    const schemaInfo = this.appGetSchema();
+    const tables: Record<string, Record<string, unknown>[]> = {};
+    for (const t of schemaInfo.tables) {
+      tables[t.name] = this.appQuery(t.name).items;
+    }
+    const now = Date.now();
+    const kv = this.data.kv
+      .filter((r) => !r.key.startsWith("__rl:") && (r.expiresAt === null || r.expiresAt > now))
+      .sort((a, b) => (a.hub !== b.hub ? (a.hub < b.hub ? -1 : 1) : a.key < b.key ? -1 : a.key > b.key ? 1 : 0))
+      .map((r) => ({ ...r }));
+
+    return {
+      exportedAt: new Date().toISOString(),
+      storageBackend: this.backend,
+      schema: schemaInfo.snapshot,
+      tables,
+      kv,
+    };
   }
 
   close(): void {

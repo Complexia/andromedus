@@ -1,0 +1,495 @@
+import { describe, expect, test } from "bun:test";
+import { AndromedusError } from "./types.js";
+import { v, type StandardSchemaV1 } from "./values.js";
+import {
+  defineSchema,
+  defineTable,
+  type DataModelFromSchema,
+  type Doc,
+  type Id,
+} from "./schema.js";
+import {
+  FUNCTION_REF_SYMBOL,
+  REGISTERED_FN_SYMBOL,
+  action,
+  anyApi,
+  createFilterBuilder,
+  createFunctionBuilders,
+  createIndexRangeBuilder,
+  cronJobs,
+  defineQueue,
+  defineWorkflow,
+  getFunctionPath,
+  httpAction,
+  httpRouter,
+  internalAction,
+  internalMutation,
+  internalQuery,
+  isCronRegistry,
+  isFunctionReference,
+  isHttpRouter,
+  isRegisteredArtifact,
+  isRegisteredFunction,
+  isRegisteredHttpAction,
+  isRegisteredQueue,
+  isRegisteredWorkflow,
+  makeFunctionReference,
+  mutation,
+  query,
+  type ApiFromModules,
+  type FilterApi,
+  type FunctionArgs,
+  type FunctionReference,
+  type FunctionReturnType,
+} from "./functions.js";
+
+type AssertEqual<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2
+  ? true
+  : false;
+const assertType = <T extends true>(_v?: T) => {};
+
+describe("functions: FunctionReference & anyApi proxy", () => {
+  test("makeFunctionReference, isFunctionReference, getFunctionPath", () => {
+    const ref = makeFunctionReference<"query", { limit?: number }, string[]>("tasks:list");
+    expect(isFunctionReference(ref)).toBe(true);
+    expect(ref[FUNCTION_REF_SYMBOL]).toBe(true);
+    expect(ref._path).toBe("tasks:list");
+    expect(getFunctionPath(ref)).toBe("tasks:list");
+    expect(getFunctionPath("tasks:list")).toBe("tasks:list");
+
+    expect(isFunctionReference(null)).toBe(false);
+    expect(isFunctionReference({ _path: "tasks:list" })).toBe(false);
+    expect(() => makeFunctionReference("")).toThrow(AndromedusError);
+    expect(() => getFunctionPath("")).toThrow(AndromedusError);
+
+    assertType<AssertEqual<FunctionArgs<typeof ref>, { limit?: number }>>(true);
+    assertType<AssertEqual<FunctionReturnType<typeof ref>, string[]>>(true);
+  });
+
+  test("anyApi builds nested module:export paths and behaves safely under await/JSON/inspect", async () => {
+    expect(isFunctionReference(anyApi)).toBe(false);
+    expect(isFunctionReference(anyApi.tasks)).toBe(false);
+
+    const listRef = anyApi.tasks.list;
+    expect(isFunctionReference(listRef)).toBe(true);
+    expect(listRef._path).toBe("tasks:list");
+    expect(getFunctionPath(listRef)).toBe("tasks:list");
+
+    const nestedRef = anyApi.ai.summarize.run;
+    expect(isFunctionReference(nestedRef)).toBe(true);
+    expect(nestedRef._path).toBe("ai/summarize:run");
+    expect(getFunctionPath(nestedRef)).toBe("ai/summarize:run");
+
+    const deepRef = anyApi.v2.billing.stripe.sync;
+    expect(deepRef._path).toBe("v2/billing/stripe:sync");
+
+    // Must not hang when awaited (then is undefined)
+    expect((listRef as unknown as { then?: unknown }).then).toBeUndefined();
+    const awaited = await listRef;
+    expect(awaited._path).toBe("tasks:list");
+
+    // Safe serialization & inspection
+    expect(JSON.stringify(nestedRef)).toBe('"ai/summarize:run"');
+    expect(`${nestedRef}`).toBe("ai/summarize:run");
+    expect((nestedRef as unknown as { $$typeof?: unknown }).$$typeof).toBeUndefined();
+    expect(Object.prototype.toString.call(nestedRef)).toBe(
+      "[object AndromedusFunctionReference]",
+    );
+  });
+});
+
+describe("functions: builders, typed DataModel, ApiFromModules & FilterApi", () => {
+  const schema = defineSchema({
+    tasks: defineTable({
+      title: v.string(),
+      done: v.boolean(),
+      ownerId: v.id("users"),
+    }).index("by_owner", ["ownerId", "_creationTime"]),
+    users: defineTable({
+      email: v.string(),
+    }),
+  });
+  type DataModel = DataModelFromSchema<typeof schema>;
+  const typed = createFunctionBuilders<DataModel>();
+
+  test("typed query/mutation/action builders infer args, db types, and return types", () => {
+    const listTasks = typed.query({
+      args: { done: v.optional(v.boolean()) },
+      handler: async (ctx, args) => {
+        assertType<AssertEqual<typeof args, { done?: boolean | undefined }>>(true);
+        const rows = await ctx.db.query("tasks").collect();
+        assertType<AssertEqual<typeof rows, Doc<DataModel, "tasks">[]>>(true);
+        return rows;
+      },
+    });
+
+    const createTask = typed.mutation({
+      args: { title: v.string(), ownerId: v.id("users") },
+      returns: v.id("tasks"),
+      handler: async (ctx, args) => {
+        return ctx.db.insert("tasks", {
+          title: args.title,
+          done: false,
+          ownerId: args.ownerId,
+        });
+      },
+    });
+
+    const cleanupTasks = typed.internalMutation({
+      handler: async (ctx) => {
+        const all = await ctx.db.query("tasks").collect();
+        return all.length;
+      },
+    });
+
+    const externalStandardArgs: StandardSchemaV1<{ text: string }, { text: string; tokens: number }> = {
+      "~standard": {
+        version: 1,
+        vendor: "zod",
+        validate: (raw) => {
+          const text = String((raw as { text: string }).text);
+          return { value: { text, tokens: text.length } };
+        },
+      },
+    };
+
+    const summarize = typed.action({
+      args: externalStandardArgs,
+      handler: async (_ctx, args) => {
+        assertType<AssertEqual<typeof args, { text: string; tokens: number }>>(true);
+        return `summary(${args.tokens})`;
+      },
+    });
+
+    const embedInternal = typed.internalAction({
+      args: { text: v.string() },
+      handler: async (_ctx, args) => [args.text.length],
+    });
+
+    // Runtime metadata tags
+    expect(listTasks[REGISTERED_FN_SYMBOL]).toBe(true);
+    expect(isRegisteredFunction(listTasks)).toBe(true);
+    expect(listTasks.kind).toBe("query");
+    expect(listTasks.visibility).toBe("public");
+    expect(listTasks.argsSchemaJson).toMatchObject({
+      type: "object",
+      properties: { done: { type: "boolean" } },
+    });
+
+    expect(createTask.kind).toBe("mutation");
+    expect(createTask.returnsValidator).toBeDefined();
+    expect(createTask.returnsSchemaJson).toEqual({
+      type: "string",
+      minLength: 1,
+      "x-andromedus-id": "tasks",
+    });
+
+    expect(cleanupTasks.kind).toBe("mutation");
+    expect(cleanupTasks.visibility).toBe("internal");
+
+    expect(summarize.kind).toBe("action");
+    expect(summarize.argsSchemaJson).toEqual({
+      type: "object",
+      "x-standard-schema": "zod",
+    });
+
+    // ApiFromModules + FilterApi compile-time checks
+    const modules = {
+      tasks: {
+        list: listTasks,
+        create: createTask,
+        cleanup: cleanupTasks,
+        helper: () => "ignored",
+      },
+      "ai/summarize": {
+        run: summarize,
+      },
+      "ai/embed": {
+        generate: embedInternal,
+      },
+    };
+
+    type FullApi = ApiFromModules<typeof modules>;
+    type PublicApi = FilterApi<FullApi, "public">;
+    type InternalApi = FilterApi<FullApi, "internal">;
+
+    assertType<
+      AssertEqual<
+        PublicApi["tasks"]["list"],
+        FunctionReference<"query", "public", { done?: boolean | undefined }, Doc<DataModel, "tasks">[]>
+      >
+    >(true);
+    assertType<
+      AssertEqual<
+        PublicApi["tasks"]["create"],
+        FunctionReference<"mutation", "public", { title: string; ownerId: Id<"users"> }, Id<"tasks">>
+      >
+    >(true);
+    assertType<
+      AssertEqual<
+        PublicApi["ai"]["summarize"]["run"],
+        FunctionReference<"action", "public", { text: string; tokens: number }, string>
+      >
+    >(true);
+    // Internal-only modules are excluded from PublicApi
+    assertType<AssertEqual<keyof PublicApi["tasks"], "list" | "create">>(true);
+    assertType<AssertEqual<keyof PublicApi["ai"], "summarize">>(true);
+
+    // InternalApi has only internal functions
+    assertType<AssertEqual<keyof InternalApi["tasks"], "cleanup">>(true);
+    assertType<AssertEqual<keyof InternalApi["ai"], "embed">>(true);
+    assertType<
+      AssertEqual<
+        InternalApi["ai"]["embed"]["generate"],
+        FunctionReference<"action", "internal", { text: string }, number[]>
+      >
+    >(true);
+  });
+
+  test("default builders, shorthand handlers, httpAction, defineQueue, defineWorkflow", () => {
+    const q = query(async () => "ok");
+    const m = mutation({ handler: async () => 1 });
+    const a = action({ handler: async () => true });
+    const iq = internalQuery(async () => "secret");
+    const im = internalMutation(async () => 2);
+    const ia = internalAction(async () => false);
+
+    expect(q.kind).toBe("query");
+    expect(m.kind).toBe("mutation");
+    expect(a.kind).toBe("action");
+    expect(iq.visibility).toBe("internal");
+    expect(im.visibility).toBe("internal");
+    expect(ia.visibility).toBe("internal");
+
+    const ha = httpAction(async () => new Response("pong"));
+    expect(isRegisteredHttpAction(ha)).toBe(true);
+    expect(isRegisteredArtifact(ha)).toBe(true);
+    expect(ha.kind).toBe("httpAction");
+    expect(ha.visibility).toBe("public");
+
+    const emailQueue = defineQueue({
+      name: "emails",
+      body: v.object({ to: v.string(), subject: v.string() }),
+      maxRetries: 5,
+      backoff: "exponential",
+      handler: async (_ctx, msg) => {
+        assertType<AssertEqual<typeof msg.body, { to: string; subject: string }>>(true);
+      },
+    });
+    expect(isRegisteredQueue(emailQueue)).toBe(true);
+    expect(emailQueue.kind).toBe("queue");
+    expect(emailQueue.visibility).toBe("internal");
+    expect(emailQueue.maxRetries).toBe(5);
+    expect(emailQueue.argsSchemaJson).toMatchObject({
+      type: "object",
+      required: ["to", "subject"],
+    });
+
+    const onboardingWf = defineWorkflow({
+      name: "onboarding",
+      args: { userId: v.id("users") },
+      returns: v.object({ completed: v.boolean() }),
+      handler: async (ctx, params) => {
+        assertType<AssertEqual<typeof params, { userId: Id<"users"> }>>(true);
+        await ctx.step.sleep("wait", 1000);
+        return { completed: true };
+      },
+    });
+    expect(isRegisteredWorkflow(onboardingWf)).toBe(true);
+    expect(onboardingWf.kind).toBe("workflow");
+    expect(onboardingWf.visibility).toBe("internal");
+    expect(onboardingWf.argsSchemaJson).toMatchObject({
+      type: "object",
+      required: ["userId"],
+    });
+  });
+});
+
+describe("functions: IndexRangeBuilder & FilterBuilder ASTs", () => {
+  test("IndexRangeBuilder produces immutable pure data clauses", () => {
+    const q0 = createIndexRangeBuilder();
+    const q1 = q0.eq("ownerId", "usr_1").gte("_creationTime", 1000).lt("_creationTime", 2000);
+
+    expect(q0.clauses).toEqual([]);
+    expect(q1.clauses).toEqual([
+      { op: "eq", field: "ownerId", value: "usr_1" },
+      { op: "gte", field: "_creationTime", value: 1000 },
+      { op: "lt", field: "_creationTime", value: 2000 },
+    ]);
+  });
+
+  test("FilterBuilder supports both q.field() and shorthand field names", () => {
+    const q = createFilterBuilder();
+    const expr = q.and(
+      q.eq(q.field("done"), false),
+      q.or(
+        q.gte("priority", 2),
+        q.contains("title", "urgent"),
+        q.startsWith("title", "[P0]"),
+      ),
+      q.in("status", ["open", "blocked"]),
+      q.not(q.isNull("assigneeId")),
+      q.isNotNull("ownerId"),
+      q.neq(q.field("a"), q.field("b")),
+    );
+
+    expect(expr).toEqual({
+      type: "and",
+      clauses: [
+        {
+          type: "eq",
+          left: { type: "field", path: "done" },
+          right: { type: "literal", value: false },
+        },
+        {
+          type: "or",
+          clauses: [
+            {
+              type: "gte",
+              left: { type: "field", path: "priority" },
+              right: { type: "literal", value: 2 },
+            },
+            {
+              type: "contains",
+              left: { type: "field", path: "title" },
+              value: "urgent",
+            },
+            {
+              type: "startsWith",
+              left: { type: "field", path: "title" },
+              value: "[P0]",
+            },
+          ],
+        },
+        {
+          type: "in",
+          left: { type: "field", path: "status" },
+          values: ["open", "blocked"],
+        },
+        {
+          type: "not",
+          expr: { type: "isNull", expr: { type: "field", path: "assigneeId" } },
+        },
+        {
+          type: "isNotNull",
+          expr: { type: "field", path: "ownerId" },
+        },
+        {
+          type: "neq",
+          left: { type: "field", path: "a" },
+          right: { type: "field", path: "b" },
+        },
+      ],
+    });
+  });
+});
+
+describe("functions: cronJobs() & httpRouter()", () => {
+  test("cronJobs registers interval, hourly, daily, and cron schedules with validation", () => {
+    const crons = cronJobs();
+    crons
+      .interval("heartbeat", { seconds: 30 }, anyApi.system.ping)
+      .hourly("rollup", { minuteUTC: 15 }, anyApi.metrics.rollup, { bucket: "1h" })
+      .daily("digest", { hourUTC: 9, minuteUTC: 0 }, anyApi.emails.sendDigest)
+      .cron("weekly", "0 12 * * 1", "reports:weekly");
+
+    expect(isCronRegistry(crons)).toBe(true);
+    expect(isRegisteredArtifact(crons)).toBe(true);
+
+    expect(crons.list()).toEqual([
+      {
+        name: "heartbeat",
+        schedule: { type: "interval", intervalMs: 30_000, seconds: 30 },
+        functionPath: "system:ping",
+        args: {},
+      },
+      {
+        name: "rollup",
+        schedule: { type: "hourly", minuteUTC: 15, expression: "15 * * * *" },
+        functionPath: "metrics:rollup",
+        args: { bucket: "1h" },
+      },
+      {
+        name: "digest",
+        schedule: { type: "daily", hourUTC: 9, minuteUTC: 0, expression: "0 9 * * *" },
+        functionPath: "emails:sendDigest",
+        args: {},
+      },
+      {
+        name: "weekly",
+        schedule: { type: "cron", expression: "0 12 * * 1" },
+        functionPath: "reports:weekly",
+        args: {},
+      },
+    ]);
+
+    expect(() => crons.interval("heartbeat", { minutes: 1 }, anyApi.a.b)).toThrow(
+      AndromedusError,
+    );
+    expect(() => crons.interval("zero", {}, anyApi.a.b)).toThrow(AndromedusError);
+    expect(() => crons.hourly("bad-min", { minuteUTC: 60 }, anyApi.a.b)).toThrow(
+      AndromedusError,
+    );
+    expect(() =>
+      crons.daily("bad-hr", { hourUTC: 24, minuteUTC: 0 }, anyApi.a.b),
+    ).toThrow(AndromedusError);
+    expect(() => crons.cron("bad-expr", "* * *", anyApi.a.b)).toThrow(AndromedusError);
+  });
+
+  test("httpRouter matches exact paths, params, prefixes, and method specificity", () => {
+    const http = httpRouter();
+    const healthHandler = httpAction(async () => new Response("ok"));
+    const webhookHandler = httpAction(async () => new Response("hook"));
+    const wildcardHandler = httpAction(async () => new Response("wild"));
+    const apiV1Handler = async () => new Response("v1");
+    const apiRootHandler = async () => new Response("api");
+
+    http
+      .route({ path: "/health", method: "GET", handler: healthHandler })
+      .route({ path: "/health", method: "*", handler: wildcardHandler })
+      .route({ path: "/webhooks/:provider", method: "POST", handler: webhookHandler })
+      .route({ pathPrefix: "/api", method: "GET", handler: apiRootHandler })
+      .route({ pathPrefix: "/api/v1", method: "GET", handler: apiV1Handler });
+
+    expect(isHttpRouter(http)).toBe(true);
+    expect(isRegisteredArtifact(http)).toBe(true);
+    expect(http.routes).toHaveLength(5);
+
+    // Exact static route beats wildcard method
+    const m1 = http.match("GET", "/health");
+    expect(m1?.route.handler).toBe(healthHandler);
+    expect(m1?.params).toEqual({});
+
+    const m2 = http.match("POST", "/health");
+    expect(m2?.route.handler).toBe(wildcardHandler);
+
+    // Parameterized route extracts decoded params
+    const m3 = http.match("POST", "/webhooks/stripe?foo=1");
+    expect(m3?.route.handler).toBe(webhookHandler);
+    expect(m3?.params).toEqual({ provider: "stripe" });
+    expect(http.match("GET", "/webhooks/stripe")).toBeNull();
+
+    // Longest prefix wins and respects segment boundaries
+    const m4 = http.match("GET", "/api/v1/tasks");
+    expect(m4?.route.pathPrefix).toBe("/api/v1");
+    expect(isRegisteredHttpAction(m4?.route.handler)).toBe(true);
+
+    const m5 = http.match("GET", "/api/v10/tasks");
+    expect(m5?.route.pathPrefix).toBe("/api");
+
+    expect(http.match("GET", "/missing")).toBeNull();
+
+    // Validation errors
+    expect(() =>
+      http.route({ path: "no-slash", method: "GET", handler: healthHandler }),
+    ).toThrow(AndromedusError);
+    expect(() =>
+      http.route({
+        path: "/a",
+        pathPrefix: "/b",
+        method: "GET",
+        handler: healthHandler,
+      } as never),
+    ).toThrow(AndromedusError);
+  });
+});
