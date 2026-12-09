@@ -57,7 +57,21 @@ import {
   type TableQueryBuilder,
 } from "./functions.js";
 import {
+  ReactivityEngine,
+  ROW_DIFF_EVENT,
+  TABLE_TOPIC_PREFIX,
+  canonicalizeArgsKey,
+  type QueryOrder,
+  type QueryReactivitySpec,
+  type ReadDependency,
+  type ReactivityEngineStats,
+  type ReactivityMode,
+  type RegisterSubscriptionInput,
+  type RowChange,
+} from "./reactivity.js";
+import {
   isSchemaDefinition,
+  validateTableName,
   type SchemaDefinition,
   type SchemaSnapshot,
 } from "./schema.js";
@@ -206,18 +220,38 @@ export interface FunctionCallOptions {
 export interface BackendQueryResult<T = unknown> {
   value: T;
   tables: string[];
+  reactivity: QueryReactivitySpec;
   durationMs: number;
 }
 
 export interface BackendMutationResult<T = unknown> {
   value: T;
   invalidatedTables: string[];
+  commitSeq: number;
+  deltaCount: number;
+  invalidationCount: number;
   durationMs: number;
 }
 
 export interface BackendActionResult<T = unknown> {
   value: T;
   durationMs: number;
+}
+
+export interface BackendCdcIngestInput {
+  changes: readonly RowChange[];
+  source?: string;
+  cursor?: string | null;
+  idempotencyKey?: string | null;
+}
+
+export interface BackendCdcIngestResult {
+  accepted: number;
+  deduplicated: boolean;
+  commitSeq: number;
+  matchedSubscriptions: number;
+  deltaCount: number;
+  invalidationCount: number;
 }
 
 export interface InMemoryBackendRegistration {
@@ -783,17 +817,320 @@ function computeNextCronRun(schedule: CronScheduleSpec, nowMs: number): number {
 }
 
 // ---------------------------------------------------------------------------
-// DatabaseReader & DatabaseWriter factories
+// CDC validation & shared ingestion dispatcher (Phase 3)
 // ---------------------------------------------------------------------------
+
+const VALID_ROW_CHANGE_OPS = new Set<string>(["insert", "update", "delete"]);
+const MAX_CDC_BATCH_SIZE = 1_000;
+const MAX_CDC_SOURCE_LENGTH = 128;
+const MAX_CDC_CURSOR_LENGTH = 512;
+const MAX_CDC_IDEMPOTENCY_KEY_LENGTH = 256;
+
+export function validateRowChanges(changes: unknown, maxCount = MAX_CDC_BATCH_SIZE): RowChange[] {
+  if (!Array.isArray(changes)) {
+    throw new AndromedusError("invalid", "changes must be an array.");
+  }
+  if (changes.length > maxCount) {
+    throw new AndromedusError("invalid", `changes batch exceeds max limit (${maxCount}).`);
+  }
+  const now = Date.now();
+  const out: RowChange[] = [];
+  for (let i = 0; i < changes.length; i += 1) {
+    const item = changes[i];
+    if (!item || typeof item !== "object" || Array.isArray(item)) {
+      throw new AndromedusError("invalid", `Change at index ${i} must be an object.`);
+    }
+    const obj = item as Record<string, unknown>;
+    if (typeof obj.table !== "string" || obj.table.trim().length === 0) {
+      throw new AndromedusError("invalid", `Change at index ${i} requires a non-empty string table.`);
+    }
+    const table = obj.table.trim();
+    validateTableName(table);
+
+    if (typeof obj.op !== "string" || !VALID_ROW_CHANGE_OPS.has(obj.op)) {
+      throw new AndromedusError(
+        "invalid",
+        `Change at index ${i} has invalid op ${JSON.stringify(obj.op)}; expected "insert", "update", or "delete".`,
+      );
+    }
+    if (typeof obj.id !== "string" || obj.id.trim().length === 0 || obj.id.length > 256) {
+      throw new AndromedusError("invalid", `Change at index ${i} requires a non-empty string id (max 256 chars).`);
+    }
+
+    let before: Record<string, unknown> | null = null;
+    if (obj.before !== undefined && obj.before !== null) {
+      if (typeof obj.before !== "object" || Array.isArray(obj.before)) {
+        throw new AndromedusError("invalid", `Change at index ${i} before image must be an object or null.`);
+      }
+      before = obj.before as Record<string, unknown>;
+    }
+
+    let after: Record<string, unknown> | null = null;
+    if (obj.after !== undefined && obj.after !== null) {
+      if (typeof obj.after !== "object" || Array.isArray(obj.after)) {
+        throw new AndromedusError("invalid", `Change at index ${i} after image must be an object or null.`);
+      }
+      after = obj.after as Record<string, unknown>;
+    }
+
+    let ts = now;
+    if (obj.ts !== undefined) {
+      if (typeof obj.ts !== "number" || !Number.isFinite(obj.ts)) {
+        throw new AndromedusError("invalid", `Change at index ${i} ts must be a finite number.`);
+      }
+      ts = obj.ts;
+    }
+
+    const normalized: RowChange = {
+      table,
+      op: obj.op as RowChange["op"],
+      id: obj.id,
+      before,
+      after,
+      ts,
+    };
+    if (typeof obj.commitSeq === "number" && Number.isFinite(obj.commitSeq)) {
+      normalized.commitSeq = obj.commitSeq;
+    }
+    out.push(normalized);
+  }
+  return out;
+}
+
+export async function ingestCdcChanges(opts: {
+  storage: DevStorage;
+  reactivity: ReactivityEngine;
+  liveBridge: Pick<BackendLiveBridge, "publish" | "invalidate">;
+  input: {
+    changes: unknown;
+    source?: unknown;
+    cursor?: unknown;
+    idempotencyKey?: unknown;
+  };
+}): Promise<BackendCdcIngestResult> {
+  if (!opts.input || typeof opts.input !== "object" || Array.isArray(opts.input)) {
+    throw new AndromedusError("invalid", "CDC ingest requires a JSON object.");
+  }
+
+  const validatedChanges = validateRowChanges(opts.input.changes, MAX_CDC_BATCH_SIZE);
+
+  let source = "external";
+  if (opts.input.source !== undefined) {
+    if (
+      typeof opts.input.source !== "string" ||
+      opts.input.source.trim().length === 0 ||
+      opts.input.source.trim().length > MAX_CDC_SOURCE_LENGTH
+    ) {
+      throw new AndromedusError(
+        "invalid",
+        `CDC source must be a non-empty string (max ${MAX_CDC_SOURCE_LENGTH} chars).`,
+      );
+    }
+    source = opts.input.source.trim();
+  }
+
+  let cursor: string | null = null;
+  if (opts.input.cursor !== undefined && opts.input.cursor !== null) {
+    if (typeof opts.input.cursor !== "string" || opts.input.cursor.length > MAX_CDC_CURSOR_LENGTH) {
+      throw new AndromedusError("invalid", `CDC cursor must be a string (max ${MAX_CDC_CURSOR_LENGTH} chars).`);
+    }
+    cursor = opts.input.cursor;
+  }
+
+  let idempotencyKey: string | null = null;
+  if (
+    opts.input.idempotencyKey !== undefined &&
+    opts.input.idempotencyKey !== null &&
+    opts.input.idempotencyKey !== ""
+  ) {
+    if (
+      typeof opts.input.idempotencyKey !== "string" ||
+      opts.input.idempotencyKey.trim().length === 0 ||
+      opts.input.idempotencyKey.trim().length > MAX_CDC_IDEMPOTENCY_KEY_LENGTH
+    ) {
+      throw new AndromedusError(
+        "invalid",
+        `CDC idempotencyKey must be a non-empty string (max ${MAX_CDC_IDEMPOTENCY_KEY_LENGTH} chars).`,
+      );
+    }
+    idempotencyKey = opts.input.idempotencyKey.trim();
+  }
+
+  const recorded = opts.storage.appRecordChanges(validatedChanges, {
+    source,
+    cursor,
+    idempotencyKey,
+  });
+
+  if (recorded.deduplicated) {
+    return {
+      accepted: 0,
+      deduplicated: true,
+      commitSeq: recorded.commitSeq,
+      matchedSubscriptions: 0,
+      deltaCount: 0,
+      invalidationCount: 0,
+    };
+  }
+
+  opts.reactivity.pruneExpired();
+  const plan = opts.reactivity.matchChanges(validatedChanges, recorded.commitSeq);
+
+  for (const delta of plan.deltas) {
+    await opts.liveBridge.publish(delta.topic, {
+      event: ROW_DIFF_EVENT,
+      payload: delta.payload,
+    });
+  }
+  for (const topic of plan.invalidations) {
+    await opts.liveBridge.invalidate([topic]);
+  }
+  if (plan.legacyTableTopics.length > 0) {
+    await opts.liveBridge.invalidate(plan.legacyTableTopics);
+  }
+
+  return {
+    accepted: recorded.accepted,
+    deduplicated: false,
+    commitSeq: recorded.commitSeq,
+    matchedSubscriptions: plan.matchedSubscriptionIds.length,
+    deltaCount: plan.deltas.length,
+    invalidationCount: plan.invalidations.length,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// DatabaseReader & DatabaseWriter factories (with Phase 3 read/write tracking)
+// ---------------------------------------------------------------------------
+
+interface RecordedReadOp {
+  dependency: ReadDependency;
+  resultRef: unknown;
+  order?: QueryOrder;
+  limit?: number;
+  resultCount?: number;
+  isDone?: boolean;
+  firstRowId?: string | null;
+}
+
+function inferReactivityRegistration(
+  fnPath: string,
+  argsKey: string,
+  recordedReads: readonly RecordedReadOp[],
+  value: unknown,
+): RegisterSubscriptionInput {
+  const readSet = recordedReads.map((r) => r.dependency);
+  let mode: ReactivityMode = "invalidate";
+  let table: string | undefined;
+  let order: QueryOrder | undefined;
+  let limit: number | undefined;
+  let resultCount: number | undefined;
+  let isDone: boolean | undefined;
+  let firstRowId: string | null | undefined;
+
+  if (recordedReads.length === 1) {
+    const only = recordedReads[0]!;
+    const dep = only.dependency;
+
+    if (dep.kind === "point") {
+      table = dep.table;
+      if (value === only.resultRef || (value === null && only.resultRef === null)) {
+        mode = "row_single";
+        resultCount = value !== null ? 1 : 0;
+      }
+    } else if (dep.kind === "scan") {
+      table = dep.table;
+      if (dep.resultShape === "list" && value === only.resultRef && Array.isArray(value)) {
+        mode = "row_list";
+        order = only.order;
+        limit = only.limit;
+        resultCount = value.length;
+        isDone = only.isDone;
+      } else if (
+        dep.resultShape === "single" &&
+        (value === only.resultRef || (value === null && only.resultRef === null))
+      ) {
+        mode = "row_first";
+        order = only.order;
+        limit = only.limit;
+        resultCount = value !== null ? 1 : 0;
+        isDone = only.isDone;
+        firstRowId = only.firstRowId;
+      } else if (
+        dep.resultShape === "paginated" &&
+        value === only.resultRef &&
+        typeof value === "object" &&
+        value !== null &&
+        Array.isArray((value as { items?: unknown }).items)
+      ) {
+        mode = "row_paginated";
+        order = only.order;
+        limit = only.limit;
+        resultCount = (value as { items: unknown[] }).items.length;
+        isDone = only.isDone;
+      }
+    }
+  }
+
+  return {
+    fnPath,
+    argsKey,
+    readSet,
+    mode,
+    ...(table !== undefined ? { table } : {}),
+    ...(order !== undefined ? { order } : {}),
+    ...(limit !== undefined ? { limit } : {}),
+    ...(resultCount !== undefined ? { resultCount } : {}),
+    ...(isDone !== undefined ? { isDone } : {}),
+    ...(firstRowId !== undefined ? { firstRowId } : {}),
+  };
+}
 
 function createTableQueryBuilder<TDoc extends Record<string, unknown>>(
   storage: DevStorage,
   table: string,
   readTables: Set<string>,
   initialPlan: AppQueryPlan = {},
+  recordedReads?: RecordedReadOp[],
 ): TableQueryBuilder<TDoc> {
   const clone = (nextPlan: AppQueryPlan): TableQueryBuilder<TDoc> =>
-    createTableQueryBuilder<TDoc>(storage, table, readTables, nextPlan);
+    createTableQueryBuilder<TDoc>(storage, table, readTables, nextPlan, recordedReads);
+
+  const resolveOrder = (): QueryOrder => ({
+    field: initialPlan.order?.field ?? "_creationTime",
+    direction: initialPlan.order?.direction ?? "asc",
+  });
+
+  const buildScanDependency = (
+    resultShape: "single" | "list" | "paginated" | "count",
+    extra?: { limit?: number; cursor?: string | null; order?: QueryOrder },
+  ): ReadDependency => {
+    const dep: Extract<ReadDependency, { kind: "scan" }> = {
+      kind: "scan",
+      table,
+      resultShape,
+    };
+    if (initialPlan.index) {
+      dep.indexName = initialPlan.index.name;
+      dep.clauses = [...initialPlan.index.clauses];
+    }
+    if (initialPlan.where) {
+      dep.where = { ...initialPlan.where };
+    }
+    if (initialPlan.filter) {
+      dep.filter = initialPlan.filter;
+    }
+    if (extra?.order) {
+      dep.order = extra.order;
+    }
+    if (extra?.limit !== undefined) {
+      dep.limit = extra.limit;
+    }
+    if (extra?.cursor !== undefined) {
+      dep.cursor = extra.cursor;
+    }
+    return dep;
+  };
 
   const builder: TableQueryBuilder<TDoc> = {
     withIndex(indexName: string, range?: (q: IndexRangeBuilder) => IndexRangeBuilder) {
@@ -832,13 +1169,40 @@ function createTableQueryBuilder<TDoc extends Record<string, unknown>>(
     async take(n: number): Promise<TDoc[]> {
       readTables.add(table);
       const res = storage.appQuery(table, { ...initialPlan, limit: n });
-      return res.items as TDoc[];
+      const items = res.items as TDoc[];
+      if (recordedReads) {
+        const order = resolveOrder();
+        recordedReads.push({
+          dependency: buildScanDependency("list", { limit: n, order }),
+          resultRef: items,
+          order,
+          limit: n,
+          resultCount: items.length,
+          isDone: res.isDone,
+        });
+      }
+      return items;
     },
 
     async first(): Promise<TDoc | null> {
       readTables.add(table);
       const res = storage.appQuery(table, { ...initialPlan, limit: 1 });
-      return (res.items[0] as TDoc | undefined) ?? null;
+      const row = (res.items[0] as TDoc | undefined) ?? null;
+      if (recordedReads) {
+        const order = resolveOrder();
+        const firstRowId =
+          row !== null && typeof row._id === "string" ? row._id : null;
+        recordedReads.push({
+          dependency: buildScanDependency("single", { limit: 1, order }),
+          resultRef: row,
+          order,
+          limit: 1,
+          resultCount: row !== null ? 1 : 0,
+          isDone: res.isDone,
+          firstRowId,
+        });
+      }
+      return row;
     },
 
     async unique(): Promise<TDoc | null> {
@@ -851,33 +1215,87 @@ function createTableQueryBuilder<TDoc extends Record<string, unknown>>(
           { status: 409 },
         );
       }
-      return (res.items[0] as TDoc | undefined) ?? null;
+      const row = (res.items[0] as TDoc | undefined) ?? null;
+      if (recordedReads) {
+        const order = resolveOrder();
+        const firstRowId =
+          row !== null && typeof row._id === "string" ? row._id : null;
+        recordedReads.push({
+          dependency: buildScanDependency("single", { limit: 1, order }),
+          resultRef: row,
+          order,
+          limit: 1,
+          resultCount: row !== null ? 1 : 0,
+          isDone: true,
+          firstRowId,
+        });
+      }
+      return row;
     },
 
     async collect(): Promise<TDoc[]> {
       readTables.add(table);
       const res = storage.appQuery(table, initialPlan);
-      return res.items as TDoc[];
+      const items = res.items as TDoc[];
+      if (recordedReads) {
+        const order = resolveOrder();
+        recordedReads.push({
+          dependency: buildScanDependency("list", {
+            order,
+            ...(initialPlan.limit !== undefined ? { limit: initialPlan.limit } : {}),
+          }),
+          resultRef: items,
+          order,
+          ...(initialPlan.limit !== undefined ? { limit: initialPlan.limit } : {}),
+          resultCount: items.length,
+          isDone: res.isDone,
+        });
+      }
+      return items;
     },
 
     async count(): Promise<number> {
       readTables.add(table);
       const res = storage.appQuery(table, { ...initialPlan, limit: 0 });
-      return res.totalCount ?? 0;
+      const total = res.totalCount ?? 0;
+      if (recordedReads) {
+        recordedReads.push({
+          dependency: buildScanDependency("count"),
+          resultRef: total,
+        });
+      }
+      return total;
     },
 
     async paginate(opts: PaginateOptions): Promise<PaginateResult<TDoc>> {
       readTables.add(table);
+      const cursor = opts.cursor ?? null;
       const res = storage.appQuery(table, {
         ...initialPlan,
         limit: opts.limit,
-        cursor: opts.cursor ?? null,
+        cursor,
       });
-      return {
+      const page: PaginateResult<TDoc> = {
         items: res.items as TDoc[],
         nextCursor: res.nextCursor,
         isDone: res.isDone,
       };
+      if (recordedReads) {
+        const order = resolveOrder();
+        recordedReads.push({
+          dependency: buildScanDependency("paginated", {
+            order,
+            limit: opts.limit,
+            cursor,
+          }),
+          resultRef: page,
+          order,
+          limit: opts.limit,
+          resultCount: page.items.length,
+          isDone: page.isDone,
+        });
+      }
+      return page;
     },
   };
 
@@ -887,14 +1305,23 @@ function createTableQueryBuilder<TDoc extends Record<string, unknown>>(
 function createDatabaseReader(
   storage: DevStorage,
   readTables: Set<string>,
+  recordedReads?: RecordedReadOp[],
 ): DatabaseReader<any> {
   return {
     async get(table: string, id: string) {
       readTables.add(table);
-      return storage.appGet(table, id);
+      const row = storage.appGet(table, id);
+      if (recordedReads) {
+        recordedReads.push({
+          dependency: { kind: "point", table, id },
+          resultRef: row,
+          resultCount: row !== null ? 1 : 0,
+        });
+      }
+      return row;
     },
     query(table: string) {
-      return createTableQueryBuilder(storage, table, readTables);
+      return createTableQueryBuilder(storage, table, readTables, {}, recordedReads);
     },
     async sql<Row extends Record<string, unknown> = Record<string, unknown>>(
       statement: string,
@@ -902,6 +1329,12 @@ function createDatabaseReader(
     ): Promise<Row[]> {
       const res = storage.appSqlQuery(statement, params);
       for (const t of res.tables) readTables.add(t);
+      if (recordedReads) {
+        recordedReads.push({
+          dependency: { kind: "raw", tables: [...res.tables] },
+          resultRef: res.rows,
+        });
+      }
       return res.rows as Row[];
     },
   };
@@ -925,6 +1358,8 @@ function createDatabaseWriter(
   schema: SchemaDefinition<any> | null,
   readTables: Set<string>,
   writtenTables: Set<string>,
+  rowChanges: RowChange[],
+  rawSqlMutatedTables: Set<string>,
 ): DatabaseWriter<any> {
   const reader = createDatabaseReader(storage, readTables);
 
@@ -939,7 +1374,10 @@ function createDatabaseWriter(
         return reader.sql<Row>(statement, params);
       }
       const res = storage.appSqlMutate(statement, params);
-      for (const t of res.mutatedTables) writtenTables.add(t);
+      for (const t of res.mutatedTables) {
+        writtenTables.add(t);
+        rawSqlMutatedTables.add(t);
+      }
       return res.rows as Row[];
     },
 
@@ -952,33 +1390,66 @@ function createDatabaseWriter(
       }
       const inserted = storage.appInsert(table, payload);
       writtenTables.add(table);
+      rowChanges.push({
+        table,
+        op: "insert",
+        id: String(inserted._id),
+        before: null,
+        after: inserted,
+        ts: Date.now(),
+      });
       return inserted._id as any;
     },
 
     async patch(table: string, id: string, value: Record<string, unknown>) {
-      const updated = storage.appPatch(table, id, value);
+      const { before, after } = storage.appPatchWithBefore(table, id, value);
       const tableDef = schema?.tables[table];
       if (tableDef) {
         // Validate merged document inside the active transaction so invalid patches roll back cleanly.
-        const { _id: _omitId, _creationTime: _omitTime, ...rest } = updated;
+        const { _id: _omitId, _creationTime: _omitTime, ...rest } = after;
         tableDef.validator.parse(rest);
       }
       writtenTables.add(table);
+      rowChanges.push({
+        table,
+        op: "update",
+        id: String(after._id ?? id),
+        before,
+        after,
+        ts: Date.now(),
+      });
     },
 
     async replace(table: string, id: string, value: Record<string, unknown>) {
       const tableDef = schema?.tables[table];
       const payload = tableDef ? (tableDef.validator.parse(value) as Record<string, unknown>) : value;
-      storage.appReplace(table, id, payload);
+      const { before, after } = storage.appReplaceWithBefore(table, id, payload);
       writtenTables.add(table);
+      rowChanges.push({
+        table,
+        op: "update",
+        id: String(after._id ?? id),
+        before,
+        after,
+        ts: Date.now(),
+      });
     },
 
     async delete(table: string, id: string) {
-      const deleted = storage.appDelete(table, id);
-      if (deleted) {
+      const before = storage.appDeleteWithBefore(table, id);
+      if (before !== null) {
         writtenTables.add(table);
+        rowChanges.push({
+          table,
+          op: "delete",
+          id: String(before._id ?? id),
+          before,
+          after: null,
+          ts: Date.now(),
+        });
+        return true;
       }
-      return deleted;
+      return false;
     },
   };
 }
@@ -990,6 +1461,7 @@ function createDatabaseWriter(
 export class BackendRuntime {
   readonly cwd: string;
   readonly functionsDir: string;
+  readonly reactivity: ReactivityEngine;
   private readonly storage: DevStorage;
   private readonly env: Record<string, string | undefined>;
   private readonly liveBridge: BackendLiveBridge;
@@ -1020,6 +1492,7 @@ export class BackendRuntime {
   constructor(options: BackendRuntimeOptions) {
     this.cwd = resolve(options.cwd);
     this.functionsDir = resolve(options.functionsDir);
+    this.reactivity = new ReactivityEngine();
     this.storage = options.storage;
     this.env = options.env ?? process.env;
     this.liveBridge = options.liveBridge;
@@ -1267,6 +1740,20 @@ export class BackendRuntime {
     return this.manifest;
   }
 
+  getReactivityStats(): ReactivityEngineStats {
+    this.reactivity.pruneExpired();
+    return this.reactivity.getStats();
+  }
+
+  async ingestCdc(input: BackendCdcIngestInput): Promise<BackendCdcIngestResult> {
+    return ingestCdcChanges({
+      storage: this.storage,
+      reactivity: this.reactivity,
+      liveBridge: this.liveBridge,
+      input,
+    });
+  }
+
   getLogs(filter?: BackendLogsFilter): BackendExecutionLogEntry[] {
     let entries = this.logs;
     if (filter?.kind) {
@@ -1490,13 +1977,15 @@ export class BackendRuntime {
     const user = opts.user ?? null;
     let fn: RegisteredFunction<any, any, any, any> | undefined;
     const readTables = new Set<string>();
+    const recordedReads: RecordedReadOp[] = [];
 
     try {
-      fn = this.lookupFunction(path, "query", opts.allowInternal ?? false);
+      const cleanPath = getFunctionPath(path);
+      fn = this.lookupFunction(cleanPath, "query", opts.allowInternal ?? false);
       const args = await validateArgs(fn.argsValidator as any, rawArgs);
 
       const ctx: QueryCtx<any> = {
-        db: createDatabaseReader(this.storage, readTables),
+        db: createDatabaseReader(this.storage, readTables, recordedReads),
         auth: this.buildAuthCtx(user),
         state: this.liveBridge.state,
         live: this.buildLiveCtx(),
@@ -1511,9 +2000,17 @@ export class BackendRuntime {
       const durationMs = Date.now() - start;
       const tables = [...readTables].sort();
 
+      const registration = inferReactivityRegistration(
+        cleanPath,
+        canonicalizeArgsKey(args),
+        recordedReads,
+        value,
+      );
+      const reactivity = this.reactivity.register(registration);
+
       this.recordLog({
         kind: "query",
-        path,
+        path: cleanPath,
         visibility: fn.visibility,
         userId: user?.id ?? null,
         durationMs,
@@ -1521,7 +2018,7 @@ export class BackendRuntime {
         tables,
       });
 
-      return { value, tables, durationMs };
+      return { value, tables, reactivity, durationMs };
     } catch (err) {
       const durationMs = Date.now() - start;
       this.recordLog({
@@ -1549,6 +2046,8 @@ export class BackendRuntime {
     let fn: RegisteredFunction<any, any, any, any> | undefined;
     const readTables = new Set<string>();
     const writtenTables = new Set<string>();
+    const rowChanges: RowChange[] = [];
+    const rawSqlMutatedTables = new Set<string>();
     const pendingSideEffects: Array<() => Promise<void>> = [];
 
     try {
@@ -1572,7 +2071,14 @@ export class BackendRuntime {
       };
 
       const ctx: MutationCtx<any> = {
-        db: createDatabaseWriter(this.storage, this.currentSchema, readTables, writtenTables),
+        db: createDatabaseWriter(
+          this.storage,
+          this.currentSchema,
+          readTables,
+          writtenTables,
+          rowChanges,
+          rawSqlMutatedTables,
+        ),
         auth: this.buildAuthCtx(user),
         state: this.liveBridge.state,
         live: liveCtx,
@@ -1582,22 +2088,67 @@ export class BackendRuntime {
         env: { ...this.env },
       };
 
-      // Execute handler + return validation atomically inside a DB transaction.
-      // If anything throws, DB rolls back and ZERO side effects / invalidations are emitted!
+      // Execute handler + return validation + atomic change_log append inside one DB transaction.
+      // If anything throws, DB & dev_change_log roll back and ZERO WS deltas / invalidations are emitted!
+      let commitSeq = 0;
       const value = await this.storage.appRunInTransaction(async () => {
         const rawResult = await fn!.handler(ctx, args);
-        return (await validateReturn(fn!.returnsValidator as any, rawResult)) as T;
+        const validated = (await validateReturn(fn!.returnsValidator as any, rawResult)) as T;
+        if (rowChanges.length > 0) {
+          const recorded = this.storage.appRecordChanges(rowChanges, { source: "mutation" });
+          commitSeq = recorded.commitSeq;
+        } else {
+          commitSeq = this.storage.appGetChangeLogStatus().latestSeq;
+        }
+        return validated;
       });
 
-      // Transaction committed! Flush buffered side effects & table invalidations.
+      // Transaction committed!
+      // 1. Flush buffered ctx.live.publish / ctx.live.invalidate / ctx.scheduler calls.
       for (const effect of pendingSideEffects) {
         await effect();
       }
 
+      // 2. Dispatch fine-grained row-diff deltas & targeted invalidations.
+      this.reactivity.pruneExpired();
+      let deltaCount = 0;
+      let invalidationCount = 0;
+      const invalidatedSubTopics = new Set<string>();
+
+      if (rowChanges.length > 0) {
+        const plan = this.reactivity.matchChanges(rowChanges, commitSeq);
+        for (const delta of plan.deltas) {
+          await this.liveBridge.publish(delta.topic, {
+            event: ROW_DIFF_EVENT,
+            payload: delta.payload,
+          });
+          deltaCount += 1;
+        }
+        for (const topic of plan.invalidations) {
+          if (!invalidatedSubTopics.has(topic)) {
+            invalidatedSubTopics.add(topic);
+            await this.liveBridge.invalidate([topic]);
+            invalidationCount += 1;
+          }
+        }
+      }
+
+      // 3. Conservatively invalidate reactive subscriptions touching tables mutated via raw ctx.db.sql(...).
+      for (const table of rawSqlMutatedTables) {
+        for (const sub of this.reactivity.getSubscriptionsForTable(table)) {
+          if (!invalidatedSubTopics.has(sub.subscriptionTopic)) {
+            invalidatedSubTopics.add(sub.subscriptionTopic);
+            await this.liveBridge.invalidate([sub.subscriptionTopic]);
+            invalidationCount += 1;
+          }
+        }
+      }
+
+      // 4. Emit legacy Phase 2 `__fn:table:<table>` invalidations for full backwards compatibility.
       const invalidatedTables = [...writtenTables].sort();
       if (invalidatedTables.length > 0) {
         await this.liveBridge.invalidate(
-          invalidatedTables.map((t) => `__fn:table:${t}`),
+          invalidatedTables.map((t) => `${TABLE_TOPIC_PREFIX}${t}`),
         );
       }
 
@@ -1612,7 +2163,14 @@ export class BackendRuntime {
         tables: invalidatedTables,
       });
 
-      return { value, invalidatedTables, durationMs };
+      return {
+        value,
+        invalidatedTables,
+        commitSeq,
+        deltaCount,
+        invalidationCount,
+        durationMs,
+      };
     } catch (err) {
       const durationMs = Date.now() - start;
       this.recordLog({

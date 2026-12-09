@@ -114,6 +114,30 @@ await live.publish("tasks:room-1", { event: "task.updated", payload: { id: "tsk_
 await live.state.set("room:1:owner", { userId: "usr_1" }, { expectedVersion: 0 });
 ```
 
+## Fine-Grained SQL Reactivity, Row-Diff Deltas & Postgres CDC
+
+- **Exact read-set reactivity (`__fn:sub:<id>`):** Every `query` automatically captures its read-set (`ctx.db.get`, `.withIndex(...)`, `.where(...)`, `.filter(...)`) so writes to Room A never wake Room B.
+- **Zero-DB-read `row.diff` deltas:** Indexed queries (`get`, `collect`, `take`, `paginate`) stream compact `row.diff` deltas (`upsert` / `remove` / `set`) patched in-place by `useLiveQuery` into TanStack Query with zero extra HTTP refetches or DB re-reads per viewer; joins, aggregations, raw SQL, and `take(N)` window shrinks fall back transparently to targeted predicate-matched invalidation. Edge-native DO-SQLite commits writes and `_live_change_log` atomically in the same transaction.
+- **Direct entrypoints:** `"andromedus/reactivity"` (`ReactivityEngine`, `applyRowDiffToCache`) and `"andromedus/postgres"` (`createPostgresOutboxRelay`, `createPostgresWalCdcProcessor`, `decodePgOutputMessage`, `decodeWal2JsonMessage`, `generatePostgresPublicationSql`), plus `live.cdc.{ingest,status}` and `live.reactivity.{subscribe,unsubscribe,stats}` on `"andromedus/server"`.
+
+```ts
+import { createLiveServer } from "andromedus/server";
+import { createPostgresOutboxRelay, createPostgresWalCdcProcessor } from "andromedus/postgres";
+
+const live = createLiveServer({
+  url: process.env.ANDROMEDUS_URL!,
+  project: process.env.ANDROMEDUS_PROJECT!,
+  secretKey: process.env.ANDROMEDUS_SECRET_KEY!,
+});
+
+// Transactional Outbox Relay (works with pg, postgres.js, Drizzle, Bun.sql, Hyperdrive)
+const relay = createPostgresOutboxRelay({ db, target: live.cdc, useTransaction: true });
+relay.start();
+
+// Or Pure TypeScript Postgres WAL CDC (pgoutput / wal2json) for external writers (Rust, DBOS, migrations)
+const wal = createPostgresWalCdcProcessor({ target: live.cdc, tables: ["tasks"] });
+```
+
 ## CLI Highlights
 
 ```bash
@@ -127,6 +151,8 @@ bunx andromedus env set|get|list|unset          # Manage .andromedus/env.json & 
 bunx andromedus export [--out backup.json]      # Export tables, schema & KV snapshot
 bunx andromedus preview create|list|delete      # Isolated local or --cloud preview branches
 bunx andromedus deploy [--dry-run] [--preview]  # Validate, codegen, and deploy schema + manifest
+bunx andromedus cdc sql [--outbox|--wal|--full] # Generate Postgres outbox triggers or WAL publication SQL
+bunx andromedus cdc status                      # Inspect live CDC cursors & reactivity engine stats
 ```
 
 See [`sdk/README.md`](./sdk/README.md) for the full SDK & CLI reference.

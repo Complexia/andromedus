@@ -9,6 +9,7 @@ import {
   type BackendReloadInfo,
 } from "./dev-functions.js";
 import { createDevStorage, type DevStorage } from "./dev-storage.js";
+import { applyRowDiffToCache, ROW_DIFF_EVENT, type RowDiffPayload } from "./reactivity.js";
 import {
   createFilterBuilder,
   createIndexRangeBuilder,
@@ -480,7 +481,7 @@ describe("BackendRuntime (transpilation, transactions, visibility, HTTP, crons, 
       expect(mock.invalidated).toHaveLength(0);
       expect(mock.scheduled).toHaveLength(0);
 
-      // Successful mutation commits, flushes buffered side effects, and invalidates __fn:table:notes
+      // Successful mutation commits, flushes buffered side effects, pushes row.diff, and invalidates __fn:table:notes
       const created = await runtime.runMutation<string>(
         "notes:addNote",
         { body: "hello world" },
@@ -488,8 +489,12 @@ describe("BackendRuntime (transpilation, transactions, visibility, HTTP, crons, 
       );
       expect(typeof created.value).toBe("string");
       expect(created.invalidatedTables).toEqual(["notes"]);
-      expect(mock.published).toHaveLength(1);
+      expect(created.commitSeq).toBe(1);
+      expect(created.deltaCount).toBe(1);
+      expect(mock.published).toHaveLength(2);
       expect(mock.published[0]!.topic).toBe("notes:feed");
+      expect(mock.published[1]!.topic).toBe(afterRollback.reactivity.subscriptionTopic);
+      expect(mock.published[1]!.event).toBe(ROW_DIFF_EVENT);
       expect(mock.invalidated).toEqual([["__fn:table:notes"]]);
       expect(mock.scheduled).toHaveLength(1);
       expect(mock.scheduled[0]!.name).toBe("__fn:notes:secretCleanup");
@@ -591,6 +596,453 @@ export const hello = query({
       const r2 = await runtime.runQuery<string>("greeter:hello", { name: "World" });
       expect(r2.value).toBe("v2:World!");
       expect(mock.published.some((p) => p.topic === "__fn:reload" && p.event === "functions.reloaded")).toBe(true);
+    } finally {
+      runtime.close();
+      storage.close();
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("DevStorage Phase 3 change log & CDC dedup (SQLite & JSON parity)", () => {
+  for (const backend of ["sqlite", "json"] as const) {
+    test(`[${backend}] records changes atomically, deduplicates by idempotencyKey, tracks cursors, and rolls back on abort`, async () => {
+      const storage = await createDevStorage({ dbPath: ":memory:", backend });
+      try {
+        const schema = defineSchema({
+          tasks: defineTable({
+            title: v.string(),
+            roomId: v.string(),
+          }),
+        });
+        storage.appApplySchema(schema.toSnapshot());
+
+        // Before/after image capture helpers
+        const inserted = storage.appInsert("tasks", { title: "v1", roomId: "room-a" });
+        const patched = storage.appPatchWithBefore("tasks", String(inserted._id), { title: "v2" });
+        expect(patched.before.title).toBe("v1");
+        expect(patched.after.title).toBe("v2");
+
+        const replaced = storage.appReplaceWithBefore("tasks", String(inserted._id), {
+          title: "v3",
+          roomId: "room-b",
+        });
+        expect(replaced.before.title).toBe("v2");
+        expect(replaced.before.roomId).toBe("room-a");
+        expect(replaced.after.title).toBe("v3");
+        expect(replaced.after.roomId).toBe("room-b");
+
+        const deletedBefore = storage.appDeleteWithBefore("tasks", String(inserted._id));
+        expect(deletedBefore?.title).toBe("v3");
+        expect(storage.appDeleteWithBefore("tasks", String(inserted._id))).toBeNull();
+
+        // Record changes with idempotencyKey and cursor
+        const r1 = storage.appRecordChanges(
+          [
+            {
+              table: "tasks",
+              op: "insert",
+              id: "t_1",
+              before: null,
+              after: { _id: "t_1", title: "One", roomId: "room-a" },
+              ts: 1000,
+            },
+            {
+              table: "tasks",
+              op: "update",
+              id: "t_1",
+              before: { _id: "t_1", title: "One", roomId: "room-a" },
+              after: { _id: "t_1", title: "One+", roomId: "room-a" },
+              ts: 1001,
+            },
+          ],
+          { source: "pg-main", cursor: "0/16B3748", idempotencyKey: "batch-1" },
+        );
+        expect(r1).toEqual({ accepted: 2, deduplicated: false, commitSeq: 2 });
+
+        // Duplicate idempotencyKey returns deduplicated=true and same commitSeq
+        const r1Dup = storage.appRecordChanges(
+          [
+            {
+              table: "tasks",
+              op: "insert",
+              id: "t_1",
+              before: null,
+              after: { _id: "t_1", title: "One", roomId: "room-a" },
+              ts: 1000,
+            },
+          ],
+          { source: "pg-main", cursor: "0/16B3748", idempotencyKey: "batch-1" },
+        );
+        expect(r1Dup).toEqual({ accepted: 0, deduplicated: true, commitSeq: 2 });
+
+        const status = storage.appGetChangeLogStatus();
+        expect(status.latestSeq).toBe(2);
+        expect(status.cursors).toHaveLength(1);
+        expect(status.cursors[0]!.source).toBe("pg-main");
+        expect(status.cursors[0]!.cursor).toBe("0/16B3748");
+        expect(status.cursors[0]!.lastIdempotencyKey).toBe("batch-1");
+        expect(status.cursors[0]!.lastSeq).toBe(2);
+
+        const listed = storage.appListChangesSince(0);
+        expect(listed).toHaveLength(2);
+        expect(listed[0]!.commitSeq).toBe(1);
+        expect(listed[1]!.commitSeq).toBe(2);
+        expect(listed[1]!.before?.title).toBe("One");
+        expect(listed[1]!.after?.title).toBe("One+");
+        expect(storage.appListChangesSince(1)).toHaveLength(1);
+
+        // Transaction rollback rolls back dev_change_log too!
+        await expect(
+          storage.appRunInTransaction(() => {
+            storage.appRecordChanges(
+              [
+                {
+                  table: "tasks",
+                  op: "insert",
+                  id: "t_rolled_back",
+                  before: null,
+                  after: { _id: "t_rolled_back", title: "Ghost", roomId: "room-a" },
+                  ts: 2000,
+                },
+              ],
+              { source: "mutation" },
+            );
+            throw new Error("rollback_change_log");
+          }),
+        ).rejects.toThrow("rollback_change_log");
+
+        expect(storage.appGetChangeLogStatus().latestSeq).toBe(2);
+        expect(storage.appListChangesSince(2)).toEqual([]);
+      } finally {
+        storage.close();
+      }
+    });
+  }
+});
+
+describe("BackendRuntime Phase 3 fine-grained reactivity & atomic change log", () => {
+  test("isolates Room A vs Room B deltas, handles predicate boundary moves, transformed queries, and rollbacks", async () => {
+    const storage = await createDevStorage({ dbPath: ":memory:", backend: "sqlite" });
+    const mock = createMockLiveBridge();
+    const cwd = mkdtempSync(join(tmpdir(), "andromedus-phase3-rt-"));
+
+    const schema = defineSchema({
+      tasks: defineTable({
+        title: v.string(),
+        done: v.boolean(),
+        roomId: v.string(),
+      }).index("by_room", ["roomId"]),
+    });
+
+    const listByRoom = query({
+      args: { roomId: v.string() },
+      handler: async (ctx, { roomId }) =>
+        ctx.db
+          .query("tasks")
+          .withIndex("by_room", (q) => q.eq("roomId", roomId))
+          .order("asc", "_creationTime")
+          .collect(),
+    });
+
+    const getTask = query({
+      args: { id: v.string() },
+      handler: async (ctx, { id }) => ctx.db.get("tasks", id),
+    });
+
+    const firstByRoom = query({
+      args: { roomId: v.string() },
+      handler: async (ctx, { roomId }) =>
+        ctx.db
+          .query("tasks")
+          .withIndex("by_room", (q) => q.eq("roomId", roomId))
+          .first(),
+    });
+
+    const paginateByRoom = query({
+      args: { roomId: v.string(), limit: v.int() },
+      handler: async (ctx, { roomId, limit }) =>
+        ctx.db
+          .query("tasks")
+          .withIndex("by_room", (q) => q.eq("roomId", roomId))
+          .paginate({ limit }),
+    });
+
+    const listTitlesByRoom = query({
+      args: { roomId: v.string() },
+      handler: async (ctx, { roomId }) => {
+        const rows = await ctx.db
+          .query("tasks")
+          .withIndex("by_room", (q) => q.eq("roomId", roomId))
+          .collect();
+        return rows.map((r) => String(r.title));
+      },
+    });
+
+    const countByRoom = query({
+      args: { roomId: v.string() },
+      handler: async (ctx, { roomId }) =>
+        ctx.db
+          .query("tasks")
+          .withIndex("by_room", (q) => q.eq("roomId", roomId))
+          .count(),
+    });
+
+    const createTask = mutation({
+      args: { title: v.string(), roomId: v.string(), fail: v.optional(v.boolean()) },
+      handler: async (ctx, { title, roomId, fail }) => {
+        const id = await ctx.db.insert("tasks", { title, done: false, roomId });
+        if (fail) throw new Error("abort_mutation");
+        return id;
+      },
+    });
+
+    const moveTask = mutation({
+      args: { id: v.string(), roomId: v.string(), title: v.optional(v.string()) },
+      handler: async (ctx, { id, roomId, title }) => {
+        await ctx.db.patch("tasks", id, {
+          roomId,
+          ...(title !== undefined ? { title } : {}),
+        });
+      },
+    });
+
+    const rawSqlUpdate = mutation({
+      args: { title: v.string(), roomId: v.string() },
+      handler: async (ctx, { title, roomId }) => {
+        await ctx.db.sql("UPDATE tasks SET title = ? WHERE roomId = ?", [title, roomId]);
+      },
+    });
+
+    const runtime = createBackendRuntime({
+      cwd,
+      functionsDir: join(cwd, "andromedus"),
+      storage,
+      liveBridge: mock.bridge,
+    });
+
+    try {
+      runtime.registerModulesInMemory({
+        schema,
+        modules: {
+          tasks: {
+            listByRoom,
+            getTask,
+            firstByRoom,
+            paginateByRoom,
+            listTitlesByRoom,
+            countByRoom,
+            createTask,
+            moveTask,
+            rawSqlUpdate,
+          },
+        },
+      });
+
+      // 1. Subscribe Room A & Room B queries (row_list + transformed invalidate + row_first + row_paginated + count)
+      const qRoomA = await runtime.runQuery<Array<Record<string, unknown>>>("tasks:listByRoom", {
+        roomId: "room-a",
+      });
+      const qRoomB = await runtime.runQuery<Array<Record<string, unknown>>>("tasks:listByRoom", {
+        roomId: "room-b",
+      });
+      const qTitlesA = await runtime.runQuery<string[]>("tasks:listTitlesByRoom", { roomId: "room-a" });
+      const qTitlesB = await runtime.runQuery<string[]>("tasks:listTitlesByRoom", { roomId: "room-b" });
+      const qFirstA = await runtime.runQuery("tasks:firstByRoom", { roomId: "room-a" });
+      const qPageA = await runtime.runQuery("tasks:paginateByRoom", { roomId: "room-a", limit: 10 });
+      const qCountB = await runtime.runQuery<number>("tasks:countByRoom", { roomId: "room-b" });
+
+      expect(qRoomA.reactivity.mode).toBe("row_list");
+      expect(qRoomB.reactivity.mode).toBe("row_list");
+      expect(qTitlesA.reactivity.mode).toBe("invalidate");
+      expect(qTitlesB.reactivity.mode).toBe("invalidate");
+      expect(qFirstA.reactivity.mode).toBe("row_first");
+      expect(qPageA.reactivity.mode).toBe("row_paginated");
+      expect(qCountB.reactivity.mode).toBe("invalidate");
+      expect(qRoomA.reactivity.subscriptionTopic).not.toBe(qRoomB.reactivity.subscriptionTopic);
+
+      // 2. Mutate Room A -> Room A gets row.diff delta + Room A transformed query gets invalidated;
+      //    Room B queries (both row_list, transformed, and count) receive ZERO messages!
+      const created = await runtime.runMutation<string>("tasks:createTask", {
+        title: "Alpha Task",
+        roomId: "room-a",
+      });
+      expect(created.commitSeq).toBe(1);
+      expect(created.deltaCount).toBe(3); // qRoomA (row_list), qFirstA (row_first empty->1), qPageA (row_paginated)
+      expect(created.invalidationCount).toBe(1); // qTitlesA only!
+
+      const roomADeltas = mock.published.filter(
+        (p) => p.topic === qRoomA.reactivity.subscriptionTopic && p.event === ROW_DIFF_EVENT,
+      );
+      const roomBDeltas = mock.published.filter(
+        (p) => p.topic === qRoomB.reactivity.subscriptionTopic,
+      );
+      expect(roomADeltas).toHaveLength(1);
+      expect(roomBDeltas).toHaveLength(0);
+
+      const roomAPayload = roomADeltas[0]!.payload as RowDiffPayload;
+      expect(roomAPayload.mode).toBe("row_list");
+      expect(roomAPayload.commitSeq).toBe(1);
+      expect(roomAPayload.ops).toHaveLength(1);
+      expect(roomAPayload.ops[0]!.op).toBe("upsert");
+
+      // Patch client cache deterministically with applyRowDiffToCache
+      const patchedRoomA = applyRowDiffToCache(qRoomA.value, roomAPayload, qRoomA.reactivity);
+      expect(patchedRoomA.handled).toBe(true);
+      if (patchedRoomA.handled) {
+        expect((patchedRoomA.next as Array<{ title: string }>).map((t) => t.title)).toEqual([
+          "Alpha Task",
+        ]);
+      }
+
+      const flattenedInv = mock.invalidated.flat();
+      expect(flattenedInv).toContain(qTitlesA.reactivity.subscriptionTopic);
+      expect(flattenedInv).not.toContain(qTitlesB.reactivity.subscriptionTopic);
+      expect(flattenedInv).not.toContain(qCountB.reactivity.subscriptionTopic);
+      expect(flattenedInv).toContain("__fn:table:tasks");
+
+      // 3. Point lookup (row_single)
+      const qSingle = await runtime.runQuery<Record<string, unknown> | null>("tasks:getTask", {
+        id: created.value,
+      });
+      expect(qSingle.reactivity.mode).toBe("row_single");
+
+      // 4. Move row from Room A -> Room B:
+      //    Room A gets { op: "remove" }, Room B gets { op: "upsert" }, qSingle gets { op: "set" }
+      mock.published.length = 0;
+      mock.invalidated.length = 0;
+
+      const moved = await runtime.runMutation("tasks:moveTask", {
+        id: created.value,
+        roomId: "room-b",
+        title: "Moved To B",
+      });
+      expect(moved.commitSeq).toBe(2);
+
+      const roomAMoveDelta = mock.published.find(
+        (p) => p.topic === qRoomA.reactivity.subscriptionTopic && p.event === ROW_DIFF_EVENT,
+      );
+      const roomBMoveDelta = mock.published.find(
+        (p) => p.topic === qRoomB.reactivity.subscriptionTopic && p.event === ROW_DIFF_EVENT,
+      );
+      const singleMoveDelta = mock.published.find(
+        (p) => p.topic === qSingle.reactivity.subscriptionTopic && p.event === ROW_DIFF_EVENT,
+      );
+
+      expect((roomAMoveDelta?.payload as RowDiffPayload).ops).toEqual([
+        { op: "remove", id: created.value },
+      ]);
+      expect((roomBMoveDelta?.payload as RowDiffPayload).ops).toHaveLength(1);
+      const roomBMoveOp = (roomBMoveDelta?.payload as RowDiffPayload).ops[0]!;
+      expect(roomBMoveOp.op).toBe("upsert");
+      if (roomBMoveOp.op === "upsert") {
+        expect(roomBMoveOp.row.title).toBe("Moved To B");
+        expect(roomBMoveOp.row.roomId).toBe("room-b");
+      }
+      expect((singleMoveDelta?.payload as RowDiffPayload).ops[0]!.op).toBe("set");
+
+      // Both transformed queries were crossed, so both get invalidated
+      const moveInv = mock.invalidated.flat();
+      expect(moveInv).toContain(qTitlesA.reactivity.subscriptionTopic);
+      expect(moveInv).toContain(qTitlesB.reactivity.subscriptionTopic);
+      expect(moveInv).toContain(qCountB.reactivity.subscriptionTopic);
+
+      // 5. Rollback rolls back BOTH tasks table AND dev_change_log AND emits ZERO WS deltas/invalidations!
+      mock.published.length = 0;
+      mock.invalidated.length = 0;
+      const seqBeforeRollback = storage.appGetChangeLogStatus().latestSeq;
+
+      await expect(
+        runtime.runMutation("tasks:createTask", {
+          title: "Should Rollback",
+          roomId: "room-a",
+          fail: true,
+        }),
+      ).rejects.toThrow("abort_mutation");
+
+      expect(storage.appGetChangeLogStatus().latestSeq).toBe(seqBeforeRollback);
+      expect(storage.appListChangesSince(seqBeforeRollback)).toEqual([]);
+      expect(mock.published).toHaveLength(0);
+      expect(mock.invalidated).toHaveLength(0);
+
+      // 6. Raw SQL mutation conservatively invalidates active subscriptions on the mutated table
+      mock.published.length = 0;
+      mock.invalidated.length = 0;
+
+      const sqlMut = await runtime.runMutation("tasks:rawSqlUpdate", {
+        title: "Updated Via SQL",
+        roomId: "room-b",
+      });
+      expect(sqlMut.invalidatedTables).toEqual(["tasks"]);
+      expect(sqlMut.invalidationCount).toBeGreaterThanOrEqual(2);
+      const sqlInvTopics = mock.invalidated.flat();
+      expect(sqlInvTopics).toContain(qRoomA.reactivity.subscriptionTopic);
+      expect(sqlInvTopics).toContain(qRoomB.reactivity.subscriptionTopic);
+
+      // 7. External CDC ingestion through runtime.ingestCdc (with deduplication)
+      mock.published.length = 0;
+      mock.invalidated.length = 0;
+
+      const cdc1 = await runtime.ingestCdc({
+        source: "postgres-wal",
+        cursor: "0/ABCD",
+        idempotencyKey: "wal-tx-99",
+        changes: [
+          {
+            table: "tasks",
+            op: "insert",
+            id: "ext_1",
+            before: null,
+            after: { _id: "ext_1", _creationTime: Date.now(), title: "From PG", done: false, roomId: "room-a" },
+            ts: Date.now(),
+          },
+        ],
+      });
+      expect(cdc1.accepted).toBe(1);
+      expect(cdc1.deduplicated).toBe(false);
+      expect(cdc1.deltaCount).toBeGreaterThanOrEqual(1);
+      expect(
+        mock.published.some(
+          (p) => p.topic === qRoomA.reactivity.subscriptionTopic && p.event === ROW_DIFF_EVENT,
+        ),
+      ).toBe(true);
+      expect(
+        mock.published.some((p) => p.topic === qRoomB.reactivity.subscriptionTopic),
+      ).toBe(false);
+
+      // Repeat same idempotencyKey -> deduplicated, zero WS events
+      mock.published.length = 0;
+      mock.invalidated.length = 0;
+      const cdcDup = await runtime.ingestCdc({
+        source: "postgres-wal",
+        cursor: "0/ABCD",
+        idempotencyKey: "wal-tx-99",
+        changes: [
+          {
+            table: "tasks",
+            op: "insert",
+            id: "ext_1",
+            before: null,
+            after: { _id: "ext_1", _creationTime: Date.now(), title: "From PG", done: false, roomId: "room-a" },
+            ts: Date.now(),
+          },
+        ],
+      });
+      expect(cdcDup).toEqual({
+        accepted: 0,
+        deduplicated: true,
+        commitSeq: cdc1.commitSeq,
+        matchedSubscriptions: 0,
+        deltaCount: 0,
+        invalidationCount: 0,
+      });
+      expect(mock.published).toHaveLength(0);
+      expect(mock.invalidated).toHaveLength(0);
+
+      const stats = runtime.getReactivityStats();
+      expect(stats.activeSubscriptions).toBeGreaterThanOrEqual(7);
+      expect(stats.totalDeltasPushed).toBeGreaterThanOrEqual(4);
+      expect(stats.totalSkippedNonMatching).toBeGreaterThanOrEqual(1);
     } finally {
       runtime.close();
       storage.close();

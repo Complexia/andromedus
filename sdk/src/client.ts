@@ -4,6 +4,7 @@ import {
   type FunctionReference,
   type FunctionReturnType,
 } from "./functions.js";
+import type { QueryReactivitySpec } from "./reactivity.js";
 import {
   AndromedusError,
   WS_SUBPROTOCOL_AUTH_PREFIX,
@@ -725,11 +726,12 @@ export class AndromedusClient {
     ref: Ref,
     args?: FunctionArgs<Ref>,
     opts?: { signal?: AbortSignal },
-  ): Promise<{ value: FunctionReturnType<Ref>; tables: string[] }> {
+  ): Promise<{ value: FunctionReturnType<Ref>; tables: string[]; reactivity?: QueryReactivitySpec }> {
     const res = await this.invokeFunction<FunctionReturnType<Ref>>("query", ref, args, opts);
     return {
       value: res.value,
       tables: res.tables ?? [],
+      ...(res.reactivity !== undefined ? { reactivity: res.reactivity } : {}),
     };
   }
 
@@ -754,7 +756,12 @@ export class AndromedusClient {
     fnRefOrPath: FunctionReference<any, any, any, any> | string,
     args?: unknown,
     opts?: { signal?: AbortSignal },
-  ): Promise<{ value: T; tables?: string[]; invalidatedTables?: string[] }> {
+  ): Promise<{
+    value: T;
+    tables?: string[];
+    invalidatedTables?: string[];
+    reactivity?: QueryReactivitySpec;
+  }> {
     const path = getFunctionPath(fnRefOrPath);
     const fetchFn = this.fetchImpl ?? globalThis.fetch?.bind(globalThis);
     if (!fetchFn) {
@@ -869,11 +876,20 @@ export class AndromedusClient {
       obj && Array.isArray(obj.invalidatedTables)
         ? obj.invalidatedTables.filter((t): t is string => typeof t === "string")
         : undefined;
+    const rawReactivity = obj?.reactivity;
+    const reactivity =
+      rawReactivity &&
+      typeof rawReactivity === "object" &&
+      !Array.isArray(rawReactivity) &&
+      typeof (rawReactivity as Record<string, unknown>).subscriptionTopic === "string"
+        ? (rawReactivity as QueryReactivitySpec)
+        : undefined;
 
     return {
       value,
       ...(tables !== undefined ? { tables } : {}),
       ...(invalidatedTables !== undefined ? { invalidatedTables } : {}),
+      ...(reactivity !== undefined ? { reactivity } : {}),
     };
   }
 

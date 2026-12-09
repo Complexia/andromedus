@@ -1065,4 +1065,454 @@ describe("Worker entrypoint routing, auth, CORS, cache invalidation, and Server 
     expect(hugeManifestRes.status).toBe(413);
     expect(await hugeManifestRes.json()).toMatchObject({ error: "payload_too_large" });
   });
+
+  test("handles Phase 3 fine-grained reactivity, CDC ingest with idempotency dedup, filter boundary moves, and /cdc/status", async () => {
+    const mockNs = createMockLiveHubNamespace();
+    const { config, pubKey, serverKey } = await makeProjectConfig({
+      allowedOrigins: ["https://app.acme.io"],
+      authConfig: { mode: "open", jwksUrl: null, issuer: null, audience: null, allowAnonymous: true },
+    });
+
+    const env: LiveEnv = {
+      LIVE_HUB: mockNs.namespace,
+      LIVE_DOMAIN: "api.andromedus.dev",
+      DURANGO_LIVE_STATIC_PROJECTS_JSON: JSON.stringify([config]),
+    };
+
+    const call = async (path: string, method: "GET" | "POST", body?: unknown, key = serverKey) => {
+      const headers = new Headers({ origin: "https://app.acme.io" });
+      if (key) headers.set("authorization", `Bearer ${key}`);
+      if (body !== undefined) headers.set("content-type", "application/json");
+      return handleWorkerFetch(
+        new Request(`https://api.andromedus.dev/v1/projects/acme${path}`, {
+          method,
+          headers,
+          body: body === undefined ? undefined : JSON.stringify(body),
+        }),
+        env,
+      );
+    };
+
+    // Auth guard: publishable key cannot call CDC or reactivity endpoints
+    for (const [path, method, body] of [
+      ["/cdc/status", "GET", undefined],
+      ["/reactivity/stats", "GET", undefined],
+      ["/cdc/ingest", "POST", { changes: [] }],
+      ["/reactivity/subscribe", "POST", { dependencies: [{ kind: "raw", tables: ["tasks"] }] }],
+      ["/reactivity/unsubscribe", "POST", { subscriptionId: "s_0000000000000000" }],
+    ] as const) {
+      const res = await call(path, method, body, pubKey);
+      expect(res.status).toBe(401);
+    }
+
+    // 1. Register two fine-grained subscriptions: Room A and Room B (row_list)
+    const regARes = await call("/reactivity/subscribe", "POST", {
+      functionName: "tasks/byRoom",
+      argsHash: "room-a",
+      mode: "row_list",
+      dependencies: [
+        {
+          kind: "scan",
+          table: "tasks",
+          clauses: [{ op: "eq", field: "roomId", value: "room-a" }],
+        },
+      ],
+    });
+    expect(regARes.status).toBe(200);
+    const subA = (await regARes.json()) as {
+      subscriptionId: string;
+      subscriptionTopic: string;
+      mode: string;
+      tables: string[];
+    };
+    expect(subA.subscriptionId).toMatch(/^s_[0-9a-f]{16}$/);
+    expect(subA.subscriptionTopic).toBe(`__fn:sub:${subA.subscriptionId}`);
+    expect(subA.mode).toBe("row_list");
+    expect(subA.tables).toEqual(["tasks"]);
+
+    const regBRes = await call("/reactivity/subscribe", "POST", {
+      functionName: "tasks/byRoom",
+      argsHash: "room-b",
+      mode: "row_list",
+      dependencies: [
+        {
+          kind: "scan",
+          table: "tasks",
+          clauses: [{ op: "eq", field: "roomId", value: "room-b" }],
+        },
+      ],
+    });
+    expect(regBRes.status).toBe(200);
+    const subB = (await regBRes.json()) as {
+      subscriptionId: string;
+      subscriptionTopic: string;
+      mode: string;
+      tables: string[];
+    };
+    expect(subB.subscriptionId).not.toBe(subA.subscriptionId);
+
+    // 2. Connect two WebSockets subscribed to Room A's and Room B's __fn:sub:... topics
+    for (let i = 0; i < 2; i++) {
+      const wsRes = await handleWorkerFetch(
+        new Request(`https://api.andromedus.dev/v1/projects/acme/ws?publishableKey=${pubKey}`, {
+          headers: { upgrade: "websocket", origin: "https://app.acme.io" },
+        }),
+        env,
+      );
+      expect(wsRes.status).toBe(200);
+    }
+
+    const globalInst = mockNs.getInstance("proj:proj_acme:hub:global");
+    const wsA = globalInst.sockets[0]!;
+    const wsB = globalInst.sockets[1]!;
+    wsA.sent = [];
+    wsB.sent = [];
+
+    await globalInst.core.onMessage(wsA, JSON.stringify({ type: "subscribe", topic: subA.subscriptionTopic }));
+    await globalInst.core.onMessage(wsB, JSON.stringify({ type: "subscribe", topic: subB.subscriptionTopic }));
+    expect(JSON.parse(wsA.sent[0]!)).toMatchObject({ type: "subscribed", topic: subA.subscriptionTopic });
+    expect(JSON.parse(wsB.sent[0]!)).toMatchObject({ type: "subscribed", topic: subB.subscriptionTopic });
+    wsA.sent = [];
+    wsB.sent = [];
+
+    // 3. POST /cdc/ingest with a Postgres WAL change for room-a
+    const ingest1Res = await call("/cdc/ingest", "POST", {
+      source: "pg_wal",
+      cursor: "0/100",
+      idempotencyKey: "pg_wal:0/100",
+      changes: [
+        {
+          table: "tasks",
+          op: "insert",
+          id: "task_1",
+          before: null,
+          after: { _id: "task_1", roomId: "room-a", title: "Realtime CDC" },
+        },
+      ],
+    });
+    expect(ingest1Res.status).toBe(200);
+    const ingest1 = (await ingest1Res.json()) as {
+      accepted: number;
+      deduplicated: boolean;
+      commitSeq: number;
+      matchedSubscriptions: number;
+      deltaCount: number;
+      invalidationCount: number;
+    };
+    expect(ingest1).toEqual({
+      accepted: 1,
+      deduplicated: false,
+      commitSeq: 1,
+      matchedSubscriptions: 1,
+      deltaCount: 1,
+      invalidationCount: 0,
+    });
+
+    // Room A receives direct "row.diff" upsert; Room B receives ZERO messages!
+    expect(wsA.sent).toHaveLength(1);
+    expect(wsB.sent).toHaveLength(0);
+    expect(JSON.parse(wsA.sent[0]!)).toMatchObject({
+      type: "event",
+      topic: subA.subscriptionTopic,
+      kind: "delta",
+      event: "row.diff",
+      payload: {
+        subscriptionId: subA.subscriptionId,
+        mode: "row_list",
+        commitSeq: 1,
+        ops: [
+          {
+            op: "upsert",
+            table: "tasks",
+            id: "task_1",
+            doc: { _id: "task_1", roomId: "room-a", title: "Realtime CDC" },
+          },
+        ],
+      },
+    });
+    wsA.sent = [];
+
+    // 4. Replay exact same idempotencyKey -> deduplicated: true, ZERO duplicate WS messages
+    const replayRes = await call("/cdc/ingest", "POST", {
+      source: "pg_wal",
+      cursor: "0/100",
+      idempotencyKey: "pg_wal:0/100",
+      changes: [
+        {
+          table: "tasks",
+          op: "insert",
+          id: "task_1",
+          before: null,
+          after: { _id: "task_1", roomId: "room-a", title: "Realtime CDC" },
+        },
+      ],
+    });
+    expect(replayRes.status).toBe(200);
+    expect(await replayRes.json()).toEqual({
+      accepted: 0,
+      deduplicated: true,
+      commitSeq: 1,
+      matchedSubscriptions: 0,
+      deltaCount: 0,
+      invalidationCount: 0,
+    });
+    expect(wsA.sent).toHaveLength(0);
+    expect(wsB.sent).toHaveLength(0);
+
+    // 5. Move task_1 from room-a to room-b -> Room A gets remove, Room B gets upsert
+    const moveRes = await call("/cdc/ingest", "POST", {
+      source: "pg_wal",
+      cursor: "0/200",
+      idempotencyKey: "pg_wal:0/200",
+      changes: [
+        {
+          table: "tasks",
+          op: "update",
+          id: "task_1",
+          before: { _id: "task_1", roomId: "room-a", title: "Realtime CDC" },
+          after: { _id: "task_1", roomId: "room-b", title: "Moved to B" },
+        },
+      ],
+    });
+    expect(moveRes.status).toBe(200);
+    expect(await moveRes.json()).toEqual({
+      accepted: 1,
+      deduplicated: false,
+      commitSeq: 2,
+      matchedSubscriptions: 2,
+      deltaCount: 2,
+      invalidationCount: 0,
+    });
+
+    expect(wsA.sent).toHaveLength(1);
+    expect(wsB.sent).toHaveLength(1);
+    expect(JSON.parse(wsA.sent[0]!)).toMatchObject({
+      type: "event",
+      topic: subA.subscriptionTopic,
+      kind: "delta",
+      event: "row.diff",
+      payload: {
+        subscriptionId: subA.subscriptionId,
+        mode: "row_list",
+        commitSeq: 2,
+        ops: [{ op: "remove", table: "tasks", id: "task_1" }],
+      },
+    });
+    expect(JSON.parse(wsB.sent[0]!)).toMatchObject({
+      type: "event",
+      topic: subB.subscriptionTopic,
+      kind: "delta",
+      event: "row.diff",
+      payload: {
+        subscriptionId: subB.subscriptionId,
+        mode: "row_list",
+        commitSeq: 2,
+        ops: [
+          {
+            op: "upsert",
+            table: "tasks",
+            id: "task_1",
+            doc: { _id: "task_1", roomId: "room-b", title: "Moved to B" },
+          },
+        ],
+      },
+    });
+
+    // 6. GET /cdc/status & GET /reactivity/stats telemetry
+    const statusRes = await call("/cdc/status", "GET");
+    expect(statusRes.status).toBe(200);
+    const status = (await statusRes.json()) as {
+      latestSeq: number;
+      cursors: Array<{ source: string; cursor: string | null; lastIdempotencyKey: string | null; lastSeq: number }>;
+      reactivity: {
+        activeSubscriptions: number;
+        totalChangesProcessed: number;
+        totalDeltasPushed: number;
+        totalInvalidationsPushed: number;
+        totalSkippedNonMatching: number;
+      };
+    };
+    expect(status.latestSeq).toBe(2);
+    expect(status.cursors).toMatchObject([
+      {
+        source: "pg_wal",
+        cursor: "0/200",
+        lastIdempotencyKey: "pg_wal:0/200",
+        lastSeq: 2,
+      },
+    ]);
+    expect(status.reactivity).toEqual({
+      activeSubscriptions: 2,
+      totalChangesProcessed: 2,
+      totalDeltasPushed: 3,
+      totalInvalidationsPushed: 0,
+      totalSkippedNonMatching: 1,
+    });
+    expect(status.reactivity.totalSkippedNonMatching).toBeGreaterThan(0);
+
+    const statsRes = await call("/reactivity/stats", "GET");
+    expect(statsRes.status).toBe(200);
+    expect(await statsRes.json()).toEqual(status.reactivity);
+
+    // 7. Unsubscribe removes subscription
+    const unsubRes = await call("/reactivity/unsubscribe", "POST", {
+      subscriptionId: subB.subscriptionId,
+    });
+    expect(unsubRes.status).toBe(200);
+    expect(await unsubRes.json()).toEqual({ removed: true, subscriptionId: subB.subscriptionId });
+
+    const statsAfterUnsub = await call("/reactivity/stats", "GET");
+    expect(((await statsAfterUnsub.json()) as { activeSubscriptions: number }).activeSubscriptions).toBe(1);
+  });
+
+  test("persists _live_reactive_subs across DO hibernation and emits atomic _live_change_log row.diff deltas from /db/mutate", async () => {
+    const sharedSql = createSqliteBackend();
+    const socketsA: InMemoryWs[] = [];
+
+    // First DO lifecycle: init schema, apply tasks table, register Room A & Room B subscriptions
+    const core1 = new StandaloneLiveHubCore({
+      sql: sharedSql,
+      sockets: { list: () => socketsA },
+      alarm: { set: async () => {}, delete: async () => {} },
+    });
+    core1.initSchema();
+    core1.applySchema({
+      version: 1,
+      tables: [
+        {
+          name: "tasks",
+          columns: [
+            { name: "roomId", sqlType: "TEXT", optional: false, nullable: false },
+            { name: "title", sqlType: "TEXT", optional: false, nullable: false },
+          ],
+          indexes: [{ name: "by_room", fields: ["roomId"] }],
+        },
+      ],
+    });
+
+    const subA = core1.registerReactiveSubscription({
+      functionName: "tasks/byRoom",
+      argsHash: "room-a",
+      mode: "row_list",
+      dependencies: [
+        {
+          kind: "scan",
+          table: "tasks",
+          clauses: [{ op: "eq", field: "roomId", value: "room-a" }],
+        },
+      ],
+    });
+    const subB = core1.registerReactiveSubscription({
+      functionName: "tasks/byRoom",
+      argsHash: "room-b",
+      mode: "row_list",
+      dependencies: [
+        {
+          kind: "scan",
+          table: "tasks",
+          clauses: [{ op: "eq", field: "roomId", value: "room-b" }],
+        },
+      ],
+    });
+
+    // Simulate Durable Object hibernation & cold restart over the SAME SQLite database
+    const socketsAfterWake: InMemoryWs[] = [];
+    const core2 = new StandaloneLiveHubCore({
+      sql: sharedSql,
+      sockets: { list: () => socketsAfterWake },
+      alarm: { set: async () => {}, delete: async () => {} },
+    });
+    core2.initSchema();
+
+    const wsA = new InMemoryWs(core2.createAttachment(null, null));
+    const wsB = new InMemoryWs(core2.createAttachment(null, null));
+    socketsAfterWake.push(wsA, wsB);
+    await core2.onMessage(wsA, JSON.stringify({ type: "subscribe", topic: subA.subscriptionTopic }));
+    await core2.onMessage(wsB, JSON.stringify({ type: "subscribe", topic: subB.subscriptionTopic }));
+    wsA.sent = [];
+    wsB.sent = [];
+
+    // 1. Atomic edge SQL INSERT -> auto-captured into _live_change_log & pushed to Room A only
+    const insertRes = core2.dbMutate([
+      {
+        sql: `INSERT INTO tasks (_id, _creationTime, roomId, title) VALUES (?, ?, ?, ?)`,
+        params: ["t1", 1750000000000, "room-a", "Edge atomic insert"],
+      },
+    ]);
+    expect(insertRes.commitSeq).toBe(1);
+    expect(insertRes.deltaCount).toBe(1);
+    expect(wsA.sent).toHaveLength(1);
+    expect(wsB.sent).toHaveLength(0);
+    expect(JSON.parse(wsA.sent[0]!)).toMatchObject({
+      type: "event",
+      topic: subA.subscriptionTopic,
+      event: "row.diff",
+      payload: {
+        commitSeq: 1,
+        ops: [
+          {
+            op: "upsert",
+            table: "tasks",
+            id: "t1",
+            doc: { _id: "t1", _creationTime: 1750000000000, roomId: "room-a", title: "Edge atomic insert" },
+          },
+        ],
+      },
+    });
+    wsA.sent = [];
+
+    // 2. Atomic edge SQL UPDATE moving row from room-a -> room-b
+    const updateRes = core2.dbMutate([
+      {
+        sql: `UPDATE tasks SET roomId = ?, title = ? WHERE _id = ?`,
+        params: ["room-b", "Moved via SQL", "t1"],
+      },
+    ]);
+    expect(updateRes.commitSeq).toBe(2);
+    expect(updateRes.deltaCount).toBe(2);
+    expect(wsA.sent).toHaveLength(1);
+    expect(wsB.sent).toHaveLength(1);
+    expect(JSON.parse(wsA.sent[0]!)).toMatchObject({
+      event: "row.diff",
+      payload: { ops: [{ op: "remove", table: "tasks", id: "t1" }] },
+    });
+    expect(JSON.parse(wsB.sent[0]!)).toMatchObject({
+      event: "row.diff",
+      payload: {
+        ops: [
+          {
+            op: "upsert",
+            table: "tasks",
+            id: "t1",
+            doc: { _id: "t1", _creationTime: 1750000000000, roomId: "room-b", title: "Moved via SQL" },
+          },
+        ],
+      },
+    });
+    wsA.sent = [];
+    wsB.sent = [];
+
+    // 3. Atomic edge SQL DELETE from room-b -> Room B gets remove, Room A gets nothing
+    const deleteRes = core2.dbMutate([
+      {
+        sql: `DELETE FROM tasks WHERE _id = ?`,
+        params: ["t1"],
+      },
+    ]);
+    expect(deleteRes.commitSeq).toBe(3);
+    expect(deleteRes.deltaCount).toBe(1);
+    expect(wsA.sent).toHaveLength(0);
+    expect(wsB.sent).toHaveLength(1);
+    expect(JSON.parse(wsB.sent[0]!)).toMatchObject({
+      event: "row.diff",
+      payload: { ops: [{ op: "remove", table: "tasks", id: "t1" }] },
+    });
+
+    // Verify CDC status reflects the 3 atomic change log entries & hydrated subscriptions
+    const status = core2.getCdcStatus();
+    expect(status.latestSeq).toBe(3);
+    expect(status.reactivity.activeSubscriptions).toBe(2);
+    expect(status.reactivity.totalDeltasPushed).toBe(4);
+    expect(status.reactivity.totalSkippedNonMatching).toBe(2);
+  });
 });

@@ -11,6 +11,12 @@ import {
 } from "./index.js";
 import { runCodegen } from "./codegen.js";
 import { startLocalDevServer } from "./dev-server.js";
+import {
+  ROW_DIFF_EVENT,
+  type QueryReactivitySpec,
+  type ReactivityEngineStats,
+  type RowDiffPayload,
+} from "./reactivity.js";
 import { createClientToken, createLiveServer, verifyWebhookSignature } from "./server.js";
 import {
   AndromedusError,
@@ -1032,6 +1038,473 @@ export const create = mutation({
       }
     } finally {
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("Phase 3 E2E: fine-grained row.diff over WS, room isolation, /cdc/ingest dedup, /cdc/status, and /db/mutate changes", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "andromedus-dev-phase3-"));
+    try {
+      const fnDir = join(dir, "andromedus");
+      mkdirSync(fnDir, { recursive: true });
+
+      writeFileSync(
+        join(fnDir, "schema.ts"),
+        `import { defineSchema, defineTable } from "andromedus/schema";
+import { v } from "andromedus/values";
+
+export default defineSchema({
+  tasks: defineTable({
+    title: v.string(),
+    done: v.boolean(),
+    roomId: v.string(),
+  }).index("by_room", ["roomId"]),
+});
+`,
+      );
+
+      writeFileSync(
+        join(fnDir, "tasks.ts"),
+        `import { v } from "andromedus/values";
+import { mutation, query } from "./_generated/server";
+
+export const listByRoom = query({
+  args: { roomId: v.string() },
+  handler: async (ctx, { roomId }) =>
+    ctx.db
+      .query("tasks")
+      .withIndex("by_room", (q) => q.eq("roomId", roomId))
+      .order("asc", "_creationTime")
+      .collect(),
+});
+
+export const titlesByRoom = query({
+  args: { roomId: v.string() },
+  handler: async (ctx, { roomId }) => {
+    const rows = await ctx.db
+      .query("tasks")
+      .withIndex("by_room", (q) => q.eq("roomId", roomId))
+      .collect();
+    return rows.map((r) => r.title);
+  },
+});
+
+export const create = mutation({
+  args: { title: v.string(), roomId: v.string(), fail: v.optional(v.boolean()) },
+  handler: async (ctx, { title, roomId, fail }) => {
+    const id = await ctx.db.insert("tasks", { title, done: false, roomId });
+    if (fail) throw new Error("boom_rollback");
+    return id;
+  },
+});
+
+export const moveRoom = mutation({
+  args: { id: v.string(), roomId: v.string() },
+  handler: async (ctx, { id, roomId }) => {
+    await ctx.db.patch("tasks", id, { roomId });
+  },
+});
+`,
+      );
+
+      runCodegen(fnDir);
+
+      const dev = await startLocalDevServer({
+        cwd: dir,
+        port: 0,
+        project: "phase3-app",
+        dbPath: ":memory:",
+        persistCredentials: false,
+        tickIntervalMs: 0,
+      });
+
+      const base = `${dev.url}/v1/projects/${dev.project}`;
+      const pubHeaders = {
+        "content-type": "application/json",
+        "x-andromedus-publishable-key": dev.credentials.publishableKey,
+      };
+      const secHeaders = {
+        "content-type": "application/json",
+        authorization: `Bearer ${dev.credentials.secretKey}`,
+      };
+
+      const wsClient = createLiveClient({
+        url: dev.url,
+        project: dev.project,
+        publishableKey: dev.credentials.publishableKey,
+        pingIntervalMs: 0,
+      });
+
+      try {
+        // 1. Run /fn/query for Room A, Room B, and transformed Room B titles
+        const qARes = await fetch(`${base}/fn/query`, {
+          method: "POST",
+          headers: pubHeaders,
+          body: JSON.stringify({ path: "tasks:listByRoom", args: { roomId: "room-a" } }),
+        });
+        expect(qARes.status).toBe(200);
+        const qA = (await qARes.json()) as {
+          value: unknown[];
+          tables: string[];
+          reactivity: QueryReactivitySpec;
+        };
+        expect(qA.reactivity.mode).toBe("row_list");
+        expect(qA.reactivity.table).toBe("tasks");
+        expect(qA.reactivity.subscriptionTopic.startsWith("__fn:sub:")).toBe(true);
+
+        const qBRes = await fetch(`${base}/fn/query`, {
+          method: "POST",
+          headers: pubHeaders,
+          body: JSON.stringify({ path: "tasks:listByRoom", args: { roomId: "room-b" } }),
+        });
+        const qB = (await qBRes.json()) as {
+          value: unknown[];
+          tables: string[];
+          reactivity: QueryReactivitySpec;
+        };
+        expect(qB.reactivity.mode).toBe("row_list");
+
+        const qTitlesBRes = await fetch(`${base}/fn/query`, {
+          method: "POST",
+          headers: pubHeaders,
+          body: JSON.stringify({ path: "tasks:titlesByRoom", args: { roomId: "room-b" } }),
+        });
+        const qTitlesB = (await qTitlesBRes.json()) as {
+          value: string[];
+          reactivity: QueryReactivitySpec;
+        };
+        expect(qTitlesB.reactivity.mode).toBe("invalidate");
+
+        // Subscribe WS to Room A, Room B, and Room B transformed subscription topics
+        const roomAEvents: LiveEventMessage[] = [];
+        const roomBEvents: LiveEventMessage[] = [];
+        const titlesBEvents: LiveEventMessage[] = [];
+        const unsubA = wsClient.subscribe(qA.reactivity.subscriptionTopic, {
+          onEvent: (e) => roomAEvents.push(e),
+        });
+        const unsubB = wsClient.subscribe(qB.reactivity.subscriptionTopic, {
+          onEvent: (e) => roomBEvents.push(e),
+        });
+        const unsubTitlesB = wsClient.subscribe(qTitlesB.reactivity.subscriptionTopic, {
+          onEvent: (e) => titlesBEvents.push(e),
+        });
+
+        await waitFor(() => wsClient.getStatus() === "connected");
+        await new Promise((r) => setTimeout(r, 40));
+
+        try {
+          // 2. Mutate Room A -> ONLY Room A receives row.diff delta; Room B gets ZERO messages
+          const mut1Res = await fetch(`${base}/fn/mutation`, {
+            method: "POST",
+            headers: pubHeaders,
+            body: JSON.stringify({
+              path: "tasks:create",
+              args: { title: "Room A Only", roomId: "room-a" },
+            }),
+          });
+          expect(mut1Res.status).toBe(200);
+          const mut1 = (await mut1Res.json()) as {
+            value: string;
+            invalidatedTables: string[];
+            commitSeq: number;
+            deltaCount: number;
+            invalidationCount: number;
+          };
+          expect(mut1.commitSeq).toBe(1);
+          expect(mut1.deltaCount).toBe(1);
+          expect(mut1.invalidationCount).toBe(0);
+
+          await waitFor(() => roomAEvents.length === 1);
+          await new Promise((r) => setTimeout(r, 40));
+          expect(roomBEvents).toHaveLength(0);
+          expect(titlesBEvents).toHaveLength(0);
+          expect(roomAEvents[0]!.event).toBe(ROW_DIFF_EVENT);
+          const payload1 = roomAEvents[0]!.payload as RowDiffPayload;
+          expect(payload1.ops).toHaveLength(1);
+          expect(payload1.ops[0]!.op).toBe("upsert");
+
+          // 3. Move task from Room A to Room B -> Room A gets remove, Room B gets upsert, titlesB gets invalidate
+          const moveRes = await fetch(`${base}/fn/mutation`, {
+            method: "POST",
+            headers: pubHeaders,
+            body: JSON.stringify({
+              path: "tasks:moveRoom",
+              args: { id: mut1.value, roomId: "room-b" },
+            }),
+          });
+          expect(moveRes.status).toBe(200);
+          await waitFor(
+            () => roomAEvents.length === 2 && roomBEvents.length === 1 && titlesBEvents.length === 1,
+          );
+          expect((roomAEvents[1]!.payload as RowDiffPayload).ops).toEqual([
+            { op: "remove", id: mut1.value },
+          ]);
+          expect((roomBEvents[0]!.payload as RowDiffPayload).ops[0]!.op).toBe("upsert");
+          expect(titlesBEvents[0]!.kind).toBe("invalidate");
+
+          // 4. Rolled-back mutation leaves latestSeq untouched and emits ZERO WS events
+          const failRes = await fetch(`${base}/fn/mutation`, {
+            method: "POST",
+            headers: pubHeaders,
+            body: JSON.stringify({
+              path: "tasks:create",
+              args: { title: "Ghost", roomId: "room-a", fail: true },
+            }),
+          });
+          expect(failRes.status).toBe(500);
+          await new Promise((r) => setTimeout(r, 50));
+          expect(roomAEvents).toHaveLength(2);
+
+          // 5. POST /cdc/ingest with idempotencyKey + deduplication
+          const cdcPayload = {
+            source: "pg-logical",
+            cursor: "0/1A2B3C",
+            idempotencyKey: "pg-batch-42",
+            changes: [
+              {
+                table: "tasks",
+                op: "insert",
+                id: "pg_task_1",
+                before: null,
+                after: {
+                  _id: "pg_task_1",
+                  _creationTime: Date.now(),
+                  title: "From External PG",
+                  done: false,
+                  roomId: "room-a",
+                },
+                ts: Date.now(),
+              },
+            ],
+          };
+          const cdc1Res = await fetch(`${base}/cdc/ingest`, {
+            method: "POST",
+            headers: secHeaders,
+            body: JSON.stringify(cdcPayload),
+          });
+          expect(cdc1Res.status).toBe(200);
+          const cdc1 = (await cdc1Res.json()) as {
+            accepted: number;
+            deduplicated: boolean;
+            commitSeq: number;
+            matchedSubscriptions: number;
+            deltaCount: number;
+            invalidationCount: number;
+          };
+          expect(cdc1.accepted).toBe(1);
+          expect(cdc1.deduplicated).toBe(false);
+          expect(cdc1.commitSeq).toBe(3);
+          expect(cdc1.deltaCount).toBe(1);
+
+          await waitFor(() => roomAEvents.length === 3);
+          expect((roomAEvents[2]!.payload as RowDiffPayload).ops[0]!.id).toBe("pg_task_1");
+
+          // Re-sending identical idempotencyKey deduplicates with zero duplicate WS events
+          const cdc2Res = await fetch(`${base}/cdc/ingest`, {
+            method: "POST",
+            headers: secHeaders,
+            body: JSON.stringify(cdcPayload),
+          });
+          expect(cdc2Res.status).toBe(200);
+          const cdc2 = (await cdc2Res.json()) as {
+            accepted: number;
+            deduplicated: boolean;
+            commitSeq: number;
+            deltaCount: number;
+          };
+          expect(cdc2.accepted).toBe(0);
+          expect(cdc2.deduplicated).toBe(true);
+          expect(cdc2.commitSeq).toBe(3);
+          expect(cdc2.deltaCount).toBe(0);
+          await new Promise((r) => setTimeout(r, 40));
+          expect(roomAEvents).toHaveLength(3);
+
+          // 6. GET /cdc/status & GET /reactivity/stats
+          const statusRes = await fetch(`${base}/cdc/status`, { headers: secHeaders });
+          expect(statusRes.status).toBe(200);
+          const statusBody = (await statusRes.json()) as {
+            latestSeq: number;
+            cursors: Array<{
+              source: string;
+              cursor: string | null;
+              lastIdempotencyKey: string | null;
+              lastSeq: number;
+            }>;
+            reactivity: ReactivityEngineStats;
+          };
+          expect(statusBody.latestSeq).toBe(3);
+          const pgCursor = statusBody.cursors.find((c) => c.source === "pg-logical");
+          expect(pgCursor?.cursor).toBe("0/1A2B3C");
+          expect(pgCursor?.lastIdempotencyKey).toBe("pg-batch-42");
+          expect(pgCursor?.lastSeq).toBe(3);
+          expect(statusBody.reactivity.activeSubscriptions).toBe(3);
+
+          const statsRes = await fetch(`${base}/reactivity/stats`, { headers: secHeaders });
+          expect(statsRes.status).toBe(200);
+          const statsBody = (await statsRes.json()) as ReactivityEngineStats;
+          expect(statsBody.activeSubscriptions).toBe(3);
+          expect(statsBody.totalDeltasPushed).toBeGreaterThanOrEqual(4);
+
+          // 7. POST /db/mutate with optional RowChange[] dispatches targeted row.diff over WS
+          const dbMutRes = await fetch(`${base}/db/mutate`, {
+            method: "POST",
+            headers: secHeaders,
+            body: JSON.stringify({
+              sql: "UPDATE tasks SET title = ? WHERE _id = ?",
+              params: ["SQL Mutated Title", mut1.value],
+              changes: [
+                {
+                  table: "tasks",
+                  op: "update",
+                  id: mut1.value,
+                  before: { _id: mut1.value, title: "Room A Only", done: false, roomId: "room-b" },
+                  after: { _id: mut1.value, title: "SQL Mutated Title", done: false, roomId: "room-b" },
+                  ts: Date.now(),
+                },
+              ],
+            }),
+          });
+          expect(dbMutRes.status).toBe(200);
+          const dbMutBody = (await dbMutRes.json()) as {
+            changes: number;
+            commitSeq: number;
+            deltaCount: number;
+            invalidationCount: number;
+          };
+          expect(dbMutBody.changes).toBe(1);
+          expect(dbMutBody.commitSeq).toBe(4);
+          expect(dbMutBody.deltaCount).toBe(1);
+          await waitFor(() => roomBEvents.length === 2);
+          expect(roomBEvents[1]!.event).toBe(ROW_DIFF_EVENT);
+        } finally {
+          unsubA();
+          unsubB();
+          unsubTitlesB();
+        }
+      } finally {
+        wsClient.disconnect();
+        await dev.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("Phase 3 CDC & reactivity routes work without functionsDir via dev-server ReactivityEngine fallback", async () => {
+    const dev = await startLocalDevServer({
+      port: 0,
+      project: "cdc-standalone",
+      dbPath: ":memory:",
+      functionsDir: false,
+      tickIntervalMs: 0,
+    });
+
+    const base = `${dev.url}/v1/projects/${dev.project}`;
+    const secHeaders = {
+      "content-type": "application/json",
+      authorization: `Bearer ${dev.credentials.secretKey}`,
+    };
+
+    const wsClient = createLiveClient({
+      url: dev.url,
+      project: dev.project,
+      publishableKey: dev.credentials.publishableKey,
+      pingIntervalMs: 0,
+    });
+
+    try {
+      expect(dev.backend).toBeNull();
+
+      // Register a fine-grained subscription via POST /reactivity/subscribe
+      const subRes = await fetch(`${base}/reactivity/subscribe`, {
+        method: "POST",
+        headers: secHeaders,
+        body: JSON.stringify({
+          fnPath: "orders:byOrg",
+          argsKey: '{"orgId":"org_1"}',
+          mode: "row_list",
+          table: "orders",
+          readSet: [
+            {
+              kind: "scan",
+              table: "orders",
+              where: { orgId: "org_1" },
+              resultShape: "list",
+            },
+          ],
+        }),
+      });
+      expect(subRes.status).toBe(200);
+      const spec = (await subRes.json()) as QueryReactivitySpec;
+      expect(spec.mode).toBe("row_list");
+      expect(spec.subscriptionTopic.startsWith("__fn:sub:")).toBe(true);
+
+      const events: LiveEventMessage[] = [];
+      const unsub = wsClient.subscribe(spec.subscriptionTopic, {
+        onEvent: (e) => events.push(e),
+      });
+      await waitFor(() => wsClient.getStatus() === "connected");
+      await new Promise((r) => setTimeout(r, 40));
+
+      try {
+        // Ingest CDC event for org_1 (matches) and org_2 (ignored)
+        const ingRes = await fetch(`${base}/cdc/ingest`, {
+          method: "POST",
+          headers: secHeaders,
+          body: JSON.stringify({
+            source: "postgres",
+            cursor: "lsn:100",
+            idempotencyKey: "k-1",
+            changes: [
+              {
+                table: "orders",
+                op: "insert",
+                id: "ord_1",
+                before: null,
+                after: { _id: "ord_1", orgId: "org_1", total: 99 },
+                ts: Date.now(),
+              },
+              {
+                table: "orders",
+                op: "insert",
+                id: "ord_2",
+                before: null,
+                after: { _id: "ord_2", orgId: "org_2", total: 50 },
+                ts: Date.now(),
+              },
+            ],
+          }),
+        });
+        expect(ingRes.status).toBe(200);
+        const ing = (await ingRes.json()) as { accepted: number; deltaCount: number; commitSeq: number };
+        expect(ing.accepted).toBe(2);
+        expect(ing.deltaCount).toBe(1);
+        expect(ing.commitSeq).toBe(2);
+
+        await waitFor(() => events.length === 1);
+        const payload = events[0]!.payload as RowDiffPayload;
+        expect(payload.ops).toHaveLength(1);
+        expect(payload.ops[0]!.id).toBe("ord_1");
+
+        // Unsubscribe via POST /reactivity/unsubscribe
+        const unregRes = await fetch(`${base}/reactivity/unsubscribe`, {
+          method: "POST",
+          headers: secHeaders,
+          body: JSON.stringify({ subscriptionId: spec.subscriptionId }),
+        });
+        expect(unregRes.status).toBe(200);
+        expect(await unregRes.json()).toEqual({
+          removed: true,
+          subscriptionId: spec.subscriptionId,
+        });
+
+        const statsRes = await fetch(`${base}/reactivity/stats`, { headers: secHeaders });
+        expect(((await statsRes.json()) as ReactivityEngineStats).activeSubscriptions).toBe(0);
+      } finally {
+        unsub();
+      }
+    } finally {
+      wsClient.disconnect();
+      await dev.close();
     }
   });
 });

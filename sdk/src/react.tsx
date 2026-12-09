@@ -31,6 +31,12 @@ import {
   type FunctionReturnType,
 } from "./functions.js";
 import {
+  ROW_DIFF_EVENT,
+  applyRowDiffToCache,
+  isRowDiffPayload,
+  type QueryReactivitySpec,
+} from "./reactivity.js";
+import {
   AndromedusError,
   DurangoLiveError,
   type LiveAuthState,
@@ -331,9 +337,11 @@ export interface UseTypedLiveQueryOptions<TData = unknown>
 /**
  * Reactive live query on top of TanStack Query + Andromedus:
  * - Phase 1 options mode: runs `queryFn` with direct-delta cache patching & topic invalidations.
- * - Phase 2 function mode: pass a typed `FunctionReference` (`api.tasks.list`) and args (or `"skip"`),
- *   and Andromedus automatically tracks read tables, subscribes to `__fn:table:<table>` + `__fn:reload`,
- *   and refetches on live database mutations.
+ * - Phase 2/3 function mode: pass a typed `FunctionReference` (`api.tasks.list`) and args (or `"skip"`).
+ *   When the server returns a Phase 3 `QueryReactivitySpec`, subscribes to the fine-grained
+ *   `__fn:sub:<id>` topic + `__fn:reload` and applies incoming `row.diff` deltas directly to the
+ *   TanStack Query cache with zero extra refetches. Falls back seamlessly to `__fn:table:<table>`
+ *   invalidation when `reactivity` is absent.
  * - Never opens a WebSocket during SSR; connects and subscribes cleanly after client mount.
  */
 export function useLiveQuery<
@@ -369,19 +377,36 @@ export function useLiveQuery(
   const client = useLiveClient({ hub, shardKey, client: explicitClient });
   const queryClient = useQueryClient();
   const [trackedTables, setTrackedTables] = useState<string[]>([]);
+  const [reactivitySpec, setReactivitySpec] = useState<QueryReactivitySpec | null>(null);
+  const reactivitySpecRef = useRef<QueryReactivitySpec | null>(null);
+  reactivitySpecRef.current = reactivitySpec;
 
   const fnPath = isFnMode ? getFunctionPath(firstArg) : "";
   const isSkipped = isFnMode && secondArg === "skip";
   const fnArgs = isFnMode && !isSkipped ? (secondArg ?? {}) : undefined;
   const serializedArgs = isFnMode ? (isSkipped ? "__skip__" : stableSerialize(fnArgs)) : "";
 
-  const prevFnPathRef = useRef(fnPath);
+  const latestFnIdentityRef = useRef<{ fnPath: string; serializedArgs: string }>({
+    fnPath,
+    serializedArgs,
+  });
+  latestFnIdentityRef.current = { fnPath, serializedArgs };
+
+  const prevFnIdentityRef = useRef<{ fnPath: string; serializedArgs: string }>({
+    fnPath,
+    serializedArgs,
+  });
   useEffect(() => {
-    if (prevFnPathRef.current !== fnPath) {
-      prevFnPathRef.current = fnPath;
-      setTrackedTables([]);
+    const prev = prevFnIdentityRef.current;
+    if (prev.fnPath !== fnPath || prev.serializedArgs !== serializedArgs) {
+      if (prev.fnPath !== fnPath) {
+        setTrackedTables([]);
+      }
+      prevFnIdentityRef.current = { fnPath, serializedArgs };
+      reactivitySpecRef.current = null;
+      setReactivitySpec(null);
     }
-  }, [fnPath]);
+  }, [fnPath, serializedArgs]);
 
   const fnQueryKey = useMemo<QueryKey>(
     () => ["andromedus:fn", fnPath, serializedArgs],
@@ -422,19 +447,45 @@ export function useLiveQuery(
       queryKey: fnQueryKey,
       enabled,
       queryFn: async ({ signal }) => {
+        const expectedPath = latestFnIdentityRef.current.fnPath;
+        const expectedArgs = latestFnIdentityRef.current.serializedArgs;
         const res = await client.queryWithMeta(fnRefRef.current!, fnArgsRef.current as any, {
           signal,
         });
-        const nextTables = [...new Set(res.tables)].sort();
-        setTrackedTables((prev) => {
-          if (
-            prev.length === nextTables.length &&
-            prev.every((t, i) => t === nextTables[i])
-          ) {
-            return prev;
-          }
-          return nextTables;
-        });
+        if (
+          latestFnIdentityRef.current.fnPath === expectedPath &&
+          latestFnIdentityRef.current.serializedArgs === expectedArgs
+        ) {
+          const nextSpec = res.reactivity ?? null;
+          reactivitySpecRef.current = nextSpec;
+          setReactivitySpec((prev) => {
+            if (prev === nextSpec) return prev;
+            if (
+              prev &&
+              nextSpec &&
+              prev.subscriptionId === nextSpec.subscriptionId &&
+              prev.subscriptionTopic === nextSpec.subscriptionTopic &&
+              prev.mode === nextSpec.mode &&
+              prev.table === nextSpec.table &&
+              prev.limit === nextSpec.limit &&
+              prev.order?.field === nextSpec.order?.field &&
+              prev.order?.direction === nextSpec.order?.direction
+            ) {
+              return prev;
+            }
+            return nextSpec;
+          });
+          const nextTables = [...new Set(res.tables)].sort();
+          setTrackedTables((prev) => {
+            if (
+              prev.length === nextTables.length &&
+              prev.every((t, i) => t === nextTables[i])
+            ) {
+              return prev;
+            }
+            return nextTables;
+          });
+        }
         return res.value;
       },
     };
@@ -456,11 +507,14 @@ export function useLiveQuery(
   const legacyTopic = legacyOptions?.topic;
   const extraTopicsKey = fnOptions?.topics ? fnOptions.topics.join("\0") : "";
   const trackedTablesKey = trackedTables.join("\0");
+  const reactivityTopic = reactivitySpec?.subscriptionTopic ?? "";
 
   const topicKey = useMemo<string>(() => {
     if (isFnMode) {
       const topics = new Set<string>(["__fn:reload"]);
-      if (trackedTablesKey) {
+      if (reactivityTopic) {
+        topics.add(reactivityTopic);
+      } else if (trackedTablesKey) {
         for (const table of trackedTablesKey.split("\0")) {
           if (table) topics.add(`__fn:table:${table}`);
         }
@@ -474,7 +528,7 @@ export function useLiveQuery(
     }
     if (!legacyTopic) return "";
     return typeof legacyTopic === "string" ? legacyTopic : legacyTopic.join("\0");
-  }, [isFnMode, trackedTablesKey, extraTopicsKey, legacyTopic]);
+  }, [isFnMode, reactivityTopic, trackedTablesKey, extraTopicsKey, legacyTopic]);
 
   const activeSubsRef = useRef<{
     client: DurangoLiveClient | null;
@@ -509,7 +563,27 @@ export function useLiveQuery(
       if (state.subs.has(t)) continue;
       const unsub = client.subscribe(t, {
         onEvent: (msg) => {
-          if (!isFnModeRef.current && msg.kind === "delta" && onEventRef.current) {
+          if (isFnModeRef.current) {
+            const spec = reactivitySpecRef.current;
+            const diffPayload = msg.payload;
+            if (
+              msg.kind === "delta" &&
+              msg.event === ROW_DIFF_EVENT &&
+              spec &&
+              isRowDiffPayload(diffPayload)
+            ) {
+              let handled = false;
+              queryClientRef.current.setQueryData(queryKeyRef.current, (prev: unknown) => {
+                const patched = applyRowDiffToCache(prev, diffPayload, spec);
+                if (patched.handled) {
+                  handled = true;
+                  return patched.next;
+                }
+                return prev;
+              });
+              if (handled) return;
+            }
+          } else if (msg.kind === "delta" && onEventRef.current) {
             let handled = false;
             queryClientRef.current.setQueryData(queryKeyRef.current, (prev: unknown) => {
               const next = onEventRef.current?.(prev, msg);

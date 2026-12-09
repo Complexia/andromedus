@@ -53,17 +53,19 @@ describe("andromedus CLI", () => {
       const h = createTestIo(dir);
       expect(await runCli(["--help"], h.io)).toBe(0);
       const helpText = h.out.join("\n");
-      expect(helpText).toContain("andromedus v0.3.0");
+      expect(helpText).toContain("andromedus v0.4.0");
       expect(helpText).toContain("dev --cloud");
       expect(helpText).toContain("claim [token]");
       expect(helpText).toContain("codegen [--dir <dir>] [--check]");
       expect(helpText).toContain("deploy [--dir <dir>] [--preview <branch>] [--dry-run]");
+      expect(helpText).toContain("cdc sql [--outbox|--wal|--full]");
+      expect(helpText).toContain("cdc status [--shard <key>]");
       expect(helpText).toContain("state incr <key> [delta] [--by <n>] [--shard <key>]");
       expect(helpText).toContain("Console & API keys: https://andromedus.dev");
 
       const v = createTestIo(dir);
       expect(await runCli(["-v"], v.io)).toBe(0);
-      expect(v.out).toEqual(["0.3.0"]);
+      expect(v.out).toEqual(["0.4.0"]);
 
       const c = createTestIo(dir);
       expect(await runCli(["console"], c.io)).toBe(0);
@@ -1107,6 +1109,128 @@ export const greeting = query({
       expect(deployRes.target.project).toBe("base-app-pr-7");
       expect(deployedUrls).toContain("POST https://api.andromedus.dev/v1/projects/base-app-pr-7/schema/apply");
       expect(deployedUrls).toContain("POST https://api.andromedus.dev/v1/projects/base-app-pr-7/manifest");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("Phase 3 cdc sql generates outbox, wal, and full Postgres SQL from schema.ts or --tables and writes --out", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "andromedus-cdc-sql-"));
+    try {
+      expect(await runCli(["init", "--backend", "--project", "cdc-app"], createTestIo(dir).io)).toBe(0);
+
+      // 1. Default (--outbox) from local schema.ts
+      const outboxIo = createTestIo(dir);
+      expect(await runCli(["cdc", "sql", "--outbox"], outboxIo.io)).toBe(0);
+      const outboxSql = outboxIo.out.join("\n");
+      expect(outboxSql).toContain('CREATE TABLE IF NOT EXISTS "public"."_andromedus_outbox"');
+      expect(outboxSql).toContain('CREATE OR REPLACE FUNCTION "public"."andromedus_capture_change"()');
+      expect(outboxSql).toContain('CREATE TRIGGER "andromedus_outbox_tasks"');
+
+      // 2. --wal with custom --schema, --publication, and --tables
+      const walIo = createTestIo(dir);
+      expect(
+        await runCli(
+          [
+            "cdc",
+            "sql",
+            "--wal",
+            "--tables",
+            "tasks,messages",
+            "--schema",
+            "app",
+            "--publication",
+            "custom_pub",
+            "--json",
+          ],
+          walIo.io,
+        ),
+      ).toBe(0);
+      const walRes = JSON.parse(walIo.out.join("\n"));
+      expect(walRes.ok).toBe(true);
+      expect(walRes.mode).toBe("wal");
+      expect(walRes.schema).toBe("app");
+      expect(walRes.publication).toBe("custom_pub");
+      expect(walRes.tables).toEqual(["tasks", "messages"]);
+      expect(walRes.sql).toContain('ALTER TABLE "app"."tasks" REPLICA IDENTITY FULL');
+      expect(walRes.sql).toContain('ALTER TABLE "app"."messages" REPLICA IDENTITY FULL');
+      expect(walRes.sql).toContain('CREATE PUBLICATION "custom_pub" FOR TABLE "app"."tasks", "app"."messages"');
+
+      // 3. --full from schema.ts written to --out file
+      const sqlOutPath = join(dir, "migrations", "andromedus-pg-setup.sql");
+      const fullIo = createTestIo(dir);
+      expect(await runCli(["cdc", "sql", "--full", "--out", sqlOutPath, "--json"], fullIo.io)).toBe(0);
+      const fullRes = JSON.parse(fullIo.out.join("\n"));
+      expect(fullRes.ok).toBe(true);
+      expect(fullRes.mode).toBe("full");
+      expect(fullRes.outPath).toBe(sqlOutPath);
+      expect(existsSync(sqlOutPath)).toBe(true);
+      const fileSql = readFileSync(sqlOutPath, "utf8");
+      expect(fileSql).toContain('CREATE TABLE IF NOT EXISTS "tasks"');
+      expect(fileSql).toContain('CREATE TABLE IF NOT EXISTS "public"."_andromedus_outbox"');
+      expect(fileSql).toContain('CREATE TRIGGER "andromedus_outbox_tasks"');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("Phase 3 cdc status prints change-log sequence, cursors, and reactivity metrics", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "andromedus-cdc-status-"));
+    try {
+      const requestedUrls: string[] = [];
+      const mockFetch = async (input: string | URL | Request) => {
+        const url = String(input);
+        requestedUrls.push(url);
+        if (url.includes("/cdc/status")) {
+          return new Response(
+            JSON.stringify({
+              latestSeq: 128,
+              cursors: [
+                {
+                  source: "postgres_outbox",
+                  cursor: "128",
+                  lastIdempotencyKey: "pg_outbox:125-128",
+                  lastSeq: 128,
+                  updatedAt: 1700000010000,
+                },
+              ],
+              reactivity: {
+                activeSubscriptions: 14,
+                indexedTables: 3,
+                totalChangesProcessed: 250,
+                totalDeltasPushed: 210,
+                totalInvalidationsPushed: 5,
+                totalSkippedNonMatching: 35,
+              },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response("not found", { status: 404 });
+      };
+
+      const env = {
+        ANDROMEDUS_URL: "https://api.andromedus.dev",
+        ANDROMEDUS_PROJECT: "acme",
+        ANDROMEDUS_SECRET_KEY: "and_sec_cdc",
+      };
+
+      const humanIo = createTestIo(dir, env);
+      expect(await runCli(["cdc", "status"], { ...humanIo.io, fetch: mockFetch })).toBe(0);
+      const humanOut = humanIo.out.join("\n");
+      expect(humanOut).toContain("Latest change-log seq: 128");
+      expect(humanOut).toContain("postgres_outbox");
+      expect(humanOut).toContain("Active subscriptions:  14");
+      expect(humanOut).toContain("Deltas pushed:         210");
+      expect(humanOut).toContain("Invalidations pushed:  5");
+      expect(humanOut).toContain("Skipped non-matching:  35");
+
+      const jsonIo = createTestIo(dir, env);
+      expect(await runCli(["cdc", "status", "--shard", "org_1", "--json"], { ...jsonIo.io, fetch: mockFetch })).toBe(0);
+      const parsed = JSON.parse(jsonIo.out.join("\n"));
+      expect(parsed.latestSeq).toBe(128);
+      expect(parsed.reactivity.totalDeltasPushed).toBe(210);
+      expect(requestedUrls[1]).toBe("https://api.andromedus.dev/v1/projects/acme/cdc/status?shardKey=org_1");
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

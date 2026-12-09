@@ -10,6 +10,13 @@ import {
   type SchemaSnapshot,
   type TableSnapshot,
 } from "./schema.js";
+import type { CdcIngestResult, CdcIngestTarget } from "./postgres.js";
+import type {
+  ReactivityEngineStats,
+  ReactivityMode,
+  RegisterSubscriptionInput,
+  RowChange,
+} from "./reactivity.js";
 import {
   AndromedusError,
   LEGACY_WEBHOOK_SIGNATURE_HEADER,
@@ -306,6 +313,53 @@ export interface AndromedusDbClient {
   ) => Promise<DbMutateResult>;
 }
 
+export interface CdcCursorInfo {
+  source: string;
+  cursor: string | null;
+  lastIdempotencyKey: string | null;
+  lastSeq: number;
+  updatedAt: number;
+}
+
+export interface CdcStatusResult {
+  latestSeq: number;
+  cursors: CdcCursorInfo[];
+  reactivity: ReactivityEngineStats;
+}
+
+export interface AndromedusCdcClient extends CdcIngestTarget {
+  ingest: (
+    input: {
+      changes: readonly RowChange[];
+      source?: string;
+      cursor?: string;
+      idempotencyKey?: string;
+    },
+    opts?: LiveRoutingOptions,
+  ) => Promise<CdcIngestResult>;
+  status: (opts?: LiveRoutingOptions) => Promise<CdcStatusResult>;
+}
+
+export interface ReactiveSubscriptionRegistrationResult {
+  subscriptionId: string;
+  subscriptionTopic: string;
+  mode: ReactivityMode;
+  tables: string[];
+  expiresAt?: number;
+}
+
+export interface AndromedusReactivityClient {
+  subscribe: (
+    spec: RegisterSubscriptionInput,
+    opts?: LiveRoutingOptions,
+  ) => Promise<ReactiveSubscriptionRegistrationResult>;
+  unsubscribe: (
+    subscriptionId: string,
+    opts?: LiveRoutingOptions,
+  ) => Promise<{ removed: boolean; subscriptionId: string }>;
+  stats: (opts?: LiveRoutingOptions) => Promise<ReactivityEngineStats>;
+}
+
 function toRuntimeSchemaSnapshot(input: SchemaApplyInput): RuntimeSchemaSnapshot {
   const snap = isSchemaDefinition(input) ? input.toSnapshot() : input;
   if (!snap || typeof snap !== "object") {
@@ -381,6 +435,8 @@ export class AndromedusServer {
   readonly schema: AndromedusSchemaClient;
   readonly manifest: AndromedusManifestClient;
   readonly db: AndromedusDbClient;
+  readonly cdc: AndromedusCdcClient;
+  readonly reactivity: AndromedusReactivityClient;
 
   constructor(options: AndromedusServerOptions) {
     if (!options?.secretKey || typeof options.secretKey !== "string") {
@@ -798,6 +854,50 @@ export class AndromedusServer {
           },
           opts,
         ),
+    };
+
+    this.cdc = {
+      ingest: (
+        input: {
+          changes: readonly RowChange[];
+          source?: string;
+          cursor?: string;
+          idempotencyKey?: string;
+        },
+        opts?: LiveRoutingOptions,
+      ) =>
+        this.request<CdcIngestResult>(
+          "POST",
+          "/cdc/ingest",
+          {
+            changes: input.changes,
+            source: input.source,
+            cursor: input.cursor,
+            idempotencyKey: input.idempotencyKey,
+          },
+          opts,
+        ),
+      status: (opts?: LiveRoutingOptions) =>
+        this.request<CdcStatusResult>("GET", "/cdc/status", undefined, opts),
+    };
+
+    this.reactivity = {
+      subscribe: (spec: RegisterSubscriptionInput, opts?: LiveRoutingOptions) =>
+        this.request<ReactiveSubscriptionRegistrationResult>(
+          "POST",
+          "/reactivity/subscribe",
+          { ...spec },
+          opts,
+        ),
+      unsubscribe: (subscriptionId: string, opts?: LiveRoutingOptions) =>
+        this.request<{ removed: boolean; subscriptionId: string }>(
+          "POST",
+          "/reactivity/unsubscribe",
+          { subscriptionId },
+          opts,
+        ),
+      stats: (opts?: LiveRoutingOptions) =>
+        this.request<ReactivityEngineStats>("GET", "/reactivity/stats", undefined, opts),
     };
   }
 
@@ -1234,7 +1334,50 @@ export {
   type AndromedusSchemaClient as DurangoLiveSchemaClient,
   type AndromedusManifestClient as DurangoLiveManifestClient,
   type AndromedusDbClient as DurangoLiveDbClient,
+  type AndromedusCdcClient as DurangoLiveCdcClient,
+  type AndromedusReactivityClient as DurangoLiveReactivityClient,
 };
+
+export {
+  ROW_DIFF_EVENT,
+  ReactivityEngine,
+  applyRowDiffToCache,
+  isRowDiffPayload,
+  matchesReadDependency,
+  type QueryReactivitySpec,
+  type ReadDependency,
+  type ReactivityEngineStats,
+  type ReactivityMode,
+  type RegisterSubscriptionInput,
+  type RowChange,
+  type RowDiffOp,
+  type RowDiffPayload,
+} from "./reactivity.js";
+
+export {
+  PostgresOutboxRelay,
+  PostgresWalCdcProcessor,
+  attachPostgresOutboxTriggersSql,
+  createPostgresOutboxRelay,
+  createPostgresWalCdcProcessor,
+  decodePgOutputMessage,
+  decodeWal2JsonMessage,
+  formatLsn,
+  generatePostgresFullSetupSql,
+  generatePostgresOutboxSql,
+  generatePostgresPublicationSql,
+  parseLsn,
+  type CdcIngestInput,
+  type CdcIngestResult,
+  type CdcIngestTarget,
+  type PostgresFullSetupSqlOptions,
+  type PostgresOutboxRelayOptions,
+  type PostgresOutboxSqlOptions,
+  type PostgresPublicationSqlOptions,
+  type PostgresQueryExecutor,
+  type PostgresTriggerSqlOptions,
+  type PostgresWalCdcProcessorOptions,
+} from "./postgres.js";
 
 export {
   VALIDATOR_SYMBOL,

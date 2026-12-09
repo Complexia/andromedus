@@ -7,6 +7,7 @@ import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import type { FilterExpression, FilterValueExpr, IndexRangeOp } from "./functions.js";
+import type { RowChange } from "./reactivity.js";
 import {
   diffSchemas,
   validateTableName,
@@ -205,6 +206,34 @@ export interface DevExportSnapshot {
   kv: StoredKvRow[];
 }
 
+export interface AppRecordChangesOptions {
+  source?: string;
+  cursor?: string | null;
+  idempotencyKey?: string | null;
+}
+
+export interface AppRecordChangesResult {
+  accepted: number;
+  deduplicated: boolean;
+  commitSeq: number;
+}
+
+export interface StoredCdcCursor {
+  source: string;
+  cursor: string | null;
+  lastIdempotencyKey: string | null;
+  lastSeq: number;
+  updatedAt: number;
+}
+
+export interface AppChangeLogStatus {
+  latestSeq: number;
+  cursors: StoredCdcCursor[];
+}
+
+const MAX_CHANGE_LOG_ROWS = 5_000;
+const MAX_CDC_DEDUP_ROWS = 10_000;
+
 export interface DevStorage {
   readonly backend: DevStorageBackend;
   readonly path: string;
@@ -307,12 +336,26 @@ export interface DevStorage {
   appInsert(table: string, doc: Record<string, unknown>): Record<string, unknown>;
   appGet(table: string, id: string): Record<string, unknown> | null;
   appPatch(table: string, id: string, patch: Record<string, unknown>): Record<string, unknown>;
+  appPatchWithBefore(
+    table: string,
+    id: string,
+    patch: Record<string, unknown>,
+  ): { before: Record<string, unknown>; after: Record<string, unknown> };
   appReplace(table: string, id: string, doc: Record<string, unknown>): Record<string, unknown>;
+  appReplaceWithBefore(
+    table: string,
+    id: string,
+    doc: Record<string, unknown>,
+  ): { before: Record<string, unknown>; after: Record<string, unknown> };
   appDelete(table: string, id: string): boolean;
+  appDeleteWithBefore(table: string, id: string): Record<string, unknown> | null;
   appQuery(table: string, plan?: AppQueryPlan): AppQueryResult;
   appSqlQuery(sql: string, params?: readonly unknown[]): AppSqlQueryResult;
   appSqlMutate(sql: string, params?: readonly unknown[]): AppSqlMutateResult;
   appRunInTransaction<T>(fn: () => Promise<T> | T): Promise<T>;
+  appRecordChanges(changes: readonly RowChange[], opts?: AppRecordChangesOptions): AppRecordChangesResult;
+  appGetChangeLogStatus(): AppChangeLogStatus;
+  appListChangesSince(sinceSeq: number, limit?: number): RowChange[];
   exportSnapshot(): DevExportSnapshot;
 
   close(): void;
@@ -1016,6 +1059,33 @@ class SqliteDevStorage implements DevStorage {
         version TEXT NOT NULL,
         manifest TEXT NOT NULL,
         updated_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS dev_change_log (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        table_name TEXT NOT NULL,
+        op TEXT NOT NULL,
+        row_id TEXT NOT NULL,
+        before_json TEXT,
+        after_json TEXT,
+        source TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS dev_change_log_table_seq
+        ON dev_change_log(table_name, seq);
+
+      CREATE TABLE IF NOT EXISTS dev_cdc_cursors (
+        source TEXT PRIMARY KEY,
+        cursor TEXT,
+        last_idempotency_key TEXT,
+        last_seq INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS dev_cdc_dedup (
+        idempotency_key TEXT PRIMARY KEY,
+        commit_seq INTEGER NOT NULL,
+        created_at INTEGER NOT NULL
       );
     `);
   }
@@ -2088,7 +2158,11 @@ class SqliteDevStorage implements DevStorage {
     return deserializeSqlRow(row, tableSnap);
   }
 
-  appPatch(table: string, id: string, patch: Record<string, unknown>): Record<string, unknown> {
+  appPatchWithBefore(
+    table: string,
+    id: string,
+    patch: Record<string, unknown>,
+  ): { before: Record<string, unknown>; after: Record<string, unknown> } {
     const tableSnap = this.ensureAppTableExists(table);
     const existing = this.appGet(table, id);
     if (!existing) {
@@ -2128,10 +2202,18 @@ class SqliteDevStorage implements DevStorage {
       }
     }
 
-    return this.appGet(table, id)!;
+    return { before: existing, after: this.appGet(table, id)! };
   }
 
-  appReplace(table: string, id: string, doc: Record<string, unknown>): Record<string, unknown> {
+  appPatch(table: string, id: string, patch: Record<string, unknown>): Record<string, unknown> {
+    return this.appPatchWithBefore(table, id, patch).after;
+  }
+
+  appReplaceWithBefore(
+    table: string,
+    id: string,
+    doc: Record<string, unknown>,
+  ): { before: Record<string, unknown>; after: Record<string, unknown> } {
     const tableSnap = this.ensureAppTableExists(table);
     const existing = this.appGet(table, id);
     if (!existing) {
@@ -2170,21 +2252,25 @@ class SqliteDevStorage implements DevStorage {
       }
     }
 
-    return this.appGet(table, id)!;
+    return { before: existing, after: this.appGet(table, id)! };
   }
 
-  appDelete(table: string, id: string): boolean {
-    this.ensureAppTableExists(table);
-    const existing = this.all<{ _id: string }>(
-      `SELECT ${quoteSqlIdent("_id")} FROM ${quoteSqlIdent(table)} WHERE ${quoteSqlIdent("_id")} = ? LIMIT 1`,
-      id,
-    )[0];
-    if (!existing) return false;
+  appReplace(table: string, id: string, doc: Record<string, unknown>): Record<string, unknown> {
+    return this.appReplaceWithBefore(table, id, doc).after;
+  }
+
+  appDeleteWithBefore(table: string, id: string): Record<string, unknown> | null {
+    const existing = this.appGet(table, id);
+    if (!existing) return null;
     this.run(
       `DELETE FROM ${quoteSqlIdent(table)} WHERE ${quoteSqlIdent("_id")} = ?`,
       id,
     );
-    return true;
+    return existing;
+  }
+
+  appDelete(table: string, id: string): boolean {
+    return this.appDeleteWithBefore(table, id) !== null;
   }
 
   appQuery(table: string, plan?: AppQueryPlan): AppQueryResult {
@@ -2365,6 +2451,170 @@ class SqliteDevStorage implements DevStorage {
     }
   }
 
+  private latestChangeLogSeq(): number {
+    const row = this.all<{ seq: number | null }>(`SELECT MAX(seq) AS seq FROM dev_change_log`)[0];
+    return row && typeof row.seq === "number" ? Number(row.seq) : 0;
+  }
+
+  appRecordChanges(
+    changes: readonly RowChange[],
+    opts?: AppRecordChangesOptions,
+  ): AppRecordChangesResult {
+    const now = Date.now();
+    const idempotencyKey =
+      typeof opts?.idempotencyKey === "string" && opts.idempotencyKey.trim().length > 0
+        ? opts.idempotencyKey.trim()
+        : null;
+    const explicitSource =
+      typeof opts?.source === "string" && opts.source.trim().length > 0
+        ? opts.source.trim()
+        : null;
+    const logSource = explicitSource ?? "mutation";
+    const cursor = typeof opts?.cursor === "string" ? opts.cursor : null;
+
+    if (idempotencyKey !== null) {
+      const existing = this.all<{ commit_seq: number }>(
+        `SELECT commit_seq FROM dev_cdc_dedup WHERE idempotency_key = ?`,
+        idempotencyKey,
+      )[0];
+      if (existing) {
+        return {
+          accepted: 0,
+          deduplicated: true,
+          commitSeq: Number(existing.commit_seq),
+        };
+      }
+    }
+
+    for (const change of changes) {
+      const beforeJson =
+        change.before !== null && change.before !== undefined ? JSON.stringify(change.before) : null;
+      const afterJson =
+        change.after !== null && change.after !== undefined ? JSON.stringify(change.after) : null;
+      const createdAt =
+        typeof change.ts === "number" && Number.isFinite(change.ts) ? Math.floor(change.ts) : now;
+      this.run(
+        `INSERT INTO dev_change_log (table_name, op, row_id, before_json, after_json, source, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        change.table,
+        change.op,
+        change.id,
+        beforeJson,
+        afterJson,
+        logSource,
+        createdAt,
+      );
+    }
+
+    const commitSeq = this.latestChangeLogSeq();
+
+    if (changes.length > 0) {
+      this.run(
+        `DELETE FROM dev_change_log WHERE seq <= (
+          SELECT seq FROM dev_change_log ORDER BY seq DESC LIMIT 1 OFFSET ?
+        )`,
+        MAX_CHANGE_LOG_ROWS,
+      );
+    }
+
+    if (idempotencyKey !== null) {
+      this.run(
+        `INSERT INTO dev_cdc_dedup (idempotency_key, commit_seq, created_at) VALUES (?, ?, ?)`,
+        idempotencyKey,
+        commitSeq,
+        now,
+      );
+      this.run(
+        `DELETE FROM dev_cdc_dedup WHERE rowid <= (
+          SELECT rowid FROM dev_cdc_dedup ORDER BY rowid DESC LIMIT 1 OFFSET ?
+        )`,
+        MAX_CDC_DEDUP_ROWS,
+      );
+    }
+
+    if (explicitSource !== null) {
+      this.run(
+        `INSERT INTO dev_cdc_cursors (source, cursor, last_idempotency_key, last_seq, updated_at)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(source) DO UPDATE SET
+           cursor = COALESCE(excluded.cursor, dev_cdc_cursors.cursor),
+           last_idempotency_key = COALESCE(excluded.last_idempotency_key, dev_cdc_cursors.last_idempotency_key),
+           last_seq = excluded.last_seq,
+           updated_at = excluded.updated_at`,
+        explicitSource,
+        cursor,
+        idempotencyKey,
+        commitSeq,
+        now,
+      );
+    }
+
+    return {
+      accepted: changes.length,
+      deduplicated: false,
+      commitSeq,
+    };
+  }
+
+  appGetChangeLogStatus(): AppChangeLogStatus {
+    const latestSeq = this.latestChangeLogSeq();
+    const rows = this.all<{
+      source: string;
+      cursor: string | null;
+      last_idempotency_key: string | null;
+      last_seq: number;
+      updated_at: number;
+    }>(
+      `SELECT source, cursor, last_idempotency_key, last_seq, updated_at
+       FROM dev_cdc_cursors
+       ORDER BY source ASC`,
+    );
+    return {
+      latestSeq,
+      cursors: rows.map((r) => ({
+        source: r.source,
+        cursor: r.cursor,
+        lastIdempotencyKey: r.last_idempotency_key,
+        lastSeq: Number(r.last_seq),
+        updatedAt: Number(r.updated_at),
+      })),
+    };
+  }
+
+  appListChangesSince(sinceSeq: number, limit = 500): RowChange[] {
+    const floor = Number.isFinite(sinceSeq) ? Math.floor(sinceSeq) : 0;
+    const cap =
+      typeof limit === "number" && Number.isFinite(limit) && limit > 0
+        ? Math.min(MAX_CHANGE_LOG_ROWS, Math.floor(limit))
+        : 500;
+    const rows = this.all<{
+      seq: number;
+      table_name: string;
+      op: string;
+      row_id: string;
+      before_json: string | null;
+      after_json: string | null;
+      created_at: number;
+    }>(
+      `SELECT seq, table_name, op, row_id, before_json, after_json, created_at
+       FROM dev_change_log
+       WHERE seq > ?
+       ORDER BY seq ASC
+       LIMIT ?`,
+      floor,
+      cap,
+    );
+    return rows.map((r) => ({
+      table: r.table_name,
+      op: r.op as RowChange["op"],
+      id: r.row_id,
+      before: r.before_json !== null ? (JSON.parse(r.before_json) as Record<string, unknown>) : null,
+      after: r.after_json !== null ? (JSON.parse(r.after_json) as Record<string, unknown>) : null,
+      commitSeq: Number(r.seq),
+      ts: Number(r.created_at),
+    }));
+  }
+
   exportSnapshot(): DevExportSnapshot {
     const schemaInfo = this.appGetSchema();
     const tables: Record<string, Record<string, unknown>[]> = {};
@@ -2419,10 +2669,28 @@ class SqliteDevStorage implements DevStorage {
 // JSON file fallback storage (for Node 18-21 without built-in SQLite)
 // ---------------------------------------------------------------------------
 
+interface StoredChangeLogRow {
+  seq: number;
+  table: string;
+  op: RowChange["op"];
+  id: string;
+  before: Record<string, unknown> | null;
+  after: Record<string, unknown> | null;
+  source: string;
+  createdAt: number;
+}
+
+interface StoredCdcDedupRow {
+  idempotencyKey: string;
+  commitSeq: number;
+  createdAt: number;
+}
+
 interface JsonStorageSnapshot {
   version: 1;
   nextLogId: number;
   nextWorkflowEventId: number;
+  latestChangeSeq: number;
   topicSeq: Record<string, number>;
   events: StoredEventRow[];
   kv: StoredKvRow[];
@@ -2436,6 +2704,9 @@ interface JsonStorageSnapshot {
   appSchema: { version: number; snapshot: SchemaSnapshot | null; updatedAt: number | null };
   appManifest: { version: string | null; updatedAt: number | null; manifest: Record<string, unknown> | null };
   appTables: Record<string, Record<string, unknown>[]>;
+  changeLog: StoredChangeLogRow[];
+  cdcCursors: StoredCdcCursor[];
+  cdcDedup: StoredCdcDedupRow[];
 }
 
 function emptyJsonSnapshot(): JsonStorageSnapshot {
@@ -2443,6 +2714,7 @@ function emptyJsonSnapshot(): JsonStorageSnapshot {
     version: 1,
     nextLogId: 1,
     nextWorkflowEventId: 1,
+    latestChangeSeq: 0,
     topicSeq: {},
     events: [],
     kv: [],
@@ -2456,6 +2728,9 @@ function emptyJsonSnapshot(): JsonStorageSnapshot {
     appSchema: { version: 0, snapshot: null, updatedAt: null },
     appManifest: { version: null, updatedAt: null, manifest: null },
     appTables: {},
+    changeLog: [],
+    cdcCursors: [],
+    cdcDedup: [],
   };
 }
 
@@ -3141,7 +3416,11 @@ class JsonDevStorage implements DevStorage {
     return found ? structuredClone(found) : null;
   }
 
-  appPatch(table: string, id: string, patch: Record<string, unknown>): Record<string, unknown> {
+  appPatchWithBefore(
+    table: string,
+    id: string,
+    patch: Record<string, unknown>,
+  ): { before: Record<string, unknown>; after: Record<string, unknown> } {
     const { rows, snap } = this.ensureJsonTable(table);
     const idx = rows.findIndex((r) => r._id === id);
     if (idx === -1) {
@@ -3152,6 +3431,7 @@ class JsonDevStorage implements DevStorage {
       );
     }
     const existing = rows[idx]!;
+    const before = structuredClone(existing);
     const next: Record<string, unknown> = structuredClone(existing);
     const colNames = snap ? new Set(snap.columns.map((c) => c.name)) : null;
 
@@ -3168,10 +3448,18 @@ class JsonDevStorage implements DevStorage {
     this.assertJsonUniqueConstraints(table, snap, rows, next, id);
     rows[idx] = next;
     this.persist();
-    return structuredClone(next);
+    return { before, after: structuredClone(next) };
   }
 
-  appReplace(table: string, id: string, doc: Record<string, unknown>): Record<string, unknown> {
+  appPatch(table: string, id: string, patch: Record<string, unknown>): Record<string, unknown> {
+    return this.appPatchWithBefore(table, id, patch).after;
+  }
+
+  appReplaceWithBefore(
+    table: string,
+    id: string,
+    doc: Record<string, unknown>,
+  ): { before: Record<string, unknown>; after: Record<string, unknown> } {
     const { rows, snap } = this.ensureJsonTable(table);
     const idx = rows.findIndex((r) => r._id === id);
     if (idx === -1) {
@@ -3182,6 +3470,7 @@ class JsonDevStorage implements DevStorage {
       );
     }
     const existing = rows[idx]!;
+    const before = structuredClone(existing);
     const next: Record<string, unknown> = {
       _id: existing._id,
       _creationTime: existing._creationTime,
@@ -3206,16 +3495,25 @@ class JsonDevStorage implements DevStorage {
     this.assertJsonUniqueConstraints(table, snap, rows, next, id);
     rows[idx] = next;
     this.persist();
-    return structuredClone(next);
+    return { before, after: structuredClone(next) };
+  }
+
+  appReplace(table: string, id: string, doc: Record<string, unknown>): Record<string, unknown> {
+    return this.appReplaceWithBefore(table, id, doc).after;
+  }
+
+  appDeleteWithBefore(table: string, id: string): Record<string, unknown> | null {
+    const { rows } = this.ensureJsonTable(table);
+    const idx = rows.findIndex((r) => r._id === id);
+    if (idx === -1) return null;
+    const before = structuredClone(rows[idx]!);
+    rows.splice(idx, 1);
+    this.persist();
+    return before;
   }
 
   appDelete(table: string, id: string): boolean {
-    const { rows } = this.ensureJsonTable(table);
-    const idx = rows.findIndex((r) => r._id === id);
-    if (idx === -1) return false;
-    rows.splice(idx, 1);
-    this.persist();
-    return true;
+    return this.appDeleteWithBefore(table, id) !== null;
   }
 
   appQuery(table: string, plan?: AppQueryPlan): AppQueryResult {
@@ -3298,6 +3596,122 @@ class JsonDevStorage implements DevStorage {
     } finally {
       releaseLock();
     }
+  }
+
+  appRecordChanges(
+    changes: readonly RowChange[],
+    opts?: AppRecordChangesOptions,
+  ): AppRecordChangesResult {
+    const now = Date.now();
+    const idempotencyKey =
+      typeof opts?.idempotencyKey === "string" && opts.idempotencyKey.trim().length > 0
+        ? opts.idempotencyKey.trim()
+        : null;
+    const explicitSource =
+      typeof opts?.source === "string" && opts.source.trim().length > 0
+        ? opts.source.trim()
+        : null;
+    const logSource = explicitSource ?? "mutation";
+    const cursor = typeof opts?.cursor === "string" ? opts.cursor : null;
+
+    if (idempotencyKey !== null) {
+      const existing = this.data.cdcDedup.find((d) => d.idempotencyKey === idempotencyKey);
+      if (existing) {
+        return {
+          accepted: 0,
+          deduplicated: true,
+          commitSeq: existing.commitSeq,
+        };
+      }
+    }
+
+    for (const change of changes) {
+      const seq = ++this.data.latestChangeSeq;
+      const createdAt =
+        typeof change.ts === "number" && Number.isFinite(change.ts) ? Math.floor(change.ts) : now;
+      this.data.changeLog.push({
+        seq,
+        table: change.table,
+        op: change.op,
+        id: change.id,
+        before: change.before !== null && change.before !== undefined ? structuredClone(change.before) : null,
+        after: change.after !== null && change.after !== undefined ? structuredClone(change.after) : null,
+        source: logSource,
+        createdAt,
+      });
+    }
+
+    if (this.data.changeLog.length > MAX_CHANGE_LOG_ROWS) {
+      this.data.changeLog.splice(0, this.data.changeLog.length - MAX_CHANGE_LOG_ROWS);
+    }
+
+    const commitSeq = this.data.latestChangeSeq;
+
+    if (idempotencyKey !== null) {
+      this.data.cdcDedup.push({ idempotencyKey, commitSeq, createdAt: now });
+      if (this.data.cdcDedup.length > MAX_CDC_DEDUP_ROWS) {
+        this.data.cdcDedup.splice(0, this.data.cdcDedup.length - MAX_CDC_DEDUP_ROWS);
+      }
+    }
+
+    if (explicitSource !== null) {
+      const idx = this.data.cdcCursors.findIndex((c) => c.source === explicitSource);
+      if (idx !== -1) {
+        const prev = this.data.cdcCursors[idx]!;
+        this.data.cdcCursors[idx] = {
+          source: explicitSource,
+          cursor: cursor !== null ? cursor : prev.cursor,
+          lastIdempotencyKey: idempotencyKey !== null ? idempotencyKey : prev.lastIdempotencyKey,
+          lastSeq: commitSeq,
+          updatedAt: now,
+        };
+      } else {
+        this.data.cdcCursors.push({
+          source: explicitSource,
+          cursor,
+          lastIdempotencyKey: idempotencyKey,
+          lastSeq: commitSeq,
+          updatedAt: now,
+        });
+      }
+    }
+
+    this.persist();
+    return {
+      accepted: changes.length,
+      deduplicated: false,
+      commitSeq,
+    };
+  }
+
+  appGetChangeLogStatus(): AppChangeLogStatus {
+    return {
+      latestSeq: this.data.latestChangeSeq,
+      cursors: [...this.data.cdcCursors]
+        .sort((a, b) => (a.source < b.source ? -1 : a.source > b.source ? 1 : 0))
+        .map((c) => ({ ...c })),
+    };
+  }
+
+  appListChangesSince(sinceSeq: number, limit = 500): RowChange[] {
+    const floor = Number.isFinite(sinceSeq) ? Math.floor(sinceSeq) : 0;
+    const cap =
+      typeof limit === "number" && Number.isFinite(limit) && limit > 0
+        ? Math.min(MAX_CHANGE_LOG_ROWS, Math.floor(limit))
+        : 500;
+    return this.data.changeLog
+      .filter((r) => r.seq > floor)
+      .sort((a, b) => a.seq - b.seq)
+      .slice(0, cap)
+      .map((r) => ({
+        table: r.table,
+        op: r.op,
+        id: r.id,
+        before: r.before !== null ? structuredClone(r.before) : null,
+        after: r.after !== null ? structuredClone(r.after) : null,
+        commitSeq: r.seq,
+        ts: r.createdAt,
+      }));
   }
 
   exportSnapshot(): DevExportSnapshot {

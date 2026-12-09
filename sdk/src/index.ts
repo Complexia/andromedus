@@ -41,6 +41,17 @@ export {
 export type { Id } from "./values.js";
 
 export {
+  ROW_DIFF_EVENT,
+  applyRowDiffToCache,
+  isRowDiffPayload,
+  type QueryReactivitySpec,
+  type ReactivityMode,
+  type RowChange,
+  type RowDiffOp,
+  type RowDiffPayload,
+} from "./reactivity.js";
+
+export {
   AndromedusError,
   DurangoLiveError,
   LEGACY_WEBHOOK_SIGNATURE_HEADER,

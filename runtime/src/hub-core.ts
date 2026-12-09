@@ -8,6 +8,15 @@ import {
 } from "./auth";
 import { resolveProjectLimits } from "./limits";
 import {
+  EdgeReactivityRegistry,
+  SUBSCRIPTION_TOPIC_PREFIX,
+  type QueryReactivitySpec,
+  type ReactivityMode,
+  type ReactivityStats,
+  type RegisterReactivityInput,
+  type RowChange,
+} from "./reactivity";
+import {
   diffAndCompileSqliteSchema,
   validateSchemaSnapshot,
   validateTableName,
@@ -86,6 +95,13 @@ const DURATION_RE =
 const MAX_DB_MUTATE_STATEMENTS = 100;
 const MAX_DB_PARAMS_PER_STATEMENT = 500;
 const MAX_MANIFEST_VERSION_LENGTH = 128;
+const MAX_CHANGE_LOG_ROWS = 5_000;
+const MAX_CDC_DEDUP_ROWS = 10_000;
+const MAX_CDC_BATCH_SIZE = 500;
+const MAX_CDC_SOURCE_LENGTH = 128;
+const MAX_CDC_CURSOR_LENGTH = 512;
+const MAX_CDC_IDEMPOTENCY_KEY_LENGTH = 256;
+const VALID_ROW_CHANGE_OPS = new Set(["insert", "update", "delete"]);
 
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
@@ -676,6 +692,44 @@ export interface StandaloneHubCoreDeps {
   workflowHandlers?: Map<string, WorkflowHandler>;
 }
 
+export interface CdcIngestInput {
+  changes: RowChange[];
+  source?: string;
+  cursor?: string | null;
+  idempotencyKey?: string;
+}
+
+export interface CdcIngestResult {
+  accepted: number;
+  deduplicated: boolean;
+  commitSeq: number;
+  matchedSubscriptions: number;
+  deltaCount: number;
+  invalidationCount: number;
+}
+
+export interface CdcCursorEntry {
+  source: string;
+  cursor: string | null;
+  lastIdempotencyKey: string | null;
+  lastSeq: number;
+  updatedAt: number;
+}
+
+export interface CdcStatusResult {
+  latestSeq: number;
+  cursors: CdcCursorEntry[];
+  reactivity: ReactivityStats;
+}
+
+export interface ReactiveSubscriptionRegistrationResult {
+  subscriptionId: string;
+  subscriptionTopic: string;
+  mode: ReactivityMode;
+  tables: string[];
+  expiresAt: number;
+}
+
 export class StandaloneLiveHubCore {
   private readonly sql: LiveSql;
   private readonly sockets: LiveSocketPool;
@@ -685,6 +739,8 @@ export class StandaloneLiveHubCore {
   private readonly jobHandlers: Map<string, LocalJobHandler>;
   private readonly queueHandlers: Map<string, LocalQueueDefinition>;
   private readonly workflowHandlers: Map<string, WorkflowHandler>;
+  private readonly reactivity: EdgeReactivityRegistry;
+  private reactivityHydrated = false;
   private context: LiveHubRuntimeContext;
   private schemaInitialized = false;
 
@@ -697,6 +753,7 @@ export class StandaloneLiveHubCore {
     this.jobHandlers = deps.jobHandlers ?? new Map();
     this.queueHandlers = deps.queueHandlers ?? new Map();
     this.workflowHandlers = deps.workflowHandlers ?? new Map();
+    this.reactivity = new EdgeReactivityRegistry(() => this.now());
     this.context = deps.context ?? defaultRuntimeContext();
   }
 
@@ -891,6 +948,49 @@ export class StandaloneLiveHubCore {
         manifest_json TEXT NOT NULL,
         updated_at INTEGER NOT NULL
       )
+    `);
+    this.sql.exec(`
+      CREATE TABLE IF NOT EXISTS _live_change_log (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        table_name TEXT NOT NULL,
+        op TEXT NOT NULL,
+        row_id TEXT NOT NULL,
+        before_json TEXT,
+        after_json TEXT,
+        source TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+      )
+    `);
+    this.sql.exec(`
+      CREATE INDEX IF NOT EXISTS _live_change_log_table_seq
+      ON _live_change_log(table_name, seq)
+    `);
+    this.sql.exec(`
+      CREATE TABLE IF NOT EXISTS _live_cdc_cursors (
+        source TEXT PRIMARY KEY,
+        cursor TEXT,
+        last_idempotency_key TEXT,
+        last_seq INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      )
+    `);
+    this.sql.exec(`
+      CREATE TABLE IF NOT EXISTS _live_cdc_dedup (
+        idempotency_key TEXT PRIMARY KEY,
+        commit_seq INTEGER NOT NULL,
+        created_at INTEGER NOT NULL
+      )
+    `);
+    this.sql.exec(`
+      CREATE TABLE IF NOT EXISTS _live_reactive_subs (
+        id TEXT PRIMARY KEY,
+        spec_json TEXT NOT NULL,
+        expires_at INTEGER NOT NULL
+      )
+    `);
+    this.sql.exec(`
+      CREATE INDEX IF NOT EXISTS _live_reactive_subs_expires
+      ON _live_reactive_subs(expires_at)
     `);
 
     this.schemaInitialized = true;
@@ -1184,6 +1284,9 @@ export class StandaloneLiveHubCore {
       }
 
       const latest = this.latestSeq(topic);
+      if (topic.startsWith(SUBSCRIPTION_TOPIC_PREFIX)) {
+        this.touchReactiveSubscription(topic.slice(SUBSCRIPTION_TOPIC_PREFIX.length));
+      }
       this.send(ws, { type: "subscribed", topic, seq: latest, peers: this.peersForTopic(topic) });
 
       if (typeof msg.since === "number" && Number.isFinite(msg.since) && msg.since > 0 && latest > msg.since) {
@@ -3359,12 +3462,391 @@ export class StandaloneLiveHubCore {
     }
   }
 
+  // -------------------------------------------------------------------------
+  // Phase 3: Fine-Grained Edge Reactivity, Atomic _live_change_log & CDC Ingest
+  // -------------------------------------------------------------------------
+
+  private ensureReactivityHydrated(): void {
+    if (this.reactivityHydrated) return;
+    this.reactivityHydrated = true;
+    const now = this.now();
+    this.sql.exec(`DELETE FROM _live_reactive_subs WHERE expires_at <= ?`, now);
+    const rows = this.sql.exec<{ id: string; spec_json: string; expires_at: number }>(
+      `SELECT id, spec_json, expires_at FROM _live_reactive_subs WHERE expires_at > ?`,
+      now,
+    );
+    for (const row of rows) {
+      const parsed = safeParseJson<QueryReactivitySpec | null>(row.spec_json, null);
+      if (parsed && parsed.subscriptionId === row.id) {
+        this.reactivity.hydrate(parsed);
+      }
+    }
+  }
+
+  private pruneExpiredReactiveSubs(): void {
+    const now = this.now();
+    const removed = this.reactivity.pruneExpired(now);
+    if (removed.length > 0) {
+      this.sql.exec(`DELETE FROM _live_reactive_subs WHERE expires_at <= ?`, now);
+    }
+  }
+
+  private touchReactiveSubscription(subscriptionId: string): void {
+    this.ensureReactivityHydrated();
+    const touched = this.reactivity.touch(subscriptionId);
+    if (!touched) return;
+    const serialized = serializeJsonPayload(touched, "reactive subscription", this.context.limits.maxPayloadBytes);
+    this.sql.exec(
+      `UPDATE _live_reactive_subs SET spec_json = ?, expires_at = ? WHERE id = ?`,
+      serialized,
+      touched.expiresAt,
+      touched.subscriptionId,
+    );
+  }
+
+  private hasTopicSubscribers(topic: string): boolean {
+    for (const ws of this.sockets.list()) {
+      const att = ws.getAttachment();
+      if (att && att.topics.includes(topic)) return true;
+    }
+    return false;
+  }
+
+  private validateRowChanges(changes: unknown, maxCount = MAX_CDC_BATCH_SIZE): RowChange[] {
+    if (!Array.isArray(changes)) {
+      throw new LiveError("invalid", "changes must be an array.");
+    }
+    if (changes.length > maxCount) {
+      throw new LiveError("invalid", `changes batch exceeds max limit (${maxCount}).`);
+    }
+    const out: RowChange[] = [];
+    for (let i = 0; i < changes.length; i++) {
+      const item = changes[i];
+      if (!item || typeof item !== "object" || Array.isArray(item)) {
+        throw new LiveError("invalid", `Change at index ${i} must be an object.`);
+      }
+      const obj = item as Record<string, unknown>;
+      const table = validateTableName(obj.table as string);
+      if (typeof obj.op !== "string" || !VALID_ROW_CHANGE_OPS.has(obj.op)) {
+        throw new LiveError(
+          "invalid",
+          `Change at index ${i} has invalid op ${JSON.stringify(obj.op)}; expected "insert", "update", or "delete".`,
+        );
+      }
+      if (typeof obj.id !== "string" || obj.id.trim().length === 0 || obj.id.length > 256) {
+        throw new LiveError("invalid", `Change at index ${i} requires a non-empty string id (max 256 chars).`);
+      }
+      let before: Record<string, unknown> | null | undefined;
+      if (obj.before !== undefined && obj.before !== null) {
+        if (typeof obj.before !== "object" || Array.isArray(obj.before)) {
+          throw new LiveError("invalid", `Change at index ${i} before image must be an object or null.`);
+        }
+        before = obj.before as Record<string, unknown>;
+      } else {
+        before = obj.before === null ? null : undefined;
+      }
+      let after: Record<string, unknown> | null | undefined;
+      if (obj.after !== undefined && obj.after !== null) {
+        if (typeof obj.after !== "object" || Array.isArray(obj.after)) {
+          throw new LiveError("invalid", `Change at index ${i} after image must be an object or null.`);
+        }
+        after = obj.after as Record<string, unknown>;
+      } else {
+        after = obj.after === null ? null : undefined;
+      }
+      let ts: number | undefined;
+      if (obj.ts !== undefined) {
+        if (typeof obj.ts !== "number" || !Number.isFinite(obj.ts)) {
+          throw new LiveError("invalid", `Change at index ${i} ts must be a finite number.`);
+        }
+        ts = obj.ts;
+      }
+      out.push({
+        table,
+        op: obj.op as RowChange["op"],
+        id: obj.id,
+        ...(before !== undefined ? { before } : {}),
+        ...(after !== undefined ? { after } : {}),
+        ...(ts !== undefined ? { ts } : {}),
+      });
+    }
+    return out;
+  }
+
+  private latestChangeLogSeq(): number {
+    const rows = this.sql.exec<{ seq: number | null }>(`SELECT MAX(seq) AS seq FROM _live_change_log`);
+    const val = rows[0]?.seq;
+    return typeof val === "number" ? val : 0;
+  }
+
+  private persistChangeLog(changes: readonly RowChange[], source: string, ts: number): number {
+    if (changes.length === 0) {
+      return this.latestChangeLogSeq();
+    }
+    for (const change of changes) {
+      const beforeJson =
+        change.before !== undefined && change.before !== null
+          ? serializeJsonPayload(change.before, "change.before", this.context.limits.maxPayloadBytes)
+          : null;
+      const afterJson =
+        change.after !== undefined && change.after !== null
+          ? serializeJsonPayload(change.after, "change.after", this.context.limits.maxPayloadBytes)
+          : null;
+      this.sql.exec(
+        `INSERT INTO _live_change_log (table_name, op, row_id, before_json, after_json, source, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        change.table,
+        change.op,
+        change.id,
+        beforeJson,
+        afterJson,
+        source,
+        change.ts ?? ts,
+      );
+    }
+    const commitSeq = this.latestChangeLogSeq();
+    this.sql.exec(
+      `DELETE FROM _live_change_log WHERE seq <= (
+        SELECT seq FROM _live_change_log ORDER BY seq DESC LIMIT 1 OFFSET ?
+      )`,
+      MAX_CHANGE_LOG_ROWS,
+    );
+    return commitSeq;
+  }
+
+  private extractSingleRowIdTarget(
+    sql: string,
+    params: unknown[],
+  ): { op: "update" | "delete"; id: string } | null {
+    const trimmed = sql.trim();
+    const isUpdate = /^UPDATE\b/i.test(trimmed);
+    const isDelete = /^DELETE\b/i.test(trimmed);
+    if (!isUpdate && !isDelete) return null;
+
+    const whereMatch = /\bWHERE\s+(?:"_id"|`_id`|_id)\s*=\s*\?(?:\s+RETURNING\b[^?]*)?;?\s*$/i.exec(trimmed);
+    if (!whereMatch) return null;
+    if (params.length === 0) return null;
+    const targetId = params[params.length - 1];
+    if (typeof targetId !== "string" || targetId.length === 0) return null;
+    return { op: isUpdate ? "update" : "delete", id: targetId };
+  }
+
+  private fetchRowById(table: string, id: string): Record<string, unknown> | null {
+    try {
+      const safeName = validateTableName(table);
+      const rows = this.sql.exec<Record<string, unknown>>(
+        `SELECT * FROM "${safeName}" WHERE "_id" = ? LIMIT 1`,
+        id,
+      );
+      return rows[0] ?? null;
+    } catch {
+      return null;
+    }
+  }
+
+  registerReactiveSubscription(input: RegisterReactivityInput): ReactiveSubscriptionRegistrationResult {
+    this.ensureReactivityHydrated();
+    const spec = this.reactivity.register(input);
+    const serialized = serializeJsonPayload(spec, "reactive subscription", this.context.limits.maxPayloadBytes);
+    this.sql.exec(
+      `INSERT INTO _live_reactive_subs (id, spec_json, expires_at)
+       VALUES (?, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET
+         spec_json = excluded.spec_json,
+         expires_at = excluded.expires_at`,
+      spec.subscriptionId,
+      serialized,
+      spec.expiresAt,
+    );
+    this.pruneExpiredReactiveSubs();
+    return {
+      subscriptionId: spec.subscriptionId,
+      subscriptionTopic: spec.subscriptionTopic,
+      mode: spec.mode,
+      tables: spec.tables,
+      expiresAt: spec.expiresAt,
+    };
+  }
+
+  unregisterReactiveSubscription(subscriptionId: string): { removed: boolean; subscriptionId: string } {
+    this.ensureReactivityHydrated();
+    if (typeof subscriptionId !== "string" || subscriptionId.trim().length === 0) {
+      throw new LiveError("invalid", "unregisterReactiveSubscription requires a non-empty subscriptionId.");
+    }
+    const cleanId = subscriptionId.trim();
+    const removed = this.reactivity.unregister(cleanId);
+    this.sql.exec(`DELETE FROM _live_reactive_subs WHERE id = ?`, cleanId);
+    return { removed, subscriptionId: cleanId };
+  }
+
+  getReactivityStats(): ReactivityStats {
+    this.ensureReactivityHydrated();
+    this.pruneExpiredReactiveSubs();
+    return this.reactivity.getStats();
+  }
+
+  ingestCdc(input: CdcIngestInput): CdcIngestResult {
+    if (!input || typeof input !== "object" || Array.isArray(input)) {
+      throw new LiveError("invalid", "CDC ingest requires a JSON object.");
+    }
+
+    const changes = this.validateRowChanges(input.changes, MAX_CDC_BATCH_SIZE);
+
+    let source = "external";
+    if (input.source !== undefined) {
+      if (
+        typeof input.source !== "string" ||
+        input.source.trim().length === 0 ||
+        input.source.trim().length > MAX_CDC_SOURCE_LENGTH
+      ) {
+        throw new LiveError(
+          "invalid",
+          `CDC source must be a non-empty string (max ${MAX_CDC_SOURCE_LENGTH} chars).`,
+        );
+      }
+      source = input.source.trim();
+    }
+
+    let cursor: string | null = null;
+    if (input.cursor !== undefined && input.cursor !== null) {
+      if (typeof input.cursor !== "string" || input.cursor.length > MAX_CDC_CURSOR_LENGTH) {
+        throw new LiveError("invalid", `CDC cursor must be a string (max ${MAX_CDC_CURSOR_LENGTH} chars).`);
+      }
+      cursor = input.cursor;
+    }
+
+    let idempotencyKey: string | null = null;
+    if (input.idempotencyKey !== undefined && input.idempotencyKey !== null && input.idempotencyKey !== "") {
+      if (
+        typeof input.idempotencyKey !== "string" ||
+        input.idempotencyKey.trim().length === 0 ||
+        input.idempotencyKey.trim().length > MAX_CDC_IDEMPOTENCY_KEY_LENGTH
+      ) {
+        throw new LiveError(
+          "invalid",
+          `CDC idempotencyKey must be a non-empty string (max ${MAX_CDC_IDEMPOTENCY_KEY_LENGTH} chars).`,
+        );
+      }
+      idempotencyKey = input.idempotencyKey.trim();
+    }
+
+    // Deduplicate by idempotencyKey before writing or broadcasting
+    if (idempotencyKey) {
+      const existing = this.sql.exec<{ commit_seq: number }>(
+        `SELECT commit_seq FROM _live_cdc_dedup WHERE idempotency_key = ?`,
+        idempotencyKey,
+      )[0];
+      if (existing) {
+        return {
+          accepted: 0,
+          deduplicated: true,
+          commitSeq: existing.commit_seq,
+          matchedSubscriptions: 0,
+          deltaCount: 0,
+          invalidationCount: 0,
+        };
+      }
+    }
+
+    const ts = this.now();
+    const commitSeq = this.persistChangeLog(changes, source, ts);
+
+    if (idempotencyKey) {
+      this.sql.exec(
+        `INSERT INTO _live_cdc_dedup (idempotency_key, commit_seq, created_at) VALUES (?, ?, ?)`,
+        idempotencyKey,
+        commitSeq,
+        ts,
+      );
+      this.sql.exec(
+        `DELETE FROM _live_cdc_dedup WHERE rowid <= (
+          SELECT rowid FROM _live_cdc_dedup ORDER BY rowid DESC LIMIT 1 OFFSET ?
+        )`,
+        MAX_CDC_DEDUP_ROWS,
+      );
+    }
+
+    this.sql.exec(
+      `INSERT INTO _live_cdc_cursors (source, cursor, last_idempotency_key, last_seq, updated_at)
+       VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT(source) DO UPDATE SET
+         cursor = COALESCE(excluded.cursor, _live_cdc_cursors.cursor),
+         last_idempotency_key = COALESCE(excluded.last_idempotency_key, _live_cdc_cursors.last_idempotency_key),
+         last_seq = excluded.last_seq,
+         updated_at = excluded.updated_at`,
+      source,
+      cursor,
+      idempotencyKey,
+      commitSeq,
+      ts,
+    );
+
+    this.ensureReactivityHydrated();
+    const matched = this.reactivity.matchChanges(changes, commitSeq);
+
+    for (const delta of matched.deltas) {
+      this.publish(delta.topic, delta.event, delta.payload);
+    }
+    for (const topic of matched.invalidations) {
+      this.invalidate([topic]);
+    }
+
+    const activeLegacyTopics = matched.legacyTableTopics.filter((topic) => this.hasTopicSubscribers(topic));
+    if (activeLegacyTopics.length > 0) {
+      this.invalidate(activeLegacyTopics);
+    }
+
+    return {
+      accepted: changes.length,
+      deduplicated: false,
+      commitSeq,
+      matchedSubscriptions: matched.matchedSubscriptionIds.length,
+      deltaCount: matched.deltas.length,
+      invalidationCount: matched.invalidations.length,
+    };
+  }
+
+  getCdcStatus(): CdcStatusResult {
+    this.ensureReactivityHydrated();
+    this.pruneExpiredReactiveSubs();
+
+    const latestSeq = this.latestChangeLogSeq();
+    const cursorRows = this.sql.exec<{
+      source: string;
+      cursor: string | null;
+      last_idempotency_key: string | null;
+      last_seq: number;
+      updated_at: number;
+    }>(
+      `SELECT source, cursor, last_idempotency_key, last_seq, updated_at
+       FROM _live_cdc_cursors
+       ORDER BY source ASC`,
+    );
+
+    return {
+      latestSeq,
+      cursors: cursorRows.map((row) => ({
+        source: row.source,
+        cursor: row.cursor,
+        lastIdempotencyKey: row.last_idempotency_key,
+        lastSeq: row.last_seq,
+        updatedAt: row.updated_at,
+      })),
+      reactivity: this.reactivity.getStats(),
+    };
+  }
+
   dbMutate(
     statements: Array<{ sql: string; params?: unknown[] }>,
     invalidateTables?: string[],
+    explicitChanges?: RowChange[],
   ): {
     results: Array<{ rows: Record<string, unknown>[]; tables: string[] }>;
     invalidatedTables: string[];
+    commitSeq: number;
+    matchedSubscriptions: number;
+    deltaCount: number;
+    invalidationCount: number;
   } {
     if (!Array.isArray(statements) || statements.length === 0) {
       throw new LiveError("invalid", "db/mutate requires a non-empty statements array.");
@@ -3399,17 +3881,116 @@ export class StandaloneLiveHubCore {
       }
     }
 
+    const validatedExplicitChanges =
+      explicitChanges !== undefined ? this.validateRowChanges(explicitChanges, MAX_CDC_BATCH_SIZE) : null;
+
     const results: Array<{ rows: Record<string, unknown>[]; tables: string[] }> = [];
+    const capturedChanges: RowChange[] = [];
+    const uncapturedMutatedTables = new Set<string>();
+    const ts = this.now();
+
     for (let i = 0; i < prepared.length; i++) {
       const stmt = prepared[i]!;
+      const singleTable = stmt.mutatedTables.length === 1 ? stmt.mutatedTables[0]! : null;
+      const singleRowTarget =
+        !validatedExplicitChanges && singleTable ? this.extractSingleRowIdTarget(stmt.sql, stmt.params) : null;
+      const beforeRow =
+        singleTable && singleRowTarget ? this.fetchRowById(singleTable, singleRowTarget.id) : null;
+
+      let rows: Record<string, unknown>[];
       try {
-        const rows = this.sql.exec<Record<string, unknown>>(stmt.sql, ...stmt.params);
+        rows = this.sql.exec<Record<string, unknown>>(stmt.sql, ...stmt.params);
         results.push({ rows, tables: stmt.tables });
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
         throw new LiveError("invalid", `SQL mutation error at statement ${i}: ${message}`);
       }
+
+      if (validatedExplicitChanges) continue;
+
+      if (singleTable) {
+        if (singleRowTarget) {
+          if (singleRowTarget.op === "delete") {
+            if (beforeRow) {
+              capturedChanges.push({
+                table: singleTable,
+                op: "delete",
+                id: singleRowTarget.id,
+                before: beforeRow,
+                after: null,
+                ts,
+              });
+            }
+          } else {
+            const afterRow = this.fetchRowById(singleTable, singleRowTarget.id);
+            if (beforeRow || afterRow) {
+              capturedChanges.push({
+                table: singleTable,
+                op: beforeRow ? "update" : "insert",
+                id: singleRowTarget.id,
+                before: beforeRow,
+                after: afterRow,
+                ts,
+              });
+            }
+          }
+        } else if (/^\s*(?:INSERT|REPLACE)\b/i.test(stmt.sql)) {
+          let capturedInsert = false;
+          if (rows.length > 0) {
+            for (const row of rows) {
+              if (typeof row._id === "string" && row._id.length > 0) {
+                const fullRow = this.fetchRowById(singleTable, row._id) ?? row;
+                capturedChanges.push({
+                  table: singleTable,
+                  op: "insert",
+                  id: row._id,
+                  before: null,
+                  after: fullRow,
+                  ts,
+                });
+                capturedInsert = true;
+              }
+            }
+          } else {
+            try {
+              const changedCount = this.sql.exec<{ c: number }>(`SELECT changes() AS c`)[0]?.c ?? 0;
+              if (changedCount === 1) {
+                const inserted = this.sql.exec<Record<string, unknown>>(
+                  `SELECT * FROM "${singleTable}" WHERE rowid = last_insert_rowid() LIMIT 1`,
+                )[0];
+                if (inserted && typeof inserted._id === "string" && inserted._id.length > 0) {
+                  capturedChanges.push({
+                    table: singleTable,
+                    op: "insert",
+                    id: inserted._id,
+                    before: null,
+                    after: inserted,
+                    ts,
+                  });
+                  capturedInsert = true;
+                }
+              } else if (changedCount === 0) {
+                capturedInsert = true;
+              }
+            } catch {
+              capturedInsert = false;
+            }
+          }
+          if (!capturedInsert) {
+            uncapturedMutatedTables.add(singleTable);
+          }
+        } else if (stmt.mutatedTables.length > 0) {
+          uncapturedMutatedTables.add(singleTable);
+        }
+      } else {
+        for (const t of stmt.mutatedTables) {
+          uncapturedMutatedTables.add(t);
+        }
+      }
     }
+
+    const effectiveChanges = validatedExplicitChanges ?? capturedChanges;
+    const commitSeq = this.persistChangeLog(effectiveChanges, "edge_sqlite", ts);
 
     const invalidatedTables: string[] = [];
     const seen = new Set<string>();
@@ -3425,15 +4006,59 @@ export class StandaloneLiveHubCore {
         addTable(table);
       }
     }
+    for (const change of effectiveChanges) {
+      addTable(change.table);
+    }
     for (const table of extraTables) {
       addTable(table);
     }
 
+    // Dispatch fine-grained reactive deltas & targeted invalidations
+    this.ensureReactivityHydrated();
+    let matchedSubscriptions = 0;
+    let deltaCount = 0;
+    let invalidationCount = 0;
+    const alreadyInvalidatedTopics = new Set<string>();
+
+    if (effectiveChanges.length > 0) {
+      const matched = this.reactivity.matchChanges(effectiveChanges, commitSeq);
+      matchedSubscriptions += matched.matchedSubscriptionIds.length;
+      deltaCount += matched.deltas.length;
+      invalidationCount += matched.invalidations.length;
+      for (const delta of matched.deltas) {
+        this.publish(delta.topic, delta.event, delta.payload);
+      }
+      for (const topic of matched.invalidations) {
+        alreadyInvalidatedTopics.add(topic);
+        this.invalidate([topic]);
+      }
+    }
+
+    // Conservatively invalidate reactive subscriptions on tables mutated by bulk SQL without row images
+    for (const table of uncapturedMutatedTables) {
+      for (const topic of this.reactivity.getSubscriptionTopicsForTable(table)) {
+        if (!alreadyInvalidatedTopics.has(topic)) {
+          alreadyInvalidatedTopics.add(topic);
+          this.invalidate([topic]);
+          invalidationCount += 1;
+          matchedSubscriptions += 1;
+        }
+      }
+    }
+
+    // Backwards-compatible legacy __fn:table:<table> invalidations for touched tables
     if (invalidatedTables.length > 0) {
       this.invalidate(invalidatedTables.map((table) => `__fn:table:${table}`));
     }
 
-    return { results, invalidatedTables };
+    return {
+      results,
+      invalidatedTables,
+      commitSeq,
+      matchedSubscriptions,
+      deltaCount,
+      invalidationCount,
+    };
   }
 
   // -------------------------------------------------------------------------
@@ -3700,8 +4325,27 @@ export class StandaloneLiveHubCore {
         const body = await this.readJsonBody<{
           statements: Array<{ sql: string; params?: unknown[] }>;
           invalidateTables?: string[];
+          changes?: RowChange[];
         }>(request);
-        return jsonResponse(this.dbMutate(body.statements, body.invalidateTables));
+        return jsonResponse(this.dbMutate(body.statements, body.invalidateTables, body.changes));
+      }
+      if (pathname === "/__live/cdc/ingest" && request.method === "POST") {
+        const body = await this.readJsonBody<CdcIngestInput>(request);
+        return jsonResponse(this.ingestCdc(body));
+      }
+      if (pathname === "/__live/cdc/status" && request.method === "GET") {
+        return jsonResponse(this.getCdcStatus());
+      }
+      if (pathname === "/__live/reactivity/subscribe" && request.method === "POST") {
+        const body = await this.readJsonBody<RegisterReactivityInput>(request);
+        return jsonResponse(this.registerReactiveSubscription(body));
+      }
+      if (pathname === "/__live/reactivity/unsubscribe" && request.method === "POST") {
+        const body = await this.readJsonBody<{ subscriptionId: string }>(request);
+        return jsonResponse(this.unregisterReactiveSubscription(body.subscriptionId));
+      }
+      if (pathname === "/__live/reactivity/stats" && request.method === "GET") {
+        return jsonResponse(this.getReactivityStats());
       }
 
       return errorResponse("not_found", "Unknown Durango Live endpoint.", 404);

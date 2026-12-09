@@ -45,6 +45,8 @@ Optional peer dependencies (only install what your runtime uses):
 | `andromedus/schema` | `defineSchema`, `defineTable`, SQLite/Postgres SQL compiler, forward migration differ (`diffSchemas`) |
 | `andromedus/values` | Zero-dep runtime validators (`v.string()`, `v.id()`, `v.object()`, etc.) + Standard Schema v1 (Zod, Valibot, ArkType) interoperability |
 | `andromedus/functions` | Typed function builders, `anyApi`, `makeFunctionReference`, and `ApiFromModules` types |
+| `andromedus/reactivity` | Fine-grained SQL reactivity engine (`ReactivityEngine`), row-diff cache patching (`applyRowDiffToCache`, `isRowDiffPayload`), and subscription topic helpers |
+| `andromedus/postgres` | Zero-dep Postgres Transactional Outbox (`createPostgresOutboxRelay`, `generatePostgresOutboxSql`) & Logical Replication WAL CDC (`createPostgresWalCdcProcessor`, `decodePgOutputMessage`, `decodeWal2JsonMessage`, `generatePostgresPublicationSql`) |
 | `andromedus/dev` | Programmatic local dev server (`startLocalDevServer`, `writeAndromedusEnvFile`) for tests and custom scripts |
 
 ## Backend-as-Code
@@ -151,6 +153,64 @@ export function TaskBoard({ roomId }: { roomId: string }) {
 
 Manual topic mode (`useLiveQuery({ queryKey, queryFn, topic, onEvent })`) remains 100% supported for bring-your-own-database apps with zero-DB-read direct delta patching.
 
+## Fine-Grained SQL Reactivity, Row-Diff Deltas & Postgres CDC
+
+### Automatic Fine-Grained Read-Set Reactivity & Row-Diff Patching
+
+- **Exact read-set subscriptions (`__fn:sub:<id>`):** Every `query` automatically records its read-set (`ctx.db.get` row IDs, `.withIndex(...)` ranges, `.where(...)`, `.filter(...)`) so writes to Room A never wake Room B.
+- **Zero-DB-read `row.diff` deltas:** Indexed queries (`get`, `collect`, `take`, `paginate`) automatically stream compact `row.diff` deltas (`upsert` / `remove` / `set`) that `useLiveQuery` patches in-place into TanStack Query with **zero extra HTTP refetches and zero DB re-reads per viewer**. Joins, aggregations, raw SQL (`ctx.db.sql`), and `take(N)` window shrinks fall back transparently to targeted predicate-matched invalidation.
+- **Atomic DO-SQLite change log:** Edge-native DO-SQLite writes row mutations and `_live_change_log` entries inside the same SQLite transaction (zero dual-write).
+- Import `"andromedus/reactivity"` (`ReactivityEngine`, `applyRowDiffToCache`, `isRowDiffPayload`) directly when building custom engines or cache adapters.
+
+### Postgres Mode — Transactional Outbox & Logical Replication WAL CDC (`andromedus/postgres`)
+
+Connect any existing Postgres database (`pg`, `postgres.js`, Drizzle, `Bun.sql`, Neon, Hyperdrive) to Andromedus fine-grained reactivity and `row.diff` delta push:
+
+```bash
+# Generate Postgres SQL for outbox triggers, WAL logical replication publication, or full setup
+bunx andromedus cdc sql --outbox
+bunx andromedus cdc sql --wal
+bunx andromedus cdc sql --full --out ./andromedus-cdc.sql
+
+# Inspect live CDC cursors & reactivity engine stats
+bunx andromedus cdc status
+```
+
+```ts
+import { createLiveServer } from "andromedus/server";
+import {
+  createPostgresOutboxRelay,
+  createPostgresWalCdcProcessor,
+  decodePgOutputMessage,
+  decodeWal2JsonMessage,
+  generatePostgresPublicationSql,
+} from "andromedus/postgres";
+
+const live = createLiveServer({
+  url: process.env.ANDROMEDUS_URL!,
+  project: process.env.ANDROMEDUS_PROJECT!,
+  secretKey: process.env.ANDROMEDUS_SECRET_KEY!,
+});
+
+// Option 1: Transactional Outbox Relay (FOR UPDATE SKIP LOCKED + pg_notify + idempotent live.cdc.ingest)
+const relay = createPostgresOutboxRelay({
+  db, // any Postgres driver (pg, postgres.js, Drizzle, Bun.sql, Hyperdrive)
+  target: live.cdc,
+  useTransaction: true,
+});
+relay.start();
+
+// Option 2: Pure TypeScript Logical Replication WAL CDC (external writers: Rust workers, DBOS, migrations)
+const publicationSql = generatePostgresPublicationSql(["tasks"]);
+const wal = createPostgresWalCdcProcessor({ target: live.cdc, tables: ["tasks"] });
+// Feed binary pgoutput or wal2json frames: wal.processPgOutput(bytes) / wal.processWal2Json(payload)
+// Or decode standalone via decodePgOutputMessage / decodeWal2JsonMessage
+
+// Server SDK CDC & reactivity inspection
+const cdcStatus = await live.cdc.status();
+const reactivityStats = await live.reactivity.stats();
+```
+
 ## CLI Reference
 
 The `andromedus` CLI auto-loads `.env.local` (then `.env`) from the working directory (`CLI flags > process.env > .env.local > .env > andromedus.json`):
@@ -179,6 +239,10 @@ bunx andromedus preview create [branch] [--cloud] [--json]
 bunx andromedus preview list [--json]
 bunx andromedus preview delete <branch> [--json]
 bunx andromedus deploy [--dir <dir>] [--preview <branch>] [--dry-run] [--json]
+
+# Postgres CDC & fine-grained reactivity
+bunx andromedus cdc sql [--outbox|--wal|--full] [--dir <dir>] [--tables <t1,t2>] [--out <file>]
+bunx andromedus cdc status [--shard <key>] [--json]
 
 # Runtime primitives & ops
 bunx andromedus status

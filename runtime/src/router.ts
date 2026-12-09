@@ -231,9 +231,17 @@ const POST_DB_SCHEMA_MANIFEST_ROUTES = new Set([
   "/manifest",
   "/db/query",
   "/db/mutate",
+  "/cdc/ingest",
+  "/reactivity/subscribe",
+  "/reactivity/unsubscribe",
 ]);
 
-const GET_SCHEMA_MANIFEST_ROUTES = new Set(["/schema", "/manifest"]);
+const GET_SCHEMA_MANIFEST_ROUTES = new Set([
+  "/schema",
+  "/manifest",
+  "/cdc/status",
+  "/reactivity/stats",
+]);
 
 export async function handleWorkerFetch(
   request: Request,

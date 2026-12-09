@@ -48,6 +48,13 @@ import {
   type DevExportSnapshot,
 } from "./dev-storage.js";
 import {
+  attachPostgresOutboxTriggersSql,
+  generatePostgresFullSetupSql,
+  generatePostgresOutboxSql,
+  generatePostgresPublicationSql,
+  type PostgresTablesInput,
+} from "./postgres.js";
+import {
   compileSchemaSql,
   diffSchemas,
   type SchemaDefinition,
@@ -84,7 +91,7 @@ export {
 const DEFAULT_EDGE_URL = "https://api.andromedus.dev";
 const DEFAULT_CONTROL_URL = "https://andromedus.dev";
 const CONSOLE_URL = "https://andromedus.dev";
-const CLI_VERSION = "0.3.0";
+const CLI_VERSION = "0.4.0";
 
 const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
@@ -106,6 +113,9 @@ const BOOLEAN_FLAGS = new Set([
   "reveal",
   "dry-run",
   "all",
+  "outbox",
+  "wal",
+  "full",
 ]);
 
 export interface AndromedusConfigFile {
@@ -927,6 +937,12 @@ function printHelp(stdout: (line: string) => void): void {
       "  preview list                                           List preview environments",
       "  preview delete <branch>                                Delete a preview environment",
       "  deploy [--dir <dir>] [--preview <branch>] [--dry-run]  Validate, codegen, and deploy schema & manifest",
+      "",
+      "Postgres CDC & fine-grained reactivity (Phase 3):",
+      "  cdc sql [--outbox|--wal|--full] [--dir <dir>] [--tables <t1,t2>]",
+      "          [--schema <pgSchema>] [--publication <name>] [--out <file>]",
+      "                                                         Generate Postgres outbox, WAL publication, or full setup SQL",
+      "  cdc status [--shard <key>]                             Inspect CDC cursors & fine-grained reactivity stats",
       "",
       "Runtime primitives & ops:",
       "  status                                                 Show resolved project & environment config",
@@ -2364,6 +2380,173 @@ async function runDeployCommand(flags: Record<string, string | boolean>, io: Cli
   return 0;
 }
 
+async function runCdcCommand(
+  sub: string | undefined,
+  flags: Record<string, string | boolean>,
+  io: CliIo,
+  asJson: boolean,
+): Promise<number> {
+  const cfg = resolveRuntimeConfig(flags, io);
+
+  if (sub === "sql") {
+    const isOutbox = flags.outbox === true;
+    const isWal = flags.wal === true;
+    const isFull = flags.full === true;
+    const modeCount = Number(isOutbox) + Number(isWal) + Number(isFull);
+    if (modeCount > 1) {
+      throw new Error("Specify only one of --outbox, --wal, or --full.");
+    }
+    const mode: "outbox" | "wal" | "full" = isWal ? "wal" : isFull ? "full" : "outbox";
+
+    const pgSchema = flagString(flags, "schema");
+    const publicationName = flagString(flags, "publication");
+    const outFile = flagString(flags, "out");
+    const tablesRaw = flagString(flags, "tables");
+
+    let tablesOrSchema: PostgresTablesInput;
+    let tableNames: string[];
+    let source: "tables" | "schema";
+
+    if (tablesRaw !== undefined) {
+      const parsedTables = tablesRaw
+        .split(",")
+        .map((t) => t.trim())
+        .filter(Boolean);
+      if (parsedTables.length === 0) {
+        throw new Error("--tables requires at least one comma-separated table name.");
+      }
+      tablesOrSchema = parsedTables;
+      tableNames = [...new Set(parsedTables)];
+      source = "tables";
+    } else {
+      const local = await loadLocalBackendSnapshot(io.cwd, cfg.functionsDir);
+      if (!local.loaded.schema) {
+        const schemaErr = local.loaded.errors.find((e) => e.file.startsWith("schema."));
+        if (schemaErr) {
+          throw new Error(`Failed to load ${schemaErr.file}: ${schemaErr.message}`);
+        }
+        throw new Error(
+          `No schema.ts found in ${local.functionsDir}. Pass --tables t1,t2 or create schema.ts.`,
+        );
+      }
+      tablesOrSchema = local.loaded.schema;
+      tableNames = Object.keys(local.loaded.schema.tables).sort();
+      source = "schema";
+    }
+
+    let statements: string[];
+    if (mode === "wal") {
+      statements = generatePostgresPublicationSql(tablesOrSchema, {
+        ...(pgSchema ? { schema: pgSchema } : {}),
+        ...(publicationName ? { publicationName } : {}),
+      });
+    } else if (mode === "full") {
+      statements = generatePostgresFullSetupSql(tablesOrSchema, {
+        ...(pgSchema ? { schema: pgSchema } : {}),
+      });
+    } else {
+      statements = [
+        ...generatePostgresOutboxSql(pgSchema ? { schema: pgSchema } : {}),
+        ...attachPostgresOutboxTriggersSql(tablesOrSchema, pgSchema ? { schema: pgSchema } : {}),
+      ];
+    }
+
+    const sql = statements.map((stmt) => `${stmt};`).join("\n\n");
+
+    if (outFile) {
+      const outPath = resolve(io.cwd, outFile);
+      mkdirSync(dirname(outPath), { recursive: true });
+      writeFileSync(outPath, `${sql}\n`, "utf8");
+      if (asJson) {
+        io.stdout(
+          JSON.stringify(
+            {
+              ok: true,
+              mode,
+              source,
+              schema: pgSchema ?? "public",
+              ...(mode === "wal" ? { publication: publicationName ?? "andromedus_pub" } : {}),
+              tables: tableNames,
+              statements,
+              outPath,
+            },
+            null,
+            2,
+          ),
+        );
+      } else {
+        io.stdout(
+          `Wrote Postgres ${mode} SQL (${statements.length} statement(s) for ${tableNames.length} table(s)) to ${outPath}`,
+        );
+      }
+      return 0;
+    }
+
+    if (asJson) {
+      io.stdout(
+        JSON.stringify(
+          {
+            ok: true,
+            mode,
+            source,
+            schema: pgSchema ?? "public",
+            ...(mode === "wal" ? { publication: publicationName ?? "andromedus_pub" } : {}),
+            tables: tableNames,
+            statements,
+            sql,
+          },
+          null,
+          2,
+        ),
+      );
+    } else {
+      io.stdout(sql);
+    }
+    return 0;
+  }
+
+  if (sub === "status") {
+    const server = requireServerClient(flags, io);
+    const shardKey = flagString(flags, "shard");
+    const hub = flagString(flags, "hub");
+    const routing =
+      shardKey || hub
+        ? { ...(hub ? { hub } : {}), ...(shardKey ? { shardKey } : {}) }
+        : undefined;
+    const status = await server.cdc.status(routing);
+
+    if (asJson) {
+      io.stdout(JSON.stringify(status, null, 2));
+      return 0;
+    }
+
+    const r = status.reactivity;
+    const lines = [
+      "Andromedus CDC & Reactivity Status",
+      "",
+      `  Latest change-log seq: ${status.latestSeq}`,
+      `  Active CDC cursors:    ${status.cursors.length}`,
+    ];
+    for (const cursor of status.cursors) {
+      const cursorStr = cursor.cursor ?? "(none)";
+      lines.push(`    • ${cursor.source}: cursor=${cursorStr}, lastSeq=${cursor.lastSeq}`);
+    }
+    lines.push(
+      "",
+      "  Reactivity:",
+      `    Active subscriptions:  ${r.activeSubscriptions} (${r.indexedTables} indexed table(s))`,
+      `    Changes processed:     ${r.totalChangesProcessed}`,
+      `    Deltas pushed:         ${r.totalDeltasPushed}`,
+      `    Invalidations pushed:  ${r.totalInvalidationsPushed}`,
+      `    Skipped non-matching:  ${r.totalSkippedNonMatching}`,
+    );
+    io.stdout(lines.join("\n"));
+    return 0;
+  }
+
+  throw new Error("Unknown cdc subcommand. Use: sql or status.");
+}
+
 // ---------------------------------------------------------------------------
 // Main CLI entry
 // ---------------------------------------------------------------------------
@@ -2443,6 +2626,10 @@ export async function runCli(argv: readonly string[], customIo?: Partial<CliIo>)
 
     if (cmd === "deploy") {
       return await runDeployCommand(flags, io, asJson);
+    }
+
+    if (cmd === "cdc") {
+      return await runCdcCommand(sub, flags, io, asJson);
     }
 
     if (cmd === "init") {

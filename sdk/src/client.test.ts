@@ -18,6 +18,7 @@ import {
   type LiveConnectionStatus,
   type LiveEventMessage,
   type LivePresencePeer,
+  type QueryReactivitySpec,
   type ServerLiveMessage,
   type WebSocketCloseEventLike,
   type WebSocketConstructorOptions,
@@ -773,5 +774,49 @@ describe("buildLiveHttpEndpoint & Phase 2 Function RPC", () => {
         expect(e.details).toBeDefined();
       }
     }
+  });
+
+  test("queryWithMeta preserves Phase 3 reactivity spec when returned by /fn/query", async () => {
+    const reactivitySpec: QueryReactivitySpec = {
+      subscriptionId: "s_roomA_01234567",
+      subscriptionTopic: "__fn:sub:s_roomA_01234567",
+      mode: "row_list",
+      table: "tasks",
+      order: { field: "_creationTime", direction: "asc" },
+      limit: 50,
+      resultCount: 1,
+      isDone: true,
+      readSet: [
+        {
+          kind: "scan",
+          table: "tasks",
+          where: { roomId: "roomA" },
+          resultShape: "list",
+        },
+      ],
+      tables: ["tasks"],
+    };
+
+    const mockFetch: ClientFetchLike = async () =>
+      new Response(
+        JSON.stringify({
+          value: [{ _id: "t1", _creationTime: 10, title: "Alpha", roomId: "roomA" }],
+          tables: ["tasks"],
+          reactivity: reactivitySpec,
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+
+    const client = createAndromedusClient({
+      url: "https://api.andromedus.dev",
+      project: "acme",
+      fetch: mockFetch,
+      lifecycle: { subscribe: () => () => {} },
+    });
+
+    const meta = await client.queryWithMeta(anyApi.tasks.list, { roomId: "roomA" });
+    expect(meta.value).toEqual([{ _id: "t1", _creationTime: 10, title: "Alpha", roomId: "roomA" }]);
+    expect(meta.tables).toEqual(["tasks"]);
+    expect(meta.reactivity).toEqual(reactivitySpec);
   });
 });

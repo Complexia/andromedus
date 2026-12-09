@@ -7,6 +7,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import {
   AndromedusProvider,
   DurangoLiveProvider,
+  anyApi,
   makeFunctionReference,
   useLiveAction,
   useLiveAuth,
@@ -19,6 +20,7 @@ import {
   type LiveActionHandle,
   type LiveMutationHandle,
 } from "./react.js";
+import { ROW_DIFF_EVENT, type QueryReactivitySpec } from "./reactivity.js";
 import { AndromedusError } from "./types.js";
 import type {
   LiveEventMessage,
@@ -685,5 +687,254 @@ describe("React hooks & SSR", () => {
     });
     expect(summary).toEqual({ summary: "Summary of t42" });
     expect(container.textContent).toBe("false|none|ok|Summary of t42");
+  });
+
+  test("Phase 3 useLiveQuery subscribes to fine-grained __fn:sub:<id> and patches row.diff deltas with zero extra fetches", async () => {
+    const container = setupDom();
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    type TaskRow = { _id: string; _creationTime: number; title: string; roomId?: string };
+    let fetchCount = 0;
+    const serverTasks: TaskRow[] = [
+      { _id: "t1", _creationTime: 10, title: "Initial Task", roomId: "a" },
+    ];
+    const reactivitySpec: QueryReactivitySpec = {
+      subscriptionId: "s_roomA",
+      subscriptionTopic: "__fn:sub:s_roomA",
+      mode: "row_list",
+      table: "tasks",
+      order: { field: "_creationTime", direction: "asc" },
+      resultCount: 1,
+      isDone: true,
+      readSet: [
+        {
+          kind: "scan",
+          table: "tasks",
+          where: { roomId: "a" },
+          resultShape: "list",
+        },
+      ],
+      tables: ["tasks"],
+    };
+
+    const mockFetch: ClientFetchLike = async () => {
+      fetchCount += 1;
+      const rows =
+        fetchCount === 1
+          ? [...serverTasks]
+          : [{ _id: "t3", _creationTime: 30, title: "Refetched Task", roomId: "a" }];
+      return new Response(
+        JSON.stringify({
+          value: rows,
+          tables: ["tasks"],
+          reactivity: reactivitySpec,
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    };
+
+    function RoomTasks() {
+      const q = useLiveQuery(anyApi.tasks.list, { roomId: "a" });
+      const items = (q.data ?? []) as TaskRow[];
+      return (
+        <div id="room-tasks">
+          {q.liveStatus}|{items.map((t) => t.title).join(",")}
+        </div>
+      );
+    }
+
+    activeRoot = createRoot(container);
+    await act(async () => {
+      activeRoot!.render(
+        <QueryClientProvider client={queryClient}>
+          <AndromedusProvider
+            url="https://api.andromedus.dev"
+            project="demo"
+            WebSocket={MockReactWebSocket}
+            fetch={mockFetch}
+            lifecycle={{ subscribe: () => () => {} }}
+            pingIntervalMs={0}
+          >
+            <RoomTasks />
+          </AndromedusProvider>
+        </QueryClientProvider>,
+      );
+      await flushUpdates();
+    });
+
+    const ws = MockReactWebSocket.instances[0]!;
+    await act(async () => {
+      ws.simulateOpen();
+      ws.simulateServerMessage({
+        type: "hello",
+        connId: "c_p3",
+        project: "demo",
+        hub: "global",
+        user: null,
+        expiresAt: null,
+      });
+      await flushUpdates();
+    });
+
+    expect(fetchCount).toBe(1);
+    expect(container.textContent).toBe("connected|Initial Task");
+
+    const subscribedTopics = (ws.sentJson() as Array<Record<string, unknown>>)
+      .filter((m) => m.type === "subscribe")
+      .map((m) => m.topic as string);
+    expect(subscribedTopics).toContain("__fn:reload");
+    expect(subscribedTopics).toContain("__fn:sub:s_roomA");
+    expect(subscribedTopics).not.toContain("__fn:table:tasks");
+
+    // 1. Push a row.diff upsert delta -> updates React UI in-place with ZERO extra fetches!
+    await act(async () => {
+      ws.simulateServerMessage({
+        type: "event",
+        topic: "__fn:sub:s_roomA",
+        seq: 1,
+        kind: "delta",
+        event: ROW_DIFF_EVENT,
+        payload: {
+          table: "tasks",
+          mode: "row_list",
+          commitSeq: 2,
+          ops: [
+            {
+              op: "upsert",
+              id: "t2",
+              row: { _id: "t2", _creationTime: 20, title: "Delta Task" },
+            },
+          ],
+        },
+        ts: Date.now(),
+      });
+      await flushUpdates();
+    });
+
+    expect(fetchCount).toBe(1);
+    expect(container.textContent).toBe("connected|Initial Task,Delta Task");
+
+    // 2. Push a row.diff remove delta -> removes t1 in-place with ZERO extra fetches!
+    await act(async () => {
+      ws.simulateServerMessage({
+        type: "event",
+        topic: "__fn:sub:s_roomA",
+        seq: 2,
+        kind: "delta",
+        event: ROW_DIFF_EVENT,
+        payload: {
+          table: "tasks",
+          mode: "row_list",
+          commitSeq: 3,
+          ops: [{ op: "remove", id: "t1" }],
+        },
+        ts: Date.now(),
+      });
+      await flushUpdates();
+    });
+
+    expect(fetchCount).toBe(1);
+    expect(container.textContent).toBe("connected|Delta Task");
+
+    // 3. Push an invalidate event on __fn:sub:s_roomA -> triggers HTTP refetch!
+    await act(async () => {
+      ws.simulateServerMessage({
+        type: "event",
+        topic: "__fn:sub:s_roomA",
+        seq: 3,
+        kind: "invalidate",
+        event: "invalidate",
+        payload: null,
+        ts: Date.now(),
+      });
+      await flushUpdates();
+    });
+
+    expect(fetchCount).toBe(2);
+    expect(container.textContent).toBe("connected|Refetched Task");
+  });
+
+  test("Phase 3 useLiveQuery resets reactivitySpec cleanly when args change", async () => {
+    const container = setupDom();
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    type TaskRow = { _id: string; _creationTime: number; title: string };
+    const mockFetch: ClientFetchLike = async (_input, init) => {
+      const body = JSON.parse(String(init?.body ?? "{}")) as { args?: { roomId?: string } };
+      const room = body.args?.roomId ?? "a";
+      const spec: QueryReactivitySpec = {
+        subscriptionId: `s_room_${room}`,
+        subscriptionTopic: `__fn:sub:s_room_${room}`,
+        mode: "row_list",
+        table: "tasks",
+        order: { field: "_creationTime", direction: "asc" },
+        readSet: [{ kind: "scan", table: "tasks", where: { roomId: room }, resultShape: "list" }],
+        tables: ["tasks"],
+      };
+      return new Response(
+        JSON.stringify({
+          value: [{ _id: `t_${room}`, _creationTime: 10, title: `Room ${room}` }],
+          tables: ["tasks"],
+          reactivity: spec,
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    };
+
+    let setRoomOuter!: (r: string) => void;
+    function SwitchableRoom() {
+      const [roomId, setRoomId] = useState("a");
+      setRoomOuter = setRoomId;
+      const q = useLiveQuery(anyApi.tasks.list, { roomId });
+      const items = (q.data ?? []) as TaskRow[];
+      return <div id="switchable">{items.map((t) => t.title).join(",")}</div>;
+    }
+
+    activeRoot = createRoot(container);
+    await act(async () => {
+      activeRoot!.render(
+        <QueryClientProvider client={queryClient}>
+          <AndromedusProvider
+            url="https://api.andromedus.dev"
+            project="demo"
+            WebSocket={MockReactWebSocket}
+            fetch={mockFetch}
+            lifecycle={{ subscribe: () => () => {} }}
+            pingIntervalMs={0}
+          >
+            <SwitchableRoom />
+          </AndromedusProvider>
+        </QueryClientProvider>,
+      );
+      await flushUpdates();
+    });
+
+    const ws = MockReactWebSocket.instances[0]!;
+    await act(async () => {
+      ws.simulateOpen();
+      await flushUpdates();
+    });
+    expect(container.textContent).toBe("Room a");
+
+    await act(async () => {
+      setRoomOuter("b");
+      await flushUpdates();
+    });
+    expect(container.textContent).toBe("Room b");
+
+    const sent = ws.sentJson() as Array<Record<string, unknown>>;
+    const subscribedTopics = sent
+      .filter((m) => m.type === "subscribe")
+      .map((m) => m.topic as string);
+    const unsubscribedTopics = sent
+      .filter((m) => m.type === "unsubscribe")
+      .map((m) => m.topic as string);
+    expect(subscribedTopics).toContain("__fn:sub:s_room_a");
+    expect(subscribedTopics).toContain("__fn:sub:s_room_b");
+    expect(unsubscribedTopics).toContain("__fn:sub:s_room_a");
   });
 });

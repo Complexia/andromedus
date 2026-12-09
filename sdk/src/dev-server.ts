@@ -10,11 +10,25 @@ import type { Duplex } from "node:stream";
 import { resolveFunctionsDir, runCodegen } from "./codegen.js";
 import {
   createBackendRuntime,
+  ingestCdcChanges,
+  validateRowChanges,
   type BackendLiveBridge,
   type BackendLogsFilter,
   type BackendReloadInfo,
   type BackendRuntime,
 } from "./dev-functions.js";
+import {
+  ReactivityEngine,
+  ROW_DIFF_EVENT,
+  SUBSCRIPTION_TOPIC_PREFIX,
+  TABLE_TOPIC_PREFIX,
+  canonicalizeArgsKey,
+  type QueryOrder,
+  type ReadDependency,
+  type ReactivityMode,
+  type RegisterSubscriptionInput,
+  type RowChange,
+} from "./reactivity.js";
 import {
   createDevStorage,
   resolveJsonFallbackPath,
@@ -1407,6 +1421,8 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
     }
   }
 
+  const reactivity: ReactivityEngine = backend ? backend.reactivity : new ReactivityEngine();
+
   const effectiveUser = (conn: ConnectedSocket): { user: LiveUser | null; expired: boolean } => {
     if (!conn.user) return { user: null, expired: false };
     if (conn.expiresAt !== null && Date.now() >= conn.expiresAt) {
@@ -1534,6 +1550,9 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
         }
         conn.topics.push(topic);
       }
+      if (topic.startsWith(SUBSCRIPTION_TOPIC_PREFIX)) {
+        reactivity.touch(topic.slice(SUBSCRIPTION_TOPIC_PREFIX.length));
+      }
 
       const latest = storage.latestSeq(conn.hub, topic);
       if (typeof msg.since === "number" && Number.isFinite(msg.since) && msg.since > 0 && latest > msg.since) {
@@ -1617,6 +1636,9 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
           return;
         }
         conn.topics.push(topic);
+      }
+      if (topic.startsWith(SUBSCRIPTION_TOPIC_PREFIX)) {
+        reactivity.touch(topic.slice(SUBSCRIPTION_TOPIC_PREFIX.length));
       }
 
       const data = msg.data && typeof msg.data === "object" && !Array.isArray(msg.data) ? msg.data : {};
@@ -2113,7 +2135,12 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
 
         if (route.subpath === "/fn/query") {
           const result = await backend.runQuery(fnPath, fnArgs, { user, allowInternal });
-          sendJson(res, 200, { value: result.value, tables: result.tables }, cors);
+          sendJson(
+            res,
+            200,
+            { value: result.value, tables: result.tables, reactivity: result.reactivity },
+            cors,
+          );
           return;
         }
         if (route.subpath === "/fn/mutation") {
@@ -2121,7 +2148,13 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
           sendJson(
             res,
             200,
-            { value: result.value, invalidatedTables: result.invalidatedTables },
+            {
+              value: result.value,
+              invalidatedTables: result.invalidatedTables,
+              commitSeq: result.commitSeq,
+              deltaCount: result.deltaCount,
+              invalidationCount: result.invalidationCount,
+            },
             cors,
           );
           return;
@@ -2275,6 +2308,29 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
         return;
       }
 
+      // Phase 3 secret-key GET routes: cdc/status, reactivity/stats
+      if (route.subpath === "/cdc/status" && method === "GET") {
+        reactivity.pruneExpired();
+        const status = storage.appGetChangeLogStatus();
+        sendJson(
+          res,
+          200,
+          {
+            latestSeq: status.latestSeq,
+            cursors: status.cursors,
+            reactivity: reactivity.getStats(),
+          },
+          cors,
+        );
+        return;
+      }
+
+      if (route.subpath === "/reactivity/stats" && method === "GET") {
+        reactivity.pruneExpired();
+        sendJson(res, 200, reactivity.getStats(), cors);
+        return;
+      }
+
       if (method !== "POST") {
         sendJson(res, 404, { error: "not_found", message: "Unknown Andromedus API route." }, cors);
         return;
@@ -2354,18 +2410,239 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
       }
 
       if (route.subpath === "/db/mutate") {
-        if (typeof body.sql !== "string") {
-          throw new DurangoLiveError("invalid", "db/mutate requires a `sql` string.");
+        const hasStatements = Array.isArray(body.statements);
+        if (typeof body.sql !== "string" && !hasStatements) {
+          throw new DurangoLiveError("invalid", "db/mutate requires a `sql` string or `statements` array.");
         }
-        const params = Array.isArray(body.params) ? body.params : [];
-        const result = storage.appSqlMutate(body.sql, params);
-        if (result.mutatedTables.length > 0) {
+        const explicitChanges: RowChange[] | null =
+          body.changes !== undefined ? validateRowChanges(body.changes) : null;
+
+        let commitSeq = 0;
+        let mutatedTables: string[] = [];
+        let responsePayload: Record<string, unknown>;
+
+        if (typeof body.sql === "string") {
+          const params = Array.isArray(body.params) ? body.params : [];
+          const sqlText = body.sql;
+          const result = await storage.appRunInTransaction(() => {
+            const mutated = storage.appSqlMutate(sqlText, params);
+            if (explicitChanges && explicitChanges.length > 0) {
+              commitSeq = storage.appRecordChanges(explicitChanges, { source: "db_mutate" }).commitSeq;
+            } else {
+              commitSeq = storage.appGetChangeLogStatus().latestSeq;
+            }
+            return mutated;
+          });
+          mutatedTables = result.mutatedTables;
+          responsePayload = { ...result };
+        } else {
+          const statements = body.statements as Array<{ sql: string; params?: unknown[] }>;
+          if (statements.length === 0) {
+            throw new DurangoLiveError("invalid", "db/mutate requires a non-empty statements array.");
+          }
+          const stmtResults: Array<{ rows: Record<string, unknown>[]; tables: string[]; changes: number }> = [];
+          const touched = new Set<string>();
+          let totalChanges = 0;
+          await storage.appRunInTransaction(() => {
+            for (const stmt of statements) {
+              if (!stmt || typeof stmt !== "object" || typeof stmt.sql !== "string") {
+                throw new DurangoLiveError("invalid", "Every statement entry must have a `sql` string.");
+              }
+              const params = Array.isArray(stmt.params) ? stmt.params : [];
+              const resItem = storage.appSqlMutate(stmt.sql, params);
+              stmtResults.push({
+                rows: resItem.rows,
+                tables: resItem.mutatedTables,
+                changes: resItem.changes,
+              });
+              totalChanges += resItem.changes;
+              for (const t of resItem.mutatedTables) touched.add(t);
+            }
+            if (explicitChanges && explicitChanges.length > 0) {
+              commitSeq = storage.appRecordChanges(explicitChanges, { source: "db_mutate" }).commitSeq;
+            } else {
+              commitSeq = storage.appGetChangeLogStatus().latestSeq;
+            }
+          });
+          mutatedTables = [...touched].sort();
+          responsePayload = {
+            results: stmtResults,
+            changes: totalChanges,
+            mutatedTables,
+            invalidatedTables: mutatedTables,
+          };
+        }
+
+        // Dispatch fine-grained reactivity & legacy table invalidations
+        reactivity.pruneExpired();
+        let matchedSubscriptions = 0;
+        let deltaCount = 0;
+        let invalidationCount = 0;
+        const alreadyInvalidatedTopics = new Set<string>();
+        const coveredChangeTables = new Set<string>();
+
+        if (explicitChanges && explicitChanges.length > 0) {
+          for (const c of explicitChanges) coveredChangeTables.add(c.table);
+          const plan = reactivity.matchChanges(explicitChanges, commitSeq);
+          matchedSubscriptions += plan.matchedSubscriptionIds.length;
+          deltaCount += plan.deltas.length;
+          invalidationCount += plan.invalidations.length;
+          for (const delta of plan.deltas) {
+            publishToHub(DEFAULT_HUB, delta.topic, ROW_DIFF_EVENT, delta.payload);
+          }
+          for (const topic of plan.invalidations) {
+            if (!alreadyInvalidatedTopics.has(topic)) {
+              alreadyInvalidatedTopics.add(topic);
+              invalidateInHub(DEFAULT_HUB, [topic]);
+            }
+          }
+        }
+
+        const extraInvalidateTables = Array.isArray(body.invalidateTables)
+          ? (body.invalidateTables as unknown[]).filter((t): t is string => typeof t === "string" && t.trim().length > 0)
+          : [];
+        const allTouchedTables = new Set<string>([...mutatedTables, ...coveredChangeTables, ...extraInvalidateTables]);
+
+        // Conservatively invalidate reactive subscriptions on tables mutated without explicit RowChange images
+        for (const table of [...mutatedTables, ...extraInvalidateTables]) {
+          if (coveredChangeTables.has(table)) continue;
+          for (const sub of reactivity.getSubscriptionsForTable(table)) {
+            if (!alreadyInvalidatedTopics.has(sub.subscriptionTopic)) {
+              alreadyInvalidatedTopics.add(sub.subscriptionTopic);
+              invalidateInHub(DEFAULT_HUB, [sub.subscriptionTopic]);
+              invalidationCount += 1;
+              matchedSubscriptions += 1;
+            }
+          }
+        }
+
+        const sortedTouchedTables = [...allTouchedTables].sort();
+        if (sortedTouchedTables.length > 0) {
           invalidateInHub(
             DEFAULT_HUB,
-            result.mutatedTables.map((t) => `__fn:table:${t}`),
+            sortedTouchedTables.map((t) => `${TABLE_TOPIC_PREFIX}${t}`),
           );
         }
-        sendJson(res, 200, result, cors);
+
+        sendJson(
+          res,
+          200,
+          {
+            ...responsePayload,
+            commitSeq,
+            matchedSubscriptions,
+            deltaCount,
+            invalidationCount,
+          },
+          cors,
+        );
+        return;
+      }
+
+      // Phase 3 secret-key POST routes: cdc/ingest, reactivity/subscribe, reactivity/unsubscribe
+      if (route.subpath === "/cdc/ingest") {
+        const cdcResult = await ingestCdcChanges({
+          storage,
+          reactivity,
+          liveBridge,
+          input: {
+            changes: body.changes,
+            source: body.source,
+            cursor: body.cursor,
+            idempotencyKey: body.idempotencyKey,
+          },
+        });
+        sendJson(res, 200, cdcResult, cors);
+        return;
+      }
+
+      if (route.subpath === "/reactivity/subscribe") {
+        const rawReadSet = Array.isArray(body.readSet)
+          ? body.readSet
+          : Array.isArray(body.dependencies)
+            ? body.dependencies
+            : null;
+        if (!rawReadSet) {
+          throw new DurangoLiveError("invalid", "reactivity/subscribe requires a `readSet` (or `dependencies`) array.");
+        }
+        const fnPath =
+          typeof body.fnPath === "string" && body.fnPath.trim().length > 0
+            ? body.fnPath.trim()
+            : typeof body.functionName === "string" && body.functionName.trim().length > 0
+              ? body.functionName.trim()
+              : typeof body.subscriptionId === "string" && body.subscriptionId.trim().length > 0
+                ? body.subscriptionId.trim()
+                : "custom:query";
+        const argsKey =
+          typeof body.argsKey === "string"
+            ? body.argsKey
+            : typeof body.argsHash === "string"
+              ? body.argsHash
+              : canonicalizeArgsKey(body.args ?? {});
+
+        const rawMode = body.mode;
+        const validModes = new Set<ReactivityMode>([
+          "row_single",
+          "row_list",
+          "row_first",
+          "row_paginated",
+          "invalidate",
+        ]);
+        let mode: ReactivityMode = "invalidate";
+        if (rawMode !== undefined) {
+          if (typeof rawMode !== "string" || !validModes.has(rawMode as ReactivityMode)) {
+            throw new DurangoLiveError("invalid", `Invalid reactivity mode ${JSON.stringify(rawMode)}.`);
+          }
+          mode = rawMode as ReactivityMode;
+        }
+
+        let order: QueryOrder | undefined;
+        if (body.order && typeof body.order === "object" && !Array.isArray(body.order)) {
+          const o = body.order as { field?: unknown; direction?: unknown };
+          if (
+            typeof o.field === "string" &&
+            (o.direction === "asc" || o.direction === "desc")
+          ) {
+            order = { field: o.field, direction: o.direction };
+          }
+        } else if (body.order === "asc" || body.order === "desc") {
+          order = {
+            field: typeof body.orderBy === "string" && body.orderBy.length > 0 ? body.orderBy : "_creationTime",
+            direction: body.order,
+          };
+        }
+
+        const input: RegisterSubscriptionInput = {
+          fnPath,
+          argsKey,
+          readSet: rawReadSet as ReadDependency[],
+          mode,
+          ...(typeof body.table === "string" && body.table.trim() ? { table: body.table.trim() } : {}),
+          ...(order !== undefined ? { order } : {}),
+          ...(typeof body.limit === "number" && Number.isFinite(body.limit) ? { limit: Math.floor(body.limit) } : {}),
+          ...(typeof body.resultCount === "number" && Number.isFinite(body.resultCount)
+            ? { resultCount: Math.floor(body.resultCount) }
+            : {}),
+          ...(typeof body.isDone === "boolean" ? { isDone: body.isDone } : {}),
+          ...(typeof body.firstRowId === "string" || body.firstRowId === null
+            ? { firstRowId: body.firstRowId }
+            : {}),
+          ...(typeof body.ttlMs === "number" && Number.isFinite(body.ttlMs) && body.ttlMs > 0
+            ? { ttlMs: Math.floor(body.ttlMs) }
+            : {}),
+        };
+        const spec = reactivity.register(input);
+        sendJson(res, 200, spec, cors);
+        return;
+      }
+
+      if (route.subpath === "/reactivity/unsubscribe") {
+        const subscriptionId = typeof body.subscriptionId === "string" ? body.subscriptionId.trim() : "";
+        if (!subscriptionId) {
+          throw new DurangoLiveError("invalid", "reactivity/unsubscribe requires a non-empty subscriptionId.");
+        }
+        const removed = reactivity.unregister(subscriptionId);
+        sendJson(res, 200, { removed, subscriptionId }, cors);
         return;
       }
 

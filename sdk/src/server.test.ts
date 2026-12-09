@@ -12,6 +12,7 @@ import {
   createAndromedusServer,
   createClientToken,
   createLiveServer,
+  createPostgresOutboxRelay,
   defineSchema,
   defineTable,
   makeFunctionReference,
@@ -19,6 +20,7 @@ import {
   v,
   verifyWebhookSignature,
   type FetchLike,
+  type PostgresQueryExecutor,
 } from "./server.js";
 
 interface RecordedRequest {
@@ -824,5 +826,212 @@ describe("AndromedusServer Phase 2 namespaces (fn, schema, manifest, db)", () =>
       statements: [{ sql: "UPDATE tasks SET done = 1 WHERE _id = ?", params: ["t1"] }],
       invalidateTables: ["stats"],
     });
+  });
+});
+
+describe("AndromedusServer Phase 3 namespaces (cdc, reactivity)", () => {
+  test("covers live.cdc.ingest, live.cdc.status, and live.reactivity subscribe/unsubscribe/stats", async () => {
+    const { fetchImpl, calls } = createMockFetch((req) => {
+      const path = new URL(req.url).pathname;
+      if (path.endsWith("/cdc/ingest") && req.method === "POST") {
+        return jsonRes({
+          accepted: 1,
+          deduplicated: false,
+          commitSeq: 42,
+          matchedSubscriptions: 2,
+          deltaCount: 2,
+          invalidationCount: 0,
+        });
+      }
+      if (path.endsWith("/cdc/status") && req.method === "GET") {
+        return jsonRes({
+          latestSeq: 42,
+          cursors: [
+            {
+              source: "postgres_outbox",
+              cursor: "42",
+              lastIdempotencyKey: "pg_outbox:42-42",
+              lastSeq: 42,
+              updatedAt: 1700000005000,
+            },
+          ],
+          reactivity: {
+            activeSubscriptions: 3,
+            indexedTables: 2,
+            totalChangesProcessed: 10,
+            totalDeltasPushed: 7,
+            totalInvalidationsPushed: 1,
+            totalSkippedNonMatching: 2,
+          },
+        });
+      }
+      if (path.endsWith("/reactivity/subscribe") && req.method === "POST") {
+        return jsonRes({
+          subscriptionId: "s_abc123",
+          subscriptionTopic: "__fn:sub:s_abc123",
+          mode: "row_list",
+          tables: ["tasks"],
+          expiresAt: 1700000300000,
+        });
+      }
+      if (path.endsWith("/reactivity/unsubscribe") && req.method === "POST") {
+        return jsonRes({ removed: true, subscriptionId: "s_abc123" });
+      }
+      if (path.endsWith("/reactivity/stats") && req.method === "GET") {
+        return jsonRes({
+          activeSubscriptions: 2,
+          indexedTables: 1,
+          totalChangesProcessed: 10,
+          totalDeltasPushed: 7,
+          totalInvalidationsPushed: 1,
+          totalSkippedNonMatching: 2,
+        });
+      }
+      return jsonRes({ error: "not_found" }, 404);
+    });
+
+    const live = createAndromedusServer({
+      url: "https://api.andromedus.dev",
+      project: "acme",
+      secretKey: "and_sec_phase3",
+      fetch: fetchImpl,
+    });
+
+    // 1. live.cdc.ingest
+    const ingestRes = await live.cdc.ingest(
+      {
+        changes: [
+          {
+            table: "tasks",
+            op: "insert",
+            id: "t1",
+            before: null,
+            after: { _id: "t1", title: "From PG", roomId: "a" },
+            ts: 1700000005000,
+          },
+        ],
+        source: "postgres_outbox",
+        cursor: "42",
+        idempotencyKey: "pg_outbox:42-42",
+      },
+      { shardKey: "org_1" },
+    );
+    expect(ingestRes.accepted).toBe(1);
+    expect(ingestRes.commitSeq).toBe(42);
+    expect(ingestRes.deltaCount).toBe(2);
+    expect(calls[0]!.method).toBe("POST");
+    expect(calls[0]!.url).toBe("https://api.andromedus.dev/v1/projects/acme/cdc/ingest?shardKey=org_1");
+    expect((calls[0]!.body as Record<string, unknown>).source).toBe("postgres_outbox");
+
+    // 2. live.cdc.status
+    const statusRes = await live.cdc.status({ hub: "main" });
+    expect(statusRes.latestSeq).toBe(42);
+    expect(statusRes.cursors).toHaveLength(1);
+    expect(statusRes.cursors[0]!.source).toBe("postgres_outbox");
+    expect(statusRes.reactivity.activeSubscriptions).toBe(3);
+    expect(calls[1]!.method).toBe("GET");
+    expect(calls[1]!.url).toBe("https://api.andromedus.dev/v1/projects/acme/cdc/status?hub=main");
+
+    // 3. live.reactivity.subscribe
+    const subRes = await live.reactivity.subscribe({
+      fnPath: "tasks:list",
+      argsKey: '{"roomId":"a"}',
+      mode: "row_list",
+      table: "tasks",
+      readSet: [{ kind: "scan", table: "tasks", where: { roomId: "a" }, resultShape: "list" }],
+    });
+    expect(subRes.subscriptionId).toBe("s_abc123");
+    expect(subRes.subscriptionTopic).toBe("__fn:sub:s_abc123");
+    expect(calls[2]!.method).toBe("POST");
+    expect(calls[2]!.url).toBe("https://api.andromedus.dev/v1/projects/acme/reactivity/subscribe");
+
+    // 4. live.reactivity.unsubscribe
+    const unsubRes = await live.reactivity.unsubscribe("s_abc123");
+    expect(unsubRes).toEqual({ removed: true, subscriptionId: "s_abc123" });
+    expect(calls[3]!.method).toBe("POST");
+    expect(calls[3]!.url).toBe("https://api.andromedus.dev/v1/projects/acme/reactivity/unsubscribe");
+    expect(calls[3]!.body).toEqual({ subscriptionId: "s_abc123" });
+
+    // 5. live.reactivity.stats
+    const statsRes = await live.reactivity.stats();
+    expect(statsRes.activeSubscriptions).toBe(2);
+    expect(statsRes.totalDeltasPushed).toBe(7);
+    expect(calls[4]!.method).toBe("GET");
+    expect(calls[4]!.url).toBe("https://api.andromedus.dev/v1/projects/acme/reactivity/stats");
+  });
+
+  test("live.cdc satisfies CdcIngestTarget directly for createPostgresOutboxRelay", async () => {
+    const { fetchImpl, calls } = createMockFetch((req) => {
+      const path = new URL(req.url).pathname;
+      if (path.endsWith("/cdc/ingest") && req.method === "POST") {
+        const body = req.body as { changes: unknown[] };
+        return jsonRes({
+          accepted: body.changes.length,
+          deduplicated: false,
+          commitSeq: 101,
+          matchedSubscriptions: 1,
+          deltaCount: 1,
+          invalidationCount: 0,
+        });
+      }
+      return jsonRes({ error: "not_found" }, 404);
+    });
+
+    const live = createAndromedusServer({
+      url: "https://api.andromedus.dev",
+      project: "acme",
+      secretKey: "and_sec_outbox",
+      fetch: fetchImpl,
+    });
+
+    let markedSeqs: number[] = [];
+    const mockDb: PostgresQueryExecutor = {
+      async query<Row extends Record<string, unknown>>(sql: string, params?: readonly unknown[]) {
+        if (sql.startsWith("SELECT")) {
+          return {
+            rows: [
+              {
+                seq: 101,
+                table_name: "tasks",
+                op: "insert",
+                row_id: "t_pg_1",
+                before_json: null,
+                after_json: { _id: "t_pg_1", title: "Outbox row", roomId: "r1" },
+                created_at: "2026-01-01T00:00:00.000Z",
+              },
+            ] as unknown as Row[],
+          };
+        }
+        if (sql.startsWith("UPDATE")) {
+          markedSeqs = (params?.[0] as number[]) ?? [];
+          return { rows: [] };
+        }
+        return { rows: [] };
+      },
+    };
+
+    const relay = createPostgresOutboxRelay({
+      db: mockDb,
+      target: live.cdc,
+    });
+
+    const flush = await relay.flushOnce();
+    expect(flush.processed).toBe(1);
+    expect(flush.lastSeq).toBe(101);
+    expect(flush.idempotencyKey).toBe("pg_outbox:101-101");
+    expect(markedSeqs).toEqual([101]);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.url).toBe("https://api.andromedus.dev/v1/projects/acme/cdc/ingest");
+    const sent = calls[0]!.body as {
+      source: string;
+      cursor: string;
+      idempotencyKey: string;
+      changes: Array<{ table: string; op: string; id: string }>;
+    };
+    expect(sent.source).toBe("postgres_outbox");
+    expect(sent.cursor).toBe("101");
+    expect(sent.idempotencyKey).toBe("pg_outbox:101-101");
+    expect(sent.changes[0]!.table).toBe("tasks");
+    expect(sent.changes[0]!.id).toBe("t_pg_1");
   });
 });
