@@ -152,7 +152,13 @@ function lookupStaticProject(slug: string, rawJson: string | undefined): LivePro
 
 export async function getProjectConfig(
   slug: string,
-  env: Pick<LiveEnv, "DURANGO_CONTROL_PLANE_URL" | "DURANGO_LIVE_CONTROL_SECRET" | "DURANGO_LIVE_STATIC_PROJECTS_JSON">,
+  env: Pick<
+    LiveEnv,
+    | "DURANGO_CONTROL_PLANE_URL"
+    | "DURANGO_LIVE_CONTROL_SECRET"
+    | "DURANGO_CONTROL_PLANE_SECRET"
+    | "DURANGO_LIVE_STATIC_PROJECTS_JSON"
+  >,
   opts?: { fetchImpl?: typeof fetch; now?: () => number; ttlMs?: number; bypassCache?: boolean },
 ): Promise<LiveProjectConfig | null> {
   const normalizedSlug = slug.trim().toLowerCase();
@@ -183,8 +189,10 @@ export async function getProjectConfig(
   const fetchImpl = opts?.fetchImpl ?? fetch;
   const targetUrl = `${baseUrl}/api/live/internal/projects/${encodeURIComponent(normalizedSlug)}`;
   const headers = new Headers({ accept: "application/json" });
-  if (env.DURANGO_LIVE_CONTROL_SECRET) {
-    headers.set("authorization", `Bearer ${env.DURANGO_LIVE_CONTROL_SECRET}`);
+  const controlSecret =
+    env.DURANGO_LIVE_CONTROL_SECRET?.trim() || env.DURANGO_CONTROL_PLANE_SECRET?.trim();
+  if (controlSecret) {
+    headers.set("authorization", `Bearer ${controlSecret}`);
   }
 
   let res: Response;

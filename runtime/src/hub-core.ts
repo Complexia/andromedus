@@ -5,6 +5,7 @@ import {
   WEBHOOK_TIMESTAMP_HEADER,
   sha256HexBytes,
   signHmacToken,
+  signHs256Jwt,
   signWebhookPayload,
   verifyHmacToken,
   verifyJwt,
@@ -50,6 +51,7 @@ import {
   type JobStatus,
   type LiveHubRuntimeContext,
   type LiveProjectLimits,
+  type LivePresencePeer,
   type LiveStateEntry,
   type LiveUser,
   type PresencePeer,
@@ -100,6 +102,8 @@ const STALE_RUNNING_MS = 2 * 60_000;
 const RETAINED_FINISHED_JOBS = 200;
 const MAX_BACKOFF_MS = 60 * 60_000;
 const META_CONTEXT_KEY = "runtime_context";
+const META_OBS_WS_SECONDS_KEY = "obs_ws_seconds";
+const MAX_EXEC_LOG_ROWS = 500;
 
 const IDENT_RE = /^[A-Za-z0-9][A-Za-z0-9:_./-]{0,127}$/;
 const TOPIC_RE = /^[A-Za-z0-9_][A-Za-z0-9:_./-]{0,127}$/;
@@ -544,6 +548,7 @@ export interface StandaloneSocketAttachment {
   expiresAt: number | null;
   topics: string[];
   presence: Record<string, { data: Record<string, unknown>; updatedAt: number }>;
+  connectedAt?: number;
 }
 
 export interface LiveSocketHandle {
@@ -908,6 +913,157 @@ export interface ReactiveSubscriptionRegistrationResult {
   expiresAt: number;
 }
 
+export interface ExecLogEntry {
+  id: number;
+  ts: number;
+  kind: string;
+  target: string;
+  durationMs: number;
+  ok: boolean;
+  status: number;
+  detail: unknown;
+  userId: string | null;
+  impersonated: boolean;
+}
+
+export interface ObsPresenceRoom {
+  topic: string;
+  peerCount: number;
+  peers: LivePresencePeer[];
+}
+
+export interface ObsPresenceResult {
+  totalConnections: number;
+  totalSubscriptions: number;
+  rooms: ObsPresenceRoom[];
+}
+
+export interface ObsWorkflowStepTrace {
+  stepName: string;
+  name: string;
+  kind: WorkflowStepKind;
+  status: WorkflowStepStatus;
+  attempts: number;
+  startedAt: number;
+  completedAt: number | null;
+  durationMs: number | null;
+  output: unknown;
+  error: string | null;
+}
+
+export interface ObsWorkflowEntry extends WorkflowInstanceStatus {
+  params: unknown;
+  steps: ObsWorkflowStepTrace[];
+}
+
+export interface ObsQueueSummary {
+  queue: string;
+  pending: number;
+  processing: number;
+  dlq: number;
+  oldestPendingAt: number | null;
+}
+
+export interface ObsQueuesResult {
+  queues: ObsQueueSummary[];
+  recentDlq: DeadLetterMessage[];
+}
+
+export interface ObsUsageResult {
+  hub: string;
+  ts: number;
+  realtime: {
+    activeConnections: number;
+    totalTopicSubscriptions: number;
+    activeReactiveSubscriptions: number;
+    estimatedWsHours: number;
+    eventsInRingBuffer: number;
+  };
+  savings: {
+    deltasPushed: number;
+    invalidationsPushed: number;
+    skippedNonMatching: number;
+    estimatedDbReadsSaved: number;
+    deltaSavingsPct: number;
+  };
+  storage: {
+    usedBytes: number;
+    maxBytes: number;
+    fileCount: number;
+    usagePct: number;
+  };
+  database: {
+    tableCount: number;
+    totalRows: number;
+    schemaVersion: number;
+    snapshotCount: number;
+    changeLogSeq: number;
+  };
+  compute: {
+    jobsPending: number;
+    jobsTotal: number;
+    queuePending: number;
+    queueProcessing: number;
+    queueDlq: number;
+    workflowsRunning: number;
+    workflowsWaiting: number;
+    workflowsCompleted: number;
+    workflowsErrored: number;
+    workflowsTotal: number;
+  };
+  limits: LiveProjectLimits;
+}
+
+export interface ObsImpersonationContext {
+  userId?: string;
+  email?: string;
+  name?: string;
+  roles?: string[];
+}
+
+export type ObsRunActionMode =
+  | "sql_query"
+  | "sql_mutate"
+  | "search"
+  | "vector_search"
+  | "publish"
+  | "workflow"
+  | "impersonate_token";
+
+export interface ObsRunActionInput {
+  mode: ObsRunActionMode;
+  impersonate?: ObsImpersonationContext | null;
+  sql?: string;
+  params?: unknown;
+  statements?: Array<{ sql: string; params?: unknown[] }>;
+  invalidateTables?: string[];
+  changes?: RowChange[];
+  table?: string;
+  indexName?: string;
+  query?: string;
+  filter?: Record<string, unknown>;
+  limit?: number;
+  vector?: number[];
+  metric?: VectorMetric;
+  minScore?: number;
+  topic?: string;
+  event?: string;
+  payload?: unknown;
+  includeImpersonationMeta?: boolean;
+  id?: string;
+  name?: string;
+  userId?: string;
+  expiresInSeconds?: number;
+}
+
+export interface ObsRunActionResult {
+  ok: true;
+  mode: ObsRunActionMode;
+  durationMs: number;
+  impersonate: ObsImpersonationContext | null;
+  result: unknown;
+}
+
 export class StandaloneLiveHubCore {
   private readonly sql: LiveSql;
   private readonly sockets: LiveSocketPool;
@@ -922,6 +1078,7 @@ export class StandaloneLiveHubCore {
   private reactivityHydrated = false;
   private context: LiveHubRuntimeContext;
   private schemaInitialized = false;
+  private activeLogMeta: { userId?: string | null; impersonated?: boolean } | null = null;
 
   constructor(deps: StandaloneHubCoreDeps) {
     this.sql = deps.sql;
@@ -1247,9 +1404,196 @@ export class StandaloneLiveHubCore {
         PRIMARY KEY (upload_id, part_number)
       )
     `);
+    this.sql.exec(`
+      CREATE TABLE IF NOT EXISTS _live_exec_logs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        ts INTEGER NOT NULL,
+        kind TEXT NOT NULL,
+        target TEXT NOT NULL,
+        duration_ms INTEGER NOT NULL,
+        ok INTEGER NOT NULL,
+        status INTEGER NOT NULL,
+        detail_json TEXT,
+        user_id TEXT,
+        impersonated INTEGER NOT NULL DEFAULT 0
+      )
+    `);
+    this.sql.exec(`
+      CREATE INDEX IF NOT EXISTS _live_exec_logs_ts
+      ON _live_exec_logs(ts DESC)
+    `);
 
     this.schemaInitialized = true;
     this.hydratePersistedContext();
+  }
+
+  private measureStart(): number {
+    return typeof performance !== "undefined" && typeof performance.now === "function"
+      ? performance.now()
+      : this.now();
+  }
+
+  private measureDurationMs(start: number): number {
+    const end =
+      typeof performance !== "undefined" && typeof performance.now === "function"
+        ? performance.now()
+        : this.now();
+    return Math.max(0, Math.round(end - start));
+  }
+
+  private getPersistedWsSeconds(): number {
+    if (!this.schemaInitialized) return 0;
+    const rows = this.sql.exec<{ value: string }>(
+      `SELECT value FROM _live_meta WHERE key = ?`,
+      META_OBS_WS_SECONDS_KEY,
+    );
+    const parsed = Number(rows[0]?.value ?? "0");
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
+  }
+
+  private addPersistedWsSeconds(deltaSeconds: number): void {
+    if (!this.schemaInitialized || !Number.isFinite(deltaSeconds) || deltaSeconds <= 0) return;
+    const next = this.getPersistedWsSeconds() + deltaSeconds;
+    this.sql.exec(
+      `INSERT INTO _live_meta (key, value) VALUES (?, ?)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+      META_OBS_WS_SECONDS_KEY,
+      String(next),
+    );
+  }
+
+  recordExecLog(entry: {
+    kind: string;
+    target: string;
+    durationMs: number;
+    ok: boolean;
+    status?: number;
+    detail?: unknown;
+    userId?: string | null;
+    impersonated?: boolean;
+  }): void {
+    if (!this.schemaInitialized) return;
+    try {
+      const ts = this.now();
+      const kind = String(entry.kind || "unknown").slice(0, 64);
+      const target = String(entry.target || "").slice(0, 256);
+      const durationMs =
+        typeof entry.durationMs === "number" && Number.isFinite(entry.durationMs)
+          ? Math.max(0, Math.round(entry.durationMs))
+          : 0;
+      const ok = entry.ok ? 1 : 0;
+      const status =
+        typeof entry.status === "number" && Number.isFinite(entry.status)
+          ? Math.floor(entry.status)
+          : entry.ok
+            ? 200
+            : 500;
+      let detailJson: string | null = null;
+      if (entry.detail !== undefined) {
+        try {
+          const raw = JSON.stringify(entry.detail);
+          detailJson =
+            raw.length > 4096 ? JSON.stringify({ truncated: true, preview: raw.slice(0, 4000) }) : raw;
+        } catch {
+          detailJson = null;
+        }
+      }
+      const userId =
+        entry.userId !== undefined ? entry.userId : (this.activeLogMeta?.userId ?? null);
+      const impersonated =
+        (entry.impersonated !== undefined
+          ? entry.impersonated
+          : Boolean(this.activeLogMeta?.impersonated))
+          ? 1
+          : 0;
+
+      this.sql.exec(
+        `INSERT INTO _live_exec_logs
+          (ts, kind, target, duration_ms, ok, status, detail_json, user_id, impersonated)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ts,
+        kind,
+        target,
+        durationMs,
+        ok,
+        status,
+        detailJson,
+        userId,
+        impersonated,
+      );
+      this.sql.exec(
+        `DELETE FROM _live_exec_logs WHERE id <= (
+          SELECT id FROM _live_exec_logs ORDER BY id DESC LIMIT 1 OFFSET ?
+        )`,
+        MAX_EXEC_LOG_ROWS,
+      );
+    } catch {
+      // Observability logging must never break primary operations.
+    }
+  }
+
+  private runWithExecLog<T>(
+    kind: string,
+    fallbackTarget: string,
+    fn: () => T,
+    describe?: (result: T) => { target?: string; detail?: unknown },
+  ): T {
+    const start = this.measureStart();
+    try {
+      const result = fn();
+      const meta = describe ? describe(result) : undefined;
+      this.recordExecLog({
+        kind,
+        target: meta?.target ?? fallbackTarget,
+        durationMs: this.measureDurationMs(start),
+        ok: true,
+        status: 200,
+        detail: meta?.detail,
+      });
+      return result;
+    } catch (err) {
+      this.recordExecLog({
+        kind,
+        target: fallbackTarget,
+        durationMs: this.measureDurationMs(start),
+        ok: false,
+        status: err instanceof LiveError ? err.status : 500,
+        detail: { error: err instanceof Error ? err.message : String(err) },
+      });
+      throw err;
+    }
+  }
+
+  private async runWithExecLogAsync<T>(
+    kind: string,
+    fallbackTarget: string,
+    fn: () => Promise<T>,
+    describe?: (result: T) => { target?: string; detail?: unknown },
+  ): Promise<T> {
+    const start = this.measureStart();
+    try {
+      const result = await fn();
+      const meta = describe ? describe(result) : undefined;
+      this.recordExecLog({
+        kind,
+        target: meta?.target ?? fallbackTarget,
+        durationMs: this.measureDurationMs(start),
+        ok: true,
+        status: 200,
+        detail: meta?.detail,
+      });
+      return result;
+    } catch (err) {
+      this.recordExecLog({
+        kind,
+        target: fallbackTarget,
+        durationMs: this.measureDurationMs(start),
+        ok: false,
+        status: err instanceof LiveError ? err.status : 500,
+        detail: { error: err instanceof Error ? err.message : String(err) },
+      });
+      throw err;
+    }
   }
 
   // -------------------------------------------------------------------------
@@ -1270,12 +1614,17 @@ export class StandaloneLiveHubCore {
       expiresAt,
       topics: [],
       presence: {},
+      connectedAt: this.now(),
     };
   }
 
   onConnect(ws: LiveSocketHandle): void {
     const att = ws.getAttachment();
     if (!att) return;
+    if (att.connectedAt === undefined) {
+      att.connectedAt = this.now();
+      ws.setAttachment(att);
+    }
     this.send(ws, {
       type: "hello",
       connId: att.connId,
@@ -1660,8 +2009,22 @@ export class StandaloneLiveHubCore {
   onDisconnect(ws: LiveSocketHandle): void {
     const att = ws.getAttachment();
     if (!att) return;
+    let attachmentDirty = false;
+    if (typeof att.connectedAt === "number" && Number.isFinite(att.connectedAt)) {
+      const elapsedSec = Math.max(0, (this.now() - att.connectedAt) / 1000);
+      att.connectedAt = undefined;
+      attachmentDirty = true;
+      if (elapsedSec > 0) {
+        this.addPersistedWsSeconds(elapsedSec);
+      }
+    }
     const topicsWithPresence = Object.keys(att.presence);
-    if (topicsWithPresence.length === 0) return;
+    if (topicsWithPresence.length === 0) {
+      if (attachmentDirty) {
+        ws.setAttachment(att);
+      }
+      return;
+    }
     att.presence = {};
     att.topics = [];
     ws.setAttachment(att);
@@ -1675,22 +2038,33 @@ export class StandaloneLiveHubCore {
   // -------------------------------------------------------------------------
 
   publish(topic: string, event: string, payload: unknown): { seq: number; delivered: number } {
-    validateTopic(topic);
-    if (typeof event !== "string" || !event.trim()) {
-      throw new LiveError("invalid", "publish requires a non-empty event name.");
-    }
-    const cleanEvent = event.trim();
-    const { seq, ts } = this.appendEvent(topic, "delta", cleanEvent, payload);
-    const delivered = this.broadcastToTopic(topic, {
-      type: "event",
-      topic,
-      seq,
-      kind: "delta",
-      event: cleanEvent,
-      payload: payload ?? null,
-      ts,
-    });
-    return { seq, delivered };
+    const fallbackTarget = typeof topic === "string" ? topic : "publish";
+    return this.runWithExecLog(
+      "publish",
+      fallbackTarget,
+      () => {
+        validateTopic(topic);
+        if (typeof event !== "string" || !event.trim()) {
+          throw new LiveError("invalid", "publish requires a non-empty event name.");
+        }
+        const cleanEvent = event.trim();
+        const { seq, ts } = this.appendEvent(topic, "delta", cleanEvent, payload);
+        const delivered = this.broadcastToTopic(topic, {
+          type: "event",
+          topic,
+          seq,
+          kind: "delta",
+          event: cleanEvent,
+          payload: payload ?? null,
+          ts,
+        });
+        return { seq, delivered };
+      },
+      (res) => ({
+        target: `${topic}:${typeof event === "string" ? event.trim() : ""}`,
+        detail: { topic, event: typeof event === "string" ? event.trim() : "", seq: res.seq, delivered: res.delivered },
+      }),
+    );
   }
 
   invalidate(topics: string[]): { seqs: Record<string, number>; delivered: number } {
@@ -2791,29 +3165,40 @@ export class StandaloneLiveHubCore {
   }
 
   async workflowCreate(input: { id?: string; name: string; params?: unknown }): Promise<WorkflowInstanceStatus> {
-    validateWorkflowName(input.name);
-    const id = input.id ? validateWorkflowId(input.id) : crypto.randomUUID();
-    const serializedParams = serializeJsonPayload(input.params ?? null, "params", this.context.limits.maxPayloadBytes);
-    const existing = this.getWorkflowRow(id);
-    if (existing) {
-      throw new LiveError("conflict", `Workflow instance ${JSON.stringify(id)} already exists.`, 409);
-    }
-    const now = this.now();
-    this.sql.exec(
-      `INSERT INTO live_workflow_instances
-        (id, name, status, params, output, error, wake_at, waiting_event_type, waiting_step_name, waiting_timeout_at, created_at, updated_at, completed_at)
-       VALUES (?, ?, 'queued', ?, NULL, NULL, ?, NULL, NULL, NULL, ?, ?, NULL)`,
-      id,
-      input.name,
-      serializedParams,
-      now,
-      now,
-      now,
+    const fallbackTarget = typeof input?.name === "string" ? input.name : "workflow";
+    return this.runWithExecLogAsync(
+      "workflow_create",
+      fallbackTarget,
+      async () => {
+        validateWorkflowName(input.name);
+        const id = input.id ? validateWorkflowId(input.id) : crypto.randomUUID();
+        const serializedParams = serializeJsonPayload(input.params ?? null, "params", this.context.limits.maxPayloadBytes);
+        const existing = this.getWorkflowRow(id);
+        if (existing) {
+          throw new LiveError("conflict", `Workflow instance ${JSON.stringify(id)} already exists.`, 409);
+        }
+        const now = this.now();
+        this.sql.exec(
+          `INSERT INTO live_workflow_instances
+            (id, name, status, params, output, error, wake_at, waiting_event_type, waiting_step_name, waiting_timeout_at, created_at, updated_at, completed_at)
+           VALUES (?, ?, 'queued', ?, NULL, NULL, ?, NULL, NULL, NULL, ?, ?, NULL)`,
+          id,
+          input.name,
+          serializedParams,
+          now,
+          now,
+          now,
+        );
+        await this.syncAlarm();
+        const status = this.rowToWorkflowStatus(this.getWorkflowRow(id)!);
+        this.notifyWorkflowStatus(status);
+        return status;
+      },
+      (status) => ({
+        target: `${status.name}:${status.id}`,
+        detail: { id: status.id, name: status.name, status: status.status },
+      }),
     );
-    await this.syncAlarm();
-    const status = this.rowToWorkflowStatus(this.getWorkflowRow(id)!);
-    this.notifyWorkflowStatus(status);
-    return status;
   }
 
   workflowGet<Params = unknown, Output = unknown>(id: string): WorkflowInstanceDetail<Params, Output> | null {
@@ -3529,6 +3914,21 @@ export class StandaloneLiveHubCore {
   async workflowDispatchExternal(
     input: WorkflowDispatchExternalInput,
   ): Promise<WorkflowDispatchExternalResult> {
+    const fallbackTarget = `${input?.id ?? "workflow"}:${input?.stepName ?? "step"}`;
+    return this.runWithExecLogAsync(
+      "workflow_external",
+      fallbackTarget,
+      async () => this.workflowDispatchExternalInner(input),
+      (res) => ({
+        target: `${res.workflowId}:${res.stepName}`,
+        detail: { workflowId: res.workflowId, stepName: res.stepName, status: res.status },
+      }),
+    );
+  }
+
+  private async workflowDispatchExternalInner(
+    input: WorkflowDispatchExternalInput,
+  ): Promise<WorkflowDispatchExternalResult> {
     const id = validateWorkflowId(input.id);
     const stepName = validateStepName(input.stepName);
     const targetUrl = validateWebhookUrl(input.url);
@@ -3710,6 +4110,19 @@ export class StandaloneLiveHubCore {
   }
 
   async workflowCompleteCallback(input: WorkflowCompleteCallbackInput): Promise<WorkflowInstanceDetail> {
+    const fallbackTarget = `${input?.id ?? "workflow"}:${input?.stepName ?? "step"}`;
+    return this.runWithExecLogAsync(
+      "workflow_callback",
+      fallbackTarget,
+      async () => this.workflowCompleteCallbackInner(input),
+      (detail) => ({
+        target: `${detail.id}:${input.stepName}`,
+        detail: { workflowId: detail.id, stepName: input.stepName, ok: input.ok, status: detail.status },
+      }),
+    );
+  }
+
+  private async workflowCompleteCallbackInner(input: WorkflowCompleteCallbackInput): Promise<WorkflowInstanceDetail> {
     const id = validateWorkflowId(input.id);
     const stepName = validateStepName(input.stepName);
 
@@ -3903,6 +4316,36 @@ export class StandaloneLiveHubCore {
   }
 
   applySchema(
+    snapshotOrInput:
+      | SchemaSnapshot
+      | SchemaSnapshotInput
+      | { snapshot: SchemaSnapshot | SchemaSnapshotInput; expectedVersion?: number; allowBreaking?: boolean },
+    options?: { expectedVersion?: number; allowBreaking?: boolean },
+  ): {
+    version: number;
+    compatibility: SchemaCompatibilityReport;
+    appliedStatements: string[];
+    warnings: string[];
+    destructiveChanges: string[];
+    tables: string[];
+  } {
+    return this.runWithExecLog(
+      "schema_apply",
+      "schema",
+      () => this.applySchemaInner(snapshotOrInput, options),
+      (res) => ({
+        target: `v${res.version}`,
+        detail: {
+          version: res.version,
+          level: res.compatibility.level,
+          tables: res.tables,
+          statementCount: res.appliedStatements.length,
+        },
+      }),
+    );
+  }
+
+  private applySchemaInner(
     snapshotOrInput:
       | SchemaSnapshot
       | SchemaSnapshotInput
@@ -4173,6 +4616,24 @@ export class StandaloneLiveHubCore {
   }
 
   restoreSnapshot(snapshotId: string): SnapshotRestoreResult {
+    const fallbackTarget = typeof snapshotId === "string" ? snapshotId : "snapshot";
+    return this.runWithExecLog(
+      "snapshot_restore",
+      fallbackTarget,
+      () => this.restoreSnapshotInner(snapshotId),
+      (res) => ({
+        target: res.snapshotId,
+        detail: {
+          snapshotId: res.snapshotId,
+          restoredTables: res.restoredTables,
+          restoredRows: res.restoredRows,
+          schemaVersion: res.schemaVersion,
+        },
+      }),
+    );
+  }
+
+  private restoreSnapshotInner(snapshotId: string): SnapshotRestoreResult {
     if (typeof snapshotId !== "string" || snapshotId.trim().length === 0) {
       throw new LiveError("invalid", "restoreSnapshot requires a non-empty snapshotId.");
     }
@@ -4379,6 +4840,19 @@ export class StandaloneLiveHubCore {
   }
 
   dbSearch(input: DbSearchInput): DbSearchResult {
+    const fallbackTarget = `${input?.table ?? "unknown"}.${input?.indexName ?? "unknown"}`;
+    return this.runWithExecLog(
+      "db_search",
+      fallbackTarget,
+      () => this.dbSearchInner(input),
+      (res) => ({
+        target: fallbackTarget,
+        detail: { engine: res.engine, hits: res.items.length },
+      }),
+    );
+  }
+
+  private dbSearchInner(input: DbSearchInput): DbSearchResult {
     if (!input || typeof input !== "object" || Array.isArray(input)) {
       throw new LiveError("invalid", "db/search requires a JSON object.");
     }
@@ -4446,6 +4920,19 @@ export class StandaloneLiveHubCore {
   }
 
   dbVectorSearch(input: DbVectorSearchInput): DbVectorSearchResult {
+    const fallbackTarget = `${input?.table ?? "unknown"}.${input?.indexName ?? "unknown"}`;
+    return this.runWithExecLog(
+      "db_vector_search",
+      fallbackTarget,
+      () => this.dbVectorSearchInner(input),
+      (res) => ({
+        target: fallbackTarget,
+        detail: { metric: input?.metric ?? "cosine", hits: res.hits.length },
+      }),
+    );
+  }
+
+  private dbVectorSearchInner(input: DbVectorSearchInput): DbVectorSearchResult {
     if (!input || typeof input !== "object" || Array.isArray(input)) {
       throw new LiveError("invalid", "db/vector-search requires a JSON object.");
     }
@@ -4650,6 +5137,33 @@ export class StandaloneLiveHubCore {
   }
 
   async storageHandleSignedUpload(input: {
+    token?: string | null;
+    isSecretAuthed: boolean;
+    bytes: Uint8Array;
+    contentType?: string | null;
+    access?: StorageAccess;
+    metadata?: Record<string, unknown>;
+    ownerId?: string;
+  }): Promise<StorageFileMetadata> {
+    const fallbackTarget = input?.contentType?.trim() || "storage_upload";
+    return this.runWithExecLogAsync(
+      "storage_upload",
+      fallbackTarget,
+      async () => this.storageHandleSignedUploadInner(input),
+      (file) => ({
+        target: file.storageId,
+        detail: {
+          storageId: file.storageId,
+          contentType: file.contentType,
+          sizeBytes: file.sizeBytes,
+          access: file.access,
+          storageBackend: file.storageBackend,
+        },
+      }),
+    );
+  }
+
+  private async storageHandleSignedUploadInner(input: {
     token?: string | null;
     isSecretAuthed: boolean;
     bytes: Uint8Array;
@@ -5403,15 +5917,26 @@ export class StandaloneLiveHubCore {
   }
 
   dbQuery(sql: string, params?: unknown[]): { rows: Record<string, unknown>[]; tables: string[] } {
-    const validated = validateUserSqlQuery(sql, "read");
-    const normalizedParams = this.normalizeSqlParams(params);
-    try {
-      const rows = this.sql.exec<Record<string, unknown>>(validated.sql, ...normalizedParams);
-      return { rows, tables: validated.tables };
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      throw new LiveError("invalid", `SQL query error: ${message}`);
-    }
+    const fallbackTarget = typeof sql === "string" ? sql.trim().slice(0, 80) : "sql";
+    return this.runWithExecLog(
+      "db_query",
+      fallbackTarget,
+      () => {
+        const validated = validateUserSqlQuery(sql, "read");
+        const normalizedParams = this.normalizeSqlParams(params);
+        try {
+          const rows = this.sql.exec<Record<string, unknown>>(validated.sql, ...normalizedParams);
+          return { rows, tables: validated.tables };
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          throw new LiveError("invalid", `SQL query error: ${message}`);
+        }
+      },
+      (res) => ({
+        target: res.tables.length > 0 ? res.tables.join(",") : fallbackTarget,
+        detail: { rowCount: res.rows.length, tables: res.tables },
+      }),
+    );
   }
 
   // -------------------------------------------------------------------------
@@ -5638,6 +6163,27 @@ export class StandaloneLiveHubCore {
   }
 
   ingestCdc(input: CdcIngestInput): CdcIngestResult {
+    const fallbackTarget =
+      typeof input?.source === "string" && input.source.trim().length > 0 ? input.source.trim() : "external";
+    return this.runWithExecLog(
+      "cdc_ingest",
+      fallbackTarget,
+      () => this.ingestCdcInner(input),
+      (res) => ({
+        target: fallbackTarget,
+        detail: {
+          accepted: res.accepted,
+          deduplicated: res.deduplicated,
+          commitSeq: res.commitSeq,
+          matchedSubscriptions: res.matchedSubscriptions,
+          deltaCount: res.deltaCount,
+          invalidationCount: res.invalidationCount,
+        },
+      }),
+    );
+  }
+
+  private ingestCdcInner(input: CdcIngestInput): CdcIngestResult {
     if (!input || typeof input !== "object" || Array.isArray(input)) {
       throw new LiveError("invalid", "CDC ingest requires a JSON object.");
     }
@@ -5789,6 +6335,40 @@ export class StandaloneLiveHubCore {
   }
 
   dbMutate(
+    statements: Array<{ sql: string; params?: unknown[] }>,
+    invalidateTables?: string[],
+    explicitChanges?: RowChange[],
+  ): {
+    results: Array<{ rows: Record<string, unknown>[]; tables: string[] }>;
+    invalidatedTables: string[];
+    commitSeq: number;
+    matchedSubscriptions: number;
+    deltaCount: number;
+    invalidationCount: number;
+  } {
+    const firstSql =
+      Array.isArray(statements) && typeof statements[0]?.sql === "string"
+        ? statements[0].sql.trim().slice(0, 80)
+        : "sql";
+    return this.runWithExecLog(
+      "db_mutate",
+      firstSql,
+      () => this.dbMutateInner(statements, invalidateTables, explicitChanges),
+      (res) => ({
+        target: res.invalidatedTables.length > 0 ? res.invalidatedTables.join(",") : firstSql,
+        detail: {
+          statementCount: Array.isArray(statements) ? statements.length : 0,
+          invalidatedTables: res.invalidatedTables,
+          commitSeq: res.commitSeq,
+          matchedSubscriptions: res.matchedSubscriptions,
+          deltaCount: res.deltaCount,
+          invalidationCount: res.invalidationCount,
+        },
+      }),
+    );
+  }
+
+  private dbMutateInner(
     statements: Array<{ sql: string; params?: unknown[] }>,
     invalidateTables?: string[],
     explicitChanges?: RowChange[],
@@ -6063,6 +6643,545 @@ export class StandaloneLiveHubCore {
       activeWorkflows,
       limits: { ...this.context.limits },
     };
+  }
+
+  // -------------------------------------------------------------------------
+  // Phase 5: Edge Observability, Telemetry & Impersonated Runner
+  // -------------------------------------------------------------------------
+
+  getObsLogs(input?: {
+    limit?: number;
+    kind?: string;
+    onlyErrors?: boolean;
+    since?: number;
+  }): { logs: ExecLogEntry[] } {
+    const rawLimit = input?.limit;
+    const limit =
+      typeof rawLimit === "number" && Number.isFinite(rawLimit)
+        ? Math.max(1, Math.min(MAX_EXEC_LOG_ROWS, Math.floor(rawLimit)))
+        : 100;
+    const where: string[] = [];
+    const params: unknown[] = [];
+
+    if (typeof input?.kind === "string" && input.kind.trim().length > 0) {
+      where.push(`kind = ?`);
+      params.push(input.kind.trim());
+    }
+    if (input?.onlyErrors) {
+      where.push(`ok = 0`);
+    }
+    if (typeof input?.since === "number" && Number.isFinite(input.since)) {
+      where.push(`ts >= ?`);
+      params.push(Math.floor(input.since));
+    }
+
+    const whereSql = where.length > 0 ? `WHERE ${where.join(" AND ")}` : "";
+    const rows = this.sql.exec<{
+      id: number;
+      ts: number;
+      kind: string;
+      target: string;
+      duration_ms: number;
+      ok: number;
+      status: number;
+      detail_json: string | null;
+      user_id: string | null;
+      impersonated: number;
+    }>(
+      `SELECT id, ts, kind, target, duration_ms, ok, status, detail_json, user_id, impersonated
+       FROM _live_exec_logs
+       ${whereSql}
+       ORDER BY ts DESC, id DESC
+       LIMIT ?`,
+      ...params,
+      limit,
+    );
+
+    const logs: ExecLogEntry[] = rows.map((r) => ({
+      id: r.id,
+      ts: r.ts,
+      kind: r.kind,
+      target: r.target,
+      durationMs: r.duration_ms,
+      ok: r.ok === 1,
+      status: r.status,
+      detail: r.detail_json !== null ? safeParseJson<unknown>(r.detail_json, null) : null,
+      userId: r.user_id,
+      impersonated: r.impersonated === 1,
+    }));
+
+    return { logs };
+  }
+
+  getObsPresence(): ObsPresenceResult {
+    const sockets = this.sockets.list();
+    let totalSubscriptions = 0;
+    const roomMap = new Map<string, LivePresencePeer[]>();
+
+    for (const ws of sockets) {
+      const att = ws.getAttachment();
+      if (!att) continue;
+      totalSubscriptions += att.topics.length;
+      for (const [topic, entry] of Object.entries(att.presence)) {
+        const list = roomMap.get(topic) ?? [];
+        list.push({
+          id: att.connId,
+          ...(att.user ? { userId: att.user.id, name: att.user.name ?? null, image: att.user.image ?? null } : {}),
+          data: entry.data,
+          updatedAt: entry.updatedAt,
+        });
+        roomMap.set(topic, list);
+      }
+    }
+
+    const rooms: ObsPresenceRoom[] = [...roomMap.entries()]
+      .map(([topic, peers]) => ({
+        topic,
+        peerCount: peers.length,
+        peers,
+      }))
+      .sort((a, b) => (b.peerCount !== a.peerCount ? b.peerCount - a.peerCount : a.topic.localeCompare(b.topic)));
+
+    return {
+      totalConnections: sockets.length,
+      totalSubscriptions,
+      rooms,
+    };
+  }
+
+  getObsWorkflows(input?: { limit?: number; status?: string }): { workflows: ObsWorkflowEntry[] } {
+    const rawLimit = input?.limit;
+    const limit =
+      typeof rawLimit === "number" && Number.isFinite(rawLimit)
+        ? Math.max(1, Math.min(200, Math.floor(rawLimit)))
+        : 50;
+
+    const where: string[] = [];
+    const params: unknown[] = [];
+    if (typeof input?.status === "string" && input.status.trim().length > 0) {
+      where.push(`status = ?`);
+      params.push(input.status.trim());
+    }
+    const whereSql = where.length > 0 ? `WHERE ${where.join(" AND ")}` : "";
+
+    const rows = this.sql.exec<WorkflowInstanceRow>(
+      `SELECT * FROM live_workflow_instances ${whereSql} ORDER BY created_at DESC, rowid DESC LIMIT ?`,
+      ...params,
+      limit,
+    );
+
+    const workflows: ObsWorkflowEntry[] = rows.map((row) => {
+      const stepRows = this.sql.exec<WorkflowStepRow>(
+        `SELECT * FROM live_workflow_steps WHERE instance_id = ? ORDER BY started_at ASC, rowid ASC`,
+        row.id,
+      );
+      const steps: ObsWorkflowStepTrace[] = stepRows.map((s) => ({
+        stepName: s.step_name,
+        name: s.step_name,
+        kind: s.kind as WorkflowStepKind,
+        status: s.status as WorkflowStepStatus,
+        attempts: s.attempts,
+        startedAt: s.started_at,
+        completedAt: s.completed_at,
+        durationMs: s.duration_ms,
+        output: s.output !== null ? safeParseJson<unknown>(s.output, null) : null,
+        error: s.error,
+      }));
+      return {
+        ...this.rowToWorkflowStatus(row),
+        params: safeParseJson<unknown>(row.params, null),
+        steps,
+      };
+    });
+
+    return { workflows };
+  }
+
+  getObsQueues(): ObsQueuesResult {
+    const msgRows = this.sql.exec<{
+      queue: string;
+      pending: number | null;
+      processing: number | null;
+      oldest_pending_at: number | null;
+    }>(
+      `SELECT
+         queue,
+         SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END) AS pending,
+         SUM(CASE WHEN status = 'processing' THEN 1 ELSE 0 END) AS processing,
+         MIN(CASE WHEN status = 'pending' THEN created_at ELSE NULL END) AS oldest_pending_at
+       FROM live_queue_messages
+       GROUP BY queue`,
+    );
+
+    const dlqCounts = this.sql.exec<{ queue: string; dlq: number }>(
+      `SELECT queue, COUNT(*) AS dlq FROM live_queue_dlq GROUP BY queue`,
+    );
+
+    const queueMap = new Map<string, ObsQueueSummary>();
+    for (const row of msgRows) {
+      queueMap.set(row.queue, {
+        queue: row.queue,
+        pending: Number(row.pending ?? 0) || 0,
+        processing: Number(row.processing ?? 0) || 0,
+        dlq: 0,
+        oldestPendingAt: typeof row.oldest_pending_at === "number" ? row.oldest_pending_at : null,
+      });
+    }
+    for (const row of dlqCounts) {
+      const existing = queueMap.get(row.queue);
+      if (existing) {
+        existing.dlq = Number(row.dlq ?? 0) || 0;
+      } else {
+        queueMap.set(row.queue, {
+          queue: row.queue,
+          pending: 0,
+          processing: 0,
+          dlq: Number(row.dlq ?? 0) || 0,
+          oldestPendingAt: null,
+        });
+      }
+    }
+
+    const queues = [...queueMap.values()].sort((a, b) => a.queue.localeCompare(b.queue));
+
+    const recentDlqRows = this.sql.exec<QueueDlqRow>(
+      `SELECT * FROM live_queue_dlq ORDER BY dead_lettered_at DESC, rowid DESC LIMIT 50`,
+    );
+    const recentDlq: DeadLetterMessage[] = recentDlqRows.map((row) => ({
+      id: row.id,
+      queue: row.queue,
+      body: safeParseJson<unknown>(row.body, null),
+      attempts: row.attempts,
+      lastError: row.last_error,
+      webhookUrl: row.webhook_url,
+      originalCreatedAt: row.original_created_at,
+      deadLetteredAt: row.dead_lettered_at,
+    }));
+
+    return { queues, recentDlq };
+  }
+
+  getObsUsage(): ObsUsageResult {
+    const now = this.now();
+    const sockets = this.sockets.list();
+    let totalTopicSubscriptions = 0;
+    let totalWsSeconds = this.getPersistedWsSeconds();
+
+    for (const ws of sockets) {
+      const att = ws.getAttachment();
+      if (!att) continue;
+      totalTopicSubscriptions += att.topics.length;
+      if (typeof att.connectedAt === "number" && Number.isFinite(att.connectedAt)) {
+        totalWsSeconds += Math.max(0, (now - att.connectedAt) / 1000);
+      }
+    }
+
+    const activeConnections = sockets.length;
+    const estimatedWsHours = Number((totalWsSeconds / 3600).toFixed(6));
+    const eventsInRingBuffer =
+      this.sql.exec<{ c: number }>(`SELECT COUNT(*) AS c FROM _live_events`)[0]?.c ?? 0;
+
+    this.ensureReactivityHydrated();
+    this.pruneExpiredReactiveSubs();
+    const reactivityStats = this.reactivity.getStats();
+
+    const deltasPushed = reactivityStats.totalDeltasPushed;
+    const invalidationsPushed = reactivityStats.totalInvalidationsPushed;
+    const skippedNonMatching = reactivityStats.totalSkippedNonMatching;
+    const estimatedDbReadsSaved = deltasPushed * Math.max(1, activeConnections) + skippedNonMatching;
+    const totalDecisions = deltasPushed + skippedNonMatching + invalidationsPushed;
+    const deltaSavingsPct =
+      totalDecisions > 0
+        ? Math.min(100, Math.max(0, Math.round(((deltasPushed + skippedNonMatching) / totalDecisions) * 1000) / 10))
+        : 0;
+
+    const usedBytes = this.getUsedStorageBytes();
+    const maxBytes = this.context.limits.maxStorageBytes;
+    const fileCount =
+      this.sql.exec<{ c: number }>(`SELECT COUNT(*) AS c FROM _live_storage_files`)[0]?.c ?? 0;
+    const usagePct = maxBytes > 0 ? Math.min(100, Math.round((usedBytes / maxBytes) * 1000) / 10) : 0;
+
+    const schemaRow = this.sql.exec<{ version: number; snapshot_json: string }>(
+      `SELECT version, snapshot_json FROM _live_app_schema WHERE id = 1`,
+    )[0];
+    const schemaVersion = schemaRow?.version ?? 0;
+    const schemaSnapshot = schemaRow ? safeParseJson<SchemaSnapshot | null>(schemaRow.snapshot_json, null) : null;
+    let tableCount = 0;
+    let totalRows = 0;
+    if (schemaSnapshot && Array.isArray(schemaSnapshot.tables)) {
+      for (const table of schemaSnapshot.tables) {
+        try {
+          const safeName = validateTableName(table.name);
+          const count = this.sql.exec<{ c: number }>(`SELECT COUNT(*) AS c FROM "${safeName}"`)[0]?.c ?? 0;
+          tableCount += 1;
+          totalRows += count;
+        } catch {
+          tableCount += 1;
+        }
+      }
+    }
+    const snapshotCount =
+      this.sql.exec<{ c: number }>(`SELECT COUNT(*) AS c FROM _live_snapshots`)[0]?.c ?? 0;
+    const changeLogSeq = this.latestChangeLogSeq();
+
+    const jobsPending =
+      this.sql.exec<{ c: number }>(
+        `SELECT COUNT(*) AS c FROM _live_jobs WHERE status IN ('scheduled', 'running')`,
+      )[0]?.c ?? 0;
+    const jobsTotal = this.sql.exec<{ c: number }>(`SELECT COUNT(*) AS c FROM _live_jobs`)[0]?.c ?? 0;
+
+    const queuePending =
+      this.sql.exec<{ c: number }>(
+        `SELECT COUNT(*) AS c FROM live_queue_messages WHERE status = 'pending'`,
+      )[0]?.c ?? 0;
+    const queueProcessing =
+      this.sql.exec<{ c: number }>(
+        `SELECT COUNT(*) AS c FROM live_queue_messages WHERE status = 'processing'`,
+      )[0]?.c ?? 0;
+    const queueDlq = this.sql.exec<{ c: number }>(`SELECT COUNT(*) AS c FROM live_queue_dlq`)[0]?.c ?? 0;
+
+    const wfRows = this.sql.exec<{ status: string; c: number }>(
+      `SELECT status, COUNT(*) AS c FROM live_workflow_instances GROUP BY status`,
+    );
+    let workflowsRunning = 0;
+    let workflowsWaiting = 0;
+    let workflowsCompleted = 0;
+    let workflowsErrored = 0;
+    let workflowsTotal = 0;
+    for (const r of wfRows) {
+      const count = Number(r.c ?? 0) || 0;
+      workflowsTotal += count;
+      if (r.status === "queued" || r.status === "running") workflowsRunning += count;
+      else if (r.status === "sleeping" || r.status === "waiting" || r.status === "paused") workflowsWaiting += count;
+      else if (r.status === "complete") workflowsCompleted += count;
+      else if (r.status === "errored" || r.status === "terminated") workflowsErrored += count;
+    }
+
+    return {
+      hub: this.context.hub,
+      ts: now,
+      realtime: {
+        activeConnections,
+        totalTopicSubscriptions,
+        activeReactiveSubscriptions: reactivityStats.activeSubscriptions,
+        estimatedWsHours,
+        eventsInRingBuffer,
+      },
+      savings: {
+        deltasPushed,
+        invalidationsPushed,
+        skippedNonMatching,
+        estimatedDbReadsSaved,
+        deltaSavingsPct,
+      },
+      storage: {
+        usedBytes,
+        maxBytes,
+        fileCount,
+        usagePct,
+      },
+      database: {
+        tableCount,
+        totalRows,
+        schemaVersion,
+        snapshotCount,
+        changeLogSeq,
+      },
+      compute: {
+        jobsPending,
+        jobsTotal,
+        queuePending,
+        queueProcessing,
+        queueDlq,
+        workflowsRunning,
+        workflowsWaiting,
+        workflowsCompleted,
+        workflowsErrored,
+        workflowsTotal,
+      },
+      limits: { ...this.context.limits },
+    };
+  }
+
+  private normalizeImpersonation(raw: unknown): ObsImpersonationContext | null {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+    const obj = raw as Record<string, unknown>;
+    const out: ObsImpersonationContext = {};
+    if (typeof obj.userId === "string" && obj.userId.trim()) out.userId = obj.userId.trim();
+    if (typeof obj.email === "string" && obj.email.trim()) out.email = obj.email.trim();
+    if (typeof obj.name === "string" && obj.name.trim()) out.name = obj.name.trim();
+    if (Array.isArray(obj.roles)) {
+      const roles = obj.roles.filter((r): r is string => typeof r === "string" && r.trim().length > 0).map((r) => r.trim());
+      if (roles.length > 0) out.roles = roles;
+    }
+    return Object.keys(out).length > 0 ? out : null;
+  }
+
+  async runObsAction(body: ObsRunActionInput): Promise<ObsRunActionResult> {
+    if (!body || typeof body !== "object" || Array.isArray(body)) {
+      throw new LiveError("invalid", "obs/run requires a JSON object.");
+    }
+    const mode = body.mode;
+    const validModes: ObsRunActionMode[] = [
+      "sql_query",
+      "sql_mutate",
+      "search",
+      "vector_search",
+      "publish",
+      "workflow",
+      "impersonate_token",
+    ];
+    if (!validModes.includes(mode)) {
+      throw new LiveError("invalid", `Unsupported obs/run mode ${JSON.stringify(mode)}.`);
+    }
+
+    const impersonate = this.normalizeImpersonation(body.impersonate);
+    const isImpersonated = Boolean(impersonate);
+    const prevMeta = this.activeLogMeta;
+    this.activeLogMeta = {
+      userId: impersonate?.userId ?? null,
+      impersonated: isImpersonated,
+    };
+
+    const start = this.measureStart();
+    try {
+      let result: unknown;
+
+      if (mode === "sql_query") {
+        if (typeof body.sql !== "string" || !body.sql.trim()) {
+          throw new LiveError("invalid", "sql_query mode requires a non-empty sql string.");
+        }
+        const params = Array.isArray(body.params) ? body.params : undefined;
+        result = this.dbQuery(body.sql, params);
+      } else if (mode === "sql_mutate") {
+        let statements = body.statements;
+        if (!Array.isArray(statements) && typeof body.sql === "string" && body.sql.trim()) {
+          statements = [{ sql: body.sql, params: Array.isArray(body.params) ? body.params : undefined }];
+        }
+        if (!Array.isArray(statements) || statements.length === 0) {
+          throw new LiveError("invalid", "sql_mutate mode requires statements array or sql string.");
+        }
+        result = this.dbMutate(statements, body.invalidateTables, body.changes);
+      } else if (mode === "search") {
+        result = this.dbSearch({
+          table: body.table ?? "",
+          indexName: body.indexName ?? "",
+          query: body.query ?? "",
+          filter: body.filter,
+          limit: body.limit,
+        });
+      } else if (mode === "vector_search") {
+        result = this.dbVectorSearch({
+          table: body.table ?? "",
+          indexName: body.indexName ?? "",
+          vector: body.vector ?? [],
+          limit: body.limit,
+          filter: body.filter,
+          metric: body.metric,
+          minScore: body.minScore,
+        });
+      } else if (mode === "publish") {
+        const topic = body.topic ?? "";
+        const event = body.event ?? "";
+        const rawPayload = body.payload ?? null;
+        const publishPayload =
+          body.includeImpersonationMeta === true &&
+          impersonate &&
+          rawPayload &&
+          typeof rawPayload === "object" &&
+          !Array.isArray(rawPayload)
+            ? { ...(rawPayload as Record<string, unknown>), _impersonatedBy: impersonate }
+            : rawPayload;
+        result = this.publish(topic, event, publishPayload);
+      } else if (mode === "workflow") {
+        if (typeof body.name !== "string" || !body.name.trim()) {
+          throw new LiveError("invalid", "workflow mode requires a non-empty workflow name.");
+        }
+        let effectiveParams = body.params;
+        if (impersonate) {
+          if (effectiveParams === undefined) {
+            effectiveParams = { _impersonatedBy: impersonate };
+          } else if (effectiveParams && typeof effectiveParams === "object" && !Array.isArray(effectiveParams)) {
+            effectiveParams = { ...(effectiveParams as Record<string, unknown>), _impersonatedBy: impersonate };
+          }
+        }
+        const status = await this.workflowCreate({
+          id: body.id,
+          name: body.name,
+          params: effectiveParams,
+        });
+        const detail = this.workflowGet(status.id);
+        result = detail ?? { ...status, params: effectiveParams ?? null, steps: [] };
+      } else {
+        // mode === "impersonate_token"
+        if (!this.context.signingSecret) {
+          throw new LiveError("unavailable", "Project signing secret is not configured.", 503);
+        }
+        const nowSec = Math.floor(this.now() / 1000);
+        const ttlSec =
+          typeof body.expiresInSeconds === "number" && Number.isFinite(body.expiresInSeconds)
+            ? Math.max(30, Math.min(3600, Math.floor(body.expiresInSeconds)))
+            : 300;
+        const sub =
+          impersonate?.userId ||
+          (typeof body.userId === "string" && body.userId.trim()) ||
+          "impersonated_user";
+        const claims: Record<string, unknown> = {
+          sub,
+          iat: nowSec,
+          exp: nowSec + ttlSec,
+          ...(this.context.authConfig.issuer ? { iss: this.context.authConfig.issuer } : {}),
+          ...(this.context.authConfig.audience ? { aud: this.context.authConfig.audience } : {}),
+          ...(impersonate?.email ? { email: impersonate.email } : {}),
+          ...(impersonate?.name ? { name: impersonate.name } : {}),
+          ...(impersonate?.roles ? { roles: impersonate.roles } : {}),
+          impersonated: true,
+        };
+        const token = await signHs256Jwt(claims, this.context.signingSecret);
+        result = {
+          token,
+          claims,
+          expiresAt: (nowSec + ttlSec) * 1000,
+          algorithm: "HS256",
+          header: `Bearer ${token}`,
+        };
+      }
+
+      const durationMs = this.measureDurationMs(start);
+      this.recordExecLog({
+        kind: "obs_run",
+        target: mode,
+        durationMs,
+        ok: true,
+        status: 200,
+        detail: { mode, impersonated: isImpersonated },
+        userId: impersonate?.userId ?? null,
+        impersonated: isImpersonated,
+      });
+
+      return {
+        ok: true,
+        mode,
+        durationMs,
+        impersonate,
+        result,
+      };
+    } catch (err) {
+      const durationMs = this.measureDurationMs(start);
+      this.recordExecLog({
+        kind: "obs_run",
+        target: mode,
+        durationMs,
+        ok: false,
+        status: err instanceof LiveError ? err.status : 500,
+        detail: { mode, error: err instanceof Error ? err.message : String(err) },
+        userId: impersonate?.userId ?? null,
+        impersonated: isImpersonated,
+      });
+      throw err;
+    } finally {
+      this.activeLogMeta = prevMeta;
+    }
   }
 
   // -------------------------------------------------------------------------
@@ -6505,6 +7624,115 @@ export class StandaloneLiveHubCore {
             nonRetryable: body.nonRetryable,
           }),
         );
+      }
+
+      // Phase 5: Edge Observability & RESTful Dashboard RPC routes
+      if (pathname === "/__live/obs/logs" && request.method === "GET") {
+        const limitParam = url.searchParams.get("limit");
+        const limit = limitParam ? Number(limitParam) : undefined;
+        const sinceParam = url.searchParams.get("since");
+        const since = sinceParam ? Number(sinceParam) : undefined;
+        const onlyErrorsParam = url.searchParams.get("onlyErrors");
+        const onlyErrors = onlyErrorsParam === "1" || onlyErrorsParam === "true";
+        return jsonResponse(
+          this.getObsLogs({
+            limit: Number.isFinite(limit) ? limit : undefined,
+            kind: url.searchParams.get("kind") ?? undefined,
+            onlyErrors,
+            since: Number.isFinite(since) ? since : undefined,
+          }),
+        );
+      }
+      if (pathname === "/__live/obs/presence" && request.method === "GET") {
+        return jsonResponse(this.getObsPresence());
+      }
+      if (pathname === "/__live/obs/workflows" && request.method === "GET") {
+        const limitParam = url.searchParams.get("limit");
+        const limit = limitParam ? Number(limitParam) : undefined;
+        return jsonResponse(
+          this.getObsWorkflows({
+            limit: Number.isFinite(limit) ? limit : undefined,
+            status: url.searchParams.get("status") ?? undefined,
+          }),
+        );
+      }
+      if (pathname === "/__live/obs/queues" && request.method === "GET") {
+        return jsonResponse(this.getObsQueues());
+      }
+      if (pathname === "/__live/obs/usage" && request.method === "GET") {
+        return jsonResponse(this.getObsUsage());
+      }
+      if (pathname === "/__live/obs/run" && request.method === "POST") {
+        const body = await this.readJsonBody<ObsRunActionInput>(request);
+        return jsonResponse(await this.runObsAction(body));
+      }
+
+      // RESTful dashboard aliases for jobs, queues DLQ, workflows, and snapshot restore
+      if (pathname === "/__live/jobs" && request.method === "GET") {
+        const limitParam = url.searchParams.get("limit");
+        const limit = limitParam ? Number(limitParam) : undefined;
+        const statusParam = url.searchParams.get("status") as JobStatus | null;
+        return jsonResponse({
+          jobs: this.listJobs({
+            status: statusParam ?? undefined,
+            name: url.searchParams.get("name") ?? undefined,
+            limit: Number.isFinite(limit) ? limit : undefined,
+          }),
+        });
+      }
+      const jobCancelMatch = /^\/__live\/jobs\/([^/]+)\/cancel$/.exec(pathname);
+      if (jobCancelMatch && request.method === "POST") {
+        const id = decodeURIComponent(jobCancelMatch[1]!);
+        return jsonResponse(await this.cancelJob(id));
+      }
+      const snapRestoreMatch = /^\/__live\/snapshots\/([^/]+)\/restore$/.exec(pathname);
+      if (snapRestoreMatch && request.method === "POST") {
+        const snapshotId = decodeURIComponent(snapRestoreMatch[1]!);
+        return jsonResponse(this.restoreSnapshot(snapshotId));
+      }
+      const queueDlqListMatch = /^\/__live\/queues\/([^/]+)\/dlq$/.exec(pathname);
+      if (queueDlqListMatch && request.method === "GET") {
+        const queue = decodeURIComponent(queueDlqListMatch[1]!);
+        const limitParam = url.searchParams.get("limit");
+        const limit = limitParam ? Number(limitParam) : undefined;
+        return jsonResponse({
+          messages: this.queueListDeadLetters(queue, Number.isFinite(limit) ? limit : undefined),
+        });
+      }
+      const queueDlqReplayMatch = /^\/__live\/queues\/([^/]+)\/dlq\/replay$/.exec(pathname);
+      if (queueDlqReplayMatch && request.method === "POST") {
+        const queue = decodeURIComponent(queueDlqReplayMatch[1]!);
+        const body = await this.readJsonBody<{ id?: string; limit?: number }>(request, {});
+        if (typeof body.id === "string" && body.id.trim().length > 0) {
+          const ok = await this.queueReplayDeadLetter(queue, body.id.trim());
+          return jsonResponse({ replayed: ok ? 1 : 0, ok });
+        }
+        const res = await this.queueReplayAllDeadLetters(queue, body.limit);
+        return jsonResponse({ replayed: res.replayed, ok: res.replayed > 0 });
+      }
+      const queueDlqPurgeMatch = /^\/__live\/queues\/([^/]+)\/dlq\/purge$/.exec(pathname);
+      if (queueDlqPurgeMatch && request.method === "POST") {
+        const queue = decodeURIComponent(queueDlqPurgeMatch[1]!);
+        return jsonResponse(this.queuePurgeDeadLetters(queue));
+      }
+      const wfActionMatch = /^\/__live\/workflows\/([^/]+)\/(pause|resume|terminate|events)$/.exec(pathname);
+      if (wfActionMatch && request.method === "POST") {
+        const id = decodeURIComponent(wfActionMatch[1]!);
+        const action = wfActionMatch[2]!;
+        if (action === "pause") return jsonResponse(await this.workflowPause(id));
+        if (action === "resume") return jsonResponse(await this.workflowResume(id));
+        if (action === "terminate") return jsonResponse(await this.workflowTerminate(id));
+        const body = await this.readJsonBody<{ type: string; payload?: unknown }>(request);
+        return jsonResponse(await this.workflowSendEvent({ id, type: body.type, payload: body.payload }));
+      }
+      const wfGetMatch = /^\/__live\/workflows\/([^/]+)$/.exec(pathname);
+      if (wfGetMatch && request.method === "GET") {
+        const id = decodeURIComponent(wfGetMatch[1]!);
+        const instance = this.workflowGet(id);
+        if (!instance) {
+          throw new LiveError("not_found", `Workflow instance ${JSON.stringify(id)} not found.`, 404);
+        }
+        return jsonResponse({ instance });
       }
 
       return errorResponse("not_found", "Unknown Durango Live endpoint.", 404);

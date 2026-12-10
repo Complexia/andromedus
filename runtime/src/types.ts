@@ -73,6 +73,7 @@ export interface LiveEnv {
   STORAGE_BUCKET?: R2Bucket;
   DURANGO_CONTROL_PLANE_URL?: string;
   DURANGO_LIVE_CONTROL_SECRET?: string;
+  DURANGO_CONTROL_PLANE_SECRET?: string;
   DURANGO_LIVE_STATIC_PROJECTS_JSON?: string;
   LIVE_DOMAIN?: string;
 }
@@ -151,6 +152,8 @@ export interface PresencePeer<T = Record<string, unknown>> {
   data: T;
   updatedAt: number;
 }
+
+export type LivePresencePeer<T = Record<string, unknown>> = PresencePeer<T>;
 
 export type ServerLiveMessage =
   | {

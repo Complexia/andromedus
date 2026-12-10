@@ -285,6 +285,7 @@ const POST_DB_SCHEMA_MANIFEST_ROUTES = new Set([
   "/cdc/ingest",
   "/reactivity/subscribe",
   "/reactivity/unsubscribe",
+  "/obs/run",
 ]);
 
 const GET_SCHEMA_MANIFEST_ROUTES = new Set([
@@ -294,7 +295,155 @@ const GET_SCHEMA_MANIFEST_ROUTES = new Set([
   "/manifest",
   "/cdc/status",
   "/reactivity/stats",
+  "/obs/logs",
+  "/obs/presence",
+  "/obs/workflows",
+  "/obs/queues",
+  "/obs/usage",
 ]);
+
+const INTERNAL_DASHBOARD_GET_EXACT = new Set([
+  "/stats",
+  "/schema",
+  "/schema/history",
+  "/manifest",
+  "/snapshots",
+  "/cdc/status",
+  "/reactivity/stats",
+  "/jobs",
+  "/storage/files",
+  "/obs/logs",
+  "/obs/presence",
+  "/obs/workflows",
+  "/obs/queues",
+  "/obs/usage",
+]);
+
+const INTERNAL_DASHBOARD_POST_EXACT = new Set([
+  "/schema/apply",
+  "/manifest",
+  "/snapshots/create",
+  "/db/query",
+  "/db/mutate",
+  "/db/search",
+  "/db/vector-search",
+  "/obs/run",
+]);
+
+function isAllowedInternalDashboardRoute(method: string, subpath: string): boolean {
+  if (method === "GET") {
+    if (INTERNAL_DASHBOARD_GET_EXACT.has(subpath)) return true;
+    return (
+      /^\/queues\/[^/]+\/dlq$/.test(subpath) ||
+      /^\/workflows\/[^/]+$/.test(subpath) ||
+      /^\/storage\/files\/[^/]+\/metadata$/.test(subpath) ||
+      /^\/storage\/files\/[^/]+$/.test(subpath)
+    );
+  }
+  if (method === "POST") {
+    if (INTERNAL_DASHBOARD_POST_EXACT.has(subpath)) return true;
+    return (
+      /^\/snapshots\/[^/]+\/restore$/.test(subpath) ||
+      /^\/jobs\/[^/]+\/cancel$/.test(subpath) ||
+      /^\/queues\/[^/]+\/dlq\/(?:replay|purge)$/.test(subpath) ||
+      /^\/workflows\/[^/]+\/(?:pause|resume|terminate|events)$/.test(subpath) ||
+      /^\/storage\/files\/[^/]+\/url$/.test(subpath)
+    );
+  }
+  if (method === "DELETE") {
+    return /^\/storage\/files\/[^/]+$/.test(subpath);
+  }
+  return false;
+}
+
+function getControlPlaneSecret(env: LiveEnv): string | undefined {
+  return env.DURANGO_LIVE_CONTROL_SECRET?.trim() || env.DURANGO_CONTROL_PLANE_SECRET?.trim() || undefined;
+}
+
+async function handleInternalProjectProxy(
+  request: Request,
+  url: URL,
+  slug: string,
+  subpath: string,
+  env: LiveEnv,
+  deps: { fetchImpl: typeof fetch; now: () => number },
+): Promise<Response> {
+  const secret = getControlPlaneSecret(env);
+  if (!secret) {
+    return jsonWithCors(
+      { error: "unavailable", message: "Control plane secret is not configured." },
+      503,
+    );
+  }
+  const provided = request.headers.get("x-control-plane-secret")?.trim() || extractBearerToken(request);
+  if (!provided || !timingSafeEqualStrings(provided, secret)) {
+    return jsonWithCors({ error: "unauthorized", message: "Invalid control plane secret." }, 401);
+  }
+
+  if (!SLUG_RE.test(slug)) {
+    return jsonWithCors({ error: "not_found", message: "Route not found." }, 404);
+  }
+  if (!isAllowedInternalDashboardRoute(request.method, subpath)) {
+    return jsonWithCors({ error: "not_found", message: "Unknown internal dashboard route." }, 404);
+  }
+
+  let project: LiveProjectConfig | null;
+  try {
+    project = await getProjectConfig(slug, env, deps);
+  } catch (err) {
+    if (err instanceof LiveError) {
+      return jsonWithCors({ error: err.code, message: err.message }, err.status);
+    }
+    return jsonWithCors({ error: "unavailable", message: "Failed to load project configuration." }, 503);
+  }
+  if (!project) {
+    return jsonWithCors({ error: "not_found", message: `Project ${JSON.stringify(slug)} not found.` }, 404);
+  }
+
+  const secretHeaders = { [INTERNAL_SECRET_AUTHED_HEADER]: "1" };
+
+  try {
+    if (request.method === "GET" && /^\/storage\/files\/[^/]+$/.test(subpath)) {
+      const hub = resolveHubName({
+        hub: url.searchParams.get("hub"),
+        shardKey: url.searchParams.get("shardKey"),
+        shardConfig: project.shardConfig,
+        maxShards: project.limits.maxShards,
+      });
+      return await forwardRawToHub(env, project, hub, "GET", `/__live${subpath}${url.search}`, request, secretHeaders);
+    }
+
+    if (request.method === "POST") {
+      const body = await readOptionalJsonObject(request);
+      const hub = resolveHubName({
+        hub: url.searchParams.get("hub") ?? (typeof body.hub === "string" ? body.hub : undefined),
+        shardKey: url.searchParams.get("shardKey") ?? (typeof body.shardKey === "string" ? body.shardKey : undefined),
+        shardConfig: project.shardConfig,
+        maxShards: project.limits.maxShards,
+      });
+      const payload =
+        /^\/storage\/files\/[^/]+\/url$/.test(subpath) && typeof body.baseUrl !== "string"
+          ? { ...body, baseUrl: `${url.origin}/v1/projects/${encodeURIComponent(project.slug)}` }
+          : body;
+      return await forwardRpc(env, project, hub, "POST", `/__live${subpath}${url.search}`, payload, secretHeaders);
+    }
+
+    const hub = resolveHubName({
+      hub: url.searchParams.get("hub"),
+      shardKey: url.searchParams.get("shardKey"),
+      shardConfig: project.shardConfig,
+      maxShards: project.limits.maxShards,
+    });
+    const method = request.method as "GET" | "DELETE";
+    return await forwardRpc(env, project, hub, method, `/__live${subpath}${url.search}`, undefined, secretHeaders);
+  } catch (err) {
+    if (err instanceof LiveError) {
+      return jsonWithCors({ error: err.code, message: err.message, ...(err.details ?? {}) }, err.status);
+    }
+    const message = err instanceof Error ? err.message : "Internal Durango Live error.";
+    return jsonWithCors({ error: "invalid", message }, 400);
+  }
+}
 
 export async function handleWorkerFetch(
   request: Request,
@@ -312,14 +461,14 @@ export async function handleWorkerFetch(
 
   // 2. Internal config cache invalidation
   if (url.pathname === "/v1/internal/cache/invalidate" && request.method === "POST") {
-    const secret = env.DURANGO_LIVE_CONTROL_SECRET?.trim();
+    const secret = getControlPlaneSecret(env);
     if (!secret) {
       return jsonWithCors(
         { error: "unavailable", message: "Control plane secret is not configured." },
         503,
       );
     }
-    const provided = extractBearerToken(request);
+    const provided = request.headers.get("x-control-plane-secret")?.trim() || extractBearerToken(request);
     if (!provided || !timingSafeEqualStrings(provided, secret)) {
       return jsonWithCors({ error: "unauthorized", message: "Invalid control plane secret." }, 401);
     }
@@ -335,6 +484,14 @@ export async function handleWorkerFetch(
     }
     invalidateProjectConfig(slug);
     return jsonWithCors({ ok: true, invalidated: slug ?? "*" }, 200);
+  }
+
+  // 2b. Control-Plane Internal Project Proxy (/v1/internal/projects/:slug/<subpath>)
+  const internalProjectMatch = /^\/v1\/internal\/projects\/([^/]+)(\/.*)?$/.exec(url.pathname);
+  if (internalProjectMatch) {
+    const slug = decodeURIComponent(internalProjectMatch[1]!).trim().toLowerCase();
+    const subpath = internalProjectMatch[2] && internalProjectMatch[2].length > 0 ? internalProjectMatch[2] : "/";
+    return handleInternalProjectProxy(request, url, slug, subpath, env, { fetchImpl, now });
   }
 
   // 3. Project route parsing (path-routed OR subdomain-routed)
@@ -776,16 +933,18 @@ export async function handleWorkerFetch(
       return attachCorsToResponse(res, corsHeaders);
     }
 
-    // POST /schema/apply, /manifest, /db/query, /db/mutate, /db/search, /db/vector-search, /snapshots/create, /snapshots/restore
+    // POST /schema/apply, /manifest, /db/query, /db/mutate, /db/search, /db/vector-search, /snapshots/create, /snapshots/restore, /obs/run
     if (POST_DB_SCHEMA_MANIFEST_ROUTES.has(route.subpath) && request.method === "POST") {
       const body = await readOptionalJsonObject(request);
       const hub = resolveHubName({
-        hub: typeof body.hub === "string" ? body.hub : undefined,
-        shardKey: typeof body.shardKey === "string" ? body.shardKey : undefined,
+        hub: typeof body.hub === "string" ? body.hub : url.searchParams.get("hub"),
+        shardKey: typeof body.shardKey === "string" ? body.shardKey : url.searchParams.get("shardKey"),
         shardConfig: project.shardConfig,
         maxShards: project.limits.maxShards,
       });
-      const res = await forwardRpc(env, project, hub, "POST", `/__live${route.subpath}`, body);
+      const res = await forwardRpc(env, project, hub, "POST", `/__live${route.subpath}`, body, {
+        [INTERNAL_SECRET_AUTHED_HEADER]: "1",
+      });
       return attachCorsToResponse(res, corsHeaders);
     }
 

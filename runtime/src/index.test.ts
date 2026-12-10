@@ -1,11 +1,20 @@
 import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, test } from "bun:test";
-import { sha256Hex, sha256HexBytes, signHs256Jwt, verifyWebhookSignature, WEBHOOK_SIGNATURE_HEADER, WEBHOOK_TIMESTAMP_HEADER } from "./auth";
+import {
+  sha256Hex,
+  sha256HexBytes,
+  signHs256Jwt,
+  verifyJwt,
+  verifyWebhookSignature,
+  WEBHOOK_SIGNATURE_HEADER,
+  WEBHOOK_TIMESTAMP_HEADER,
+} from "./auth";
 import { invalidateProjectConfig } from "./config-store";
 import {
   StandaloneLiveHubCore,
   type LiveSocketHandle,
   type LiveSql,
+  type LocalQueueDefinition,
   type StandaloneSocketAttachment,
 } from "./hub-core";
 import { handleWorkerFetch } from "./router";
@@ -20,6 +29,7 @@ import {
   type LiveEnv,
   type LiveProjectConfig,
   type LiveUser,
+  type WorkflowHandler,
 } from "./types";
 
 function createSqliteBackend(): LiveSql {
@@ -64,6 +74,8 @@ function createMockLiveHubNamespace(opts?: {
   fetchImpl?: typeof fetch;
   now?: () => number;
   storageBucket?: R2Bucket;
+  queueHandlers?: Map<string, LocalQueueDefinition>;
+  workflowHandlers?: Map<string, WorkflowHandler>;
 }) {
   const instances = new Map<string, MockDoInstance>();
 
@@ -78,6 +90,8 @@ function createMockLiveHubNamespace(opts?: {
         fetchImpl: opts?.fetchImpl,
         now: opts?.now,
         storageBucket: opts?.storageBucket,
+        queueHandlers: opts?.queueHandlers,
+        workflowHandlers: opts?.workflowHandlers,
       });
       core.initSchema();
       inst = { name, core, sockets };
@@ -2304,5 +2318,902 @@ describe("Phase 4: Schema fencing/history, Snapshots, Full-Text & Vector Search,
       status: "failed",
       error: "Unsupported audio codec",
     });
+  });
+});
+
+describe("Phase 5: Edge Observability, Telemetry, Control-Plane Proxy, and Impersonated Runner", () => {
+  test("Control-Plane Internal Project Proxy enforces X-Control-Plane-Secret (503/401/200) and allowlists dashboard routes", async () => {
+    const mockNs = createMockLiveHubNamespace();
+    const { config } = await makeProjectConfig({
+      id: "proj_p5_auth",
+      slug: "p5-auth",
+    });
+
+    const envNoSecret: LiveEnv = {
+      LIVE_HUB: mockNs.namespace,
+      DURANGO_LIVE_STATIC_PROJECTS_JSON: JSON.stringify([config]),
+      LIVE_DOMAIN: "api.andromedus.dev",
+    };
+
+    const unsetRes = await handleWorkerFetch(
+      new Request("https://api.andromedus.dev/v1/internal/projects/p5-auth/obs/usage", {
+        headers: { "x-control-plane-secret": "any" },
+      }),
+      envNoSecret,
+    );
+    expect(unsetRes.status).toBe(503);
+
+    const env: LiveEnv = {
+      ...envNoSecret,
+      DURANGO_CONTROL_PLANE_SECRET: ["cp", "test", "p5"].join("-"),
+    };
+
+    // Missing header -> 401
+    const missingRes = await handleWorkerFetch(
+      new Request("https://api.andromedus.dev/v1/internal/projects/p5-auth/obs/usage"),
+      env,
+    );
+    expect(missingRes.status).toBe(401);
+
+    // Wrong secret -> 401
+    const wrongRes = await handleWorkerFetch(
+      new Request("https://api.andromedus.dev/v1/internal/projects/p5-auth/obs/usage", {
+        headers: { "x-control-plane-secret": "wrong_secret" },
+      }),
+      env,
+    );
+    expect(wrongRes.status).toBe(401);
+
+    // Non-allowlisted subpath -> 404
+    const disallowedRes = await handleWorkerFetch(
+      new Request("https://api.andromedus.dev/v1/internal/projects/p5-auth/ws", {
+        headers: { "x-control-plane-secret": ["cp", "test", "p5"].join("-") },
+      }),
+      env,
+    );
+    expect(disallowedRes.status).toBe(404);
+
+    // Valid secret -> 200
+    const okRes = await handleWorkerFetch(
+      new Request("https://api.andromedus.dev/v1/internal/projects/p5-auth/obs/usage", {
+        headers: { "x-control-plane-secret": ["cp", "test", "p5"].join("-") },
+      }),
+      env,
+    );
+    expect(okRes.status).toBe(200);
+    const usage = (await okRes.json()) as { hub: string; realtime: { activeConnections: number } };
+    expect(usage.hub).toBe("global");
+    expect(usage.realtime.activeConnections).toBe(0);
+
+    // Proxy also forwards /stats and /jobs cleanly
+    const statsRes = await handleWorkerFetch(
+      new Request("https://api.andromedus.dev/v1/internal/projects/p5-auth/stats", {
+        headers: { "x-control-plane-secret": ["cp", "test", "p5"].join("-") },
+      }),
+      env,
+    );
+    expect(statsRes.status).toBe(200);
+    const stats = (await statsRes.json()) as { projectSlug: string; hub: string };
+    expect(stats).toMatchObject({ projectSlug: "p5-auth", hub: "global" });
+  });
+
+  test("_live_exec_logs captures schema_apply, db_mutate, db_query, publish, obs_run, and supports kind & onlyErrors filters", async () => {
+    const mockNs = createMockLiveHubNamespace();
+    const { config, serverKey } = await makeProjectConfig({
+      id: "proj_p5_logs",
+      slug: "p5-logs",
+    });
+
+    const env: LiveEnv = {
+      LIVE_HUB: mockNs.namespace,
+      DURANGO_LIVE_STATIC_PROJECTS_JSON: JSON.stringify([config]),
+      DURANGO_CONTROL_PLANE_SECRET: "cp_secret_logs",
+      LIVE_DOMAIN: "api.andromedus.dev",
+    };
+
+    const callSecret = (path: string, init?: RequestInit) =>
+      handleWorkerFetch(
+        new Request(`https://api.andromedus.dev/v1/projects/p5-logs${path}`, {
+          ...init,
+          headers: {
+            authorization: `Bearer ${serverKey}`,
+            ...(init?.body ? { "content-type": "application/json" } : {}),
+            ...(init?.headers ?? {}),
+          },
+        }),
+        env,
+      );
+
+    // 1. schema_apply
+    expect(
+      (
+        await callSecret("/schema/apply", {
+          method: "POST",
+          body: JSON.stringify({
+            snapshot: {
+              version: 1,
+              tables: [
+                {
+                  name: "tasks",
+                  columns: [
+                    { name: "title", sqlType: "TEXT", optional: false, nullable: false },
+                    { name: "done", sqlType: "INTEGER", optional: false, nullable: false },
+                  ],
+                  indexes: [],
+                },
+              ],
+            },
+          }),
+        })
+      ).status,
+    ).toBe(200);
+
+    // 2. db_mutate
+    expect(
+      (
+        await callSecret("/db/mutate", {
+          method: "POST",
+          body: JSON.stringify({
+            statements: [
+              {
+                sql: `INSERT INTO "tasks" ("_id", "_creationTime", "title", "done") VALUES (?, ?, ?, ?)`,
+                params: ["t1", 1000, "Ship Phase 5", 0],
+              },
+            ],
+          }),
+        })
+      ).status,
+    ).toBe(200);
+
+    // 3. db_query (success)
+    expect(
+      (
+        await callSecret("/db/query", {
+          method: "POST",
+          body: JSON.stringify({ sql: `SELECT * FROM "tasks"` }),
+        })
+      ).status,
+    ).toBe(200);
+
+    // 4. db_query (error - blocked DDL / invalid query)
+    const badQuery = await callSecret("/db/query", {
+      method: "POST",
+      body: JSON.stringify({ sql: `SELECT * FROM "nonexistent_table_xyz"` }),
+    });
+    expect(badQuery.status).toBe(400);
+
+    // 5. publish
+    expect(
+      (
+        await callSecret("/publish", {
+          method: "POST",
+          body: JSON.stringify({ topic: "tasks:updates", event: "task.created", payload: { id: "t1" } }),
+        })
+      ).status,
+    ).toBe(200);
+
+    // 6. obs_run
+    expect(
+      (
+        await callSecret("/obs/run", {
+          method: "POST",
+          body: JSON.stringify({
+            mode: "sql_query",
+            sql: `SELECT COUNT(*) AS c FROM "tasks"`,
+            impersonate: { userId: "usr_alice", roles: ["admin"] },
+          }),
+        })
+      ).status,
+    ).toBe(200);
+
+    // Fetch all logs via control-plane internal proxy
+    const allLogsRes = await handleWorkerFetch(
+      new Request("https://api.andromedus.dev/v1/internal/projects/p5-logs/obs/logs?limit=50", {
+        headers: { "x-control-plane-secret": "cp_secret_logs" },
+      }),
+      env,
+    );
+    expect(allLogsRes.status).toBe(200);
+    const { logs } = (await allLogsRes.json()) as {
+      logs: Array<{
+        id: number;
+        ts: number;
+        kind: string;
+        target: string;
+        durationMs: number;
+        ok: boolean;
+        status: number;
+        userId: string | null;
+        impersonated: boolean;
+      }>;
+    };
+
+    const kinds = new Set(logs.map((l) => l.kind));
+    expect(kinds.has("schema_apply")).toBe(true);
+    expect(kinds.has("db_mutate")).toBe(true);
+    expect(kinds.has("db_query")).toBe(true);
+    expect(kinds.has("publish")).toBe(true);
+    expect(kinds.has("obs_run")).toBe(true);
+
+    // Ordered newest-first and every entry has a non-negative numeric durationMs
+    for (let i = 0; i < logs.length; i++) {
+      expect(typeof logs[i]!.durationMs).toBe("number");
+      expect(logs[i]!.durationMs).toBeGreaterThanOrEqual(0);
+      if (i > 0) {
+        expect(logs[i - 1]!.id).toBeGreaterThan(logs[i]!.id);
+      }
+    }
+
+    // Filter by kind=obs_run
+    const obsRunLogsRes = await callSecret("/obs/logs?kind=obs_run");
+    expect(obsRunLogsRes.status).toBe(200);
+    const obsRunLogs = (await obsRunLogsRes.json()) as {
+      logs: Array<{ kind: string; userId: string | null; impersonated: boolean }>;
+    };
+    expect(obsRunLogs.logs.length).toBe(1);
+    expect(obsRunLogs.logs[0]).toMatchObject({
+      kind: "obs_run",
+      userId: "usr_alice",
+      impersonated: true,
+    });
+
+    // Filter by onlyErrors=true
+    const errLogsRes = await callSecret("/obs/logs?onlyErrors=true");
+    expect(errLogsRes.status).toBe(200);
+    const errLogs = (await errLogsRes.json()) as {
+      logs: Array<{ kind: string; ok: boolean; status: number }>;
+    };
+    expect(errLogs.logs.length).toBeGreaterThanOrEqual(1);
+    expect(errLogs.logs.every((l) => l.ok === false)).toBe(true);
+    expect(errLogs.logs.some((l) => l.kind === "db_query")).toBe(true);
+  });
+
+  test("/obs/presence lists live rooms & peer counts for connected WebSockets", async () => {
+    const mockNs = createMockLiveHubNamespace();
+    const { config, pubKey } = await makeProjectConfig({
+      id: "proj_p5_pres",
+      slug: "p5-pres",
+      authConfig: {
+        mode: "open",
+        jwksUrl: null,
+        issuer: null,
+        audience: null,
+        allowAnonymous: true,
+      },
+    });
+    const env: LiveEnv = {
+      LIVE_HUB: mockNs.namespace,
+      DURANGO_LIVE_STATIC_PROJECTS_JSON: JSON.stringify([config]),
+      DURANGO_CONTROL_PLANE_SECRET: "cp_secret_pres",
+      LIVE_DOMAIN: "api.andromedus.dev",
+    };
+
+    // Connect two WebSockets to default hub
+    for (let i = 0; i < 2; i++) {
+      const wsRes = await handleWorkerFetch(
+        new Request(`https://api.andromedus.dev/v1/projects/p5-pres/ws?publishableKey=${pubKey}`, {
+          headers: { upgrade: "websocket" },
+        }),
+        env,
+      );
+      expect(wsRes.status).toBe(200);
+    }
+
+    const doInst = mockNs.getInstance("proj:proj_p5_pres:hub:global");
+    expect(doInst.sockets).toHaveLength(2);
+
+    await doInst.core.onMessage(
+      doInst.sockets[0]!,
+      JSON.stringify({ type: "presence", topic: "room:design", data: { cursor: { x: 10, y: 20 } } }),
+    );
+    await doInst.core.onMessage(
+      doInst.sockets[1]!,
+      JSON.stringify({ type: "presence", topic: "room:design", data: { cursor: { x: 40, y: 80 } } }),
+    );
+    await doInst.core.onMessage(
+      doInst.sockets[1]!,
+      JSON.stringify({ type: "presence", topic: "room:standup", data: { status: "speaking" } }),
+    );
+
+    const presRes = await handleWorkerFetch(
+      new Request("https://api.andromedus.dev/v1/internal/projects/p5-pres/obs/presence", {
+        headers: { "x-control-plane-secret": "cp_secret_pres" },
+      }),
+      env,
+    );
+    expect(presRes.status).toBe(200);
+    const presence = (await presRes.json()) as {
+      totalConnections: number;
+      totalSubscriptions: number;
+      rooms: Array<{ topic: string; peerCount: number; peers: Array<{ id: string; data: Record<string, unknown> }> }>;
+    };
+
+    expect(presence.totalConnections).toBe(2);
+    expect(presence.totalSubscriptions).toBe(3);
+    expect(presence.rooms).toHaveLength(2);
+    expect(presence.rooms[0]).toMatchObject({ topic: "room:design", peerCount: 2 });
+    expect(presence.rooms[0]!.peers).toHaveLength(2);
+    expect(presence.rooms[1]).toMatchObject({ topic: "room:standup", peerCount: 1 });
+  });
+
+  test("/obs/workflows returns workflow instances with step-by-step trace timelines", async () => {
+    let nowMs = 1_700_000_000_000;
+    const workflowHandlers = new Map<string, WorkflowHandler>();
+    workflowHandlers.set("order-fulfillment", async (event, step) => {
+      const charge = await step.do("charge-card", () => {
+        nowMs += 45;
+        return { chargeId: "ch_99", amount: (event.payload as { amount: number }).amount };
+      });
+      const label = await step.do("create-label", () => {
+        nowMs += 30;
+        return { tracking: "TRK-1234", chargeId: charge.chargeId };
+      });
+      return { fulfilled: true, tracking: label.tracking };
+    });
+    const mockNs = createMockLiveHubNamespace({ now: () => nowMs, workflowHandlers });
+    const { config } = await makeProjectConfig({
+      id: "proj_p5_wf",
+      slug: "p5-wf",
+    });
+    const env: LiveEnv = {
+      LIVE_HUB: mockNs.namespace,
+      DURANGO_LIVE_STATIC_PROJECTS_JSON: JSON.stringify([config]),
+      DURANGO_CONTROL_PLANE_SECRET: "cp_secret_wf",
+      LIVE_DOMAIN: "api.andromedus.dev",
+    };
+
+    const doInst = mockNs.getInstance("proj:proj_p5_wf:hub:global");
+    await doInst.core.workflowCreate({ id: "wf-order-1", name: "order-fulfillment", params: { amount: 4900 } });
+    await doInst.core.runAlarm();
+
+    const wfRes = await handleWorkerFetch(
+      new Request("https://api.andromedus.dev/v1/internal/projects/p5-wf/obs/workflows", {
+        headers: { "x-control-plane-secret": "cp_secret_wf" },
+      }),
+      env,
+    );
+    expect(wfRes.status).toBe(200);
+    const data = (await wfRes.json()) as {
+      workflows: Array<{
+        id: string;
+        name: string;
+        status: string;
+        output?: { fulfilled: boolean; tracking: string };
+        steps: Array<{
+          stepName: string;
+          kind: string;
+          status: string;
+          attempts: number;
+          durationMs: number | null;
+          output: unknown;
+          error: string | null;
+        }>;
+      }>;
+    };
+
+    expect(data.workflows).toHaveLength(1);
+    const wf = data.workflows[0]!;
+    expect(wf.id).toBe("wf-order-1");
+    expect(wf.status).toBe("complete");
+    expect(wf.output).toEqual({ fulfilled: true, tracking: "TRK-1234" });
+    expect(wf.steps).toHaveLength(2);
+    expect(wf.steps[0]).toMatchObject({
+      stepName: "charge-card",
+      kind: "do",
+      status: "completed",
+      attempts: 1,
+      durationMs: 45,
+      output: { chargeId: "ch_99", amount: 4900 },
+      error: null,
+    });
+    expect(wf.steps[1]).toMatchObject({
+      stepName: "create-label",
+      kind: "do",
+      status: "completed",
+      attempts: 1,
+      durationMs: 30,
+      output: { tracking: "TRK-1234", chargeId: "ch_99" },
+      error: null,
+    });
+
+    // Also verify GET /v1/internal/projects/:slug/workflows/:id works
+    const singleWfRes = await handleWorkerFetch(
+      new Request("https://api.andromedus.dev/v1/internal/projects/p5-wf/workflows/wf-order-1", {
+        headers: { "x-control-plane-secret": "cp_secret_wf" },
+      }),
+      env,
+    );
+    expect(singleWfRes.status).toBe(200);
+    const singleWf = (await singleWfRes.json()) as { instance: { id: string; status: string } };
+    expect(singleWf.instance).toMatchObject({ id: "wf-order-1", status: "complete" });
+  });
+
+  test("/obs/queues returns aggregate queue depths + DLQ messages and 1-click DLQ replay moves messages back to pending", async () => {
+    const nowMs = 1_700_000_000_000;
+    const queueHandlers = new Map<string, LocalQueueDefinition>();
+    queueHandlers.set("emails", {
+      handler: () => {
+        throw new Error("SMTP timeout");
+      },
+      maxRetries: 1,
+      retryDelaySeconds: 1,
+    });
+    const mockNs = createMockLiveHubNamespace({ now: () => nowMs, queueHandlers });
+    const { config } = await makeProjectConfig({
+      id: "proj_p5_q",
+      slug: "p5-q",
+    });
+    const env: LiveEnv = {
+      LIVE_HUB: mockNs.namespace,
+      DURANGO_LIVE_STATIC_PROJECTS_JSON: JSON.stringify([config]),
+      DURANGO_CONTROL_PLANE_SECRET: "cp_secret_q",
+      LIVE_DOMAIN: "api.andromedus.dev",
+    };
+
+    const doInst = mockNs.getInstance("proj:proj_p5_q:hub:global");
+    await doInst.core.queueSend({ queue: "emails", body: { to: "a@acme.io" }, maxRetries: 1 });
+    await doInst.core.queueSend({ queue: "billing", body: { invoiceId: "inv_1" }, delaySeconds: 60 });
+
+    // Run alarm -> emails fails attempt 1 -> moves to DLQ; billing remains pending
+    await doInst.core.runAlarm();
+
+    const qRes1 = await handleWorkerFetch(
+      new Request("https://api.andromedus.dev/v1/internal/projects/p5-q/obs/queues", {
+        headers: { "x-control-plane-secret": "cp_secret_q" },
+      }),
+      env,
+    );
+    expect(qRes1.status).toBe(200);
+    const q1 = (await qRes1.json()) as {
+      queues: Array<{ queue: string; pending: number; processing: number; dlq: number; oldestPendingAt: number | null }>;
+      recentDlq: Array<{ id: string; queue: string; lastError: string | null }>;
+    };
+
+    expect(q1.queues).toHaveLength(2);
+    expect(q1.queues.find((q) => q.queue === "billing")).toMatchObject({
+      queue: "billing",
+      pending: 1,
+      processing: 0,
+      dlq: 0,
+    });
+    expect(q1.queues.find((q) => q.queue === "emails")).toMatchObject({
+      queue: "emails",
+      pending: 0,
+      processing: 0,
+      dlq: 1,
+    });
+    expect(q1.recentDlq).toHaveLength(1);
+    expect(q1.recentDlq[0]!.queue).toBe("emails");
+    expect(q1.recentDlq[0]!.lastError).toContain("SMTP timeout");
+
+    // 1-click DLQ replay via internal control-plane proxy
+    const replayRes = await handleWorkerFetch(
+      new Request("https://api.andromedus.dev/v1/internal/projects/p5-q/queues/emails/dlq/replay", {
+        method: "POST",
+        headers: {
+          "x-control-plane-secret": "cp_secret_q",
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({}),
+      }),
+      env,
+    );
+    expect(replayRes.status).toBe(200);
+    expect(await replayRes.json()).toMatchObject({ replayed: 1, ok: true });
+
+    // Verify DLQ is now empty and emails queue has 1 pending message again
+    const qRes2 = await handleWorkerFetch(
+      new Request("https://api.andromedus.dev/v1/internal/projects/p5-q/obs/queues", {
+        headers: { "x-control-plane-secret": "cp_secret_q" },
+      }),
+      env,
+    );
+    const q2 = (await qRes2.json()) as {
+      queues: Array<{ queue: string; pending: number; dlq: number }>;
+      recentDlq: unknown[];
+    };
+    expect(q2.queues.find((q) => q.queue === "emails")).toMatchObject({
+      queue: "emails",
+      pending: 1,
+      dlq: 0,
+    });
+    expect(q2.recentDlq).toHaveLength(0);
+  });
+
+  test("/obs/usage returns live WebSocket hours, delta vs DB-read savings, storage usage, DB counts, and compute metrics", async () => {
+    let nowMs = 1_700_000_000_000;
+    const mockNs = createMockLiveHubNamespace({ now: () => nowMs });
+    const { config, pubKey, serverKey } = await makeProjectConfig({
+      id: "proj_p5_usage",
+      slug: "p5-usage",
+      authConfig: {
+        mode: "open",
+        jwksUrl: null,
+        issuer: null,
+        audience: null,
+        allowAnonymous: true,
+      },
+    });
+    const env: LiveEnv = {
+      LIVE_HUB: mockNs.namespace,
+      DURANGO_LIVE_STATIC_PROJECTS_JSON: JSON.stringify([config]),
+      DURANGO_CONTROL_PLANE_SECRET: "cp_secret_usage",
+      LIVE_DOMAIN: "api.andromedus.dev",
+    };
+
+    const callSecret = (path: string, init?: RequestInit) =>
+      handleWorkerFetch(
+        new Request(`https://api.andromedus.dev/v1/projects/p5-usage${path}`, {
+          ...init,
+          headers: {
+            authorization: `Bearer ${serverKey}`,
+            ...(init?.body && typeof init.body === "string" ? { "content-type": "application/json" } : {}),
+            ...(init?.headers ?? {}),
+          },
+        }),
+        env,
+      );
+
+    // 1. Connect 2 WebSockets at t=0
+    for (let i = 0; i < 2; i++) {
+      expect(
+        (
+          await handleWorkerFetch(
+            new Request(`https://api.andromedus.dev/v1/projects/p5-usage/ws?publishableKey=${pubKey}`, {
+              headers: { upgrade: "websocket" },
+            }),
+            env,
+          )
+        ).status,
+      ).toBe(200);
+    }
+
+    // 2. Apply schema, create snapshot, register reactive subscription, mutate rows
+    expect(
+      (
+        await callSecret("/schema/apply", {
+          method: "POST",
+          body: JSON.stringify({
+            snapshot: {
+              version: 1,
+              tables: [
+                {
+                  name: "messages",
+                  columns: [
+                    { name: "roomId", sqlType: "TEXT", optional: false, nullable: false },
+                    { name: "text", sqlType: "TEXT", optional: false, nullable: false },
+                  ],
+                  indexes: [],
+                },
+              ],
+            },
+          }),
+        })
+      ).status,
+    ).toBe(200);
+
+    await callSecret("/reactivity/subscribe", {
+      method: "POST",
+      body: JSON.stringify({
+        mode: "row_list",
+        dependencies: [{ kind: "scan", table: "messages", where: { roomId: "r1" } }],
+      }),
+    });
+
+    await callSecret("/db/mutate", {
+      method: "POST",
+      body: JSON.stringify({
+        statements: [
+          {
+            sql: `INSERT INTO "messages" ("_id", "_creationTime", "roomId", "text") VALUES (?, ?, ?, ?)`,
+            params: ["m1", nowMs, "r1", "hello"],
+          },
+        ],
+      }),
+    });
+
+    await callSecret("/db/mutate", {
+      method: "POST",
+      body: JSON.stringify({
+        statements: [
+          {
+            sql: `INSERT INTO "messages" ("_id", "_creationTime", "roomId", "text") VALUES (?, ?, ?, ?)`,
+            params: ["m2", nowMs + 1, "r2", "other room"],
+          },
+        ],
+      }),
+    });
+
+    await callSecret("/snapshots/create", { method: "POST", body: JSON.stringify({ label: "v1" }) });
+
+    // 3. Upload a file to storage
+    const uploadRes = await callSecret("/storage/upload", {
+      method: "POST",
+      headers: { "content-type": "text/plain" },
+      body: new TextEncoder().encode("hello storage bytes!"),
+    });
+    expect(uploadRes.status).toBe(200);
+
+    // 4. Advance clock by 180 seconds, disconnect 1 socket, advance another 180 seconds
+    const doInst = mockNs.getInstance("proj:proj_p5_usage:hub:global");
+    nowMs += 180_000;
+    const disconnectedWs = doInst.sockets.pop()!;
+    doInst.core.onDisconnect(disconnectedWs);
+    nowMs += 180_000;
+    // Total ws-seconds should be 180 (disconnected) + 360 (still connected) = 540s = 0.15 hours!
+
+    const usageRes = await handleWorkerFetch(
+      new Request("https://api.andromedus.dev/v1/internal/projects/p5-usage/obs/usage", {
+        headers: { "x-control-plane-secret": "cp_secret_usage" },
+      }),
+      env,
+    );
+    expect(usageRes.status).toBe(200);
+    const usage = (await usageRes.json()) as {
+      hub: string;
+      ts: number;
+      realtime: {
+        activeConnections: number;
+        activeReactiveSubscriptions: number;
+        estimatedWsHours: number;
+        eventsInRingBuffer: number;
+      };
+      savings: {
+        deltasPushed: number;
+        invalidationsPushed: number;
+        skippedNonMatching: number;
+        estimatedDbReadsSaved: number;
+        deltaSavingsPct: number;
+      };
+      storage: {
+        usedBytes: number;
+        maxBytes: number;
+        fileCount: number;
+        usagePct: number;
+      };
+      database: {
+        tableCount: number;
+        totalRows: number;
+        schemaVersion: number;
+        snapshotCount: number;
+        changeLogSeq: number;
+      };
+      compute: {
+        jobsPending: number;
+        jobsTotal: number;
+        queuePending: number;
+        queueProcessing: number;
+        queueDlq: number;
+        workflowsTotal: number;
+      };
+    };
+
+    expect(usage.hub).toBe("global");
+    expect(usage.realtime.activeConnections).toBe(1);
+    expect(usage.realtime.activeReactiveSubscriptions).toBe(1);
+    expect(usage.realtime.estimatedWsHours).toBeCloseTo(0.15, 4);
+    expect(usage.realtime.eventsInRingBuffer).toBeGreaterThan(0);
+
+    // Savings: m1 matched r1 (delta pushed), m2 skipped non-matching
+    expect(usage.savings.deltasPushed).toBeGreaterThanOrEqual(1);
+    expect(usage.savings.skippedNonMatching).toBeGreaterThanOrEqual(1);
+    expect(usage.savings.estimatedDbReadsSaved).toBeGreaterThanOrEqual(2);
+    expect(usage.savings.deltaSavingsPct).toBeGreaterThan(0);
+    expect(usage.savings.deltaSavingsPct).toBeLessThanOrEqual(100);
+
+    // Storage
+    expect(usage.storage.fileCount).toBe(1);
+    expect(usage.storage.usedBytes).toBe(20);
+    expect(usage.storage.maxBytes).toBe(config.limits.maxStorageBytes);
+
+    // Database
+    expect(usage.database).toMatchObject({
+      tableCount: 1,
+      totalRows: 2,
+      schemaVersion: 1,
+      snapshotCount: 1,
+    });
+    expect(usage.database.changeLogSeq).toBeGreaterThanOrEqual(2);
+  });
+
+  test("POST /obs/run executes impersonated SQL, search, vector_search, publish, workflow, and mints verifiable HS256 JWTs", async () => {
+    const nowMs = 1_700_000_000_000;
+    const mockNs = createMockLiveHubNamespace({ now: () => nowMs });
+    const { config, serverKey } = await makeProjectConfig({
+      id: "proj_p5_run",
+      slug: "p5-run",
+      signingSecret: ["test", "signing", "p5"].join("-"),
+    });
+    const env: LiveEnv = {
+      LIVE_HUB: mockNs.namespace,
+      DURANGO_LIVE_STATIC_PROJECTS_JSON: JSON.stringify([config]),
+      DURANGO_CONTROL_PLANE_SECRET: "cp_secret_run",
+      LIVE_DOMAIN: "api.andromedus.dev",
+    };
+
+    const runAction = (body: Record<string, unknown>, viaInternal = true) =>
+      handleWorkerFetch(
+        new Request(
+          viaInternal
+            ? "https://api.andromedus.dev/v1/internal/projects/p5-run/obs/run"
+            : "https://api.andromedus.dev/v1/projects/p5-run/obs/run",
+          {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              ...(viaInternal
+                ? { "x-control-plane-secret": "cp_secret_run" }
+                : { authorization: `Bearer ${serverKey}` }),
+            },
+            body: JSON.stringify(body),
+          },
+        ),
+        env,
+      );
+
+    // Apply schema with searchIndex and vectorIndex
+    const schemaRes = await handleWorkerFetch(
+      new Request("https://api.andromedus.dev/v1/internal/projects/p5-run/schema/apply", {
+        method: "POST",
+        headers: {
+          "x-control-plane-secret": "cp_secret_run",
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          snapshot: {
+            version: 1,
+            tables: [
+              {
+                name: "docs",
+                columns: [
+                  { name: "body", sqlType: "TEXT", optional: false, nullable: false },
+                  { name: "embedding", sqlType: "JSON", optional: true, nullable: true },
+                ],
+                indexes: [],
+                searchIndexes: [{ name: "by_body", searchField: "body" }],
+                vectorIndexes: [{ name: "by_vec", vectorField: "embedding", dimensions: 3 }],
+              },
+            ],
+          },
+        }),
+      }),
+      env,
+    );
+    expect(schemaRes.status).toBe(200);
+
+    const impersonate = {
+      userId: "usr_ops_42",
+      email: "ops@acme.io",
+      name: "Ops Lead",
+      roles: ["admin", "support"],
+    };
+
+    // 1. sql_mutate (via internal proxy)
+    const mutRes = await runAction({
+      mode: "sql_mutate",
+      impersonate,
+      sql: `INSERT INTO "docs" ("_id", "_creationTime", "body", "embedding") VALUES (?, ?, ?, ?)`,
+      params: ["d1", nowMs, "Andromedus edge observability guide", JSON.stringify([1, 0, 0])],
+    });
+    expect(mutRes.status).toBe(200);
+    const mutJson = (await mutRes.json()) as {
+      ok: boolean;
+      mode: string;
+      durationMs: number;
+      impersonate: typeof impersonate;
+    };
+    expect(mutJson).toMatchObject({ ok: true, mode: "sql_mutate", impersonate });
+    expect(mutJson.durationMs).toBeGreaterThanOrEqual(0);
+
+    // 2. sql_query (via public secret-key route)
+    const qryRes = await runAction(
+      {
+        mode: "sql_query",
+        impersonate,
+        sql: `SELECT "_id", "body" FROM "docs"`,
+      },
+      false,
+    );
+    expect(qryRes.status).toBe(200);
+    const qryJson = (await qryRes.json()) as {
+      ok: boolean;
+      result: { rows: Array<{ _id: string; body: string }> };
+    };
+    expect(qryJson.ok).toBe(true);
+    expect(qryJson.result.rows).toHaveLength(1);
+    expect(qryJson.result.rows[0]!._id).toBe("d1");
+
+    // 3. search
+    const searchRes = await runAction({
+      mode: "search",
+      impersonate,
+      table: "docs",
+      indexName: "by_body",
+      query: "observability",
+    });
+    expect(searchRes.status).toBe(200);
+    const searchJson = (await searchRes.json()) as { result: { items: Array<{ _id: string }> } };
+    expect(searchJson.result.items).toHaveLength(1);
+    expect(searchJson.result.items[0]!._id).toBe("d1");
+
+    // 4. vector_search
+    const vecRes = await runAction({
+      mode: "vector_search",
+      impersonate,
+      table: "docs",
+      indexName: "by_vec",
+      vector: [1, 0, 0],
+    });
+    expect(vecRes.status).toBe(200);
+    const vecJson = (await vecRes.json()) as { result: { hits: Array<{ _id: string; _score: number }> } };
+    expect(vecJson.result.hits).toHaveLength(1);
+    expect(vecJson.result.hits[0]!._id).toBe("d1");
+    expect(vecJson.result.hits[0]!._score).toBeCloseTo(1, 5);
+
+    // 5. publish (without mutating payload unless includeImpersonationMeta is true)
+    const pubRes = await runAction({
+      mode: "publish",
+      impersonate,
+      topic: "alerts",
+      event: "test.ping",
+      payload: { hello: "world" },
+    });
+    expect(pubRes.status).toBe(200);
+    const pubJson = (await pubRes.json()) as { ok: boolean; result: { seq: number; delivered: number } };
+    expect(pubJson.ok).toBe(true);
+    expect(pubJson.result.seq).toBeGreaterThanOrEqual(1);
+
+    // 6. workflow
+    const wfRes = await runAction({
+      mode: "workflow",
+      impersonate,
+      id: "wf-obs-test-1",
+      name: "rebuild-index",
+      params: { full: true },
+    });
+    expect(wfRes.status).toBe(200);
+    const wfJson = (await wfRes.json()) as {
+      ok: boolean;
+      result: {
+        id: string;
+        name: string;
+        params: { full: boolean; _impersonatedBy: typeof impersonate };
+        steps: unknown[];
+      };
+    };
+    expect(wfJson.ok).toBe(true);
+    expect(wfJson.result.id).toBe("wf-obs-test-1");
+    expect(wfJson.result.params).toEqual({ full: true, _impersonatedBy: impersonate });
+    expect(Array.isArray(wfJson.result.steps)).toBe(true);
+
+    // 7. impersonate_token -> mints real HS256 JWT verifiable via verifyJwt()
+    const tokRes = await runAction({
+      mode: "impersonate_token",
+      impersonate,
+      expiresInSeconds: 120,
+    });
+    expect(tokRes.status).toBe(200);
+    const tokJson = (await tokRes.json()) as {
+      ok: boolean;
+      result: {
+        token: string;
+        claims: { sub: string; email: string; name: string; roles: string[]; exp: number };
+        algorithm: string;
+      };
+    };
+    expect(tokJson.ok).toBe(true);
+    expect(tokJson.result.algorithm).toBe("HS256");
+
+    const verified = await verifyJwt(
+      tokJson.result.token,
+      { authConfig: config.authConfig, signingSecret: config.signingSecret },
+      { nowSec: Math.floor(nowMs / 1000) },
+    );
+    expect(verified.algorithm).toBe("HS256");
+    expect(verified.user.id).toBe("usr_ops_42");
+    expect(verified.user.email).toBe("ops@acme.io");
+    expect(verified.user.name).toBe("Ops Lead");
+    expect(verified.payload.roles).toEqual(["admin", "support"]);
+    expect(verified.payload.impersonated).toBe(true);
   });
 });
