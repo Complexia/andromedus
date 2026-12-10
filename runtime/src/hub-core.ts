@@ -3,7 +3,10 @@ import {
   LEGACY_WEBHOOK_TIMESTAMP_HEADER,
   WEBHOOK_SIGNATURE_HEADER,
   WEBHOOK_TIMESTAMP_HEADER,
+  sha256HexBytes,
+  signHmacToken,
   signWebhookPayload,
+  verifyHmacToken,
   verifyJwt,
 } from "./auth";
 import { resolveProjectLimits } from "./limits";
@@ -17,15 +20,27 @@ import {
   type RowChange,
 } from "./reactivity";
 import {
+  buildFtsStatementsForTable,
+  computeVectorSimilarity,
   diffAndCompileSqliteSchema,
+  ftsTableName,
+  rankFullTextRows,
+  validateIndexName,
+  validateSchemaCompatibility,
   validateSchemaSnapshot,
   validateTableName,
   validateUserSqlQuery,
+  type SchemaCompatibilityLevel,
+  type SchemaCompatibilityReport,
   type SchemaSnapshot,
+  type SchemaSnapshotInput,
+  type SchemaTableSpec,
+  type VectorMetric,
 } from "./schema-sql";
 import { DEFAULT_HUB } from "./sharding";
 import {
   INTERNAL_CONTEXT_HEADER,
+  INTERNAL_SECRET_AUTHED_HEADER,
   LiveError,
   type BackoffStrategy,
   type ClientLiveMessage,
@@ -646,8 +661,36 @@ function jsonResponse(body: unknown, status = 200): Response {
   });
 }
 
-function errorResponse(code: string, message: string, status = 400): Response {
-  return jsonResponse({ error: code, message }, status);
+function errorResponse(
+  code: string,
+  message: string,
+  status = 400,
+  details?: Record<string, unknown>,
+): Response {
+  return jsonResponse({ error: code, message, ...(details ?? {}) }, status);
+}
+
+function bytesToBase64(bytes: Uint8Array): string {
+  const CHUNK = 0x8000;
+  let binary = "";
+  for (let i = 0; i < bytes.length; i += CHUNK) {
+    const sub = bytes.subarray(i, Math.min(i + CHUNK, bytes.length));
+    binary += String.fromCharCode(...sub);
+  }
+  return btoa(binary);
+}
+
+function base64ToBytes(b64: string): Uint8Array {
+  const binary = atob(b64);
+  const out = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    out[i] = binary.charCodeAt(i);
+  }
+  return out;
+}
+
+function normalizeMediaType(contentType: string): string {
+  return contentType.split(";")[0]!.trim().toLowerCase();
 }
 
 function safeParseJson<T>(text: string, fallback: T): T {
@@ -684,12 +727,147 @@ export interface StandaloneHubCoreDeps {
   sql: LiveSql;
   sockets: LiveSocketPool;
   alarm: LiveAlarmControl;
+  storageBucket?: R2Bucket;
   context?: LiveHubRuntimeContext;
   now?: () => number;
   fetchImpl?: typeof fetch;
   jobHandlers?: Map<string, LocalJobHandler>;
   queueHandlers?: Map<string, LocalQueueDefinition>;
   workflowHandlers?: Map<string, WorkflowHandler>;
+}
+
+export interface SchemaHistoryEntry {
+  version: number;
+  appliedAt: number;
+  level: SchemaCompatibilityLevel;
+  appliedStatements: string[];
+  warnings: string[];
+  snapshot: SchemaSnapshot | null;
+}
+
+export interface SnapshotMetadata {
+  id: string;
+  label: string | null;
+  schemaVersion: number;
+  tableCount: number;
+  rowCount: number;
+  sizeBytes: number;
+  createdAt: number;
+}
+
+export interface SnapshotRestoreResult {
+  ok: true;
+  snapshotId: string;
+  restoredTables: string[];
+  restoredRows: number;
+  schemaVersion: number;
+}
+
+export interface DbSearchInput {
+  table: string;
+  indexName: string;
+  query: string;
+  filter?: Record<string, unknown>;
+  limit?: number;
+}
+
+export interface DbSearchResult {
+  items: Array<Record<string, unknown>>;
+  engine: "fts5" | "token";
+}
+
+export interface DbVectorSearchInput {
+  table: string;
+  indexName: string;
+  vector: number[];
+  limit?: number;
+  filter?: Record<string, unknown>;
+  metric?: VectorMetric;
+  minScore?: number;
+}
+
+export interface DbVectorSearchHit {
+  _id: string;
+  _score: number;
+  doc: Record<string, unknown>;
+}
+
+export interface DbVectorSearchResult {
+  hits: DbVectorSearchHit[];
+}
+
+export type StorageAccess = "public" | "private";
+
+export interface StorageFileMetadata {
+  storageId: string;
+  id: string;
+  contentType: string;
+  sizeBytes: number;
+  sha256: string;
+  access: StorageAccess;
+  metadata: Record<string, unknown> | null;
+  ownerId: string | null;
+  storageBackend: "r2" | "sqlite";
+  createdAt: number;
+}
+
+export interface StorageUploadUrlResult {
+  uploadUrl: string;
+  token: string;
+  expiresAt: number;
+  maxBytes: number;
+}
+
+export interface StorageSignedFileUrlResult {
+  url: string;
+  token: string;
+  storageId: string;
+  expiresAt: number;
+}
+
+export interface StorageMultipartCreateResult {
+  uploadId: string;
+  contentType: string;
+  access: StorageAccess;
+  expiresAt: number;
+}
+
+export interface StorageMultipartPartResult {
+  uploadId: string;
+  partNumber: number;
+  etag: string;
+  sizeBytes: number;
+}
+
+export interface WorkflowDispatchExternalInput {
+  id: string;
+  stepName: string;
+  url: string;
+  payload?: unknown;
+  headers?: Record<string, string>;
+  timeoutMs?: number;
+  maxRetries?: number;
+  baseUrl?: string;
+}
+
+export interface WorkflowDispatchExternalResult {
+  workflowId: string;
+  stepName: string;
+  callbackUrl: string;
+  callbackToken: string;
+  status: "waiting_callback";
+  timeoutAt: number;
+}
+
+export interface WorkflowCompleteCallbackInput {
+  id: string;
+  stepName: string;
+  token?: string | null;
+  isSecretAuthed: boolean;
+  ok: boolean;
+  output?: unknown;
+  error?: string;
+  nonRetryable?: boolean;
 }
 
 export interface CdcIngestInput {
@@ -734,6 +912,7 @@ export class StandaloneLiveHubCore {
   private readonly sql: LiveSql;
   private readonly sockets: LiveSocketPool;
   private readonly alarm: LiveAlarmControl;
+  private readonly storageBucket?: R2Bucket;
   private readonly now: () => number;
   private readonly fetchImpl: typeof fetch;
   private readonly jobHandlers: Map<string, LocalJobHandler>;
@@ -748,6 +927,7 @@ export class StandaloneLiveHubCore {
     this.sql = deps.sql;
     this.sockets = deps.sockets;
     this.alarm = deps.alarm;
+    this.storageBucket = deps.storageBucket;
     this.now = deps.now ?? (() => Date.now());
     this.fetchImpl = deps.fetchImpl ?? fetch;
     this.jobHandlers = deps.jobHandlers ?? new Map();
@@ -991,6 +1171,81 @@ export class StandaloneLiveHubCore {
     this.sql.exec(`
       CREATE INDEX IF NOT EXISTS _live_reactive_subs_expires
       ON _live_reactive_subs(expires_at)
+    `);
+    this.sql.exec(`
+      CREATE TABLE IF NOT EXISTS _live_schema_history (
+        version INTEGER PRIMARY KEY,
+        applied_at INTEGER NOT NULL,
+        level TEXT NOT NULL,
+        statements_json TEXT NOT NULL,
+        warnings_json TEXT NOT NULL,
+        snapshot_json TEXT NOT NULL
+      )
+    `);
+    this.sql.exec(`
+      CREATE TABLE IF NOT EXISTS _live_snapshots (
+        id TEXT PRIMARY KEY,
+        label TEXT,
+        schema_version INTEGER NOT NULL,
+        table_count INTEGER NOT NULL,
+        row_count INTEGER NOT NULL,
+        size_bytes INTEGER NOT NULL,
+        payload_json TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+      )
+    `);
+    this.sql.exec(`
+      CREATE INDEX IF NOT EXISTS _live_snapshots_created_at
+      ON _live_snapshots(created_at)
+    `);
+    this.sql.exec(`
+      CREATE TABLE IF NOT EXISTS _live_storage_files (
+        id TEXT PRIMARY KEY,
+        content_type TEXT NOT NULL,
+        size_bytes INTEGER NOT NULL,
+        sha256 TEXT NOT NULL,
+        access TEXT NOT NULL,
+        metadata_json TEXT,
+        owner_id TEXT,
+        storage_backend TEXT NOT NULL,
+        r2_key TEXT,
+        created_at INTEGER NOT NULL
+      )
+    `);
+    this.sql.exec(`
+      CREATE INDEX IF NOT EXISTS _live_storage_files_created_at
+      ON _live_storage_files(created_at)
+    `);
+    this.sql.exec(`
+      CREATE TABLE IF NOT EXISTS _live_storage_blobs (
+        id TEXT PRIMARY KEY,
+        data_base64 TEXT NOT NULL
+      )
+    `);
+    this.sql.exec(`
+      CREATE TABLE IF NOT EXISTS _live_storage_multiparts (
+        upload_id TEXT PRIMARY KEY,
+        content_type TEXT NOT NULL,
+        access TEXT NOT NULL,
+        metadata_json TEXT,
+        owner_id TEXT,
+        storage_backend TEXT NOT NULL,
+        r2_key TEXT,
+        r2_upload_id TEXT,
+        parts_json TEXT NOT NULL,
+        expires_at INTEGER NOT NULL,
+        created_at INTEGER NOT NULL
+      )
+    `);
+    this.sql.exec(`
+      CREATE TABLE IF NOT EXISTS _live_storage_multipart_parts (
+        upload_id TEXT NOT NULL,
+        part_number INTEGER NOT NULL,
+        etag TEXT NOT NULL,
+        size_bytes INTEGER NOT NULL,
+        data_base64 TEXT NOT NULL,
+        PRIMARY KEY (upload_id, part_number)
+      )
     `);
 
     this.schemaInitialized = true;
@@ -2773,6 +3028,44 @@ export class StandaloneLiveHubCore {
     let failed = 0;
     for (const row of due) {
       ran += 1;
+      if (
+        row.status === "waiting" &&
+        row.waiting_step_name &&
+        row.waiting_timeout_at !== null &&
+        row.waiting_timeout_at <= now
+      ) {
+        const waitingStep = this.getWorkflowStepRow(row.id, row.waiting_step_name);
+        if (waitingStep && waitingStep.kind === "external" && waitingStep.status === "waiting_callback") {
+          const durationMs = Math.max(0, now - waitingStep.started_at);
+          const timeoutMsg = `External workflow step ${JSON.stringify(row.waiting_step_name)} timed out waiting for callback.`;
+          this.sql.exec(
+            `UPDATE live_workflow_steps
+             SET status = 'failed', error = ?, completed_at = ?, duration_ms = ?
+             WHERE instance_id = ? AND step_name = ?`,
+            timeoutMsg,
+            now,
+            durationMs,
+            row.id,
+            row.waiting_step_name,
+          );
+          if (!this.workflowHandlers.has(row.name)) {
+            this.sql.exec(
+              `UPDATE live_workflow_instances
+               SET status = 'errored', error = ?, wake_at = NULL, waiting_event_type = NULL,
+                   waiting_step_name = NULL, waiting_timeout_at = NULL, completed_at = ?, updated_at = ?
+               WHERE id = ?`,
+              timeoutMsg,
+              now,
+              now,
+              row.id,
+            );
+            const updated = this.getWorkflowRow(row.id);
+            if (updated) this.notifyWorkflowStatus(this.rowToWorkflowStatus(updated));
+            failed += 1;
+            continue;
+          }
+        }
+      }
       const outcome = await this.runWorkflowInstance(row);
       if (outcome === "errored") failed += 1;
       else succeeded += 1;
@@ -3233,6 +3526,337 @@ export class StandaloneLiveHubCore {
     }
   }
 
+  async workflowDispatchExternal(
+    input: WorkflowDispatchExternalInput,
+  ): Promise<WorkflowDispatchExternalResult> {
+    const id = validateWorkflowId(input.id);
+    const stepName = validateStepName(input.stepName);
+    const targetUrl = validateWebhookUrl(input.url);
+    if (!targetUrl) {
+      throw new LiveError("invalid", "workflowDispatchExternal requires a valid http(s) url.");
+    }
+
+    const wf = this.getWorkflowRow(id);
+    if (!wf) {
+      throw new LiveError("not_found", `Workflow instance ${JSON.stringify(id)} not found.`, 404);
+    }
+    if (
+      wf.status === "complete" ||
+      wf.status === "errored" ||
+      wf.status === "terminated" ||
+      wf.status === "paused"
+    ) {
+      throw new LiveError(
+        "conflict",
+        `Cannot dispatch external step on workflow instance in ${JSON.stringify(wf.status)} state.`,
+        409,
+      );
+    }
+
+    const now = this.now();
+    const timeoutMs =
+      input.timeoutMs !== undefined
+        ? Math.max(1_000, parseDurationMs(input.timeoutMs, "timeoutMs"))
+        : 30 * 60_000;
+    const timeoutAt = now + timeoutMs;
+
+    const existingStep = this.getWorkflowStepRow(id, stepName);
+    const attempt = (existingStep?.attempts ?? 0) + 1;
+
+    // Mint HMAC-SHA256 signed callback token bound to (projectId, workflowId, stepName)
+    const callbackToken = await signHmacToken(
+      {
+        kind: "workflow_callback",
+        projectId: this.context.projectId,
+        workflowId: id,
+        stepName,
+        attempt,
+        exp: timeoutAt,
+      },
+      this.context.signingSecret,
+    );
+
+    const cleanBase = input.baseUrl ? input.baseUrl.replace(/\/+$/, "") : "";
+    const callbackUrl = `${cleanBase}/workflows/${encodeURIComponent(id)}/callback/${encodeURIComponent(stepName)}`;
+
+    const dispatchBodyObj = {
+      workflowId: id,
+      workflowName: wf.name,
+      stepName,
+      payload: input.payload ?? null,
+      callbackUrl,
+      callbackToken,
+      attempt,
+      ...(input.maxRetries !== undefined ? { maxRetries: input.maxRetries } : {}),
+    };
+    const bodyText = serializeJsonPayload(
+      dispatchBodyObj,
+      "external workflow payload",
+      this.context.limits.maxPayloadBytes,
+    );
+
+    const timestampSec = Math.floor(now / 1000);
+    const signed = await signWebhookPayload(this.context.signingSecret, timestampSec, bodyText);
+    const headers = new Headers({
+      "content-type": "application/json",
+      "x-andromedus-event": "workflow.external",
+      "x-andromedus-project": this.context.projectSlug,
+      "x-durango-live-event": "workflow.external",
+      "x-durango-live-project": this.context.projectSlug,
+    });
+    if (input.headers && typeof input.headers === "object" && !Array.isArray(input.headers)) {
+      for (const [k, v] of Object.entries(input.headers)) {
+        if (typeof v !== "string") continue;
+        const lower = k.toLowerCase();
+        if (
+          lower === "x-andromedus-signature" ||
+          lower === "x-andromedus-timestamp" ||
+          lower === "x-durango-live-signature" ||
+          lower === "x-durango-live-timestamp" ||
+          lower === "content-type"
+        ) {
+          continue;
+        }
+        headers.set(k, v);
+      }
+    }
+    headers.set(WEBHOOK_SIGNATURE_HEADER, signed.header);
+    headers.set(WEBHOOK_TIMESTAMP_HEADER, signed.timestamp);
+    headers.set(LEGACY_WEBHOOK_SIGNATURE_HEADER, signed.header);
+    headers.set(LEGACY_WEBHOOK_TIMESTAMP_HEADER, signed.timestamp);
+
+    this.sql.exec(
+      `INSERT INTO live_workflow_steps
+        (instance_id, step_name, kind, status, attempts, output, error, started_at, completed_at, duration_ms)
+       VALUES (?, ?, 'external', 'waiting_callback', ?, NULL, NULL, ?, NULL, NULL)
+       ON CONFLICT(instance_id, step_name) DO UPDATE SET
+         kind = 'external',
+         status = 'waiting_callback',
+         attempts = excluded.attempts,
+         output = NULL,
+         error = NULL,
+         completed_at = NULL,
+         duration_ms = NULL`,
+      id,
+      stepName,
+      attempt,
+      now,
+    );
+
+    this.sql.exec(
+      `UPDATE live_workflow_instances
+       SET status = 'waiting',
+           wake_at = ?,
+           waiting_event_type = ?,
+           waiting_step_name = ?,
+           waiting_timeout_at = ?,
+           updated_at = ?
+       WHERE id = ?`,
+      timeoutAt,
+      `external:${stepName}`,
+      stepName,
+      timeoutAt,
+      now,
+      id,
+    );
+
+    let res: Response;
+    try {
+      res = await this.fetchImpl(targetUrl, {
+        method: "POST",
+        headers,
+        body: bodyText,
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      this.sql.exec(
+        `UPDATE live_workflow_steps SET status = 'failed', error = ?, completed_at = ?, duration_ms = ?
+         WHERE instance_id = ? AND step_name = ?`,
+        `External dispatch failed: ${message}`,
+        this.now(),
+        Math.max(0, this.now() - now),
+        id,
+        stepName,
+      );
+      throw new LiveError("unavailable", `Failed to dispatch external compute step: ${message}`, 503);
+    }
+
+    if (!res.ok) {
+      const errMsg = `External compute target returned HTTP ${res.status}.`;
+      this.sql.exec(
+        `UPDATE live_workflow_steps SET status = 'failed', error = ?, completed_at = ?, duration_ms = ?
+         WHERE instance_id = ? AND step_name = ?`,
+        errMsg,
+        this.now(),
+        Math.max(0, this.now() - now),
+        id,
+        stepName,
+      );
+      throw new LiveError("unavailable", errMsg, 503);
+    }
+
+    await this.syncAlarm();
+    const updated = this.getWorkflowRow(id);
+    if (updated) this.notifyWorkflowStatus(this.rowToWorkflowStatus(updated));
+
+    return {
+      workflowId: id,
+      stepName,
+      callbackUrl,
+      callbackToken,
+      status: "waiting_callback",
+      timeoutAt,
+    };
+  }
+
+  async workflowCompleteCallback(input: WorkflowCompleteCallbackInput): Promise<WorkflowInstanceDetail> {
+    const id = validateWorkflowId(input.id);
+    const stepName = validateStepName(input.stepName);
+
+    if (!input.isSecretAuthed) {
+      if (!input.token || typeof input.token !== "string") {
+        throw new LiveError("unauthorized", "Valid callback token or server API key required.", 401);
+      }
+      const claims = await verifyHmacToken<{
+        kind?: string;
+        projectId?: string;
+        workflowId?: string;
+        stepName?: string;
+      }>(input.token, this.context.signingSecret, this.now());
+      if (
+        claims.kind !== "workflow_callback" ||
+        claims.projectId !== this.context.projectId ||
+        claims.workflowId !== id ||
+        claims.stepName !== stepName
+      ) {
+        throw new LiveError("unauthorized", "Callback token does not match workflow step.", 401);
+      }
+    }
+
+    const wf = this.getWorkflowRow(id);
+    if (!wf) {
+      throw new LiveError("not_found", `Workflow instance ${JSON.stringify(id)} not found.`, 404);
+    }
+    const stepRow = this.getWorkflowStepRow(id, stepName);
+    if (!stepRow) {
+      throw new LiveError("not_found", `Workflow step ${JSON.stringify(stepName)} not found.`, 404);
+    }
+
+    const now = this.now();
+    const durationMs = Math.max(0, now - stepRow.started_at);
+
+    if (input.ok) {
+      const serializedOutput =
+        input.output === undefined
+          ? null
+          : serializeJsonPayload(input.output, `step "${stepName}" output`, this.context.limits.maxPayloadBytes);
+      this.sql.exec(
+        `UPDATE live_workflow_steps
+         SET status = 'completed', output = ?, error = NULL, completed_at = ?, duration_ms = ?
+         WHERE instance_id = ? AND step_name = ?`,
+        serializedOutput,
+        now,
+        durationMs,
+        id,
+        stepName,
+      );
+      this.sql.exec(
+        `UPDATE live_workflow_instances
+         SET status = 'running',
+             error = NULL,
+             wake_at = NULL,
+             waiting_event_type = NULL,
+             waiting_step_name = NULL,
+             waiting_timeout_at = NULL,
+             updated_at = ?
+         WHERE id = ?`,
+        now,
+        id,
+      );
+      const eventPayload = serializeJsonPayload(
+        { ok: true, stepName, output: input.output ?? null },
+        "workflow callback event",
+        this.context.limits.maxPayloadBytes,
+      );
+      this.sql.exec(
+        `INSERT INTO live_workflow_events (instance_id, event_type, payload, created_at, consumed_at)
+         VALUES (?, ?, ?, ?, ?)`,
+        id,
+        `external:${stepName}:completed`,
+        eventPayload,
+        now,
+        now,
+      );
+    } else {
+      const errMsg =
+        typeof input.error === "string" && input.error.trim().length > 0
+          ? input.error.trim()
+          : `External workflow step ${JSON.stringify(stepName)} failed.`;
+      this.sql.exec(
+        `UPDATE live_workflow_steps
+         SET status = 'failed', error = ?, completed_at = ?, duration_ms = ?
+         WHERE instance_id = ? AND step_name = ?`,
+        errMsg,
+        now,
+        durationMs,
+        id,
+        stepName,
+      );
+      if (input.nonRetryable) {
+        this.sql.exec(
+          `UPDATE live_workflow_instances
+           SET status = 'errored',
+               error = ?,
+               wake_at = NULL,
+               waiting_event_type = NULL,
+               waiting_step_name = NULL,
+               waiting_timeout_at = NULL,
+               completed_at = ?,
+               updated_at = ?
+           WHERE id = ?`,
+          errMsg,
+          now,
+          now,
+          id,
+        );
+      } else {
+        this.sql.exec(
+          `UPDATE live_workflow_instances
+           SET status = 'running',
+               error = ?,
+               wake_at = NULL,
+               waiting_event_type = NULL,
+               waiting_step_name = NULL,
+               waiting_timeout_at = NULL,
+               updated_at = ?
+           WHERE id = ?`,
+          errMsg,
+          now,
+          id,
+        );
+      }
+      const eventPayload = serializeJsonPayload(
+        { ok: false, stepName, error: errMsg, nonRetryable: Boolean(input.nonRetryable) },
+        "workflow callback event",
+        this.context.limits.maxPayloadBytes,
+      );
+      this.sql.exec(
+        `INSERT INTO live_workflow_events (instance_id, event_type, payload, created_at, consumed_at)
+         VALUES (?, ?, ?, ?, ?)`,
+        id,
+        `external:${stepName}:failed`,
+        eventPayload,
+        now,
+        now,
+      );
+    }
+
+    await this.syncAlarm();
+    const detail = this.workflowGet(id)!;
+    this.notifyWorkflowStatus(detail);
+    return detail;
+  }
+
   // -------------------------------------------------------------------------
   // Phase 2: App Schema, Manifest & Edge SQLite DB
   // -------------------------------------------------------------------------
@@ -3263,26 +3887,95 @@ export class StandaloneLiveHubCore {
     });
   }
 
-  applySchema(snapshot: SchemaSnapshot): {
+  private applyFtsIndexesBestEffort(tables: readonly SchemaTableSpec[]): void {
+    for (const table of tables) {
+      if (!table.searchIndexes || table.searchIndexes.length === 0) continue;
+      const stmts = buildFtsStatementsForTable(table);
+      for (const stmt of stmts) {
+        try {
+          this.sql.exec(stmt);
+        } catch {
+          // Host SQLite build may lack FTS5; dbSearch falls back cleanly to token scoring.
+          break;
+        }
+      }
+    }
+  }
+
+  applySchema(
+    snapshotOrInput:
+      | SchemaSnapshot
+      | SchemaSnapshotInput
+      | { snapshot: SchemaSnapshot | SchemaSnapshotInput; expectedVersion?: number; allowBreaking?: boolean },
+    options?: { expectedVersion?: number; allowBreaking?: boolean },
+  ): {
     version: number;
+    compatibility: SchemaCompatibilityReport;
     appliedStatements: string[];
     warnings: string[];
     destructiveChanges: string[];
     tables: string[];
   } {
-    const validated = validateSchemaSnapshot(snapshot);
+    let rawSnapshot: SchemaSnapshot | SchemaSnapshotInput;
+    let expectedVersion: number | undefined = options?.expectedVersion;
+    let allowBreaking: boolean = Boolean(options?.allowBreaking);
+
+    if (
+      snapshotOrInput &&
+      typeof snapshotOrInput === "object" &&
+      "snapshot" in snapshotOrInput &&
+      snapshotOrInput.snapshot !== undefined
+    ) {
+      rawSnapshot = snapshotOrInput.snapshot;
+      if (snapshotOrInput.expectedVersion !== undefined) {
+        expectedVersion = snapshotOrInput.expectedVersion;
+      }
+      if (snapshotOrInput.allowBreaking !== undefined) {
+        allowBreaking = Boolean(snapshotOrInput.allowBreaking);
+      }
+    } else {
+      rawSnapshot = snapshotOrInput as SchemaSnapshot | SchemaSnapshotInput;
+    }
+
+    if (expectedVersion !== undefined) {
+      if (typeof expectedVersion !== "number" || !Number.isInteger(expectedVersion) || expectedVersion < 0) {
+        throw new LiveError("invalid", "expectedVersion must be a non-negative integer.");
+      }
+    }
+
+    const validated = validateSchemaSnapshot(rawSnapshot);
     const previousRow = this.sql.exec<{
       version: number;
       snapshot_json: string;
       updated_at: number;
     }>(`SELECT version, snapshot_json, updated_at FROM _live_app_schema WHERE id = 1`)[0];
 
+    const currentVersion = previousRow?.version ?? 0;
+    if (expectedVersion !== undefined && expectedVersion !== currentVersion) {
+      throw new LiveError(
+        "conflict",
+        `Schema version conflict: expected version ${expectedVersion}, but current version is ${currentVersion}.`,
+        409,
+        { expectedVersion, currentVersion },
+      );
+    }
+
     const previousSnapshot = previousRow
       ? safeParseJson<SchemaSnapshot | null>(previousRow.snapshot_json, null)
       : null;
 
+    const compatibility = validateSchemaCompatibility(previousSnapshot, validated);
+    if (!compatibility.safe && !allowBreaking) {
+      throw new LiveError(
+        "conflict",
+        "Breaking schema migration blocked (pass allowBreaking: true to override).",
+        409,
+        { compatibility },
+      );
+    }
+
     const diff = diffAndCompileSqliteSchema(previousSnapshot, validated);
-    const nextVersion = (previousRow?.version ?? 0) + 1;
+    const nextVersion = currentVersion + 1;
     const persistedSnapshot: SchemaSnapshot = { ...validated, version: nextVersion };
     const serialized = serializeJsonPayload(
       persistedSnapshot,
@@ -3299,6 +3992,9 @@ export class StandaloneLiveHubCore {
       }
     }
 
+    // Best-effort FTS5 virtual tables & sync triggers for declared searchIndexes
+    this.applyFtsIndexesBestEffort(validated.tables);
+
     const updatedAt = this.now();
     this.sql.exec(
       `INSERT INTO _live_app_schema (id, version, snapshot_json, updated_at)
@@ -3312,13 +4008,1269 @@ export class StandaloneLiveHubCore {
       updatedAt,
     );
 
+    this.sql.exec(
+      `INSERT OR REPLACE INTO _live_schema_history
+        (version, applied_at, level, statements_json, warnings_json, snapshot_json)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+      nextVersion,
+      updatedAt,
+      compatibility.level,
+      JSON.stringify(diff.statements),
+      JSON.stringify(diff.warnings),
+      serialized,
+    );
+
     return {
       version: nextVersion,
+      compatibility,
       appliedStatements: diff.statements,
       warnings: diff.warnings,
       destructiveChanges: diff.destructiveChanges,
       tables: diff.tables,
     };
+  }
+
+  getSchemaHistory(limit = 50): SchemaHistoryEntry[] {
+    const capped = Math.max(1, Math.min(200, Math.floor(limit)));
+    const rows = this.sql.exec<{
+      version: number;
+      applied_at: number;
+      level: string;
+      statements_json: string;
+      warnings_json: string;
+      snapshot_json: string;
+    }>(
+      `SELECT version, applied_at, level, statements_json, warnings_json, snapshot_json
+       FROM _live_schema_history
+       ORDER BY version DESC
+       LIMIT ?`,
+      capped,
+    );
+    return rows.map((row) => ({
+      version: row.version,
+      appliedAt: row.applied_at,
+      level: row.level as SchemaCompatibilityLevel,
+      appliedStatements: safeParseJson<string[]>(row.statements_json, []),
+      warnings: safeParseJson<string[]>(row.warnings_json, []),
+      snapshot: safeParseJson<SchemaSnapshot | null>(row.snapshot_json, null),
+    }));
+  }
+
+  // -------------------------------------------------------------------------
+  // Phase 4: Point-in-Time Snapshots & Restore
+  // -------------------------------------------------------------------------
+
+  createSnapshot(label?: string): SnapshotMetadata {
+    let cleanLabel: string | null = null;
+    if (label !== undefined && label !== null) {
+      if (typeof label !== "string" || label.trim().length > 128) {
+        throw new LiveError("invalid", "Snapshot label must be a string up to 128 characters.");
+      }
+      cleanLabel = label.trim() || null;
+    }
+
+    const schemaRow = this.sql.exec<{ version: number; snapshot_json: string }>(
+      `SELECT version, snapshot_json FROM _live_app_schema WHERE id = 1`,
+    )[0];
+    const schemaVersion = schemaRow?.version ?? 0;
+    const schemaSnapshot = schemaRow ? safeParseJson<SchemaSnapshot | null>(schemaRow.snapshot_json, null) : null;
+
+    const tablesData: Record<string, Record<string, unknown>[]> = {};
+    let tableCount = 0;
+    let rowCount = 0;
+
+    if (schemaSnapshot && Array.isArray(schemaSnapshot.tables)) {
+      for (const table of schemaSnapshot.tables) {
+        const safeName = validateTableName(table.name);
+        try {
+          const rows = this.sql.exec<Record<string, unknown>>(`SELECT * FROM "${safeName}"`);
+          tablesData[safeName] = rows;
+          tableCount += 1;
+          rowCount += rows.length;
+        } catch {
+          tablesData[safeName] = [];
+          tableCount += 1;
+        }
+      }
+    }
+
+    const payloadJson = JSON.stringify({
+      schemaVersion,
+      snapshot: schemaSnapshot,
+      tables: tablesData,
+    });
+    const sizeBytes = textEncoder.encode(payloadJson).byteLength;
+    const maxSnapshotBytes = Math.max(10 * 1024 * 1024, this.context.limits.maxPayloadBytes * 64);
+    if (sizeBytes > maxSnapshotBytes) {
+      throw new LiveError(
+        "payload_too_large",
+        `Snapshot size (${sizeBytes} bytes) exceeds maximum allowed snapshot payload (${maxSnapshotBytes} bytes).`,
+        413,
+      );
+    }
+
+    const id = `snap_${crypto.randomUUID().replace(/-/g, "").slice(0, 16)}`;
+    const createdAt = this.now();
+
+    this.sql.exec(
+      `INSERT INTO _live_snapshots
+        (id, label, schema_version, table_count, row_count, size_bytes, payload_json, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      id,
+      cleanLabel,
+      schemaVersion,
+      tableCount,
+      rowCount,
+      sizeBytes,
+      payloadJson,
+      createdAt,
+    );
+
+    // Keep at most 25 most recent snapshots
+    this.sql.exec(
+      `DELETE FROM _live_snapshots WHERE id NOT IN (
+        SELECT id FROM _live_snapshots ORDER BY created_at DESC, rowid DESC LIMIT 25
+      )`,
+    );
+
+    return {
+      id,
+      label: cleanLabel,
+      schemaVersion,
+      tableCount,
+      rowCount,
+      sizeBytes,
+      createdAt,
+    };
+  }
+
+  listSnapshots(limit = 25): SnapshotMetadata[] {
+    const capped = Math.max(1, Math.min(100, Math.floor(limit)));
+    const rows = this.sql.exec<{
+      id: string;
+      label: string | null;
+      schema_version: number;
+      table_count: number;
+      row_count: number;
+      size_bytes: number;
+      created_at: number;
+    }>(
+      `SELECT id, label, schema_version, table_count, row_count, size_bytes, created_at
+       FROM _live_snapshots
+       ORDER BY created_at DESC, rowid DESC
+       LIMIT ?`,
+      capped,
+    );
+    return rows.map((r) => ({
+      id: r.id,
+      label: r.label,
+      schemaVersion: r.schema_version,
+      tableCount: r.table_count,
+      rowCount: r.row_count,
+      sizeBytes: r.size_bytes,
+      createdAt: r.created_at,
+    }));
+  }
+
+  restoreSnapshot(snapshotId: string): SnapshotRestoreResult {
+    if (typeof snapshotId !== "string" || snapshotId.trim().length === 0) {
+      throw new LiveError("invalid", "restoreSnapshot requires a non-empty snapshotId.");
+    }
+    const cleanId = snapshotId.trim();
+    const snapRow = this.sql.exec<{
+      id: string;
+      schema_version: number;
+      payload_json: string;
+    }>(`SELECT id, schema_version, payload_json FROM _live_snapshots WHERE id = ?`, cleanId)[0];
+
+    if (!snapRow) {
+      throw new LiveError("not_found", `Snapshot ${JSON.stringify(cleanId)} not found.`, 404);
+    }
+
+    const parsed = safeParseJson<{
+      schemaVersion?: number;
+      snapshot?: SchemaSnapshot | null;
+      tables?: Record<string, Record<string, unknown>[]>;
+    } | null>(snapRow.payload_json, null);
+
+    if (!parsed || typeof parsed !== "object") {
+      throw new LiveError("invalid", `Snapshot ${JSON.stringify(cleanId)} payload is corrupted.`);
+    }
+
+    // Re-ensure snapshot schema tables/columns exist if snapshot carried a schema
+    if (parsed.snapshot) {
+      const normalized = validateSchemaSnapshot(parsed.snapshot);
+      const createDiff = diffAndCompileSqliteSchema(null, normalized);
+      for (const stmt of createDiff.statements) {
+        try {
+          this.sql.exec(stmt);
+        } catch {
+          // Table/index already exists
+        }
+      }
+      const currentSchemaRow = this.sql.exec<{ version: number; snapshot_json: string }>(
+        `SELECT version, snapshot_json FROM _live_app_schema WHERE id = 1`,
+      )[0];
+      const currentSchema = currentSchemaRow
+        ? safeParseJson<SchemaSnapshot | null>(currentSchemaRow.snapshot_json, null)
+        : null;
+      if (currentSchema) {
+        const deltaDiff = diffAndCompileSqliteSchema(currentSchema, normalized);
+        for (const stmt of deltaDiff.statements) {
+          try {
+            this.sql.exec(stmt);
+          } catch {
+            // Column/index may already exist
+          }
+        }
+      }
+    }
+
+    const tablesMap = parsed.tables && typeof parsed.tables === "object" ? parsed.tables : {};
+    const restoredTables: string[] = [];
+    let restoredRows = 0;
+    const changeEvents: RowChange[] = [];
+    const ts = this.now();
+
+    for (const [tableName, rows] of Object.entries(tablesMap)) {
+      const safeTable = validateTableName(tableName);
+      this.sql.exec(`DELETE FROM "${safeTable}"`);
+      restoredTables.push(safeTable);
+
+      if (Array.isArray(rows)) {
+        for (const row of rows) {
+          if (!row || typeof row !== "object" || Array.isArray(row)) continue;
+          const cols = Object.keys(row);
+          if (cols.length === 0) continue;
+          const safeCols = cols.map((col) => {
+            if (col === "_id" || col === "_creationTime") return col;
+            if (!/^[a-zA-Z][a-zA-Z0-9_]{0,62}$/.test(col)) {
+              throw new LiveError("invalid", `Invalid column name ${JSON.stringify(col)} in snapshot.`);
+            }
+            return col;
+          });
+          const placeholders = safeCols.map(() => "?").join(", ");
+          const colList = safeCols.map((c) => `"${c}"`).join(", ");
+          const values = this.normalizeSqlParams(safeCols.map((c) => row[c]));
+          this.sql.exec(`INSERT INTO "${safeTable}" (${colList}) VALUES (${placeholders})`, ...values);
+          restoredRows += 1;
+          const rowId = typeof row._id === "string" && row._id.length > 0 ? row._id : `restored_${restoredRows}`;
+          changeEvents.push({
+            table: safeTable,
+            op: "insert",
+            id: rowId,
+            before: null,
+            after: row,
+            ts,
+          });
+        }
+      }
+    }
+
+    if (parsed.snapshot) {
+      this.applyFtsIndexesBestEffort(validateSchemaSnapshot(parsed.snapshot).tables);
+    }
+
+    // Record change log and broadcast invalidations on legacy __fn:table:<table> + reactive subscriptions
+    if (changeEvents.length > 0) {
+      this.persistChangeLog(changeEvents, "snapshot_restore", ts);
+    } else if (restoredTables.length > 0) {
+      this.persistChangeLog(
+        restoredTables.map((t) => ({ table: t, op: "delete" as const, id: "__snapshot_restore__", ts })),
+        "snapshot_restore",
+        ts,
+      );
+    }
+
+    this.ensureReactivityHydrated();
+    const invalidatedTopics = new Set<string>();
+    for (const table of restoredTables) {
+      for (const topic of this.reactivity.getSubscriptionTopicsForTable(table)) {
+        if (!invalidatedTopics.has(topic)) {
+          invalidatedTopics.add(topic);
+          this.invalidate([topic]);
+        }
+      }
+    }
+    if (restoredTables.length > 0) {
+      this.invalidate(restoredTables.map((table) => `__fn:table:${table}`));
+    }
+
+    return {
+      ok: true,
+      snapshotId: cleanId,
+      restoredTables,
+      restoredRows,
+      schemaVersion: parsed.schemaVersion ?? snapRow.schema_version,
+    };
+  }
+
+  // -------------------------------------------------------------------------
+  // Phase 4: Unified Full-Text & Vector Search
+  // -------------------------------------------------------------------------
+
+  private getCurrentSchemaSnapshot(): SchemaSnapshot {
+    const row = this.sql.exec<{ snapshot_json: string }>(
+      `SELECT snapshot_json FROM _live_app_schema WHERE id = 1`,
+    )[0];
+    if (!row) {
+      throw new LiveError("invalid", "No application schema has been applied yet.");
+    }
+    const parsed = safeParseJson<SchemaSnapshot | null>(row.snapshot_json, null);
+    if (!parsed || !Array.isArray(parsed.tables)) {
+      throw new LiveError("invalid", "Stored application schema is invalid.");
+    }
+    return parsed;
+  }
+
+  private buildEqualityFilterClauses(
+    tableSpec: SchemaTableSpec,
+    filter: Record<string, unknown> | undefined,
+    allowedFilterFields: readonly string[] | undefined,
+    tableAlias?: string,
+  ): { clauses: string[]; params: unknown[] } {
+    if (!filter) return { clauses: [], params: [] };
+    if (typeof filter !== "object" || Array.isArray(filter)) {
+      throw new LiveError("invalid", "Search filter must be a plain JSON object.");
+    }
+
+    const validColumns = new Map<string, string>([
+      ["_id", "_id"],
+      ["_creationtime", "_creationTime"],
+    ]);
+    for (const col of tableSpec.columns) {
+      validColumns.set(col.name.toLowerCase(), col.name);
+    }
+
+    const allowedSet =
+      allowedFilterFields && allowedFilterFields.length > 0
+        ? new Set(allowedFilterFields.map((f) => f.toLowerCase()))
+        : null;
+
+    const prefix = tableAlias ? `${tableAlias}.` : "";
+    const clauses: string[] = [];
+    const params: unknown[] = [];
+
+    for (const [rawKey, rawVal] of Object.entries(filter)) {
+      if (rawVal === undefined) continue;
+      const lower = rawKey.toLowerCase();
+      const canonical = validColumns.get(lower);
+      if (!canonical) {
+        throw new LiveError(
+          "invalid",
+          `Filter references unknown column ${JSON.stringify(rawKey)} on table ${JSON.stringify(tableSpec.name)}.`,
+        );
+      }
+      if (allowedSet && !allowedSet.has(lower)) {
+        throw new LiveError(
+          "invalid",
+          `Filter field ${JSON.stringify(rawKey)} is not declared in index filterFields on table ${JSON.stringify(tableSpec.name)}.`,
+        );
+      }
+      if (rawVal === null) {
+        clauses.push(`${prefix}"${canonical}" IS NULL`);
+      } else {
+        clauses.push(`${prefix}"${canonical}" = ?`);
+        params.push(typeof rawVal === "boolean" ? (rawVal ? 1 : 0) : rawVal);
+      }
+    }
+
+    return { clauses, params };
+  }
+
+  dbSearch(input: DbSearchInput): DbSearchResult {
+    if (!input || typeof input !== "object" || Array.isArray(input)) {
+      throw new LiveError("invalid", "db/search requires a JSON object.");
+    }
+    const tableName = validateTableName(input.table);
+    const indexName = validateIndexName(input.indexName);
+    if (typeof input.query !== "string") {
+      throw new LiveError("invalid", "db/search requires a query string.");
+    }
+    const limit = Math.max(1, Math.min(200, Math.floor(input.limit ?? 20)));
+
+    const schema = this.getCurrentSchemaSnapshot();
+    const tableSpec = schema.tables.find((t) => t.name.toLowerCase() === tableName.toLowerCase());
+    if (!tableSpec) {
+      throw new LiveError("not_found", `Table ${JSON.stringify(tableName)} not found in current schema.`, 404);
+    }
+    const searchIndex = (tableSpec.searchIndexes ?? []).find(
+      (si) => si.name.toLowerCase() === indexName.toLowerCase(),
+    );
+    if (!searchIndex) {
+      throw new LiveError(
+        "not_found",
+        `Search index ${JSON.stringify(indexName)} not found on table ${JSON.stringify(tableSpec.name)}.`,
+        404,
+      );
+    }
+
+    const tokens = input.query
+      .trim()
+      .split(/[^a-zA-Z0-9_]+/)
+      .filter((t) => t.length > 0);
+    if (tokens.length === 0) {
+      return { items: [], engine: "token" };
+    }
+
+    const ftsName = ftsTableName(tableSpec.name, searchIndex.name);
+    const ftsFilter = this.buildEqualityFilterClauses(tableSpec, input.filter, searchIndex.filterFields, "t");
+    const matchExpr = tokens.map((t) => `"${t.replace(/"/g, '""')}"*`).join(" OR ");
+
+    try {
+      const whereParts = [`"${ftsName}" MATCH ?`, ...ftsFilter.clauses];
+      const ftsSql = `SELECT t.*, -bm25("${ftsName}") AS _score
+                      FROM "${ftsName}" f
+                      INNER JOIN "${tableSpec.name}" t ON t.rowid = f.rowid
+                      WHERE ${whereParts.join(" AND ")}
+                      ORDER BY bm25("${ftsName}") ASC, t."_creationTime" DESC
+                      LIMIT ?`;
+      const items = this.sql.exec<Record<string, unknown>>(
+        ftsSql,
+        matchExpr,
+        ...this.normalizeSqlParams(ftsFilter.params),
+        limit,
+      );
+      return { items, engine: "fts5" };
+    } catch {
+      // Fallback to pure JS tokenized relevance ranking when FTS5 is unavailable
+      const plainFilter = this.buildEqualityFilterClauses(tableSpec, input.filter, searchIndex.filterFields);
+      const whereSql = plainFilter.clauses.length > 0 ? `WHERE ${plainFilter.clauses.join(" AND ")}` : "";
+      const candidates = this.sql.exec<Record<string, unknown>>(
+        `SELECT * FROM "${tableSpec.name}" ${whereSql} LIMIT 5000`,
+        ...this.normalizeSqlParams(plainFilter.params),
+      );
+      const items = rankFullTextRows(candidates, searchIndex.searchField, input.query, limit);
+      return { items, engine: "token" };
+    }
+  }
+
+  dbVectorSearch(input: DbVectorSearchInput): DbVectorSearchResult {
+    if (!input || typeof input !== "object" || Array.isArray(input)) {
+      throw new LiveError("invalid", "db/vector-search requires a JSON object.");
+    }
+    const tableName = validateTableName(input.table);
+    const indexName = validateIndexName(input.indexName);
+    if (!Array.isArray(input.vector) || input.vector.length === 0) {
+      throw new LiveError("invalid", "db/vector-search requires a non-empty numeric vector array.");
+    }
+    for (let i = 0; i < input.vector.length; i++) {
+      if (typeof input.vector[i] !== "number" || !Number.isFinite(input.vector[i])) {
+        throw new LiveError("invalid", `Vector element at index ${i} must be a finite number.`);
+      }
+    }
+
+    const metric: VectorMetric = input.metric ?? "cosine";
+    if (metric !== "cosine" && metric !== "dot" && metric !== "euclidean") {
+      throw new LiveError("invalid", `Invalid vector similarity metric ${JSON.stringify(metric)}.`);
+    }
+    const limit = Math.max(1, Math.min(200, Math.floor(input.limit ?? 10)));
+    const minScore = input.minScore;
+    if (minScore !== undefined && (typeof minScore !== "number" || !Number.isFinite(minScore))) {
+      throw new LiveError("invalid", "minScore must be a finite number.");
+    }
+
+    const schema = this.getCurrentSchemaSnapshot();
+    const tableSpec = schema.tables.find((t) => t.name.toLowerCase() === tableName.toLowerCase());
+    if (!tableSpec) {
+      throw new LiveError("not_found", `Table ${JSON.stringify(tableName)} not found in current schema.`, 404);
+    }
+    const vectorIndex = (tableSpec.vectorIndexes ?? []).find(
+      (vi) => vi.name.toLowerCase() === indexName.toLowerCase(),
+    );
+    if (!vectorIndex) {
+      throw new LiveError(
+        "not_found",
+        `Vector index ${JSON.stringify(indexName)} not found on table ${JSON.stringify(tableSpec.name)}.`,
+        404,
+      );
+    }
+    if (input.vector.length !== vectorIndex.dimensions) {
+      throw new LiveError(
+        "invalid",
+        `Query vector length (${input.vector.length}) does not match vector index "${vectorIndex.name}" dimensions (${vectorIndex.dimensions}).`,
+      );
+    }
+
+    const filter = this.buildEqualityFilterClauses(tableSpec, input.filter, vectorIndex.filterFields);
+    const whereParts = [`"${vectorIndex.vectorField}" IS NOT NULL`, ...filter.clauses];
+    const candidates = this.sql.exec<Record<string, unknown>>(
+      `SELECT * FROM "${tableSpec.name}" WHERE ${whereParts.join(" AND ")}`,
+      ...this.normalizeSqlParams(filter.params),
+    );
+
+    const hits: DbVectorSearchHit[] = [];
+    for (const row of candidates) {
+      const rawVec = row[vectorIndex.vectorField];
+      let parsedVec: unknown = rawVec;
+      if (typeof rawVec === "string") {
+        parsedVec = safeParseJson<unknown>(rawVec, null);
+      }
+      if (!Array.isArray(parsedVec) || parsedVec.length !== vectorIndex.dimensions) {
+        continue;
+      }
+      let allFinite = true;
+      for (let i = 0; i < parsedVec.length; i++) {
+        if (typeof parsedVec[i] !== "number" || !Number.isFinite(parsedVec[i])) {
+          allFinite = false;
+          break;
+        }
+      }
+      if (!allFinite) continue;
+
+      const score = computeVectorSimilarity(input.vector, parsedVec as number[], metric);
+      if (minScore !== undefined && score < minScore) continue;
+      hits.push({
+        _id: String(row._id ?? ""),
+        _score: score,
+        doc: row,
+      });
+    }
+
+    hits.sort((a, b) => {
+      if (b._score !== a._score) return b._score - a._score;
+      return a._id.localeCompare(b._id);
+    });
+
+    return { hits: hits.slice(0, limit) };
+  }
+
+  // -------------------------------------------------------------------------
+  // Phase 4: Built-In File Storage (R2-first with DO-SQLite fallback)
+  // -------------------------------------------------------------------------
+
+  private getUsedStorageBytes(): number {
+    const row = this.sql.exec<{ total: number | null }>(
+      `SELECT SUM(size_bytes) AS total FROM _live_storage_files`,
+    )[0];
+    return Number(row?.total ?? 0) || 0;
+  }
+
+  private assertStorageQuota(incomingBytes: number): void {
+    const used = this.getUsedStorageBytes();
+    const limit = this.context.limits.maxStorageBytes;
+    if (used + incomingBytes > limit) {
+      throw new LiveError(
+        "limit_exceeded",
+        `Project storage quota exceeded (${used + incomingBytes} bytes > max ${limit} bytes).`,
+        429,
+      );
+    }
+  }
+
+  private rowToStorageFileMetadata(row: {
+    id: string;
+    content_type: string;
+    size_bytes: number;
+    sha256: string;
+    access: string;
+    metadata_json: string | null;
+    owner_id: string | null;
+    storage_backend: string;
+    created_at: number;
+  }): StorageFileMetadata {
+    return {
+      storageId: row.id,
+      id: row.id,
+      contentType: row.content_type,
+      sizeBytes: row.size_bytes,
+      sha256: row.sha256,
+      access: row.access === "public" ? "public" : "private",
+      metadata: row.metadata_json ? safeParseJson<Record<string, unknown> | null>(row.metadata_json, null) : null,
+      ownerId: row.owner_id,
+      storageBackend: row.storage_backend === "r2" ? "r2" : "sqlite",
+      createdAt: row.created_at,
+    };
+  }
+
+  async storageGenerateUploadUrl(input: {
+    contentType?: string;
+    maxBytes?: number;
+    access?: StorageAccess;
+    metadata?: Record<string, unknown>;
+    ownerId?: string;
+    expiresInSeconds?: number;
+    baseUrl?: string;
+  }): Promise<StorageUploadUrlResult> {
+    const access: StorageAccess = input.access === "public" ? "public" : "private";
+    const contentType =
+      typeof input.contentType === "string" && input.contentType.trim().length > 0
+        ? input.contentType.trim()
+        : undefined;
+    const defaultMaxBytes = Math.min(50 * 1024 * 1024, this.context.limits.maxStorageBytes);
+    const maxBytes =
+      typeof input.maxBytes === "number" && Number.isFinite(input.maxBytes) && input.maxBytes > 0
+        ? Math.floor(input.maxBytes)
+        : defaultMaxBytes;
+
+    // Reject early if project is already at or over quota
+    const used = this.getUsedStorageBytes();
+    if (used >= this.context.limits.maxStorageBytes) {
+      throw new LiveError(
+        "limit_exceeded",
+        `Project storage quota exceeded (${used} bytes >= max ${this.context.limits.maxStorageBytes} bytes).`,
+        429,
+      );
+    }
+
+    let metadata: Record<string, unknown> | undefined;
+    if (input.metadata !== undefined && input.metadata !== null) {
+      if (typeof input.metadata !== "object" || Array.isArray(input.metadata)) {
+        throw new LiveError("invalid", "Storage metadata must be a plain JSON object.");
+      }
+      metadata = input.metadata;
+    }
+
+    const ownerId =
+      typeof input.ownerId === "string" && input.ownerId.trim().length > 0 ? input.ownerId.trim() : undefined;
+
+    const expiresInSeconds = Math.max(
+      10,
+      Math.min(86_400, Math.floor(input.expiresInSeconds ?? 900)),
+    );
+    const expiresAt = this.now() + expiresInSeconds * 1000;
+
+    const token = await signHmacToken(
+      {
+        kind: "upload",
+        projectId: this.context.projectId,
+        ...(contentType ? { contentType } : {}),
+        maxBytes,
+        access,
+        ...(metadata ? { metadata } : {}),
+        ...(ownerId ? { ownerId } : {}),
+        exp: expiresAt,
+      },
+      this.context.signingSecret,
+    );
+
+    const cleanBase = input.baseUrl ? input.baseUrl.replace(/\/+$/, "") : "";
+    const uploadUrl = `${cleanBase}/storage/upload?token=${encodeURIComponent(token)}`;
+    return { uploadUrl, token, expiresAt, maxBytes };
+  }
+
+  async storageHandleSignedUpload(input: {
+    token?: string | null;
+    isSecretAuthed: boolean;
+    bytes: Uint8Array;
+    contentType?: string | null;
+    access?: StorageAccess;
+    metadata?: Record<string, unknown>;
+    ownerId?: string;
+  }): Promise<StorageFileMetadata> {
+    let resolvedContentType = input.contentType?.trim() || "application/octet-stream";
+    let resolvedAccess: StorageAccess = input.access === "public" ? "public" : "private";
+    let resolvedMetadata: Record<string, unknown> | null = input.metadata ?? null;
+    let resolvedOwnerId: string | null = input.ownerId ?? null;
+
+    if (input.token) {
+      const claims = await verifyHmacToken<{
+        kind?: string;
+        projectId?: string;
+        contentType?: string;
+        maxBytes?: number;
+        access?: StorageAccess;
+        metadata?: Record<string, unknown>;
+        ownerId?: string;
+      }>(input.token, this.context.signingSecret, this.now());
+
+      if (claims.kind !== "upload" || claims.projectId !== this.context.projectId) {
+        throw new LiveError("unauthorized", "Invalid upload token scope.", 401);
+      }
+      if (typeof claims.maxBytes === "number" && input.bytes.byteLength > claims.maxBytes) {
+        throw new LiveError(
+          "payload_too_large",
+          `Upload size (${input.bytes.byteLength} bytes) exceeds signed upload limit (${claims.maxBytes} bytes).`,
+          413,
+        );
+      }
+      if (claims.contentType) {
+        if (
+          input.contentType &&
+          input.contentType.trim().length > 0 &&
+          normalizeMediaType(input.contentType) !== normalizeMediaType(claims.contentType)
+        ) {
+          throw new LiveError(
+            "invalid",
+            `Upload Content-Type ${JSON.stringify(input.contentType)} does not match signed Content-Type ${JSON.stringify(claims.contentType)}.`,
+          );
+        }
+        resolvedContentType = claims.contentType;
+      }
+      resolvedAccess = claims.access === "public" ? "public" : "private";
+      resolvedMetadata = claims.metadata ?? null;
+      resolvedOwnerId = claims.ownerId ?? null;
+    } else if (!input.isSecretAuthed) {
+      throw new LiveError("unauthorized", "Signed upload token or server API key required.", 401);
+    }
+
+    this.assertStorageQuota(input.bytes.byteLength);
+
+    const sha256 = await sha256HexBytes(input.bytes);
+    const storageId = `st_${crypto.randomUUID().replace(/-/g, "")}`;
+    const createdAt = this.now();
+    const metadataJson = resolvedMetadata ? JSON.stringify(resolvedMetadata) : null;
+
+    let storageBackend: "r2" | "sqlite" = "sqlite";
+    let r2Key: string | null = null;
+
+    if (this.storageBucket) {
+      r2Key = `projects/${this.context.projectId}/${storageId}`;
+      await this.storageBucket.put(r2Key, input.bytes, {
+        httpMetadata: { contentType: resolvedContentType },
+        customMetadata: {
+          projectId: this.context.projectId,
+          storageId,
+          sha256,
+        },
+      });
+      storageBackend = "r2";
+    } else {
+      this.sql.exec(
+        `INSERT INTO _live_storage_blobs (id, data_base64) VALUES (?, ?)`,
+        storageId,
+        bytesToBase64(input.bytes),
+      );
+    }
+
+    this.sql.exec(
+      `INSERT INTO _live_storage_files
+        (id, content_type, size_bytes, sha256, access, metadata_json, owner_id, storage_backend, r2_key, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      storageId,
+      resolvedContentType,
+      input.bytes.byteLength,
+      sha256,
+      resolvedAccess,
+      metadataJson,
+      resolvedOwnerId,
+      storageBackend,
+      r2Key,
+      createdAt,
+    );
+
+    return {
+      storageId,
+      id: storageId,
+      contentType: resolvedContentType,
+      sizeBytes: input.bytes.byteLength,
+      sha256,
+      access: resolvedAccess,
+      metadata: resolvedMetadata,
+      ownerId: resolvedOwnerId,
+      storageBackend,
+      createdAt,
+    };
+  }
+
+  storageGetFileMetadata(storageId: string): StorageFileMetadata | null {
+    if (typeof storageId !== "string" || storageId.trim().length === 0) {
+      throw new LiveError("invalid", "storageId must be a non-empty string.");
+    }
+    const row = this.sql.exec<{
+      id: string;
+      content_type: string;
+      size_bytes: number;
+      sha256: string;
+      access: string;
+      metadata_json: string | null;
+      owner_id: string | null;
+      storage_backend: string;
+      created_at: number;
+    }>(
+      `SELECT id, content_type, size_bytes, sha256, access, metadata_json, owner_id, storage_backend, created_at
+       FROM _live_storage_files WHERE id = ?`,
+      storageId.trim(),
+    )[0];
+    return row ? this.rowToStorageFileMetadata(row) : null;
+  }
+
+  storageListFiles(opts?: {
+    limit?: number;
+    ownerId?: string;
+    access?: string;
+  }): { files: StorageFileMetadata[]; usedBytes: number; maxStorageBytes: number } {
+    const limit = Math.max(1, Math.min(200, Math.floor(opts?.limit ?? 50)));
+    const clauses: string[] = [];
+    const params: unknown[] = [];
+    if (opts?.ownerId) {
+      clauses.push("owner_id = ?");
+      params.push(opts.ownerId);
+    }
+    if (opts?.access === "public" || opts?.access === "private") {
+      clauses.push("access = ?");
+      params.push(opts.access);
+    }
+    const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+    const rows = this.sql.exec<{
+      id: string;
+      content_type: string;
+      size_bytes: number;
+      sha256: string;
+      access: string;
+      metadata_json: string | null;
+      owner_id: string | null;
+      storage_backend: string;
+      created_at: number;
+    }>(
+      `SELECT id, content_type, size_bytes, sha256, access, metadata_json, owner_id, storage_backend, created_at
+       FROM _live_storage_files
+       ${whereSql}
+       ORDER BY created_at DESC, id DESC
+       LIMIT ?`,
+      ...params,
+      limit,
+    );
+
+    return {
+      files: rows.map((r) => this.rowToStorageFileMetadata(r)),
+      usedBytes: this.getUsedStorageBytes(),
+      maxStorageBytes: this.context.limits.maxStorageBytes,
+    };
+  }
+
+  async storageGenerateSignedFileUrl(input: {
+    storageId: string;
+    expiresInSeconds?: number;
+    baseUrl?: string;
+  }): Promise<StorageSignedFileUrlResult> {
+    const meta = this.storageGetFileMetadata(input.storageId);
+    if (!meta) {
+      throw new LiveError("not_found", `Storage file ${JSON.stringify(input.storageId)} not found.`, 404);
+    }
+    const expiresInSeconds = Math.max(
+      10,
+      Math.min(7 * 86_400, Math.floor(input.expiresInSeconds ?? 3600)),
+    );
+    const expiresAt = this.now() + expiresInSeconds * 1000;
+    const token = await signHmacToken(
+      {
+        kind: "download",
+        projectId: this.context.projectId,
+        storageId: meta.storageId,
+        exp: expiresAt,
+      },
+      this.context.signingSecret,
+    );
+    const cleanBase = input.baseUrl ? input.baseUrl.replace(/\/+$/, "") : "";
+    const url = `${cleanBase}/storage/files/${encodeURIComponent(meta.storageId)}?token=${encodeURIComponent(token)}`;
+    return { url, token, storageId: meta.storageId, expiresAt };
+  }
+
+  async storageGetFile(input: {
+    storageId: string;
+    token?: string | null;
+    isSecretAuthed: boolean;
+  }): Promise<{ metadata: StorageFileMetadata; bytes: Uint8Array }> {
+    const cleanId = typeof input.storageId === "string" ? input.storageId.trim() : "";
+    if (!cleanId) {
+      throw new LiveError("invalid", "storageId must be a non-empty string.");
+    }
+
+    let tokenVerified = false;
+    if (input.token) {
+      const claims = await verifyHmacToken<{
+        kind?: string;
+        projectId?: string;
+        storageId?: string;
+      }>(input.token, this.context.signingSecret, this.now());
+      if (
+        claims.kind !== "download" ||
+        claims.projectId !== this.context.projectId ||
+        claims.storageId !== cleanId
+      ) {
+        throw new LiveError("unauthorized", "Download token does not match requested file.", 401);
+      }
+      tokenVerified = true;
+    }
+
+    const row = this.sql.exec<{
+      id: string;
+      content_type: string;
+      size_bytes: number;
+      sha256: string;
+      access: string;
+      metadata_json: string | null;
+      owner_id: string | null;
+      storage_backend: string;
+      r2_key: string | null;
+      created_at: number;
+    }>(`SELECT * FROM _live_storage_files WHERE id = ?`, cleanId)[0];
+
+    if (!row) {
+      throw new LiveError("not_found", `Storage file ${JSON.stringify(cleanId)} not found.`, 404);
+    }
+
+    const metadata = this.rowToStorageFileMetadata(row);
+    if (!input.isSecretAuthed && !tokenVerified && metadata.access !== "public") {
+      throw new LiveError("unauthorized", "Signed download token or server API key required.", 401);
+    }
+
+    let bytes: Uint8Array;
+    if (row.storage_backend === "r2" && this.storageBucket && row.r2_key) {
+      const obj = await this.storageBucket.get(row.r2_key);
+      if (!obj) {
+        throw new LiveError("not_found", `Storage object ${JSON.stringify(cleanId)} missing from R2.`, 404);
+      }
+      bytes = new Uint8Array(await obj.arrayBuffer());
+    } else {
+      const blob = this.sql.exec<{ data_base64: string }>(
+        `SELECT data_base64 FROM _live_storage_blobs WHERE id = ?`,
+        cleanId,
+      )[0];
+      if (!blob) {
+        throw new LiveError("not_found", `Storage blob ${JSON.stringify(cleanId)} not found.`, 404);
+      }
+      bytes = base64ToBytes(blob.data_base64);
+    }
+
+    return { metadata, bytes };
+  }
+
+  async storageDeleteFile(storageId: string): Promise<{ deleted: boolean; storageId: string }> {
+    const cleanId = typeof storageId === "string" ? storageId.trim() : "";
+    if (!cleanId) {
+      throw new LiveError("invalid", "storageId must be a non-empty string.");
+    }
+    const row = this.sql.exec<{ id: string; storage_backend: string; r2_key: string | null }>(
+      `SELECT id, storage_backend, r2_key FROM _live_storage_files WHERE id = ?`,
+      cleanId,
+    )[0];
+    if (!row) {
+      return { deleted: false, storageId: cleanId };
+    }
+    if (row.storage_backend === "r2" && this.storageBucket && row.r2_key) {
+      await this.storageBucket.delete(row.r2_key);
+    }
+    this.sql.exec(`DELETE FROM _live_storage_blobs WHERE id = ?`, cleanId);
+    this.sql.exec(`DELETE FROM _live_storage_files WHERE id = ?`, cleanId);
+    return { deleted: true, storageId: cleanId };
+  }
+
+  async storageCreateMultipart(input: {
+    contentType?: string;
+    access?: StorageAccess;
+    metadata?: Record<string, unknown>;
+    ownerId?: string;
+  }): Promise<StorageMultipartCreateResult> {
+    const used = this.getUsedStorageBytes();
+    if (used >= this.context.limits.maxStorageBytes) {
+      throw new LiveError(
+        "limit_exceeded",
+        `Project storage quota exceeded (${used} bytes >= max ${this.context.limits.maxStorageBytes} bytes).`,
+        429,
+      );
+    }
+
+    const contentType =
+      typeof input.contentType === "string" && input.contentType.trim().length > 0
+        ? input.contentType.trim()
+        : "application/octet-stream";
+    const access: StorageAccess = input.access === "public" ? "public" : "private";
+    const metadataJson =
+      input.metadata && typeof input.metadata === "object" && !Array.isArray(input.metadata)
+        ? JSON.stringify(input.metadata)
+        : null;
+    const ownerId =
+      typeof input.ownerId === "string" && input.ownerId.trim().length > 0 ? input.ownerId.trim() : null;
+
+    const uploadId = `mpu_${crypto.randomUUID().replace(/-/g, "")}`;
+    const storageId = `st_${crypto.randomUUID().replace(/-/g, "")}`;
+    const now = this.now();
+    const expiresAt = now + 24 * 60 * 60 * 1000;
+
+    let storageBackend: "r2" | "sqlite" = "sqlite";
+    let r2Key = storageId;
+    let r2UploadId: string | null = null;
+
+    if (this.storageBucket) {
+      r2Key = `projects/${this.context.projectId}/${storageId}`;
+      const mpu = await this.storageBucket.createMultipartUpload(r2Key, {
+        httpMetadata: { contentType },
+      });
+      storageBackend = "r2";
+      r2UploadId = mpu.uploadId;
+    }
+
+    this.sql.exec(
+      `INSERT INTO _live_storage_multiparts
+        (upload_id, content_type, access, metadata_json, owner_id, storage_backend, r2_key, r2_upload_id, parts_json, expires_at, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, '[]', ?, ?)`,
+      uploadId,
+      contentType,
+      access,
+      metadataJson,
+      ownerId,
+      storageBackend,
+      r2Key,
+      r2UploadId,
+      expiresAt,
+      now,
+    );
+
+    return { uploadId, contentType, access, expiresAt };
+  }
+
+  async storageUploadMultipartPart(input: {
+    uploadId: string;
+    partNumber: number;
+    bytes: Uint8Array;
+  }): Promise<StorageMultipartPartResult> {
+    if (typeof input.uploadId !== "string" || !input.uploadId.trim()) {
+      throw new LiveError("invalid", "uploadId must be a non-empty string.");
+    }
+    if (!Number.isInteger(input.partNumber) || input.partNumber < 1 || input.partNumber > 10_000) {
+      throw new LiveError("invalid", "partNumber must be an integer between 1 and 10000.");
+    }
+
+    const mp = this.sql.exec<{
+      upload_id: string;
+      storage_backend: string;
+      r2_key: string | null;
+      r2_upload_id: string | null;
+      parts_json: string;
+      expires_at: number;
+    }>(`SELECT * FROM _live_storage_multiparts WHERE upload_id = ?`, input.uploadId.trim())[0];
+
+    if (!mp) {
+      throw new LiveError("not_found", `Multipart upload ${JSON.stringify(input.uploadId)} not found.`, 404);
+    }
+    if (mp.expires_at <= this.now()) {
+      throw new LiveError("invalid", `Multipart upload ${JSON.stringify(input.uploadId)} has expired.`);
+    }
+
+    const existingParts = safeParseJson<Array<{ partNumber: number; etag: string; sizeBytes: number }>>(
+      mp.parts_json,
+      [],
+    );
+    const otherPartsBytes = existingParts
+      .filter((p) => p.partNumber !== input.partNumber)
+      .reduce((acc, p) => acc + p.sizeBytes, 0);
+    this.assertStorageQuota(otherPartsBytes + input.bytes.byteLength);
+
+    let etag: string;
+    if (mp.storage_backend === "r2" && this.storageBucket && mp.r2_key && mp.r2_upload_id) {
+      const r2Mpu = this.storageBucket.resumeMultipartUpload(mp.r2_key, mp.r2_upload_id);
+      const uploaded = await r2Mpu.uploadPart(input.partNumber, input.bytes);
+      etag = uploaded.etag;
+    } else {
+      etag = await sha256HexBytes(input.bytes);
+      this.sql.exec(
+        `INSERT OR REPLACE INTO _live_storage_multipart_parts
+          (upload_id, part_number, etag, size_bytes, data_base64)
+         VALUES (?, ?, ?, ?, ?)`,
+        mp.upload_id,
+        input.partNumber,
+        etag,
+        input.bytes.byteLength,
+        bytesToBase64(input.bytes),
+      );
+    }
+
+    const nextParts = [
+      ...existingParts.filter((p) => p.partNumber !== input.partNumber),
+      { partNumber: input.partNumber, etag, sizeBytes: input.bytes.byteLength },
+    ].sort((a, b) => a.partNumber - b.partNumber);
+
+    this.sql.exec(
+      `UPDATE _live_storage_multiparts SET parts_json = ? WHERE upload_id = ?`,
+      JSON.stringify(nextParts),
+      mp.upload_id,
+    );
+
+    return {
+      uploadId: mp.upload_id,
+      partNumber: input.partNumber,
+      etag,
+      sizeBytes: input.bytes.byteLength,
+    };
+  }
+
+  async storageCompleteMultipart(input: {
+    uploadId: string;
+    parts?: Array<{ partNumber: number; etag: string }>;
+  }): Promise<StorageFileMetadata> {
+    if (typeof input.uploadId !== "string" || !input.uploadId.trim()) {
+      throw new LiveError("invalid", "uploadId must be a non-empty string.");
+    }
+    const mp = this.sql.exec<{
+      upload_id: string;
+      content_type: string;
+      access: string;
+      metadata_json: string | null;
+      owner_id: string | null;
+      storage_backend: string;
+      r2_key: string | null;
+      r2_upload_id: string | null;
+      parts_json: string;
+      expires_at: number;
+    }>(`SELECT * FROM _live_storage_multiparts WHERE upload_id = ?`, input.uploadId.trim())[0];
+
+    if (!mp) {
+      throw new LiveError("not_found", `Multipart upload ${JSON.stringify(input.uploadId)} not found.`, 404);
+    }
+
+    const createdAt = this.now();
+    const access: StorageAccess = mp.access === "public" ? "public" : "private";
+    const metadata = mp.metadata_json
+      ? safeParseJson<Record<string, unknown> | null>(mp.metadata_json, null)
+      : null;
+
+    if (mp.storage_backend === "r2" && this.storageBucket && mp.r2_key && mp.r2_upload_id) {
+      const storedParts = safeParseJson<Array<{ partNumber: number; etag: string; sizeBytes: number }>>(
+        mp.parts_json,
+        [],
+      );
+      const selectedParts =
+        input.parts && input.parts.length > 0
+          ? [...input.parts].sort((a, b) => a.partNumber - b.partNumber)
+          : storedParts.map((p) => ({ partNumber: p.partNumber, etag: p.etag }));
+      if (selectedParts.length === 0) {
+        throw new LiveError("invalid", "Cannot complete multipart upload with zero parts.");
+      }
+      const totalSize = storedParts.reduce((acc, p) => acc + p.sizeBytes, 0);
+      this.assertStorageQuota(totalSize);
+
+      const r2Mpu = this.storageBucket.resumeMultipartUpload(mp.r2_key, mp.r2_upload_id);
+      const completed = await r2Mpu.complete(selectedParts);
+      const storageId = mp.r2_key.split("/").pop() || `st_${crypto.randomUUID().replace(/-/g, "")}`;
+      const sha256 = completed.etag;
+
+      this.sql.exec(
+        `INSERT INTO _live_storage_files
+          (id, content_type, size_bytes, sha256, access, metadata_json, owner_id, storage_backend, r2_key, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 'r2', ?, ?)`,
+        storageId,
+        mp.content_type,
+        completed.size,
+        sha256,
+        access,
+        mp.metadata_json,
+        mp.owner_id,
+        mp.r2_key,
+        createdAt,
+      );
+      this.sql.exec(`DELETE FROM _live_storage_multiparts WHERE upload_id = ?`, mp.upload_id);
+
+      return {
+        storageId,
+        id: storageId,
+        contentType: mp.content_type,
+        sizeBytes: completed.size,
+        sha256,
+        access,
+        metadata,
+        ownerId: mp.owner_id,
+        storageBackend: "r2",
+        createdAt,
+      };
+    }
+
+    // SQLite fallback: reassemble parts in ascending part_number order
+    const partRows = this.sql.exec<{
+      part_number: number;
+      etag: string;
+      size_bytes: number;
+      data_base64: string;
+    }>(
+      `SELECT part_number, etag, size_bytes, data_base64
+       FROM _live_storage_multipart_parts
+       WHERE upload_id = ?
+       ORDER BY part_number ASC`,
+      mp.upload_id,
+    );
+
+    let orderedRows = partRows;
+    if (input.parts && input.parts.length > 0) {
+      const byPart = new Map(partRows.map((p) => [p.part_number, p]));
+      const requested = [...input.parts].sort((a, b) => a.partNumber - b.partNumber);
+      orderedRows = requested.map((req) => {
+        const found = byPart.get(req.partNumber);
+        if (!found) {
+          throw new LiveError("invalid", `Multipart part ${req.partNumber} has not been uploaded.`);
+        }
+        if (req.etag && found.etag !== req.etag) {
+          throw new LiveError("conflict", `Multipart part ${req.partNumber} etag mismatch.`, 409);
+        }
+        return found;
+      });
+    }
+
+    if (orderedRows.length === 0) {
+      throw new LiveError("invalid", "Cannot complete multipart upload with zero parts.");
+    }
+
+    const decodedChunks = orderedRows.map((p) => base64ToBytes(p.data_base64));
+    const totalSize = decodedChunks.reduce((acc, c) => acc + c.byteLength, 0);
+    this.assertStorageQuota(totalSize);
+
+    const combined = new Uint8Array(totalSize);
+    let offset = 0;
+    for (const chunk of decodedChunks) {
+      combined.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+
+    const sha256 = await sha256HexBytes(combined);
+    const storageId = mp.r2_key || `st_${crypto.randomUUID().replace(/-/g, "")}`;
+
+    this.sql.exec(
+      `INSERT INTO _live_storage_blobs (id, data_base64) VALUES (?, ?)`,
+      storageId,
+      bytesToBase64(combined),
+    );
+    this.sql.exec(
+      `INSERT INTO _live_storage_files
+        (id, content_type, size_bytes, sha256, access, metadata_json, owner_id, storage_backend, r2_key, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, 'sqlite', NULL, ?)`,
+      storageId,
+      mp.content_type,
+      totalSize,
+      sha256,
+      access,
+      mp.metadata_json,
+      mp.owner_id,
+      createdAt,
+    );
+    this.sql.exec(`DELETE FROM _live_storage_multipart_parts WHERE upload_id = ?`, mp.upload_id);
+    this.sql.exec(`DELETE FROM _live_storage_multiparts WHERE upload_id = ?`, mp.upload_id);
+
+    return {
+      storageId,
+      id: storageId,
+      contentType: mp.content_type,
+      sizeBytes: totalSize,
+      sha256,
+      access,
+      metadata,
+      ownerId: mp.owner_id,
+      storageBackend: "sqlite",
+      createdAt,
+    };
+  }
+
+  async storageAbortMultipart(uploadId: string): Promise<{ aborted: boolean; uploadId: string }> {
+    const cleanId = typeof uploadId === "string" ? uploadId.trim() : "";
+    if (!cleanId) {
+      throw new LiveError("invalid", "uploadId must be a non-empty string.");
+    }
+    const mp = this.sql.exec<{
+      upload_id: string;
+      storage_backend: string;
+      r2_key: string | null;
+      r2_upload_id: string | null;
+    }>(`SELECT upload_id, storage_backend, r2_key, r2_upload_id FROM _live_storage_multiparts WHERE upload_id = ?`, cleanId)[0];
+
+    if (!mp) {
+      return { aborted: false, uploadId: cleanId };
+    }
+    if (mp.storage_backend === "r2" && this.storageBucket && mp.r2_key && mp.r2_upload_id) {
+      const r2Mpu = this.storageBucket.resumeMultipartUpload(mp.r2_key, mp.r2_upload_id);
+      await r2Mpu.abort().catch(() => {});
+    }
+    this.sql.exec(`DELETE FROM _live_storage_multipart_parts WHERE upload_id = ?`, mp.upload_id);
+    this.sql.exec(`DELETE FROM _live_storage_multiparts WHERE upload_id = ?`, mp.upload_id);
+    return { aborted: true, uploadId: cleanId };
   }
 
   getSchema(): {
@@ -4304,11 +6256,37 @@ export class StandaloneLiveHubCore {
         return jsonResponse(await this.workflowTerminate(body.id));
       }
       if (pathname === "/__live/schema/apply" && request.method === "POST") {
-        const body = await this.readJsonBody<{ snapshot: SchemaSnapshot }>(request);
-        return jsonResponse(this.applySchema(body.snapshot));
+        const body = await this.readJsonBody<{
+          snapshot: SchemaSnapshotInput;
+          expectedVersion?: number;
+          allowBreaking?: boolean;
+        }>(request);
+        return jsonResponse(this.applySchema(body));
+      }
+      if (pathname === "/__live/schema/history" && request.method === "GET") {
+        const limitParam = url.searchParams.get("limit");
+        const limit = limitParam ? Number(limitParam) : undefined;
+        return jsonResponse({
+          history: this.getSchemaHistory(Number.isFinite(limit) ? limit : undefined),
+        });
       }
       if (pathname === "/__live/schema" && request.method === "GET") {
         return jsonResponse(this.getSchema());
+      }
+      if (pathname === "/__live/snapshots/create" && request.method === "POST") {
+        const body = await this.readJsonBody<{ label?: string }>(request, {});
+        return jsonResponse(this.createSnapshot(body.label));
+      }
+      if (pathname === "/__live/snapshots" && request.method === "GET") {
+        const limitParam = url.searchParams.get("limit");
+        const limit = limitParam ? Number(limitParam) : undefined;
+        return jsonResponse({
+          snapshots: this.listSnapshots(Number.isFinite(limit) ? limit : undefined),
+        });
+      }
+      if (pathname === "/__live/snapshots/restore" && request.method === "POST") {
+        const body = await this.readJsonBody<{ snapshotId: string }>(request);
+        return jsonResponse(this.restoreSnapshot(body.snapshotId));
       }
       if (pathname === "/__live/manifest" && request.method === "POST") {
         const body = await this.readJsonBody<{ manifest: Record<string, unknown>; version?: string }>(request);
@@ -4329,6 +6307,14 @@ export class StandaloneLiveHubCore {
         }>(request);
         return jsonResponse(this.dbMutate(body.statements, body.invalidateTables, body.changes));
       }
+      if (pathname === "/__live/db/search" && request.method === "POST") {
+        const body = await this.readJsonBody<DbSearchInput>(request);
+        return jsonResponse(this.dbSearch(body));
+      }
+      if (pathname === "/__live/db/vector-search" && request.method === "POST") {
+        const body = await this.readJsonBody<DbVectorSearchInput>(request);
+        return jsonResponse(this.dbVectorSearch(body));
+      }
       if (pathname === "/__live/cdc/ingest" && request.method === "POST") {
         const body = await this.readJsonBody<CdcIngestInput>(request);
         return jsonResponse(this.ingestCdc(body));
@@ -4348,10 +6334,183 @@ export class StandaloneLiveHubCore {
         return jsonResponse(this.getReactivityStats());
       }
 
+      // Phase 4: Storage RPC routes
+      if (pathname === "/__live/storage/upload-url" && request.method === "POST") {
+        const body = await this.readJsonBody<{
+          contentType?: string;
+          maxBytes?: number;
+          access?: StorageAccess;
+          metadata?: Record<string, unknown>;
+          ownerId?: string;
+          expiresInSeconds?: number;
+          baseUrl?: string;
+        }>(request, {});
+        return jsonResponse(await this.storageGenerateUploadUrl(body));
+      }
+      if (pathname === "/__live/storage/upload" && request.method === "POST") {
+        const isSecretAuthed = request.headers.get(INTERNAL_SECRET_AUTHED_HEADER) === "1";
+        const token = url.searchParams.get("token");
+        const accessParam = url.searchParams.get("access");
+        const ownerIdParam = url.searchParams.get("ownerId") ?? undefined;
+        const bytes = new Uint8Array(await request.arrayBuffer());
+        const file = await this.storageHandleSignedUpload({
+          token,
+          isSecretAuthed,
+          bytes,
+          contentType: request.headers.get("content-type"),
+          access: accessParam === "public" ? "public" : "private",
+          ownerId: ownerIdParam,
+        });
+        return jsonResponse(file, 200);
+      }
+      if (pathname === "/__live/storage/files" && request.method === "GET") {
+        const limitParam = url.searchParams.get("limit");
+        const limit = limitParam ? Number(limitParam) : undefined;
+        return jsonResponse(
+          this.storageListFiles({
+            limit: Number.isFinite(limit) ? limit : undefined,
+            ownerId: url.searchParams.get("ownerId") ?? undefined,
+            access: url.searchParams.get("access") ?? undefined,
+          }),
+        );
+      }
+      if (pathname === "/__live/storage/multipart/create" && request.method === "POST") {
+        const body = await this.readJsonBody<{
+          contentType?: string;
+          access?: StorageAccess;
+          metadata?: Record<string, unknown>;
+          ownerId?: string;
+        }>(request, {});
+        return jsonResponse(await this.storageCreateMultipart(body));
+      }
+
+      const multipartPartMatch = /^\/__live\/storage\/multipart\/([^/]+)\/part\/(\d+)$/.exec(pathname);
+      if (multipartPartMatch && request.method === "PUT") {
+        const uploadId = decodeURIComponent(multipartPartMatch[1]!);
+        const partNumber = Number(multipartPartMatch[2]);
+        const bytes = new Uint8Array(await request.arrayBuffer());
+        return jsonResponse(await this.storageUploadMultipartPart({ uploadId, partNumber, bytes }));
+      }
+
+      const multipartCompleteMatch = /^\/__live\/storage\/multipart\/([^/]+)\/complete$/.exec(pathname);
+      if (multipartCompleteMatch && request.method === "POST") {
+        const uploadId = decodeURIComponent(multipartCompleteMatch[1]!);
+        const body = await this.readJsonBody<{ parts?: Array<{ partNumber: number; etag: string }> }>(
+          request,
+          {},
+        );
+        return jsonResponse(await this.storageCompleteMultipart({ uploadId, parts: body.parts }));
+      }
+
+      const multipartAbortMatch = /^\/__live\/storage\/multipart\/([^/]+)$/.exec(pathname);
+      if (multipartAbortMatch && request.method === "DELETE") {
+        const uploadId = decodeURIComponent(multipartAbortMatch[1]!);
+        return jsonResponse(await this.storageAbortMultipart(uploadId));
+      }
+
+      const storageMetaMatch = /^\/__live\/storage\/files\/([^/]+)\/metadata$/.exec(pathname);
+      if (storageMetaMatch && request.method === "GET") {
+        const storageId = decodeURIComponent(storageMetaMatch[1]!);
+        const file = this.storageGetFileMetadata(storageId);
+        if (!file) {
+          throw new LiveError("not_found", `Storage file ${JSON.stringify(storageId)} not found.`, 404);
+        }
+        return jsonResponse(file);
+      }
+
+      const storageUrlMatch = /^\/__live\/storage\/files\/([^/]+)\/url$/.exec(pathname);
+      if (storageUrlMatch && request.method === "POST") {
+        const storageId = decodeURIComponent(storageUrlMatch[1]!);
+        const body = await this.readJsonBody<{ expiresInSeconds?: number; baseUrl?: string }>(request, {});
+        return jsonResponse(
+          await this.storageGenerateSignedFileUrl({
+            storageId,
+            expiresInSeconds: body.expiresInSeconds,
+            baseUrl: body.baseUrl,
+          }),
+        );
+      }
+
+      const storageFileMatch = /^\/__live\/storage\/files\/([^/]+)$/.exec(pathname);
+      if (storageFileMatch && request.method === "GET") {
+        const storageId = decodeURIComponent(storageFileMatch[1]!);
+        const isSecretAuthed = request.headers.get(INTERNAL_SECRET_AUTHED_HEADER) === "1";
+        const token = url.searchParams.get("token");
+        const { metadata, bytes } = await this.storageGetFile({
+          storageId,
+          token,
+          isSecretAuthed,
+        });
+        const copy = new Uint8Array(bytes.byteLength);
+        copy.set(bytes);
+        return new Response(copy, {
+          status: 200,
+          headers: {
+            "content-type": metadata.contentType,
+            "content-length": String(metadata.sizeBytes),
+            etag: `"${metadata.sha256}"`,
+            "x-andromedus-storage-id": metadata.storageId,
+            "x-andromedus-sha256": metadata.sha256,
+            "cache-control": metadata.access === "public" ? "public, max-age=3600" : "private, no-store",
+          },
+        });
+      }
+      if (storageFileMatch && request.method === "DELETE") {
+        const storageId = decodeURIComponent(storageFileMatch[1]!);
+        return jsonResponse(await this.storageDeleteFile(storageId));
+      }
+
+      // Phase 4: Heavy-Compute External Workflow Bridge RPC routes
+      const wfDispatchMatch = /^\/__live\/workflows\/([^/]+)\/dispatch-external$/.exec(pathname);
+      if (wfDispatchMatch && request.method === "POST") {
+        const id = decodeURIComponent(wfDispatchMatch[1]!);
+        const body = await this.readJsonBody<{
+          stepName: string;
+          url: string;
+          payload?: unknown;
+          headers?: Record<string, string>;
+          timeoutMs?: number;
+          maxRetries?: number;
+          baseUrl?: string;
+        }>(request);
+        return jsonResponse(await this.workflowDispatchExternal({ id, ...body }));
+      }
+
+      const wfCallbackMatch = /^\/__live\/workflows\/([^/]+)\/callback\/([^/]+)$/.exec(pathname);
+      if (wfCallbackMatch && request.method === "POST") {
+        const id = decodeURIComponent(wfCallbackMatch[1]!);
+        const stepName = decodeURIComponent(wfCallbackMatch[2]!);
+        const isSecretAuthed = request.headers.get(INTERNAL_SECRET_AUTHED_HEADER) === "1";
+        const body = await this.readJsonBody<{
+          ok?: boolean;
+          output?: unknown;
+          error?: string;
+          nonRetryable?: boolean;
+          token?: string;
+        }>(request, {});
+        const token =
+          url.searchParams.get("token") ||
+          request.headers.get("x-andromedus-callback-token") ||
+          body.token ||
+          null;
+        return jsonResponse(
+          await this.workflowCompleteCallback({
+            id,
+            stepName,
+            token,
+            isSecretAuthed,
+            ok: body.ok !== false,
+            output: body.output,
+            error: body.error,
+            nonRetryable: body.nonRetryable,
+          }),
+        );
+      }
+
       return errorResponse("not_found", "Unknown Durango Live endpoint.", 404);
     } catch (err) {
       if (err instanceof LiveError) {
-        return errorResponse(err.code, err.message, err.status);
+        return errorResponse(err.code, err.message, err.status, err.details);
       }
       const message = err instanceof Error ? err.message : "Durango Live error.";
       return errorResponse("invalid", message, 400);

@@ -1,4 +1,6 @@
 import {
+  QueryClientContext,
+  hashKey,
   type QueryKey,
   type UseQueryOptions,
   type UseQueryResult,
@@ -29,12 +31,17 @@ import {
   type FunctionArgs,
   type FunctionReference,
   type FunctionReturnType,
+  type PaginateResult,
 } from "./functions.js";
 import {
   ROW_DIFF_EVENT,
   applyRowDiffToCache,
+  applyRowDiffToPaginatedPages,
+  flattenPaginatedPages,
   isRowDiffPayload,
+  type PaginatedPage,
   type QueryReactivitySpec,
+  type RowDiffPayload,
 } from "./reactivity.js";
 import {
   AndromedusError,
@@ -581,7 +588,14 @@ export function useLiveQuery(
                 }
                 return prev;
               });
-              if (handled) return;
+              if (handled) {
+                notifyRowDiffObservers(queryClientRef.current, queryKeyRef.current, {
+                  payload: diffPayload,
+                  spec,
+                  isPaginated: false,
+                });
+                return;
+              }
             }
           } else if (msg.kind === "delta" && onEventRef.current) {
             let handled = false;
@@ -624,7 +638,511 @@ export function useLiveQuery(
   return { ...query, liveStatus };
 }
 
+function buildFnQueryKey(
+  fnRef: FunctionReference<"query", "public", any, any>,
+  args?: unknown,
+): QueryKey {
+  return ["andromedus:fn", getFunctionPath(fnRef), stableSerialize(args ?? {})];
+}
+
+function buildPaginatedQueryKey(
+  fnRef: FunctionReference<"query", "public", any, any>,
+  args?: Record<string, unknown>,
+): QueryKey {
+  return ["andromedus:paginated", getFunctionPath(fnRef), stableSerialize(args ?? {})];
+}
+
+interface ObservedRowDiff {
+  payload: RowDiffPayload;
+  spec: QueryReactivitySpec | null;
+  isPaginated: boolean;
+}
+
+type RowDiffObserver = (diff: ObservedRowDiff) => void;
+
+const rowDiffObserversByClient = new WeakMap<
+  ReturnType<typeof useQueryClient>,
+  Map<string, Set<RowDiffObserver>>
+>();
+
+function subscribeRowDiffObserver(
+  qc: ReturnType<typeof useQueryClient>,
+  keyHash: string,
+  observer: RowDiffObserver,
+): () => void {
+  let byKey = rowDiffObserversByClient.get(qc);
+  if (!byKey) {
+    byKey = new Map();
+    rowDiffObserversByClient.set(qc, byKey);
+  }
+  let set = byKey.get(keyHash);
+  if (!set) {
+    set = new Set();
+    byKey.set(keyHash, set);
+  }
+  set.add(observer);
+  return () => {
+    set?.delete(observer);
+    if (set && set.size === 0) {
+      byKey?.delete(keyHash);
+    }
+  };
+}
+
+function notifyRowDiffObservers(
+  qc: ReturnType<typeof useQueryClient>,
+  queryKey: QueryKey,
+  diff: ObservedRowDiff,
+): void {
+  const byKey = rowDiffObserversByClient.get(qc);
+  if (!byKey || byKey.size === 0) return;
+  const set = byKey.get(hashKey(queryKey));
+  if (!set) return;
+  for (const fn of set) {
+    fn(diff);
+  }
+}
+
+export interface OptimisticLocalStore {
+  getQuery<Ref extends FunctionReference<"query", "public", any, any>>(
+    fnRef: Ref,
+    args?: FunctionArgs<Ref>,
+  ): FunctionReturnType<Ref> | undefined;
+  setQuery<Ref extends FunctionReference<"query", "public", any, any>>(
+    fnRef: Ref,
+    args: FunctionArgs<Ref> | undefined,
+    value: FunctionReturnType<Ref> | undefined,
+  ): void;
+  getAllQueries<Ref extends FunctionReference<"query", "public", any, any>>(
+    fnRef: Ref,
+  ): Array<{
+    argsKey: string;
+    queryKey: QueryKey;
+    value: FunctionReturnType<Ref> | undefined;
+  }>;
+  updatePaginatedQuery<Ref extends FunctionReference<"query", "public", any, any>>(
+    fnRef: Ref,
+    args: Record<string, unknown> | undefined,
+    updater: (pages: PaginatedPage<any>[]) => PaginatedPage<any>[],
+  ): void;
+}
+
+export type OptimisticUpdateFn<Args = any> = (
+  localStore: OptimisticLocalStore,
+  args: Args,
+) => void;
+
+export type PaginatedQueryStatus =
+  | "LoadingFirstPage"
+  | "CanLoadMore"
+  | "LoadingMore"
+  | "Exhausted";
+
+export interface UseLivePaginatedQueryOptions extends LiveHookOptions {
+  /** Number of items to fetch for the first page. */
+  initialNumItems: number;
+  /** Disable fetching and WebSocket subscriptions when `false` (default `true`). */
+  enabled?: boolean;
+  /** Additional custom topics to subscribe to alongside auto-tracked tables and `__fn:reload`. */
+  topics?: readonly string[];
+}
+
+export interface UseLivePaginatedQueryResult<TItem = Record<string, unknown>> {
+  results: TItem[];
+  pages: PaginatedPage<TItem>[];
+  status: PaginatedQueryStatus;
+  isLoading: boolean;
+  loadMore: (numItems: number) => Promise<void>;
+  error: AndromedusError | null;
+  liveStatus: LiveConnectionStatus;
+}
+
+function normalizePaginatedPage<TItem>(value: PaginateResult<TItem>): PaginatedPage<TItem> {
+  return {
+    items: Array.isArray(value?.items) ? [...value.items] : [],
+    nextCursor: typeof value?.nextCursor === "string" ? value.nextCursor : null,
+    isDone: Boolean(value?.isDone),
+  };
+}
+
+function isSameReactivitySpec(
+  prev: QueryReactivitySpec | null,
+  nextSpec: QueryReactivitySpec | null,
+): boolean {
+  if (prev === nextSpec) return true;
+  if (!prev || !nextSpec) return false;
+  return (
+    prev.subscriptionId === nextSpec.subscriptionId &&
+    prev.subscriptionTopic === nextSpec.subscriptionTopic &&
+    prev.mode === nextSpec.mode &&
+    prev.table === nextSpec.table &&
+    prev.limit === nextSpec.limit &&
+    prev.order?.field === nextSpec.order?.field &&
+    prev.order?.direction === nextSpec.order?.direction
+  );
+}
+
+/**
+ * Reactive cursor-paginated live query backed by TanStack Query + Andromedus row-level reactivity.
+ *
+ * - Loads page 1 with `{ ...baseArgs, cursor: null, limit: initialNumItems }` and appends subsequent
+ *   pages via `loadMore(numItems)` without losing scroll position.
+ * - Patches incoming `row.diff` deltas directly across loaded pages in-place via
+ *   `applyRowDiffToPaginatedPages` (zero extra refetches, zero duplicates, zero scroll jumps).
+ * - On `invalidate`, `functions.reloaded`, or `onResync`, sequentially refreshes the currently
+ *   loaded page window in-place.
+ */
+export function useLivePaginatedQuery<
+  Ref extends FunctionReference<"query", "public", any, PaginateResult<any>>,
+>(
+  fnRef: Ref,
+  args: Omit<FunctionArgs<Ref>, "paginationOpts" | "cursor" | "limit"> | "skip",
+  options: UseLivePaginatedQueryOptions,
+): UseLivePaginatedQueryResult<
+  FunctionReturnType<Ref> extends PaginateResult<infer TItem> ? TItem : Record<string, unknown>
+> {
+  type TItem =
+    FunctionReturnType<Ref> extends PaginateResult<infer U> ? U : Record<string, unknown>;
+
+  const client = useLiveClient({
+    hub: options.hub,
+    shardKey: options.shardKey,
+    client: options.client,
+  });
+  const queryClient = useQueryClient();
+  const liveStatus = useLiveStatus({ client });
+
+  const fnPath = getFunctionPath(fnRef);
+  const isSkipped = args === "skip";
+  const baseArgs = (isSkipped ? undefined : (args ?? {})) as Record<string, unknown> | undefined;
+  const serializedBaseArgs = isSkipped ? "__skip__" : stableSerialize(baseArgs);
+  const enabled = !isSkipped && options.enabled !== false;
+  const initialNumItems = options.initialNumItems;
+
+  const [trackedTables, setTrackedTables] = useState<string[]>([]);
+  const [reactivitySpec, setReactivitySpec] = useState<QueryReactivitySpec | null>(null);
+  const [isLoadingMore, setIsLoadingMore] = useState(false);
+  const [loadMoreError, setLoadMoreError] = useState<AndromedusError | null>(null);
+
+  const reactivitySpecRef = useRef<QueryReactivitySpec | null>(null);
+  reactivitySpecRef.current = reactivitySpec;
+  const loadingMoreRef = useRef(false);
+  const pageLimitsRef = useRef<number[]>([initialNumItems]);
+
+  const identityKey = `${fnPath}\0${serializedBaseArgs}\0${initialNumItems}`;
+  const latestIdentityRef = useRef(identityKey);
+  latestIdentityRef.current = identityKey;
+
+  const prevIdentityRef = useRef({ fnPath, identityKey });
+  useEffect(() => {
+    const prev = prevIdentityRef.current;
+    if (prev.identityKey !== identityKey) {
+      if (prev.fnPath !== fnPath) {
+        setTrackedTables([]);
+      }
+      prevIdentityRef.current = { fnPath, identityKey };
+      pageLimitsRef.current = [initialNumItems];
+      reactivitySpecRef.current = null;
+      setReactivitySpec(null);
+      loadingMoreRef.current = false;
+      setIsLoadingMore(false);
+      setLoadMoreError(null);
+    }
+  }, [fnPath, identityKey, initialNumItems]);
+
+  const queryKey = useMemo<QueryKey>(
+    () => ["andromedus:paginated", fnPath, serializedBaseArgs],
+    [fnPath, serializedBaseArgs],
+  );
+
+  const fnRefRef = useRef(fnRef);
+  fnRefRef.current = fnRef;
+  const baseArgsRef = useRef(baseArgs);
+  baseArgsRef.current = baseArgs;
+  const queryKeyRef = useRef(queryKey);
+  queryKeyRef.current = queryKey;
+  const queryClientRef = useRef(queryClient);
+  queryClientRef.current = queryClient;
+  const initialNumItemsRef = useRef(initialNumItems);
+  initialNumItemsRef.current = initialNumItems;
+
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const updateMetaFromFirstPage = useCallback(
+    (res: { tables: string[]; reactivity?: QueryReactivitySpec }, expectedIdentity: string) => {
+      if (latestIdentityRef.current !== expectedIdentity) return;
+      const nextSpec = res.reactivity ?? null;
+      reactivitySpecRef.current = nextSpec;
+      setReactivitySpec((prev) => (isSameReactivitySpec(prev, nextSpec) ? prev : nextSpec));
+      const nextTables = [...new Set(res.tables)].sort();
+      setTrackedTables((prev) => {
+        if (prev.length === nextTables.length && prev.every((t, i) => t === nextTables[i])) {
+          return prev;
+        }
+        return nextTables;
+      });
+    },
+    [],
+  );
+
+  const query = useQuery<PaginatedPage<TItem>[], AndromedusError, PaginatedPage<TItem>[], QueryKey>({
+    queryKey,
+    enabled,
+    queryFn: async ({ signal }) => {
+      const expectedIdentity = latestIdentityRef.current;
+      const limits =
+        pageLimitsRef.current.length > 0
+          ? [...pageLimitsRef.current]
+          : [initialNumItemsRef.current];
+      const refreshedPages: PaginatedPage<TItem>[] = [];
+      let cursor: string | null = null;
+
+      for (let i = 0; i < limits.length; i++) {
+        const limit = limits[i]!;
+        const res: {
+          value: PaginateResult<TItem>;
+          tables: string[];
+          reactivity?: QueryReactivitySpec;
+        } = await client.queryWithMeta(
+          fnRefRef.current,
+          { ...(baseArgsRef.current ?? {}), cursor, limit } as any,
+          { signal },
+        );
+        if (i === 0) {
+          updateMetaFromFirstPage(res, expectedIdentity);
+        }
+        const page: PaginatedPage<TItem> = normalizePaginatedPage(res.value);
+        refreshedPages.push(page);
+        if (page.isDone || !page.nextCursor) {
+          break;
+        }
+        cursor = page.nextCursor;
+      }
+
+      if (latestIdentityRef.current === expectedIdentity) {
+        pageLimitsRef.current = limits.slice(0, Math.max(1, refreshedPages.length));
+        if (mountedRef.current) {
+          setLoadMoreError(null);
+        }
+      }
+      return refreshedPages;
+    },
+  });
+
+  const extraTopicsKey = options.topics ? options.topics.join("\0") : "";
+  const trackedTablesKey = trackedTables.join("\0");
+  const reactivityTopic = reactivitySpec?.subscriptionTopic ?? "";
+
+  const topicKey = useMemo<string>(() => {
+    const topics = new Set<string>(["__fn:reload"]);
+    if (reactivityTopic) {
+      topics.add(reactivityTopic);
+    } else if (trackedTablesKey) {
+      for (const table of trackedTablesKey.split("\0")) {
+        if (table) topics.add(`__fn:table:${table}`);
+      }
+    }
+    if (extraTopicsKey) {
+      for (const t of extraTopicsKey.split("\0")) {
+        if (t) topics.add(t);
+      }
+    }
+    return [...topics].sort().join("\0");
+  }, [reactivityTopic, trackedTablesKey, extraTopicsKey]);
+
+  const activeSubsRef = useRef<{
+    client: DurangoLiveClient | null;
+    subs: Map<string, () => void>;
+  }>({ client: null, subs: new Map() });
+
+  useEffect(() => {
+    const state = activeSubsRef.current;
+
+    const clearAll = () => {
+      for (const unsub of state.subs.values()) {
+        unsub();
+      }
+      state.subs.clear();
+    };
+
+    if (!enabled || !topicKey) {
+      clearAll();
+      state.client = client;
+      return;
+    }
+
+    if (state.client !== client) {
+      clearAll();
+      state.client = client;
+    }
+
+    const desiredTopics = new Set(topicKey.split("\0").filter(Boolean));
+
+    for (const t of desiredTopics) {
+      if (state.subs.has(t)) continue;
+      const unsub = client.subscribe(t, {
+        onEvent: (msg) => {
+          const spec = reactivitySpecRef.current;
+          const diffPayload = msg.payload;
+          if (
+            msg.kind === "delta" &&
+            msg.event === ROW_DIFF_EVENT &&
+            isRowDiffPayload(diffPayload) &&
+            (!spec?.table || !diffPayload.table || spec.table === diffPayload.table)
+          ) {
+            let handled = false;
+            queryClientRef.current.setQueryData<PaginatedPage<TItem>[]>(
+              queryKeyRef.current,
+              (prev) => {
+                if (!prev || prev.length === 0) return prev;
+                const patched = applyRowDiffToPaginatedPages(
+                  prev as unknown as PaginatedPage<Record<string, unknown>>[],
+                  diffPayload,
+                  spec ?? {},
+                );
+                if (patched.handled) {
+                  handled = true;
+                  return patched.pages as unknown as PaginatedPage<TItem>[];
+                }
+                return prev;
+              },
+            );
+            if (handled) {
+              notifyRowDiffObservers(queryClientRef.current, queryKeyRef.current, {
+                payload: diffPayload,
+                spec: spec ?? null,
+                isPaginated: true,
+              });
+              return;
+            }
+          }
+          void queryClientRef.current.invalidateQueries({ queryKey: queryKeyRef.current });
+        },
+        onResync: () => {
+          void queryClientRef.current.invalidateQueries({ queryKey: queryKeyRef.current });
+        },
+      });
+      state.subs.set(t, unsub);
+    }
+
+    for (const [t, unsub] of state.subs.entries()) {
+      if (!desiredTopics.has(t)) {
+        unsub();
+        state.subs.delete(t);
+      }
+    }
+  }, [client, enabled, topicKey]);
+
+  useEffect(() => {
+    return () => {
+      for (const unsub of activeSubsRef.current.subs.values()) {
+        unsub();
+      }
+      activeSubsRef.current.subs.clear();
+    };
+  }, []);
+
+  const loadMore = useCallback(
+    async (numItems: number): Promise<void> => {
+      if (!enabled || loadingMoreRef.current) return;
+      const currentPages = queryClientRef.current.getQueryData<PaginatedPage<TItem>[]>(
+        queryKeyRef.current,
+      );
+      if (!currentPages || currentPages.length === 0) return;
+      const lastPage = currentPages[currentPages.length - 1]!;
+      if (lastPage.isDone || !lastPage.nextCursor) return;
+
+      const expectedIdentity = latestIdentityRef.current;
+      loadingMoreRef.current = true;
+      if (mountedRef.current) {
+        setIsLoadingMore(true);
+        setLoadMoreError(null);
+      }
+
+      try {
+        const res = await client.queryWithMeta(fnRefRef.current, {
+          ...(baseArgsRef.current ?? {}),
+          cursor: lastPage.nextCursor,
+          limit: numItems,
+        } as any);
+
+        if (latestIdentityRef.current !== expectedIdentity) return;
+
+        const nextPage = normalizePaginatedPage(res.value as PaginateResult<TItem>);
+        pageLimitsRef.current = [...pageLimitsRef.current, numItems];
+        queryClientRef.current.setQueryData<PaginatedPage<TItem>[]>(
+          queryKeyRef.current,
+          (prev) => [...(prev ?? currentPages), nextPage],
+        );
+      } catch (err) {
+        if (latestIdentityRef.current !== expectedIdentity) return;
+        const liveErr =
+          err instanceof AndromedusError
+            ? err
+            : new AndromedusError(
+                "internal",
+                err instanceof Error ? err.message : String(err),
+                { cause: err },
+              );
+        if (mountedRef.current) {
+          setLoadMoreError(liveErr);
+        }
+        throw liveErr;
+      } finally {
+        if (latestIdentityRef.current === expectedIdentity) {
+          loadingMoreRef.current = false;
+          if (mountedRef.current) {
+            setIsLoadingMore(false);
+          }
+        }
+      }
+    },
+    [client, enabled],
+  );
+
+  const pages = query.data ?? [];
+  const results = useMemo(
+    () =>
+      flattenPaginatedPages(
+        pages as unknown as readonly PaginatedPage<{ _id?: string }>[],
+      ) as unknown as TItem[],
+    [pages],
+  );
+
+  let status: PaginatedQueryStatus;
+  if (!enabled) {
+    status = "Exhausted";
+  } else if (pages.length === 0) {
+    status = query.isPending || query.isFetching ? "LoadingFirstPage" : "Exhausted";
+  } else if (isLoadingMore) {
+    status = "LoadingMore";
+  } else {
+    const lastPage = pages[pages.length - 1]!;
+    status = lastPage.isDone || !lastPage.nextCursor ? "Exhausted" : "CanLoadMore";
+  }
+
+  const isLoading = status === "LoadingFirstPage" || status === "LoadingMore";
+  const error = query.error ?? loadMoreError;
+
+  return {
+    results,
+    pages,
+    status,
+    isLoading,
+    loadMore,
+    error,
+    liveStatus,
+  };
+}
+
 export interface UseLiveMutationOptions<Args = any, Return = any> extends LiveHookOptions {
+  optimisticUpdate?: OptimisticUpdateFn<Args>;
   onSuccess?: (data: Return, args: Args) => void | Promise<void>;
   onError?: (error: AndromedusError, args: Args) => void | Promise<void>;
   onSettled?: (
@@ -639,6 +1157,7 @@ export type LiveMutationHandle<Args, Return> = ((
 ) => Promise<Return>) & {
   mutate: (...args: OptionalArgsTuple<Args>) => void;
   mutateAsync: (...args: OptionalArgsTuple<Args>) => Promise<Return>;
+  withOptimisticUpdate: (updater: OptimisticUpdateFn<Args>) => LiveMutationHandle<Args, Return>;
   isPending: boolean;
   error: AndromedusError | null;
   data: Return | undefined;
@@ -648,12 +1167,18 @@ export type LiveMutationHandle<Args, Return> = ((
 export type UseLiveActionOptions<Args = any, Return = any> = UseLiveMutationOptions<Args, Return>;
 export type LiveActionHandle<Args, Return> = LiveMutationHandle<Args, Return>;
 
+interface OptimisticSnapshotEntry {
+  queryKey: QueryKey;
+  previousValue: unknown;
+}
+
 function useLiveCallable<Args, Return>(
   kind: "mutation" | "action",
   fnRef: FunctionReference<"mutation" | "action", "public", Args, Return>,
   options?: UseLiveMutationOptions<Args, Return>,
 ): LiveMutationHandle<Args, Return> {
   const client = useLiveClient(options);
+  const queryClient = useContext(QueryClientContext);
   const [isPending, setIsPending] = useState(false);
   const [error, setError] = useState<AndromedusError | null>(null);
   const [data, setData] = useState<Return | undefined>(undefined);
@@ -671,10 +1196,140 @@ function useLiveCallable<Args, Return>(
   fnRefRef.current = fnRef;
   const optionsRef = useRef(options);
   optionsRef.current = options;
+  const queryClientRef = useRef(queryClient);
+  queryClientRef.current = queryClient;
 
-  const mutateAsync = useCallback(
-    async (...args: OptionalArgsTuple<Args>): Promise<Return> => {
+  const executeWithOptimistic = useCallback(
+    async (
+      optimisticOverride: OptimisticUpdateFn<Args> | undefined,
+      ...args: OptionalArgsTuple<Args>
+    ): Promise<Return> => {
       const argValue = args[0] as Args;
+      const optimisticFn = optimisticOverride ?? optionsRef.current?.optimisticUpdate;
+
+      const snapshots = new Map<string, OptimisticSnapshotEntry>();
+      const serverUpdatedKeys = new Set<string>();
+      const serverDiffsByKey = new Map<string, ObservedRowDiff[]>();
+      const diffUnsubs: Array<() => void> = [];
+      let unsubscribeCache: (() => void) | null = null;
+      const qc = queryClientRef.current;
+
+      const watchKeyDiffs = (keyHash: string) => {
+        if (!qc || serverDiffsByKey.has(keyHash)) return;
+        serverDiffsByKey.set(keyHash, []);
+        diffUnsubs.push(
+          subscribeRowDiffObserver(qc, keyHash, (diff) => {
+            serverDiffsByKey.get(keyHash)?.push(diff);
+          }),
+        );
+      };
+
+      const cleanupListeners = () => {
+        if (unsubscribeCache) {
+          unsubscribeCache();
+          unsubscribeCache = null;
+        }
+        while (diffUnsubs.length > 0) {
+          diffUnsubs.pop()?.();
+        }
+      };
+
+      const rollbackSnapshots = () => {
+        if (!qc) return;
+        for (const entry of snapshots.values()) {
+          qc.setQueryData(entry.queryKey, () => entry.previousValue);
+        }
+      };
+
+      if (optimisticFn) {
+        if (!qc) {
+          throw new AndromedusError(
+            "invalid",
+            "Optimistic updates require useLiveMutation to be rendered inside a <QueryClientProvider>.",
+          );
+        }
+
+        let applyingOptimistic = false;
+        unsubscribeCache = qc.getQueryCache().subscribe((event) => {
+          if (applyingOptimistic) return;
+          if (
+            event.type === "updated" &&
+            event.action.type === "success" &&
+            !event.action.manual &&
+            snapshots.has(event.query.queryHash)
+          ) {
+            serverUpdatedKeys.add(event.query.queryHash);
+          }
+        });
+
+        const localStore: OptimisticLocalStore = {
+          getQuery(qRef, qArgs) {
+            const key = buildFnQueryKey(qRef, qArgs);
+            return qc.getQueryData(key);
+          },
+          setQuery(qRef, qArgs, value) {
+            const key = buildFnQueryKey(qRef, qArgs);
+            const keyHash = hashKey(key);
+            if (!snapshots.has(keyHash)) {
+              snapshots.set(keyHash, {
+                queryKey: key,
+                previousValue: qc.getQueryData(key),
+              });
+              watchKeyDiffs(keyHash);
+            }
+            applyingOptimistic = true;
+            try {
+              qc.setQueryData(key, () => value);
+            } finally {
+              applyingOptimistic = false;
+            }
+          },
+          getAllQueries(qRef) {
+            const targetPath = getFunctionPath(qRef);
+            const matches = qc.getQueriesData<any>({
+              queryKey: ["andromedus:fn", targetPath],
+            });
+            return matches.map(([key, value]) => ({
+              argsKey: typeof key[2] === "string" ? key[2] : "",
+              queryKey: key,
+              value,
+            }));
+          },
+          updatePaginatedQuery(qRef, qArgs, updater) {
+            const key = buildPaginatedQueryKey(qRef, qArgs);
+            const keyHash = hashKey(key);
+            const current = qc.getQueryData<PaginatedPage<any>[]>(key);
+            if (!snapshots.has(keyHash)) {
+              snapshots.set(keyHash, {
+                queryKey: key,
+                previousValue: current
+                  ? current.map((p) => ({ ...p, items: [...p.items] }))
+                  : undefined,
+              });
+              watchKeyDiffs(keyHash);
+            }
+            const clonedPages = current
+              ? current.map((p) => ({ ...p, items: [...p.items] }))
+              : [];
+            const nextPages = updater(clonedPages);
+            applyingOptimistic = true;
+            try {
+              qc.setQueryData(key, () => nextPages);
+            } finally {
+              applyingOptimistic = false;
+            }
+          },
+        };
+
+        try {
+          optimisticFn(localStore, argValue);
+        } catch (err) {
+          cleanupListeners();
+          rollbackSnapshots();
+          throw err;
+        }
+      }
+
       inflightRef.current += 1;
       if (mountedRef.current) {
         setIsPending(true);
@@ -693,6 +1348,55 @@ function useLiveCallable<Args, Return>(
                 ...(args as any),
               );
 
+        cleanupListeners();
+        if (qc && snapshots.size > 0) {
+          for (const [keyHash, entry] of snapshots.entries()) {
+            const receivedDiffs = serverDiffsByKey.get(keyHash) ?? [];
+            if (serverUpdatedKeys.has(keyHash)) {
+              continue;
+            }
+            if (receivedDiffs.length > 0) {
+              // Replay authoritative in-flight row.diff deltas cleanly onto the pre-optimistic
+              // snapshot so temporary optimistic items vanish with zero redundant refetches!
+              let current = entry.previousValue;
+              let allHandled = true;
+              for (const diff of receivedDiffs) {
+                if (diff.isPaginated) {
+                  if (!Array.isArray(current)) {
+                    allHandled = false;
+                    break;
+                  }
+                  const res = applyRowDiffToPaginatedPages(
+                    current as PaginatedPage<Record<string, unknown>>[],
+                    diff.payload,
+                    diff.spec ?? {},
+                  );
+                  if (!res.handled) {
+                    allHandled = false;
+                    break;
+                  }
+                  current = res.pages;
+                } else if (diff.spec) {
+                  const res = applyRowDiffToCache(current, diff.payload, diff.spec);
+                  if (!res.handled) {
+                    allHandled = false;
+                    break;
+                  }
+                  current = res.next;
+                } else {
+                  allHandled = false;
+                  break;
+                }
+              }
+              if (allHandled) {
+                qc.setQueryData(entry.queryKey, () => current);
+                continue;
+              }
+            }
+            void qc.invalidateQueries({ queryKey: entry.queryKey });
+          }
+        }
+
         inflightRef.current = Math.max(0, inflightRef.current - 1);
         if (mountedRef.current) {
           setData(result);
@@ -702,6 +1406,9 @@ function useLiveCallable<Args, Return>(
         await optionsRef.current?.onSettled?.(result, null, argValue);
         return result;
       } catch (err) {
+        cleanupListeners();
+        rollbackSnapshots();
+
         const liveErr =
           err instanceof AndromedusError
             ? err
@@ -723,32 +1430,36 @@ function useLiveCallable<Args, Return>(
     [client, kind],
   );
 
-  const mutate = useCallback(
-    (...args: OptionalArgsTuple<Args>): void => {
-      void mutateAsync(...args).catch(() => {
-        // Error is captured in hook state and forwarded to onError.
-      });
-    },
-    [mutateAsync],
-  );
-
   const reset = useCallback(() => {
     setError(null);
     setData(undefined);
   }, []);
 
-  return useMemo(() => {
-    const callable = ((...args: OptionalArgsTuple<Args>) =>
-      mutateAsync(...args)) as LiveMutationHandle<Args, Return>;
-    return Object.assign(callable, {
-      mutate,
-      mutateAsync,
-      isPending,
-      error,
-      data,
-      reset,
-    });
-  }, [mutate, mutateAsync, isPending, error, data, reset]);
+  const buildHandle = useCallback(
+    (optimisticOverride?: OptimisticUpdateFn<Args>): LiveMutationHandle<Args, Return> => {
+      const boundMutateAsync = (...args: OptionalArgsTuple<Args>) =>
+        executeWithOptimistic(optimisticOverride, ...args);
+      const boundMutate = (...args: OptionalArgsTuple<Args>): void => {
+        void boundMutateAsync(...args).catch(() => {
+          // Error is captured in hook state and forwarded to onError.
+        });
+      };
+      const callable = ((...args: OptionalArgsTuple<Args>) =>
+        boundMutateAsync(...args)) as LiveMutationHandle<Args, Return>;
+      return Object.assign(callable, {
+        mutate: boundMutate,
+        mutateAsync: boundMutateAsync,
+        withOptimisticUpdate: (updater: OptimisticUpdateFn<Args>) => buildHandle(updater),
+        isPending,
+        error,
+        data,
+        reset,
+      });
+    },
+    [executeWithOptimistic, isPending, error, data, reset],
+  );
+
+  return useMemo(() => buildHandle(undefined), [buildHandle]);
 }
 
 /**
@@ -854,7 +1565,9 @@ export {
   type FunctionArgs,
   type FunctionReference,
   type FunctionReturnType,
+  type PaginateResult,
 } from "./functions.js";
+export type { PaginatedPage } from "./reactivity.js";
 export type {
   LiveAuthState,
   LiveConnectionStatus,

@@ -5,15 +5,18 @@ import {
   ROW_DIFF_EVENT,
   SUBSCRIPTION_TOPIC_PREFIX,
   applyRowDiffToCache,
+  applyRowDiffToPaginatedPages,
   canonicalizeArgsKey,
   compareSqlValues,
   computeSubscriptionId,
   dependencyTouchesTable,
   evaluateFilterExpression,
   extractTablesFromReadSet,
+  flattenPaginatedPages,
   isRowDiffPayload,
   matchesReadDependency,
   subscriptionTopicForId,
+  type PaginatedPage,
   type QueryReactivitySpec,
   type ReadDependency,
   type RowChange,
@@ -917,5 +920,213 @@ describe("reactivity: applyRowDiffToCache", () => {
         { _id: "t1", roomId: "r1", title: "First", _creationTime: 100 },
       ],
     });
+  });
+});
+
+describe("reactivity: Phase 4 multi-page cursor pagination patcher", () => {
+  type Msg = { _id: string; _creationTime: number; body: string; rank?: number };
+
+  const makeTwoPages = (lastDone = false): PaginatedPage<Msg>[] => [
+    {
+      items: [
+        { _id: "m1", _creationTime: 10, body: "One" },
+        { _id: "m3", _creationTime: 30, body: "Three" },
+      ],
+      nextCursor: "cursor_p1",
+      isDone: false,
+    },
+    {
+      items: [
+        { _id: "m5", _creationTime: 50, body: "Five" },
+        { _id: "m7", _creationTime: 70, body: "Seven" },
+      ],
+      nextCursor: lastDone ? null : "cursor_p2",
+      isDone: lastDone,
+    },
+  ];
+
+  test("inserts into page 1 and middle of page 2 in exact sorted order", () => {
+    const pages = makeTwoPages(false);
+    const payload: RowDiffPayload = {
+      table: "messages",
+      mode: "row_paginated",
+      commitSeq: 1,
+      ops: [
+        { op: "upsert", id: "m2", row: { _id: "m2", _creationTime: 20, body: "Two" } },
+        { op: "upsert", id: "m6", row: { _id: "m6", _creationTime: 60, body: "Six" } },
+      ],
+    };
+
+    const res = applyRowDiffToPaginatedPages(pages, payload, {
+      order: { field: "_creationTime", direction: "asc" },
+    });
+
+    expect(res.handled).toBe(true);
+    if (!res.handled) return;
+    expect(res.pages[0]!.items.map((m) => m._id)).toEqual(["m1", "m2", "m3"]);
+    expect(res.pages[0]!.nextCursor).toBe("cursor_p1");
+    expect(res.pages[1]!.items.map((m) => m._id)).toEqual(["m5", "m6", "m7"]);
+    expect(res.pages[1]!.nextCursor).toBe("cursor_p2");
+    // Input pages are never mutated
+    expect(pages[0]!.items.map((m) => m._id)).toEqual(["m1", "m3"]);
+    expect(pages[1]!.items.map((m) => m._id)).toEqual(["m5", "m7"]);
+  });
+
+  test("ignores inserts beyond unloaded tail when !lastPage.isDone, and inserts at tail when isDone: true", () => {
+    const insertBeyond: RowDiffPayload = {
+      table: "messages",
+      mode: "row_paginated",
+      commitSeq: 2,
+      ops: [{ op: "upsert", id: "m9", row: { _id: "m9", _creationTime: 90, body: "Nine" } }],
+    };
+
+    // !isDone -> ignored cleanly
+    const openRes = applyRowDiffToPaginatedPages(makeTwoPages(false), insertBeyond, {
+      order: { field: "_creationTime", direction: "asc" },
+    });
+    expect(openRes.handled).toBe(true);
+    if (openRes.handled) {
+      expect(flattenPaginatedPages(openRes.pages).map((m) => m._id)).toEqual([
+        "m1",
+        "m3",
+        "m5",
+        "m7",
+      ]);
+    }
+
+    // isDone: true -> appended to last page
+    const doneRes = applyRowDiffToPaginatedPages(makeTwoPages(true), insertBeyond, {
+      order: { field: "_creationTime", direction: "asc" },
+    });
+    expect(doneRes.handled).toBe(true);
+    if (doneRes.handled) {
+      expect(doneRes.pages[1]!.items.map((m) => m._id)).toEqual(["m5", "m7", "m9"]);
+      expect(flattenPaginatedPages(doneRes.pages).map((m) => m._id)).toEqual([
+        "m1",
+        "m3",
+        "m5",
+        "m7",
+        "m9",
+      ]);
+    }
+  });
+
+  test("supports descending order (newest items insert at top of page 1, older than tail ignored)", () => {
+    const descPages: PaginatedPage<Msg>[] = [
+      {
+        items: [
+          { _id: "m7", _creationTime: 70, body: "Seven" },
+          { _id: "m5", _creationTime: 50, body: "Five" },
+        ],
+        nextCursor: "c1",
+        isDone: false,
+      },
+      {
+        items: [
+          { _id: "m3", _creationTime: 30, body: "Three" },
+          { _id: "m1", _creationTime: 10, body: "One" },
+        ],
+        nextCursor: "c2",
+        isDone: false,
+      },
+    ];
+
+    const payload: RowDiffPayload = {
+      table: "messages",
+      mode: "row_paginated",
+      commitSeq: 3,
+      ops: [
+        { op: "upsert", id: "m9", row: { _id: "m9", _creationTime: 90, body: "Newest" } },
+        { op: "upsert", id: "m0", row: { _id: "m0", _creationTime: 1, body: "Ancient" } },
+      ],
+    };
+
+    const res = applyRowDiffToPaginatedPages(descPages, payload, {
+      order: { field: "_creationTime", direction: "desc" },
+    });
+    expect(res.handled).toBe(true);
+    if (!res.handled) return;
+    expect(res.pages[0]!.items.map((m) => m._id)).toEqual(["m9", "m7", "m5"]);
+    expect(res.pages[1]!.items.map((m) => m._id)).toEqual(["m3", "m1"]);
+  });
+
+  test("updates items in-place and re-sorts cleanly across pages when sort key changes", () => {
+    const pages = makeTwoPages(false);
+
+    // In-place update (same sort key)
+    const inPlacePayload: RowDiffPayload = {
+      table: "messages",
+      mode: "row_paginated",
+      commitSeq: 4,
+      ops: [
+        { op: "upsert", id: "m5", row: { _id: "m5", _creationTime: 50, body: "Five Edited" } },
+      ],
+    };
+    const r1 = applyRowDiffToPaginatedPages(pages, inPlacePayload, {});
+    expect(r1.handled).toBe(true);
+    if (!r1.handled) return;
+    expect(r1.pages[1]!.items[0]!.body).toBe("Five Edited");
+    expect(r1.pages[0]!.items.map((m) => m._id)).toEqual(["m1", "m3"]);
+    expect(r1.pages[1]!.items.map((m) => m._id)).toEqual(["m5", "m7"]);
+
+    // Sort key changed: m7 moves from page 2 into page 1 between m1 and m3 with zero duplicates
+    const resortPayload: RowDiffPayload = {
+      table: "messages",
+      mode: "row_paginated",
+      commitSeq: 5,
+      ops: [
+        { op: "upsert", id: "m7", row: { _id: "m7", _creationTime: 20, body: "Seven Promoted" } },
+      ],
+    };
+    const r2 = applyRowDiffToPaginatedPages(r1.pages, resortPayload, {
+      order: { field: "_creationTime", direction: "asc" },
+    });
+    expect(r2.handled).toBe(true);
+    if (!r2.handled) return;
+    expect(r2.pages[0]!.items.map((m) => m._id)).toEqual(["m1", "m7", "m3"]);
+    expect(r2.pages[1]!.items.map((m) => m._id)).toEqual(["m5"]);
+  });
+
+  test("deletes items cleanly without cursor shift or duplicates", () => {
+    const pages = makeTwoPages(false);
+    const delPayload: RowDiffPayload = {
+      table: "messages",
+      mode: "row_paginated",
+      commitSeq: 6,
+      ops: [{ op: "remove", id: "m3" }],
+    };
+
+    const res = applyRowDiffToPaginatedPages(pages, delPayload, {});
+    expect(res.handled).toBe(true);
+    if (!res.handled) return;
+    expect(res.pages[0]!.items.map((m) => m._id)).toEqual(["m1"]);
+    expect(res.pages[0]!.nextCursor).toBe("cursor_p1");
+    expect(res.pages[1]!.items.map((m) => m._id)).toEqual(["m5", "m7"]);
+    expect(res.pages[1]!.nextCursor).toBe("cursor_p2");
+  });
+
+  test("flattenPaginatedPages deduplicates overlapping _id across page boundaries", () => {
+    const overlapping: PaginatedPage<Msg>[] = [
+      {
+        items: [
+          { _id: "m1", _creationTime: 10, body: "One" },
+          { _id: "m2", _creationTime: 20, body: "Two" },
+        ],
+        nextCursor: "c1",
+        isDone: false,
+      },
+      {
+        items: [
+          { _id: "m2", _creationTime: 20, body: "Two Duplicate" },
+          { _id: "m3", _creationTime: 30, body: "Three" },
+        ],
+        nextCursor: null,
+        isDone: true,
+      },
+    ];
+
+    const flat = flattenPaginatedPages(overlapping);
+    expect(flat.map((m) => m._id)).toEqual(["m1", "m2", "m3"]);
+    expect(flat[1]!.body).toBe("Two");
   });
 });

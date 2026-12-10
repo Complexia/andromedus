@@ -9,15 +9,21 @@ import {
   WEBHOOK_SIGNATURE_HEADER,
   WEBHOOK_TIMESTAMP_HEADER,
   anyApi,
+  applyRowDiffToPaginatedPages,
+  compilePostgresExtensionsSql,
+  computeVectorSimilarity,
   createAndromedusServer,
   createClientToken,
   createLiveServer,
   createPostgresOutboxRelay,
+  createSearchQueryBuilder,
   defineSchema,
   defineTable,
+  flattenPaginatedPages,
   makeFunctionReference,
   signWebhookPayload,
   v,
+  validateSchemaCompatibility,
   verifyWebhookSignature,
   type FetchLike,
   type PostgresQueryExecutor,
@@ -1033,5 +1039,433 @@ describe("AndromedusServer Phase 3 namespaces (cdc, reactivity)", () => {
     expect(sent.idempotencyKey).toBe("pg_outbox:101-101");
     expect(sent.changes[0]!.table).toBe("tasks");
     expect(sent.changes[0]!.id).toBe("t_pg_1");
+  });
+});
+
+describe("AndromedusServer Phase 4 namespaces (schema history/fencing, search/vector, storage, snapshots, external workflows)", () => {
+  test("covers live.schema.apply with expectedVersion & allowBreaking and live.schema.history", async () => {
+    const { fetchImpl, calls } = createMockFetch((req) => {
+      const path = new URL(req.url).pathname;
+      if (path.endsWith("/schema/apply") && req.method === "POST") {
+        return jsonRes({
+          version: 3,
+          appliedStatements: ['ALTER TABLE "tasks" ADD COLUMN "notes" TEXT'],
+          warnings: [],
+          destructiveChanges: [],
+          tables: ["tasks"],
+          compatibility: {
+            level: "safe",
+            safe: true,
+            issues: [],
+            breakingChanges: [],
+            backfillColumns: [],
+          },
+        });
+      }
+      if (path.endsWith("/schema/history") && req.method === "GET") {
+        return jsonRes({
+          history: [
+            {
+              version: 3,
+              appliedAt: 1700000003000,
+              level: "safe",
+              statements: ['ALTER TABLE "tasks" ADD COLUMN "notes" TEXT'],
+              warnings: [],
+              snapshot: { version: 3, tables: [] },
+            },
+            {
+              version: 2,
+              appliedAt: 1700000002000,
+              level: "requires_backfill",
+              statements: ['ALTER TABLE "tasks" ADD COLUMN "priority" INTEGER NOT NULL DEFAULT 0'],
+              warnings: [],
+              snapshot: { version: 2, tables: [] },
+            },
+          ],
+        });
+      }
+      return jsonRes({ error: "not_found" }, 404);
+    });
+
+    const live = createAndromedusServer({
+      url: "https://api.andromedus.dev",
+      project: "acme",
+      secretKey: "and_sec_p4",
+      fetch: fetchImpl,
+    });
+
+    const schema = defineSchema({
+      tasks: defineTable({ title: v.string(), notes: v.optional(v.string()) }),
+    });
+
+    const applied = await live.schema.apply(schema, {
+      expectedVersion: 2,
+      allowBreaking: true,
+      shardKey: "org_1",
+    });
+    expect(applied.version).toBe(3);
+    expect(applied.compatibility?.level).toBe("safe");
+    expect(calls[0]!.url).toBe("https://api.andromedus.dev/v1/projects/acme/schema/apply?shardKey=org_1");
+    expect(calls[0]!.body).toMatchObject({
+      expectedVersion: 2,
+      allowBreaking: true,
+      shardKey: "org_1",
+    });
+
+    const history = await live.schema.history(10, { hub: "main" });
+    expect(history).toHaveLength(2);
+    expect(history[0]!.version).toBe(3);
+    expect(history[1]!.level).toBe("requires_backfill");
+    expect(calls[1]!.method).toBe("GET");
+    expect(calls[1]!.url).toBe("https://api.andromedus.dev/v1/projects/acme/schema/history?hub=main&limit=10");
+  });
+
+  test("covers live.db.search and live.db.vectorSearch", async () => {
+    const { fetchImpl, calls } = createMockFetch((req) => {
+      const path = new URL(req.url).pathname;
+      if (path.endsWith("/db/search") && req.method === "POST") {
+        return jsonRes({
+          items: [{ _id: "d1", title: "Andromedus Realtime", category: "docs" }],
+          engine: "fts5",
+        });
+      }
+      if (path.endsWith("/db/vector-search") && req.method === "POST") {
+        return jsonRes({
+          hits: [
+            {
+              _id: "d1",
+              _score: 0.98,
+              doc: { _id: "d1", title: "Andromedus Realtime" },
+            },
+          ],
+        });
+      }
+      return jsonRes({ error: "not_found" }, 404);
+    });
+
+    const live = createAndromedusServer({
+      url: "https://api.andromedus.dev",
+      project: "acme",
+      secretKey: "and_sec_search",
+      fetch: fetchImpl,
+    });
+
+    const searchHits = await live.db.search<{ _id: string; title: string; category: string }>(
+      "articles",
+      {
+        indexName: "search_title",
+        query: "realtime",
+        filter: { category: "docs" },
+        limit: 5,
+      },
+      { shardKey: "org_1" },
+    );
+    expect(searchHits).toEqual([{ _id: "d1", title: "Andromedus Realtime", category: "docs" }]);
+    expect(calls[0]!.url).toBe("https://api.andromedus.dev/v1/projects/acme/db/search?shardKey=org_1");
+    expect(calls[0]!.body).toEqual({
+      table: "articles",
+      indexName: "search_title",
+      query: "realtime",
+      filter: { category: "docs" },
+      limit: 5,
+      shardKey: "org_1",
+    });
+
+    const vecHits = await live.db.vectorSearch<{ _id: string; title: string }>(
+      "articles",
+      "by_embedding",
+      {
+        vector: [0.1, 0.9, 0.2],
+        limit: 3,
+        metric: "cosine",
+        minScore: 0.5,
+        filter: { category: "docs" },
+      },
+    );
+    expect(vecHits).toHaveLength(1);
+    expect(vecHits[0]!._score).toBe(0.98);
+    expect(vecHits[0]!.doc.title).toBe("Andromedus Realtime");
+    expect(calls[1]!.url).toBe("https://api.andromedus.dev/v1/projects/acme/db/vector-search");
+    expect(calls[1]!.body).toEqual({
+      table: "articles",
+      indexName: "by_embedding",
+      vector: [0.1, 0.9, 0.2],
+      limit: 3,
+      metric: "cosine",
+      minScore: 0.5,
+      filter: { category: "docs" },
+    });
+  });
+
+  test("covers live.storage full lifecycle including upload, download, metadata, signed urls, list, delete, and multipart", async () => {
+    const uploadedBinaries: Uint8Array[] = [];
+    const { fetchImpl, calls } = createMockFetch((req, init) => {
+      const path = new URL(req.url).pathname;
+      if (path.endsWith("/storage/upload-url") && req.method === "POST") {
+        return jsonRes({
+          uploadUrl: "https://api.andromedus.dev/v1/projects/acme/storage/upload?token=tok_up",
+          token: "tok_up",
+          expiresAt: 1700003600000,
+          maxBytes: 10_000_000,
+        });
+      }
+      if (path.endsWith("/storage/upload") && req.method === "POST") {
+        uploadedBinaries.push(init?.body as Uint8Array);
+        return jsonRes({
+          storageId: "st_1",
+          contentType: req.headers["content-type"],
+          sizeBytes: (init?.body as Uint8Array).byteLength,
+          sha256: "abc123",
+          access: "public",
+          metadata: { tag: "avatar" },
+          createdAt: 1700000000000,
+        });
+      }
+      if (path.endsWith("/storage/files/st_1") && req.method === "GET") {
+        return new Response(new Uint8Array([1, 2, 3, 4]), {
+          status: 200,
+          headers: { "content-type": "application/octet-stream" },
+        });
+      }
+      if (path.endsWith("/storage/files/st_1/metadata") && req.method === "GET") {
+        return jsonRes({
+          storageId: "st_1",
+          contentType: "text/plain",
+          sizeBytes: 5,
+          sha256: "abc123",
+          access: "public",
+          createdAt: 1700000000000,
+        });
+      }
+      if (path.endsWith("/storage/files/st_missing/metadata") && req.method === "GET") {
+        return jsonRes({ error: "not_found", message: "Not found" }, 404);
+      }
+      if (path.endsWith("/storage/files/st_1/url") && req.method === "POST") {
+        return jsonRes({
+          url: "https://api.andromedus.dev/v1/projects/acme/storage/files/st_1?token=sig_1",
+          expiresAt: 1700003600000,
+        });
+      }
+      if (path.endsWith("/storage/files") && req.method === "GET") {
+        return jsonRes({
+          files: [
+            {
+              storageId: "st_1",
+              contentType: "text/plain",
+              sizeBytes: 5,
+              sha256: "abc123",
+              access: "public",
+              createdAt: 1700000000000,
+            },
+          ],
+          usedBytes: 5,
+          maxStorageBytes: 1000000,
+        });
+      }
+      if (path.endsWith("/storage/files/st_1") && req.method === "DELETE") {
+        return jsonRes({ deleted: true, storageId: "st_1" });
+      }
+      if (path.endsWith("/storage/multipart/create") && req.method === "POST") {
+        return jsonRes({
+          uploadId: "mp_1",
+          contentType: "video/mp4",
+          maxPartBytes: 5_000_000,
+          expiresAt: 1700003600000,
+        });
+      }
+      if (path.endsWith("/storage/multipart/mp_1/part/1") && req.method === "PUT") {
+        uploadedBinaries.push(init?.body as Uint8Array);
+        return jsonRes({ partNumber: 1, etag: "etag_1", sizeBytes: 3 });
+      }
+      if (path.endsWith("/storage/multipart/mp_1/complete") && req.method === "POST") {
+        return jsonRes({
+          storageId: "st_mp_1",
+          contentType: "video/mp4",
+          sizeBytes: 3,
+          sha256: "def456",
+          access: "private",
+          createdAt: 1700000001000,
+        });
+      }
+      if (path.endsWith("/storage/multipart/mp_2") && req.method === "DELETE") {
+        return jsonRes({ aborted: true, uploadId: "mp_2" });
+      }
+      return jsonRes({ error: "not_found" }, 404);
+    });
+
+    const live = createAndromedusServer({
+      url: "https://api.andromedus.dev",
+      project: "acme",
+      secretKey: "and_sec_storage",
+      fetch: fetchImpl,
+    });
+
+    const upUrl = await live.storage.generateUploadUrl({ contentType: "image/png", maxBytes: 1024 });
+    expect(upUrl.token).toBe("tok_up");
+
+    const uploaded = await live.storage.upload("hello", {
+      contentType: "text/plain",
+      access: "public",
+      metadata: { tag: "avatar" },
+    });
+    expect(uploaded.storageId).toBe("st_1");
+    expect(new TextDecoder().decode(uploadedBinaries[0])).toBe("hello");
+    expect(calls[1]!.headers["content-type"]).toBe("text/plain");
+    expect(calls[1]!.headers["x-andromedus-access"]).toBe("public");
+    expect(calls[1]!.headers["x-andromedus-metadata"]).toBe('{"tag":"avatar"}');
+
+    const downloaded = await live.storage.get("st_1");
+    expect([...downloaded]).toEqual([1, 2, 3, 4]);
+
+    const meta = await live.storage.getMetadata("st_1");
+    expect(meta?.storageId).toBe("st_1");
+    expect(await live.storage.getMetadata("st_missing")).toBeNull();
+
+    const signedUrl = await live.storage.getUrl("st_1", { expiresInSeconds: 600 });
+    expect(signedUrl.url).toContain("token=sig_1");
+
+    const listed = await live.storage.list({ limit: 10, prefix: "st_" });
+    expect(listed).toHaveLength(1);
+    expect(calls[6]!.url).toContain("limit=10&prefix=st_");
+
+    const del = await live.storage.delete("st_1");
+    expect(del.deleted).toBe(true);
+    expect(calls[7]!.method).toBe("DELETE");
+
+    const mp = await live.storage.createMultipart({ contentType: "video/mp4", access: "private" });
+    expect(mp.uploadId).toBe("mp_1");
+    const part = await live.storage.uploadPart("mp_1", 1, new Uint8Array([9, 8, 7]));
+    expect(part.etag).toBe("etag_1");
+    expect([...uploadedBinaries[1]!]).toEqual([9, 8, 7]);
+    const done = await live.storage.completeMultipart("mp_1", [{ partNumber: 1, etag: "etag_1" }]);
+    expect(done.storageId).toBe("st_mp_1");
+    const aborted = await live.storage.abortMultipart("mp_2");
+    expect(aborted.aborted).toBe(true);
+  });
+
+  test("covers live.snapshots and live.workflows external dispatch & callback", async () => {
+    const { fetchImpl, calls } = createMockFetch((req) => {
+      const path = new URL(req.url).pathname;
+      if (path.endsWith("/snapshots/create") && req.method === "POST") {
+        return jsonRes({
+          id: "snap_1",
+          label: "pre-migrate",
+          schemaVersion: 3,
+          tableCount: 2,
+          rowCount: 42,
+          sizeBytes: 8192,
+          createdAt: 1700000010000,
+        });
+      }
+      if (path.endsWith("/snapshots") && req.method === "GET") {
+        return jsonRes({
+          snapshots: [
+            {
+              id: "snap_1",
+              label: "pre-migrate",
+              schemaVersion: 3,
+              tableCount: 2,
+              rowCount: 42,
+              sizeBytes: 8192,
+              createdAt: 1700000010000,
+            },
+          ],
+        });
+      }
+      if (path.endsWith("/snapshots/snap_1/restore") && req.method === "POST") {
+        return jsonRes({
+          ok: true,
+          snapshotId: "snap_1",
+          restoredTables: ["tasks", "users"],
+          restoredRows: 42,
+          schemaVersion: 3,
+        });
+      }
+      if (path.endsWith("/workflows/wf_9/dispatch-external") && req.method === "POST") {
+        return jsonRes({
+          workflowId: "wf_9",
+          stepName: "transcode",
+          callbackUrl: "https://api.andromedus.dev/v1/projects/acme/workflows/wf_9/callback/transcode",
+          callbackToken: "cb_tok_1",
+          status: "waiting_callback",
+          timeoutAt: 1700000600000,
+        });
+      }
+      if (path.endsWith("/workflows/wf_9/callback/transcode") && req.method === "POST") {
+        return jsonRes({
+          id: "wf_9",
+          name: "video-pipeline",
+          status: "running",
+          params: {},
+          steps: [],
+          error: null,
+          wakeAt: null,
+          waitingEventType: null,
+          waitingStepName: null,
+          waitingTimeoutAt: null,
+          createdAt: 1,
+          updatedAt: 2,
+          completedAt: null,
+        });
+      }
+      return jsonRes({ error: "not_found" }, 404);
+    });
+
+    const live = createAndromedusServer({
+      url: "https://api.andromedus.dev",
+      project: "acme",
+      secretKey: "and_sec_wf",
+      fetch: fetchImpl,
+    });
+
+    const createdSnap = await live.snapshots.create("pre-migrate");
+    expect(createdSnap.id).toBe("snap_1");
+    expect(calls[0]!.body).toEqual({ label: "pre-migrate" });
+
+    const snaps = await live.snapshots.list(5);
+    expect(snaps).toHaveLength(1);
+    expect(calls[1]!.url).toBe("https://api.andromedus.dev/v1/projects/acme/snapshots?limit=5");
+
+    const restored = await live.snapshots.restore("snap_1");
+    expect(restored.ok).toBe(true);
+    expect(restored.restoredRows).toBe(42);
+    expect(calls[2]!.url).toBe("https://api.andromedus.dev/v1/projects/acme/snapshots/snap_1/restore");
+
+    const dispatched = await live.workflows.dispatchExternal("wf_9", "transcode", {
+      url: "https://gpu.example.com/run",
+      payload: { videoId: "v1" },
+      timeoutMs: 60_000,
+      maxRetries: 2,
+    });
+    expect(dispatched.status).toBe("waiting_callback");
+    expect(dispatched.callbackToken).toBe("cb_tok_1");
+    expect(calls[3]!.body).toEqual({
+      stepName: "transcode",
+      url: "https://gpu.example.com/run",
+      payload: { videoId: "v1" },
+      timeoutMs: 60_000,
+      maxRetries: 2,
+    });
+
+    const completed = await live.workflows.completeCallback(
+      "wf_9",
+      "transcode",
+      { ok: true, output: { mp4Url: "https://cdn.example.com/out.mp4" } },
+      { callbackToken: "cb_tok_1" },
+    );
+    expect(completed.status).toBe("running");
+    expect(calls[4]!.headers["x-andromedus-callback-token"]).toBe("cb_tok_1");
+    expect(calls[4]!.body).toEqual({
+      ok: true,
+      output: { mp4Url: "https://cdn.example.com/out.mp4" },
+    });
+
+    // Verify Phase 4 helper re-exports are wired from server.ts
+    expect(typeof validateSchemaCompatibility).toBe("function");
+    expect(typeof compilePostgresExtensionsSql).toBe("function");
+    expect(computeVectorSimilarity([1, 0], [1, 0], "cosine")).toBeCloseTo(1, 5);
+    expect(typeof applyRowDiffToPaginatedPages).toBe("function");
+    expect(typeof flattenPaginatedPages).toBe("function");
+    expect(createSearchQueryBuilder().search("title", "hello").searchQuery).toBe("hello");
   });
 });

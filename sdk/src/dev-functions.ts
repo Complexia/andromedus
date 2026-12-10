@@ -16,10 +16,18 @@ import { createRequire } from "node:module";
 import { dirname, join, posix, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { discoverFunctionFiles, runCodegen, type DiscoveredFunctionFiles } from "./codegen.js";
-import type { AppQueryPlan, DevStorage } from "./dev-storage.js";
+import {
+  compareSortValues,
+  getFieldPath,
+  matchesFilterExpr,
+  matchesWhere,
+  type AppQueryPlan,
+  type DevStorage,
+} from "./dev-storage.js";
 import {
   createFilterBuilder,
   createIndexRangeBuilder,
+  createSearchQueryBuilder,
   getFunctionPath,
   isCronRegistry,
   isHttpRouter,
@@ -40,6 +48,9 @@ import {
   type FunctionReference,
   type FunctionSchedulerCtx,
   type FunctionStateCtx,
+  type FunctionStorageActionCtx,
+  type FunctionStorageReader,
+  type FunctionStorageWriter,
   type FunctionVisibility,
   type FunctionWorkflowsCtx,
   type HttpActionCtx,
@@ -54,7 +65,10 @@ import {
   type RegisteredFunction,
   type RegisteredQueue,
   type RegisteredWorkflow,
+  type SearchQueryBuilder,
   type TableQueryBuilder,
+  type WorkflowRunCtx,
+  type WorkflowStepCtx,
 } from "./functions.js";
 import {
   ReactivityEngine,
@@ -87,6 +101,11 @@ import {
   type PublishResult,
   type ScheduleOptions,
   type ScheduledJob,
+  type StorageFileMetadata,
+  type VectorSearchHit,
+  type VectorSearchOptions,
+  type WorkflowExternalDispatchResult,
+  type WorkflowExternalStepOptions,
 } from "./types.js";
 import { validateArgs, validateReturn } from "./values.js";
 
@@ -116,6 +135,12 @@ export interface BackendLiveBridge {
   cancelJob(id: string, opts?: LiveRoutingOptions): Promise<{ canceled: boolean }>;
   queues: FunctionQueuesCtx;
   workflows: FunctionWorkflowsCtx;
+  storage?: FunctionStorageActionCtx;
+  dispatchExternal?: (
+    workflowId: string,
+    stepName: string,
+    opts: WorkflowExternalStepOptions,
+  ) => Promise<WorkflowExternalDispatchResult>;
 }
 
 export interface BackendFunctionManifestEntry {
@@ -1086,15 +1111,113 @@ function inferReactivityRegistration(
   };
 }
 
+interface TableQueryPlan extends AppQueryPlan {
+  search?: {
+    indexName: string;
+    searchField?: string;
+    query: string;
+    filters: Record<string, unknown>;
+  };
+}
+
+function encodeSearchCursor(offset: number): string {
+  return Buffer.from(JSON.stringify({ offset }), "utf8").toString("base64url");
+}
+
+function decodeSearchCursor(cursor: string | null | undefined): number {
+  if (!cursor) return 0;
+  try {
+    const parsed = JSON.parse(Buffer.from(cursor, "base64url").toString("utf8")) as {
+      offset?: unknown;
+    };
+    if (typeof parsed?.offset === "number" && Number.isInteger(parsed.offset) && parsed.offset >= 0) {
+      return parsed.offset;
+    }
+  } catch {
+    // Fall through
+  }
+  throw new AndromedusError("invalid", `Invalid pagination cursor: ${JSON.stringify(cursor)}.`);
+}
+
 function createTableQueryBuilder<TDoc extends Record<string, unknown>>(
   storage: DevStorage,
   table: string,
   readTables: Set<string>,
-  initialPlan: AppQueryPlan = {},
+  initialPlan: TableQueryPlan = {},
   recordedReads?: RecordedReadOp[],
 ): TableQueryBuilder<TDoc> {
-  const clone = (nextPlan: AppQueryPlan): TableQueryBuilder<TDoc> =>
+  const clone = (nextPlan: TableQueryPlan): TableQueryBuilder<TDoc> =>
     createTableQueryBuilder<TDoc>(storage, table, readTables, nextPlan, recordedReads);
+
+  const executeSearchPlan = (
+    limitOverride?: number,
+    cursorOverride?: string | null,
+  ): { items: Record<string, unknown>[]; nextCursor: string | null; isDone: boolean; totalCount: number } => {
+    const searchSpec = initialPlan.search!;
+    const hasPostFilter = Boolean(initialPlan.where || initialPlan.filter || initialPlan.order || cursorOverride);
+    const fetchLimit =
+      hasPostFilter || limitOverride === undefined || limitOverride === 0
+        ? 200
+        : Math.max(1, Math.min(200, Math.floor(limitOverride)));
+
+    const res = storage.appSearch(table, {
+      indexName: searchSpec.indexName,
+      ...(searchSpec.searchField !== undefined ? { searchField: searchSpec.searchField } : {}),
+      query: searchSpec.query,
+      ...(Object.keys(searchSpec.filters).length > 0 ? { filter: searchSpec.filters } : {}),
+      limit: fetchLimit,
+    });
+
+    let docs = res.items;
+    if (initialPlan.where) {
+      const w = initialPlan.where;
+      docs = docs.filter((d) => matchesWhere(d, w));
+    }
+    if (initialPlan.filter) {
+      const expr = initialPlan.filter;
+      docs = docs.filter((d) => matchesFilterExpr(d, expr));
+    }
+    if (initialPlan.order) {
+      const mult = initialPlan.order.direction === "desc" ? -1 : 1;
+      const sortFields = initialPlan.order.field
+        ? [initialPlan.order.field, "_creationTime", "_id"]
+        : ["_creationTime", "_id"];
+      docs = [...docs].sort((a, b) => {
+        for (const field of sortFields) {
+          const cmp = compareSortValues(getFieldPath(a, field), getFieldPath(b, field));
+          if (cmp !== 0) return cmp * mult;
+        }
+        return 0;
+      });
+    }
+
+    const totalCount = docs.length;
+    const offset = decodeSearchCursor(cursorOverride ?? initialPlan.cursor);
+    const effectiveLimit = limitOverride ?? initialPlan.limit;
+
+    if (effectiveLimit !== undefined) {
+      const lim = Math.floor(effectiveLimit);
+      if (!Number.isFinite(lim) || lim < 0) {
+        throw new AndromedusError("invalid", "Query limit must be a non-negative integer.");
+      }
+      const items = docs.slice(offset, offset + lim);
+      const nextOffset = offset + items.length;
+      const isDone = nextOffset >= totalCount || lim === 0;
+      return {
+        items,
+        nextCursor: isDone ? null : encodeSearchCursor(nextOffset),
+        isDone,
+        totalCount,
+      };
+    }
+
+    return {
+      items: docs.slice(offset),
+      nextCursor: null,
+      isDone: true,
+      totalCount,
+    };
+  };
 
   const resolveOrder = (): QueryOrder => ({
     field: initialPlan.order?.field ?? "_creationTime",
@@ -1141,6 +1264,25 @@ function createTableQueryBuilder<TDoc extends Record<string, unknown>>(
       });
     },
 
+    withSearchIndex(indexName: string, queryFn: (q: SearchQueryBuilder) => SearchQueryBuilder) {
+      const built = queryFn(createSearchQueryBuilder());
+      if (typeof built.searchQuery !== "string") {
+        throw new AndromedusError(
+          "invalid",
+          `withSearchIndex("${indexName}") requires calling q.search(field, query).`,
+        );
+      }
+      return clone({
+        ...initialPlan,
+        search: {
+          indexName,
+          ...(built.searchField !== undefined ? { searchField: built.searchField } : {}),
+          query: built.searchQuery,
+          filters: { ...built.filters },
+        },
+      });
+    },
+
     filter(predicate: (q: FilterBuilder) => FilterExpression) {
       const nextExpr = predicate(createFilterBuilder());
       const combined: FilterExpression = initialPlan.filter
@@ -1168,6 +1310,17 @@ function createTableQueryBuilder<TDoc extends Record<string, unknown>>(
 
     async take(n: number): Promise<TDoc[]> {
       readTables.add(table);
+      if (initialPlan.search) {
+        const res = executeSearchPlan(n);
+        const items = res.items as TDoc[];
+        if (recordedReads) {
+          recordedReads.push({
+            dependency: { kind: "raw", tables: [table] },
+            resultRef: items,
+          });
+        }
+        return items;
+      }
       const res = storage.appQuery(table, { ...initialPlan, limit: n });
       const items = res.items as TDoc[];
       if (recordedReads) {
@@ -1186,6 +1339,17 @@ function createTableQueryBuilder<TDoc extends Record<string, unknown>>(
 
     async first(): Promise<TDoc | null> {
       readTables.add(table);
+      if (initialPlan.search) {
+        const res = executeSearchPlan(1);
+        const row = (res.items[0] as TDoc | undefined) ?? null;
+        if (recordedReads) {
+          recordedReads.push({
+            dependency: { kind: "raw", tables: [table] },
+            resultRef: row,
+          });
+        }
+        return row;
+      }
       const res = storage.appQuery(table, { ...initialPlan, limit: 1 });
       const row = (res.items[0] as TDoc | undefined) ?? null;
       if (recordedReads) {
@@ -1207,6 +1371,24 @@ function createTableQueryBuilder<TDoc extends Record<string, unknown>>(
 
     async unique(): Promise<TDoc | null> {
       readTables.add(table);
+      if (initialPlan.search) {
+        const res = executeSearchPlan(2);
+        if (res.items.length > 1) {
+          throw new AndromedusError(
+            "conflict",
+            `unique() expected at most 1 document in table "${table}", found ${res.totalCount}.`,
+            { status: 409 },
+          );
+        }
+        const row = (res.items[0] as TDoc | undefined) ?? null;
+        if (recordedReads) {
+          recordedReads.push({
+            dependency: { kind: "raw", tables: [table] },
+            resultRef: row,
+          });
+        }
+        return row;
+      }
       const res = storage.appQuery(table, { ...initialPlan, limit: 2 });
       if (res.items.length > 1) {
         throw new AndromedusError(
@@ -1235,6 +1417,17 @@ function createTableQueryBuilder<TDoc extends Record<string, unknown>>(
 
     async collect(): Promise<TDoc[]> {
       readTables.add(table);
+      if (initialPlan.search) {
+        const res = executeSearchPlan();
+        const items = res.items as TDoc[];
+        if (recordedReads) {
+          recordedReads.push({
+            dependency: { kind: "raw", tables: [table] },
+            resultRef: items,
+          });
+        }
+        return items;
+      }
       const res = storage.appQuery(table, initialPlan);
       const items = res.items as TDoc[];
       if (recordedReads) {
@@ -1256,6 +1449,17 @@ function createTableQueryBuilder<TDoc extends Record<string, unknown>>(
 
     async count(): Promise<number> {
       readTables.add(table);
+      if (initialPlan.search) {
+        const res = executeSearchPlan(0);
+        const total = res.totalCount;
+        if (recordedReads) {
+          recordedReads.push({
+            dependency: { kind: "raw", tables: [table] },
+            resultRef: total,
+          });
+        }
+        return total;
+      }
       const res = storage.appQuery(table, { ...initialPlan, limit: 0 });
       const total = res.totalCount ?? 0;
       if (recordedReads) {
@@ -1270,6 +1474,21 @@ function createTableQueryBuilder<TDoc extends Record<string, unknown>>(
     async paginate(opts: PaginateOptions): Promise<PaginateResult<TDoc>> {
       readTables.add(table);
       const cursor = opts.cursor ?? null;
+      if (initialPlan.search) {
+        const res = executeSearchPlan(opts.limit, cursor);
+        const page: PaginateResult<TDoc> = {
+          items: res.items as TDoc[],
+          nextCursor: res.nextCursor,
+          isDone: res.isDone,
+        };
+        if (recordedReads) {
+          recordedReads.push({
+            dependency: { kind: "raw", tables: [table] },
+            resultRef: page,
+          });
+        }
+        return page;
+      }
       const res = storage.appQuery(table, {
         ...initialPlan,
         limit: opts.limit,
@@ -1322,6 +1541,28 @@ function createDatabaseReader(
     },
     query(table: string) {
       return createTableQueryBuilder(storage, table, readTables, {}, recordedReads);
+    },
+    async vectorSearch<T extends string>(
+      table: T,
+      indexName: string,
+      opts: VectorSearchOptions,
+    ): Promise<Array<VectorSearchHit<any>>> {
+      readTables.add(table);
+      const hits = storage.appVectorSearch(table, {
+        indexName,
+        vector: opts.vector,
+        ...(opts.limit !== undefined ? { limit: opts.limit } : {}),
+        ...(opts.filter !== undefined ? { filter: opts.filter } : {}),
+        ...(opts.metric !== undefined ? { metric: opts.metric } : {}),
+        ...(opts.minScore !== undefined ? { minScore: opts.minScore } : {}),
+      });
+      if (recordedReads) {
+        recordedReads.push({
+          dependency: { kind: "raw", tables: [table] },
+          resultRef: hits,
+        });
+      }
+      return hits;
     },
     async sql<Row extends Record<string, unknown> = Record<string, unknown>>(
       statement: string,
@@ -1908,6 +2149,103 @@ export class BackendRuntime {
     };
   }
 
+  private buildStorageActionCtx(): FunctionStorageActionCtx {
+    if (this.liveBridge.storage) {
+      return this.liveBridge.storage;
+    }
+    const devStorage = this.storage;
+    const toBytes = async (data: Uint8Array | ArrayBuffer | string | Blob): Promise<Uint8Array> => {
+      if (data instanceof Uint8Array) return data;
+      if (data instanceof ArrayBuffer) return new Uint8Array(data);
+      if (typeof data === "string") return new TextEncoder().encode(data);
+      if (typeof Blob !== "undefined" && data instanceof Blob) {
+        return new Uint8Array(await data.arrayBuffer());
+      }
+      throw new AndromedusError("invalid", "Unsupported storage data input.");
+    };
+    return {
+      async getUrl(storageId: string) {
+        const meta = devStorage.storageGetMetadata(storageId);
+        return meta ? `/storage/files/${encodeURIComponent(meta.storageId)}` : null;
+      },
+      async getMetadata(storageId: string): Promise<StorageFileMetadata | null> {
+        return devStorage.storageGetMetadata(storageId);
+      },
+      async list(opts) {
+        return devStorage.storageListFiles(opts);
+      },
+      async generateUploadUrl(opts) {
+        const expiresIn = Math.max(10, Math.min(86_400, Math.floor(opts?.expiresInSeconds ?? 900)));
+        const expiresAt = Date.now() + expiresIn * 1000;
+        const token = `local_upload_${randomUUID().replace(/-/g, "")}`;
+        return {
+          uploadUrl: `/storage/upload?token=${encodeURIComponent(token)}`,
+          token,
+          expiresAt,
+          maxBytes: opts?.maxBytes ?? 50 * 1024 * 1024,
+        };
+      },
+      async delete(storageId: string) {
+        return devStorage.storageDeleteFile(storageId);
+      },
+      async store(data, opts) {
+        const bytes = await toBytes(data);
+        const inferredContentType =
+          opts?.contentType ??
+          (typeof Blob !== "undefined" && data instanceof Blob && data.type
+            ? data.type
+            : typeof data === "string"
+              ? "text/plain; charset=utf-8"
+              : "application/octet-stream");
+        return devStorage.storagePutFile({
+          bytes,
+          contentType: inferredContentType,
+          access: opts?.access,
+          metadata: opts?.metadata,
+        });
+      },
+      async get(storageId: string) {
+        return devStorage.storageGetFile(storageId);
+      },
+      async createMultipartUpload(opts) {
+        return devStorage.storageCreateMultipart({
+          contentType: opts.contentType,
+          access: opts.access,
+          metadata: opts.metadata,
+          expiresAt: Date.now() + 24 * 60 * 60 * 1000,
+        });
+      },
+      async uploadPart(uploadId, partNumber, data) {
+        const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
+        return devStorage.storageUploadPart(uploadId, partNumber, bytes);
+      },
+      async completeMultipartUpload(uploadId, parts) {
+        return devStorage.storageCompleteMultipart(uploadId, parts);
+      },
+      async abortMultipartUpload(uploadId) {
+        return devStorage.storageAbortMultipart(uploadId);
+      },
+    };
+  }
+
+  private buildStorageReader(actionCtx: FunctionStorageActionCtx): FunctionStorageReader {
+    return {
+      getUrl: (storageId, opts) => actionCtx.getUrl(storageId, opts),
+      getMetadata: (storageId) => actionCtx.getMetadata(storageId),
+      list: (opts) => actionCtx.list(opts),
+    };
+  }
+
+  private buildStorageWriter(actionCtx: FunctionStorageActionCtx): FunctionStorageWriter {
+    return {
+      getUrl: (storageId, opts) => actionCtx.getUrl(storageId, opts),
+      getMetadata: (storageId) => actionCtx.getMetadata(storageId),
+      list: (opts) => actionCtx.list(opts),
+      generateUploadUrl: (opts) => actionCtx.generateUploadUrl(opts),
+      delete: (storageId) => actionCtx.delete(storageId),
+    };
+  }
+
   private buildActionCtx(user: LiveUser | null): ActionCtx {
     const fetchFn = this.fetchImpl as unknown as typeof fetch;
     return {
@@ -1917,6 +2255,7 @@ export class BackendRuntime {
       scheduler: this.buildSchedulerCtx(),
       queues: this.liveBridge.queues,
       workflows: this.liveBridge.workflows,
+      storage: this.buildStorageActionCtx(),
       env: { ...this.env },
       fetch: fetchFn,
       runQuery: async (ref: FunctionReference<any, any, any, any>, args?: any) => {
@@ -1984,6 +2323,7 @@ export class BackendRuntime {
       fn = this.lookupFunction(cleanPath, "query", opts.allowInternal ?? false);
       const args = await validateArgs(fn.argsValidator as any, rawArgs);
 
+      const storageCtx = this.buildStorageActionCtx();
       const ctx: QueryCtx<any> = {
         db: createDatabaseReader(this.storage, readTables, recordedReads),
         auth: this.buildAuthCtx(user),
@@ -1992,6 +2332,7 @@ export class BackendRuntime {
         scheduler: this.buildSchedulerCtx(),
         queues: this.liveBridge.queues,
         workflows: this.liveBridge.workflows,
+        storage: this.buildStorageReader(storageCtx),
         env: { ...this.env },
       };
 
@@ -2070,6 +2411,7 @@ export class BackendRuntime {
         presence: (topic, routing) => this.liveBridge.presence(topic, routing),
       };
 
+      const storageCtx = this.buildStorageActionCtx();
       const ctx: MutationCtx<any> = {
         db: createDatabaseWriter(
           this.storage,
@@ -2085,6 +2427,7 @@ export class BackendRuntime {
         scheduler: this.buildSchedulerCtx(pendingSideEffects),
         queues: this.liveBridge.queues,
         workflows: this.liveBridge.workflows,
+        storage: this.buildStorageWriter(storageCtx),
         env: { ...this.env },
       };
 
@@ -2439,6 +2782,289 @@ export class BackendRuntime {
 
   hasQueueConsumer(queueName: string): boolean {
     return this.queues.has(queueName);
+  }
+
+  /**
+   * Build a durable `WorkflowStepCtx` (including `step.dispatchExternal`) for a workflow instance.
+   */
+  createWorkflowStepCtx(instanceId: string): WorkflowStepCtx {
+    const hub = `wf:${instanceId}`;
+    const devStorage = this.storage;
+    const bridge = this.liveBridge;
+    const fetchFn = this.fetchImpl;
+
+    return {
+      async do<T>(name: string, fn: () => Promise<T> | T): Promise<T> {
+        const existing = devStorage.workflowGetStep(hub, instanceId, name);
+        if (existing?.status === "completed") {
+          return (existing.output !== null ? JSON.parse(existing.output) : undefined) as T;
+        }
+        if (existing?.status === "failed") {
+          throw new AndromedusError("internal", existing.error ?? `Workflow step "${name}" failed.`);
+        }
+        const startedAt = Date.now();
+        const attempt = (existing?.attempts ?? 0) + 1;
+        devStorage.workflowUpsertStep({
+          hub,
+          instanceId,
+          stepName: name,
+          kind: "do",
+          status: "running",
+          attempts: attempt,
+          output: null,
+          error: null,
+          startedAt,
+          completedAt: null,
+          durationMs: null,
+        });
+        try {
+          const result = await fn();
+          const completedAt = Date.now();
+          devStorage.workflowUpsertStep({
+            hub,
+            instanceId,
+            stepName: name,
+            kind: "do",
+            status: "completed",
+            attempts: attempt,
+            output: result === undefined ? null : JSON.stringify(result),
+            error: null,
+            startedAt,
+            completedAt,
+            durationMs: Math.max(0, completedAt - startedAt),
+          });
+          return result;
+        } catch (err) {
+          const completedAt = Date.now();
+          const msg = err instanceof Error ? err.message : String(err);
+          devStorage.workflowUpsertStep({
+            hub,
+            instanceId,
+            stepName: name,
+            kind: "do",
+            status: "failed",
+            attempts: attempt,
+            output: null,
+            error: msg,
+            startedAt,
+            completedAt,
+            durationMs: Math.max(0, completedAt - startedAt),
+          });
+          throw err;
+        }
+      },
+
+      async sleep(name: string, durationMs: number): Promise<void> {
+        const now = Date.now();
+        const wakeAt = now + Math.max(0, Math.floor(durationMs));
+        devStorage.workflowUpsertStep({
+          hub,
+          instanceId,
+          stepName: name,
+          kind: "sleep",
+          status: "completed",
+          attempts: 1,
+          output: JSON.stringify({ wakeAt }),
+          error: null,
+          startedAt: now,
+          completedAt: now,
+          durationMs: 0,
+        });
+      },
+
+      async sleepUntil(name: string, timestamp: Date | number): Promise<void> {
+        const wakeAt = timestamp instanceof Date ? timestamp.getTime() : timestamp;
+        const now = Date.now();
+        devStorage.workflowUpsertStep({
+          hub,
+          instanceId,
+          stepName: name,
+          kind: "sleepUntil",
+          status: "completed",
+          attempts: 1,
+          output: JSON.stringify({ wakeAt }),
+          error: null,
+          startedAt: now,
+          completedAt: now,
+          durationMs: 0,
+        });
+      },
+
+      async waitForEvent<T = unknown>(name: string, opts: { type: string; timeoutMs?: number }): Promise<T> {
+        const now = Date.now();
+        const timeoutAt = opts.timeoutMs !== undefined ? now + Math.max(0, Math.floor(opts.timeoutMs)) : null;
+        devStorage.workflowUpsertStep({
+          hub,
+          instanceId,
+          stepName: name,
+          kind: "waitForEvent",
+          status: "waiting",
+          attempts: 1,
+          output: null,
+          error: null,
+          startedAt: now,
+          completedAt: null,
+          durationMs: null,
+        });
+        devStorage.workflowUpdate(hub, instanceId, {
+          status: "waiting",
+          waitingEventType: opts.type,
+          waitingStepName: name,
+          waitingTimeoutAt: timeoutAt,
+          updatedAt: now,
+        });
+        return undefined as unknown as T;
+      },
+
+      async dispatchExternal<T = unknown>(
+        name: string,
+        opts: WorkflowExternalStepOptions,
+      ): Promise<T> {
+        const existing = devStorage.workflowGetStep(hub, instanceId, name);
+        if (existing?.status === "completed") {
+          return (existing.output !== null ? JSON.parse(existing.output) : undefined) as T;
+        }
+        if (existing?.status === "failed") {
+          throw new AndromedusError("internal", existing.error ?? `External workflow step "${name}" failed.`);
+        }
+
+        if (bridge.dispatchExternal) {
+          const dispatched = await bridge.dispatchExternal(instanceId, name, opts);
+          const afterStep = devStorage.workflowGetStep(hub, instanceId, name);
+          if (afterStep?.status === "completed") {
+            return (afterStep.output !== null ? JSON.parse(afterStep.output) : undefined) as T;
+          }
+          if (afterStep?.status === "failed") {
+            throw new AndromedusError(
+              "internal",
+              afterStep.error ?? `External workflow step "${name}" failed.`,
+            );
+          }
+          return dispatched as unknown as T;
+        }
+
+        const now = Date.now();
+        const attempt = (existing?.attempts ?? 0) + 1;
+        const timeoutAt =
+          opts.timeoutMs !== undefined ? now + Math.max(1_000, Math.floor(opts.timeoutMs)) : now + 30 * 60_000;
+        const callbackToken = `local_cb_${randomUUID().replace(/-/g, "")}`;
+        const callbackUrl = `/workflows/${encodeURIComponent(instanceId)}/callback/${encodeURIComponent(name)}`;
+
+        devStorage.workflowUpsertStep({
+          hub,
+          instanceId,
+          stepName: name,
+          kind: "external",
+          status: "waiting_callback",
+          attempts: attempt,
+          output: null,
+          error: null,
+          startedAt: now,
+          completedAt: null,
+          durationMs: null,
+        });
+        devStorage.workflowUpdate(hub, instanceId, {
+          status: "waiting",
+          wakeAt: timeoutAt,
+          waitingEventType: `external:${name}`,
+          waitingStepName: name,
+          waitingTimeoutAt: timeoutAt,
+          updatedAt: now,
+        });
+
+        const res = await fetchFn(opts.url, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            ...(opts.headers ?? {}),
+          },
+          body: JSON.stringify({
+            workflowId: instanceId,
+            stepName: name,
+            payload: opts.payload ?? null,
+            callbackUrl,
+            callbackToken,
+            attempt,
+          }),
+        });
+        if (!res.ok) {
+          const errMsg = `External compute target returned HTTP ${res.status}.`;
+          devStorage.workflowUpsertStep({
+            hub,
+            instanceId,
+            stepName: name,
+            kind: "external",
+            status: "failed",
+            attempts: attempt,
+            output: null,
+            error: errMsg,
+            startedAt: now,
+            completedAt: Date.now(),
+            durationMs: Math.max(0, Date.now() - now),
+          });
+          throw new AndromedusError("unavailable", errMsg, { status: 503 });
+        }
+
+        const afterStep = devStorage.workflowGetStep(hub, instanceId, name);
+        if (afterStep?.status === "completed") {
+          return (afterStep.output !== null ? JSON.parse(afterStep.output) : undefined) as T;
+        }
+        return {
+          workflowId: instanceId,
+          stepName: name,
+          callbackUrl,
+          callbackToken,
+          status: "waiting_callback",
+          timeoutAt,
+        } as unknown as T;
+      },
+    };
+  }
+
+  /**
+   * Execute a locally declared `defineWorkflow` handler for a workflow instance.
+   */
+  async runWorkflow<T = unknown>(
+    workflowName: string,
+    instanceId: string,
+    rawParams: unknown = {},
+  ): Promise<T> {
+    const entry = this.workflows.get(workflowName);
+    if (!entry) {
+      throw new AndromedusError("not_found", `Workflow "${workflowName}" not found.`, { status: 404 });
+    }
+    const start = Date.now();
+    try {
+      const params = await validateArgs(entry.def.argsValidator as any, rawParams);
+      const ctx: WorkflowRunCtx = {
+        ...this.buildActionCtx(null),
+        instanceId,
+        step: this.createWorkflowStepCtx(instanceId),
+      };
+      const rawResult = await entry.def.handler(ctx, params);
+      const value = (await validateReturn(entry.def.returnsValidator as any, rawResult)) as T;
+      this.recordLog({
+        kind: "workflow",
+        path: entry.name,
+        visibility: "internal",
+        userId: null,
+        durationMs: Date.now() - start,
+        ok: true,
+      });
+      return value;
+    } catch (err) {
+      this.recordLog({
+        kind: "workflow",
+        path: entry.name,
+        visibility: "internal",
+        userId: null,
+        durationMs: Date.now() - start,
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+        errorCode: err instanceof AndromedusError ? err.code : "internal",
+      });
+      throw err;
+    }
   }
 
   // -------------------------------------------------------------------------

@@ -1,12 +1,16 @@
 import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
 import {
+  buildFtsStatementsForTable,
+  computeVectorSimilarity,
   diffAndCompileSqliteSchema,
   extractMutatedTables,
   extractReferencedTables,
   normalizeSchemaSnapshot,
+  rankFullTextRows,
   validateColumnName,
   validateIndexName,
+  validateSchemaCompatibility,
   validateSchemaSnapshot,
   validateTableName,
   validateUserSqlQuery,
@@ -466,5 +470,189 @@ describe("SQL safety guard & table extraction", () => {
     ]) {
       expectLiveError(() => validateUserSqlQuery(internalSql, "write"), "forbidden");
     }
+  });
+});
+
+describe("Phase 4: Schema compatibility validation, search/vector DDL, vector similarity & full-text fallback", () => {
+  test("classifies safe, requires_backfill, and breaking schema changes accurately", () => {
+    const v1: SchemaSnapshot = {
+      version: 1,
+      tables: [
+        {
+          name: "docs",
+          columns: [
+            { name: "title", sqlType: "TEXT", optional: false, nullable: false },
+            { name: "summary", sqlType: "TEXT", optional: true, nullable: false },
+            { name: "embedding", sqlType: "JSON", optional: true, nullable: true },
+          ],
+          indexes: [{ name: "by_title", fields: ["title"] }],
+          searchIndexes: [{ name: "search_title", searchField: "title" }],
+          vectorIndexes: [{ name: "vec_embedding", vectorField: "embedding", dimensions: 3 }],
+        },
+      ],
+    };
+
+    // Initial schema is safe
+    const initial = validateSchemaCompatibility(null, v1);
+    expect(initial.level).toBe("safe");
+    expect(initial.safe).toBe(true);
+    expect(initial.breaking).toBe(false);
+    expect(initial.requiresBackfill).toBe(false);
+    expect(initial.issues).toEqual([]);
+
+    // Additive table, optional column, non-unique index, search/vector index -> safe
+    const v2Safe: SchemaSnapshot = {
+      version: 2,
+      tables: [
+        {
+          ...v1.tables[0]!,
+          columns: [
+            ...v1.tables[0]!.columns,
+            { name: "category", sqlType: "TEXT", optional: true, nullable: false },
+          ],
+          indexes: [
+            ...v1.tables[0]!.indexes,
+            { name: "by_category", fields: ["category"] },
+          ],
+          searchIndexes: [
+            ...v1.tables[0]!.searchIndexes!,
+            { name: "search_summary", searchField: "summary", filterFields: ["category"] },
+          ],
+          vectorIndexes: [
+            ...v1.tables[0]!.vectorIndexes!,
+          ],
+        },
+        {
+          name: "comments",
+          columns: [{ name: "body", sqlType: "TEXT", optional: false, nullable: false }],
+          indexes: [{ name: "uniq_body", fields: ["body"], unique: true }],
+        },
+      ],
+    };
+    const repSafe = validateSchemaCompatibility(v1, v2Safe);
+    expect(repSafe.level).toBe("safe");
+    expect(repSafe.safe).toBe(true);
+    expect(repSafe.issues).toEqual([]);
+
+    // New required (non-optional, non-nullable) column on existing table -> requires_backfill (non-breaking)
+    const v2Backfill: SchemaSnapshot = {
+      version: 2,
+      tables: [
+        {
+          ...v1.tables[0]!,
+          columns: [
+            ...v1.tables[0]!.columns,
+            { name: "rank", sqlType: "INTEGER", optional: false, nullable: false },
+          ],
+        },
+      ],
+    };
+    const repBackfill = validateSchemaCompatibility(v1, v2Backfill);
+    expect(repBackfill.level).toBe("requires_backfill");
+    expect(repBackfill.safe).toBe(true);
+    expect(repBackfill.requiresBackfill).toBe(true);
+    expect(repBackfill.breaking).toBe(false);
+    expect(repBackfill.issues).toHaveLength(1);
+    expect(repBackfill.issues[0]!.code).toBe("column_added_requires_backfill");
+
+    // Breaking changes: dropped column, type change, tightened optional->required, new unique index, vector dim change
+    const v2Breaking: SchemaSnapshot = {
+      version: 2,
+      tables: [
+        {
+          name: "docs",
+          columns: [
+            { name: "title", sqlType: "INTEGER", optional: false, nullable: false },
+            { name: "summary", sqlType: "TEXT", optional: false, nullable: false },
+            { name: "embedding", sqlType: "JSON", optional: true, nullable: true },
+          ],
+          indexes: [
+            { name: "by_title", fields: ["title"] },
+            { name: "uniq_summary", fields: ["summary"], unique: true },
+          ],
+          searchIndexes: [{ name: "search_title", searchField: "title" }],
+          vectorIndexes: [{ name: "vec_embedding", vectorField: "embedding", dimensions: 1536 }],
+        },
+      ],
+    };
+    const repBreaking = validateSchemaCompatibility(v1, v2Breaking);
+    expect(repBreaking.level).toBe("breaking");
+    expect(repBreaking.safe).toBe(false);
+    expect(repBreaking.breaking).toBe(true);
+    const codes = repBreaking.issues.map((i) => i.code);
+    expect(codes).toContain("column_type_changed");
+    expect(codes).toContain("column_tightened_not_null");
+    expect(codes).toContain("unique_index_added");
+    expect(codes).toContain("vector_dimensions_changed");
+
+    // Dropped table -> breaking
+    const repDroppedTable = validateSchemaCompatibility(v1, { version: 2, tables: [] });
+    expect(repDroppedTable.level).toBe("breaking");
+    expect(repDroppedTable.safe).toBe(false);
+    expect(repDroppedTable.issues[0]!.code).toBe("table_dropped");
+  });
+
+  test("emits filter indexes for searchIndexes/vectorIndexes and builds executable FTS5 DDL", () => {
+    const snap: SchemaSnapshot = {
+      version: 1,
+      tables: [
+        {
+          name: "articles",
+          columns: [
+            { name: "body", sqlType: "TEXT", optional: false, nullable: false },
+            { name: "category", sqlType: "TEXT", optional: false, nullable: false },
+            { name: "embedding", sqlType: "JSON", optional: true, nullable: true },
+          ],
+          indexes: [],
+          searchIndexes: [{ name: "search_body", searchField: "body", filterFields: ["category"] }],
+          vectorIndexes: [{ name: "vec_body", vectorField: "embedding", dimensions: 3, filterFields: ["category"] }],
+        },
+      ],
+    };
+
+    const diff = diffAndCompileSqliteSchema(null, snap);
+    expect(diff.statements).toEqual([
+      `CREATE TABLE IF NOT EXISTS "articles" ("_id" TEXT PRIMARY KEY NOT NULL, "_creationTime" REAL NOT NULL, "body" TEXT NOT NULL, "category" TEXT NOT NULL, "embedding" TEXT)`,
+      `CREATE INDEX IF NOT EXISTS "idx_articles_search_search_body_filter" ON "articles" ("category")`,
+      `CREATE INDEX IF NOT EXISTS "idx_articles_vector_vec_body_filter" ON "articles" ("category")`,
+    ]);
+
+    const ftsStmts = buildFtsStatementsForTable(snap.tables[0]!);
+    expect(ftsStmts.length).toBeGreaterThanOrEqual(4);
+    expect(ftsStmts[0]).toContain("USING fts5");
+
+    const db = new Database(":memory:");
+    for (const stmt of diff.statements) db.exec(stmt);
+    for (const stmt of ftsStmts) db.exec(stmt);
+    db.query(`INSERT INTO "articles" ("_id", "_creationTime", "body", "category", "embedding") VALUES (?, ?, ?, ?, ?)`).run(
+      "a1",
+      1,
+      "Cloudflare Workers Durable Objects SQLite",
+      "edge",
+      "[1,0,0]",
+    );
+    const hits = db.query(`SELECT rowid FROM "_live_fts_articles_search_body" WHERE "_live_fts_articles_search_body" MATCH '"Durable"'`).all();
+    expect(hits).toHaveLength(1);
+  });
+
+  test("computes cosine, dot, and euclidean vector similarity and ranks full-text fallback rows", () => {
+    expect(computeVectorSimilarity([1, 0, 0], [1, 0, 0], "cosine")).toBeCloseTo(1, 6);
+    expect(computeVectorSimilarity([1, 0, 0], [0, 1, 0], "cosine")).toBeCloseTo(0, 6);
+    expect(computeVectorSimilarity([1, 0, 0], [-1, 0, 0], "cosine")).toBeCloseTo(-1, 6);
+    expect(computeVectorSimilarity([0, 0, 0], [1, 0, 0], "cosine")).toBe(0);
+    expect(computeVectorSimilarity([2, 3, 4], [1, 2, 3], "dot")).toBe(20);
+    expect(computeVectorSimilarity([1, 2, 3], [1, 2, 3], "euclidean")).toBeCloseTo(1, 6);
+    expect(computeVectorSimilarity([0, 0], [3, 4], "euclidean")).toBeCloseTo(1 / 6, 6);
+    expectLiveError(() => computeVectorSimilarity([1, 2], [1, 2, 3], "cosine"), "invalid");
+
+    const rows = [
+      { _id: "1", _creationTime: 100, body: "General cloud hosting guide" },
+      { _id: "2", _creationTime: 200, body: "Realtime edge database with Durable Objects SQLite" },
+      { _id: "3", _creationTime: 300, body: "Edge database performance tuning for realtime apps" },
+    ];
+    const ranked = rankFullTextRows(rows, "body", "realtime edge database", 10);
+    expect(ranked).toHaveLength(2);
+    expect(ranked[0]!._id).toBe("2");
+    expect(ranked[0]!._score).toBeGreaterThan(ranked[1]!._score);
   });
 });

@@ -3,13 +3,15 @@
 // with automatic fallback to a persisted JSON file (`.andromedus/dev-state.json`) on Node 18-21.
 
 import { AsyncLocalStorage } from "node:async_hooks";
-import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import type { FilterExpression, FilterValueExpr, IndexRangeOp } from "./functions.js";
 import type { RowChange } from "./reactivity.js";
 import {
+  computeVectorSimilarity,
   diffSchemas,
+  validateSchemaCompatibility,
   validateTableName,
   type ColumnSnapshot,
   type SchemaChange,
@@ -20,7 +22,18 @@ import {
   AndromedusError,
   DurangoLiveError,
   type JobStatus,
+  type MultipartPartResult,
+  type MultipartUploadInit,
   type QueueStats,
+  type SchemaCompatibilityLevel,
+  type SchemaCompatibilityReport,
+  type SchemaHistoryEntry,
+  type SnapshotMetadata,
+  type SnapshotRestoreResult,
+  type StorageAccess,
+  type StorageFileMetadata,
+  type VectorMetric,
+  type VectorSearchHit,
   type WorkflowStatus,
   type WorkflowStepKind,
   type WorkflowStepStatus,
@@ -144,12 +157,62 @@ export interface StoredWorkflowEventRow {
   consumedAt: number | null;
 }
 
+export interface AppApplySchemaOptions {
+  expectedVersion?: number;
+  allowBreaking?: boolean;
+}
+
 export interface AppApplySchemaResult {
   version: number;
+  compatibility: SchemaCompatibilityReport;
   appliedStatements: string[];
   warnings: string[];
   destructiveChanges: SchemaChange[];
   tables: string[];
+}
+
+export interface AppSearchOptions {
+  indexName: string;
+  searchField?: string;
+  query: string;
+  filter?: Record<string, unknown>;
+  limit?: number;
+}
+
+export interface AppSearchResult {
+  items: Record<string, unknown>[];
+  engine: "fts5" | "token";
+}
+
+export interface AppVectorSearchOptions {
+  indexName: string;
+  vector: readonly number[];
+  limit?: number;
+  filter?: Record<string, unknown>;
+  metric?: VectorMetric;
+  minScore?: number;
+}
+
+export interface AppRestoreSnapshotResult extends SnapshotRestoreResult {
+  restoredChanges: RowChange[];
+}
+
+export interface StoragePutFileInput {
+  id?: string;
+  bytes: Uint8Array;
+  contentType: string;
+  access?: StorageAccess;
+  metadata?: Record<string, unknown>;
+  ownerId?: string | null;
+  maxStorageBytes?: number;
+}
+
+export interface StorageCreateMultipartInput {
+  contentType: string;
+  access?: StorageAccess;
+  metadata?: Record<string, unknown>;
+  ownerId?: string | null;
+  expiresAt: number;
 }
 
 export interface AppSchemaInfo {
@@ -306,6 +369,8 @@ export interface DevStorage {
   workflowCreate(row: StoredWorkflowRow): void;
   workflowGet(hub: string, id: string): StoredWorkflowRow | null;
   workflowGetSteps(hub: string, id: string): StoredWorkflowStepRow[];
+  workflowGetStep(hub: string, instanceId: string, stepName: string): StoredWorkflowStepRow | null;
+  workflowUpsertStep(row: StoredWorkflowStepRow): void;
   workflowInsertEvent(hub: string, instanceId: string, eventType: string, payloadJson: string, now: number): number;
   workflowHasUnconsumedEvent(hub: string, instanceId: string, eventType: string): boolean;
   workflowUpdate(
@@ -329,8 +394,14 @@ export interface DevStorage {
   workflowCountActive(hub: string): number;
 
   // App tables, schema, manifest, transactions & export (Phase 2)
-  appApplySchema(snapshot: SchemaSnapshot): AppApplySchemaResult;
+  appApplySchema(snapshot: SchemaSnapshot, opts?: AppApplySchemaOptions): AppApplySchemaResult;
   appGetSchema(): AppSchemaInfo;
+  appGetSchemaHistory(limit?: number): SchemaHistoryEntry[];
+  appCreateSnapshot(label?: string): SnapshotMetadata;
+  appListSnapshots(limit?: number): SnapshotMetadata[];
+  appRestoreSnapshot(snapshotId: string): AppRestoreSnapshotResult;
+  appSearch(table: string, opts: AppSearchOptions): AppSearchResult;
+  appVectorSearch(table: string, opts: AppVectorSearchOptions): Array<VectorSearchHit<Record<string, unknown>>>;
   appSetManifest(manifest: Record<string, unknown>, version?: string): AppManifestRecord;
   appGetManifest(): AppManifestInfo;
   appInsert(table: string, doc: Record<string, unknown>): Record<string, unknown>;
@@ -357,6 +428,22 @@ export interface DevStorage {
   appGetChangeLogStatus(): AppChangeLogStatus;
   appListChangesSince(sinceSeq: number, limit?: number): RowChange[];
   exportSnapshot(): DevExportSnapshot;
+
+  // Built-in File Storage (Phase 4)
+  storageTotalBytes(): number;
+  storagePutFile(input: StoragePutFileInput): StorageFileMetadata;
+  storageGetFile(id: string): { bytes: Uint8Array; metadata: StorageFileMetadata } | null;
+  storageGetMetadata(id: string): StorageFileMetadata | null;
+  storageListFiles(opts?: { limit?: number; prefix?: string }): StorageFileMetadata[];
+  storageDeleteFile(id: string): boolean;
+  storageCreateMultipart(input: StorageCreateMultipartInput): MultipartUploadInit;
+  storageUploadPart(uploadId: string, partNumber: number, bytes: Uint8Array, maxStorageBytes?: number): MultipartPartResult;
+  storageCompleteMultipart(
+    uploadId: string,
+    parts: ReadonlyArray<{ partNumber: number; etag: string }>,
+    maxStorageBytes?: number,
+  ): StorageFileMetadata;
+  storageAbortMultipart(uploadId: string): boolean;
 
   close(): void;
 }
@@ -494,7 +581,7 @@ function deepEqual(a: unknown, b: unknown): boolean {
   return true;
 }
 
-function compareSortValues(a: unknown, b: unknown): number {
+export function compareSortValues(a: unknown, b: unknown): number {
   const aNil = a === null || a === undefined;
   const bNil = b === null || b === undefined;
   if (aNil && bNil) return 0;
@@ -514,7 +601,7 @@ function compareSortValues(a: unknown, b: unknown): number {
   return aStr < bStr ? -1 : aStr > bStr ? 1 : 0;
 }
 
-function getFieldPath(doc: Record<string, unknown>, path: string): unknown {
+export function getFieldPath(doc: Record<string, unknown>, path: string): unknown {
   if (!path.includes(".")) {
     return doc[path];
   }
@@ -551,7 +638,7 @@ function matchesComparison(op: "gt" | "gte" | "lt" | "lte", left: unknown, right
   }
 }
 
-function matchesFilterExpr(doc: Record<string, unknown>, expr: FilterExpression): boolean {
+export function matchesFilterExpr(doc: Record<string, unknown>, expr: FilterExpression): boolean {
   switch (expr.type) {
     case "eq":
       return deepEqual(evalFilterValue(doc, expr.left), evalFilterValue(doc, expr.right));
@@ -608,12 +695,326 @@ function matchesIndexClauses(doc: Record<string, unknown>, clauses: readonly Ind
   return true;
 }
 
-function matchesWhere(doc: Record<string, unknown>, where: Record<string, unknown>): boolean {
+export function matchesWhere(doc: Record<string, unknown>, where: Record<string, unknown>): boolean {
   for (const [k, expected] of Object.entries(where)) {
     const actual = getFieldPath(doc, k);
     if (!deepEqual(actual, expected)) return false;
   }
   return true;
+}
+
+// ---------------------------------------------------------------------------
+// Phase 4 helpers: Full-text tokenization & ranking, filter validation, BlobStore
+// ---------------------------------------------------------------------------
+
+const MAX_RETAINED_SNAPSHOTS = 25;
+const DEFAULT_MAX_PART_BYTES = 50 * 1024 * 1024;
+const SAFE_BLOB_ID_RE = /^[A-Za-z0-9_.-]{1,160}$/;
+
+function normalizeStorageAccess(access?: StorageAccess): StorageAccess {
+  if (access === "public" || access === "signed" || access === "private") {
+    return access;
+  }
+  return "private";
+}
+
+function sha256Hex(bytes: Uint8Array): string {
+  return createHash("sha256").update(bytes).digest("hex");
+}
+
+function tokenizeSearchText(input: string): string[] {
+  return input
+    .toLowerCase()
+    .split(/[^a-z0-9_]+/)
+    .filter((tok) => tok.length > 0);
+}
+
+function rankFullTextRows<T extends Record<string, unknown>>(
+  rows: readonly T[],
+  searchField: string,
+  query: string,
+  limit = 20,
+): Array<T & { _score: number }> {
+  const queryTokens = Array.from(new Set(tokenizeSearchText(query)));
+  if (queryTokens.length === 0 || rows.length === 0) return [];
+  const normalizedQuery = query.trim().toLowerCase();
+  const cappedLimit = Math.max(1, Math.floor(limit));
+
+  const docFreq = new Map<string, number>();
+  const tokenizedDocs: Array<{
+    row: T;
+    rawLower: string;
+    tokens: string[];
+    tokenCounts: Map<string, number>;
+  }> = [];
+
+  for (const row of rows) {
+    const rawVal = getFieldPath(row, searchField);
+    const rawLower =
+      typeof rawVal === "string"
+        ? rawVal.toLowerCase()
+        : rawVal == null
+          ? ""
+          : String(rawVal).toLowerCase();
+    const tokens = tokenizeSearchText(rawLower);
+    const tokenCounts = new Map<string, number>();
+    for (const tok of tokens) {
+      tokenCounts.set(tok, (tokenCounts.get(tok) ?? 0) + 1);
+    }
+    for (const qt of queryTokens) {
+      let matched = tokenCounts.has(qt);
+      if (!matched) {
+        for (const dt of tokenCounts.keys()) {
+          if (dt.startsWith(qt)) {
+            matched = true;
+            break;
+          }
+        }
+      }
+      if (matched) {
+        docFreq.set(qt, (docFreq.get(qt) ?? 0) + 1);
+      }
+    }
+    tokenizedDocs.push({ row, rawLower, tokens, tokenCounts });
+  }
+
+  const totalDocs = rows.length;
+  const scored: Array<T & { _score: number }> = [];
+
+  for (const doc of tokenizedDocs) {
+    let score = 0;
+    let matchedTerms = 0;
+    for (const qt of queryTokens) {
+      const df = docFreq.get(qt) ?? 0;
+      if (df === 0) continue;
+      const idf = Math.log((totalDocs + 1) / (df + 0.5)) + 1;
+      const exactTf = doc.tokenCounts.get(qt) ?? 0;
+      if (exactTf > 0) {
+        matchedTerms += 1;
+        score += (1 + Math.log(exactTf)) * idf;
+      } else {
+        let prefixHits = 0;
+        for (const [dt, cnt] of doc.tokenCounts.entries()) {
+          if (dt.startsWith(qt)) prefixHits += cnt;
+        }
+        if (prefixHits > 0) {
+          matchedTerms += 1;
+          score += 0.75 * (1 + Math.log(prefixHits)) * idf;
+        }
+      }
+    }
+    if (matchedTerms === 0) continue;
+    if (normalizedQuery.length > 0 && doc.rawLower.includes(normalizedQuery)) {
+      score += 1.5;
+    }
+    if (matchedTerms === queryTokens.length) {
+      score += 0.5;
+    }
+    scored.push({ ...doc.row, _score: Number(score.toFixed(6)) });
+  }
+
+  scored.sort((a, b) => {
+    if (b._score !== a._score) return b._score - a._score;
+    const ctA = typeof a._creationTime === "number" ? a._creationTime : 0;
+    const ctB = typeof b._creationTime === "number" ? b._creationTime : 0;
+    if (ctB !== ctA) return ctB - ctA;
+    return String(a._id ?? "").localeCompare(String(b._id ?? ""));
+  });
+
+  return scored.slice(0, cappedLimit);
+}
+
+function validateIndexFilter(
+  table: string,
+  tableSnap: TableSnapshot | undefined,
+  filter: Record<string, unknown> | undefined,
+  allowedFilterFields: readonly string[] | undefined,
+): Record<string, unknown> {
+  if (!filter) return {};
+  if (typeof filter !== "object" || Array.isArray(filter)) {
+    throw new AndromedusError("invalid", "Search filter must be a plain JSON object.");
+  }
+  const validCols = new Map<string, string>([
+    ["_id", "_id"],
+    ["_creationtime", "_creationTime"],
+  ]);
+  if (tableSnap) {
+    for (const col of tableSnap.columns) {
+      validCols.set(col.name.toLowerCase(), col.name);
+    }
+  }
+  const allowedSet =
+    allowedFilterFields && allowedFilterFields.length > 0
+      ? new Set(allowedFilterFields.map((f) => f.toLowerCase()))
+      : null;
+
+  const normalized: Record<string, unknown> = {};
+  for (const [rawKey, rawVal] of Object.entries(filter)) {
+    if (rawVal === undefined) continue;
+    const lower = rawKey.toLowerCase();
+    const canonical = validCols.get(lower);
+    if (tableSnap && !canonical) {
+      throw new AndromedusError(
+        "invalid",
+        `Filter references unknown column ${JSON.stringify(rawKey)} on table ${JSON.stringify(table)}.`,
+      );
+    }
+    if (allowedSet && !allowedSet.has(lower)) {
+      throw new AndromedusError(
+        "invalid",
+        `Filter field ${JSON.stringify(rawKey)} is not declared in index filterFields on table ${JSON.stringify(table)}.`,
+      );
+    }
+    normalized[canonical ?? rawKey] = rawVal;
+  }
+  return normalized;
+}
+
+function scoreVectorCandidates(
+  candidates: readonly Record<string, unknown>[],
+  vectorField: string,
+  dimensions: number,
+  queryVector: readonly number[],
+  metric: VectorMetric,
+  limit: number,
+  minScore?: number,
+): Array<VectorSearchHit<Record<string, unknown>>> {
+  const hits: Array<VectorSearchHit<Record<string, unknown>>> = [];
+  for (const doc of candidates) {
+    let rawVec: unknown = getFieldPath(doc, vectorField);
+    if (typeof rawVec === "string") {
+      try {
+        rawVec = JSON.parse(rawVec);
+      } catch {
+        continue;
+      }
+    }
+    if (!Array.isArray(rawVec) || rawVec.length !== dimensions) {
+      continue;
+    }
+    let valid = true;
+    for (let i = 0; i < rawVec.length; i++) {
+      if (typeof rawVec[i] !== "number" || !Number.isFinite(rawVec[i])) {
+        valid = false;
+        break;
+      }
+    }
+    if (!valid) continue;
+    const score = computeVectorSimilarity(queryVector, rawVec as number[], metric);
+    if (minScore !== undefined && score < minScore) continue;
+    hits.push({
+      _id: String(doc._id ?? ""),
+      _score: score,
+      doc,
+    });
+  }
+  hits.sort((a, b) => {
+    if (b._score !== a._score) return b._score - a._score;
+    return a._id.localeCompare(b._id);
+  });
+  return hits.slice(0, limit);
+}
+
+class LocalBlobStore {
+  private readonly blobsDir: string | null;
+  private readonly memFiles = new Map<string, Uint8Array>();
+  private readonly memParts = new Map<string, Uint8Array>();
+
+  constructor(storagePath: string) {
+    this.blobsDir = storagePath === ":memory:" ? null : join(dirname(storagePath), "blobs");
+  }
+
+  private assertSafeId(id: string, label: string): string {
+    const clean = id.trim();
+    if (!SAFE_BLOB_ID_RE.test(clean) || clean === "." || clean === "..") {
+      throw new AndromedusError("invalid", `Invalid ${label} ${JSON.stringify(id)}.`);
+    }
+    return clean;
+  }
+
+  putFile(id: string, bytes: Uint8Array): void {
+    const clean = this.assertSafeId(id, "storageId");
+    const copy = new Uint8Array(bytes.byteLength);
+    copy.set(bytes);
+    if (this.blobsDir === null) {
+      this.memFiles.set(clean, copy);
+      return;
+    }
+    mkdirSync(this.blobsDir, { recursive: true });
+    writeFileSync(join(this.blobsDir, clean), copy);
+  }
+
+  getFile(id: string): Uint8Array | null {
+    const clean = this.assertSafeId(id, "storageId");
+    if (this.blobsDir === null) {
+      const found = this.memFiles.get(clean);
+      if (!found) return null;
+      const copy = new Uint8Array(found.byteLength);
+      copy.set(found);
+      return copy;
+    }
+    const filePath = join(this.blobsDir, clean);
+    if (!existsSync(filePath)) return null;
+    const buf = readFileSync(filePath);
+    return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+  }
+
+  deleteFile(id: string): void {
+    const clean = this.assertSafeId(id, "storageId");
+    if (this.blobsDir === null) {
+      this.memFiles.delete(clean);
+      return;
+    }
+    try {
+      rmSync(join(this.blobsDir, clean), { force: true });
+    } catch {
+      // Ignore missing blob
+    }
+  }
+
+  putPart(uploadId: string, partNumber: number, bytes: Uint8Array): void {
+    const cleanUpload = this.assertSafeId(uploadId, "uploadId");
+    const copy = new Uint8Array(bytes.byteLength);
+    copy.set(bytes);
+    if (this.blobsDir === null) {
+      this.memParts.set(`${cleanUpload}:${partNumber}`, copy);
+      return;
+    }
+    const partDir = join(this.blobsDir, ".parts", cleanUpload);
+    mkdirSync(partDir, { recursive: true });
+    writeFileSync(join(partDir, String(partNumber)), copy);
+  }
+
+  getPart(uploadId: string, partNumber: number): Uint8Array | null {
+    const cleanUpload = this.assertSafeId(uploadId, "uploadId");
+    if (this.blobsDir === null) {
+      const found = this.memParts.get(`${cleanUpload}:${partNumber}`);
+      if (!found) return null;
+      const copy = new Uint8Array(found.byteLength);
+      copy.set(found);
+      return copy;
+    }
+    const partPath = join(this.blobsDir, ".parts", cleanUpload, String(partNumber));
+    if (!existsSync(partPath)) return null;
+    const buf = readFileSync(partPath);
+    return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+  }
+
+  deleteUploadParts(uploadId: string): void {
+    const cleanUpload = this.assertSafeId(uploadId, "uploadId");
+    if (this.blobsDir === null) {
+      const prefix = `${cleanUpload}:`;
+      for (const key of [...this.memParts.keys()]) {
+        if (key.startsWith(prefix)) this.memParts.delete(key);
+      }
+      return;
+    }
+    try {
+      rmSync(join(this.blobsDir, ".parts", cleanUpload), { recursive: true, force: true });
+    } catch {
+      // Ignore missing part dir
+    }
+  }
 }
 
 function encodeQueryCursor(offset: number): string {
@@ -874,6 +1275,7 @@ class SqliteDevStorage implements DevStorage {
   readonly backend: "bun:sqlite" | "node:sqlite";
   readonly path: string;
   private readonly db: SqlDatabaseLike;
+  private readonly blobs: LocalBlobStore;
   private closed = false;
   private cachedSchema: { version: number; snapshot: SchemaSnapshot | null; updatedAt: number | null } | null = null;
   private readonly txLocal = new AsyncLocalStorage<boolean>();
@@ -884,6 +1286,7 @@ class SqliteDevStorage implements DevStorage {
     this.db = db;
     this.backend = backend;
     this.path = path;
+    this.blobs = new LocalBlobStore(path);
     this.initSchema();
   }
 
@@ -1086,6 +1489,59 @@ class SqliteDevStorage implements DevStorage {
         idempotency_key TEXT PRIMARY KEY,
         commit_seq INTEGER NOT NULL,
         created_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS dev_schema_history (
+        version INTEGER PRIMARY KEY,
+        applied_at INTEGER NOT NULL,
+        level TEXT NOT NULL,
+        statements_json TEXT NOT NULL,
+        warnings_json TEXT NOT NULL,
+        snapshot_json TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS dev_snapshots (
+        id TEXT PRIMARY KEY,
+        label TEXT,
+        schema_version INTEGER NOT NULL,
+        table_count INTEGER NOT NULL,
+        row_count INTEGER NOT NULL,
+        size_bytes INTEGER NOT NULL,
+        payload_json TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS dev_snapshots_created_at
+        ON dev_snapshots(created_at);
+
+      CREATE TABLE IF NOT EXISTS dev_storage_files (
+        id TEXT PRIMARY KEY,
+        content_type TEXT NOT NULL,
+        size_bytes INTEGER NOT NULL,
+        sha256 TEXT NOT NULL,
+        access TEXT NOT NULL,
+        metadata_json TEXT,
+        owner_id TEXT,
+        created_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS dev_storage_files_created_at
+        ON dev_storage_files(created_at);
+
+      CREATE TABLE IF NOT EXISTS dev_storage_multiparts (
+        upload_id TEXT PRIMARY KEY,
+        content_type TEXT NOT NULL,
+        access TEXT NOT NULL,
+        metadata_json TEXT,
+        owner_id TEXT,
+        expires_at INTEGER NOT NULL,
+        created_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS dev_storage_multipart_parts (
+        upload_id TEXT NOT NULL,
+        part_number INTEGER NOT NULL,
+        etag TEXT NOT NULL,
+        size_bytes INTEGER NOT NULL,
+        PRIMARY KEY (upload_id, part_number)
       );
     `);
   }
@@ -1851,6 +2307,58 @@ class SqliteDevStorage implements DevStorage {
     }));
   }
 
+  workflowGetStep(hub: string, instanceId: string, stepName: string): StoredWorkflowStepRow | null {
+    const r = this.all<Record<string, unknown>>(
+      `SELECT * FROM dev_workflow_steps WHERE hub = ? AND instance_id = ? AND step_name = ? LIMIT 1`,
+      hub,
+      instanceId,
+      stepName,
+    )[0];
+    if (!r) return null;
+    return {
+      hub: String(r.hub),
+      instanceId: String(r.instance_id),
+      stepName: String(r.step_name),
+      kind: String(r.kind) as WorkflowStepKind,
+      status: String(r.status) as WorkflowStepStatus,
+      attempts: Number(r.attempts),
+      output: r.output === null || r.output === undefined ? null : String(r.output),
+      error: r.error === null || r.error === undefined ? null : String(r.error),
+      startedAt: Number(r.started_at),
+      completedAt: r.completed_at === null || r.completed_at === undefined ? null : Number(r.completed_at),
+      durationMs: r.duration_ms === null || r.duration_ms === undefined ? null : Number(r.duration_ms),
+    };
+  }
+
+  workflowUpsertStep(row: StoredWorkflowStepRow): void {
+    this.run(
+      `INSERT INTO dev_workflow_steps (
+        hub, instance_id, step_name, kind, status, attempts, output, error,
+        started_at, completed_at, duration_ms
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(hub, instance_id, step_name) DO UPDATE SET
+        kind = excluded.kind,
+        status = excluded.status,
+        attempts = excluded.attempts,
+        output = excluded.output,
+        error = excluded.error,
+        started_at = excluded.started_at,
+        completed_at = excluded.completed_at,
+        duration_ms = excluded.duration_ms`,
+      row.hub,
+      row.instanceId,
+      row.stepName,
+      row.kind,
+      row.status,
+      row.attempts,
+      row.output,
+      row.error,
+      row.startedAt,
+      row.completedAt,
+      row.durationMs,
+    );
+  }
+
   workflowInsertEvent(hub: string, instanceId: string, eventType: string, payloadJson: string, now: number): number {
     this.run(
       `INSERT INTO dev_workflow_events (hub, instance_id, event_type, payload, created_at, consumed_at)
@@ -1997,13 +2505,81 @@ class SqliteDevStorage implements DevStorage {
     return undefined;
   }
 
-  appApplySchema(snapshot: SchemaSnapshot): AppApplySchemaResult {
+  private applyFtsIndexesBestEffort(snapshot: SchemaSnapshot): void {
+    for (const table of Object.values(snapshot.tables)) {
+      for (const si of table.searchIndexes ?? []) {
+        const ftsName = `fts_${table.name}_${si.name}`;
+        const quotedFts = quoteSqlIdent(ftsName);
+        const quotedTable = quoteSqlIdent(table.name);
+        const quotedField = quoteSqlIdent(si.searchField);
+        const aiName = quoteSqlIdent(`trg_${ftsName}_ai`);
+        const adName = quoteSqlIdent(`trg_${ftsName}_ad`);
+        const auName = quoteSqlIdent(`trg_${ftsName}_au`);
+        try {
+          const existed =
+            this.all<{ name: string }>(
+              `SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?`,
+              ftsName,
+            ).length > 0;
+          this.db.exec(
+            `CREATE VIRTUAL TABLE IF NOT EXISTS ${quotedFts} USING fts5(${quotedField}, "_doc_id" UNINDEXED)`,
+          );
+          this.db.exec(
+            `CREATE TRIGGER IF NOT EXISTS ${aiName} AFTER INSERT ON ${quotedTable} BEGIN INSERT INTO ${quotedFts} (${quotedField}, "_doc_id") VALUES (coalesce(NEW.${quotedField}, ''), NEW."_id"); END`,
+          );
+          this.db.exec(
+            `CREATE TRIGGER IF NOT EXISTS ${adName} AFTER DELETE ON ${quotedTable} BEGIN DELETE FROM ${quotedFts} WHERE "_doc_id" = OLD."_id"; END`,
+          );
+          this.db.exec(
+            `CREATE TRIGGER IF NOT EXISTS ${auName} AFTER UPDATE ON ${quotedTable} BEGIN DELETE FROM ${quotedFts} WHERE "_doc_id" = OLD."_id"; INSERT INTO ${quotedFts} (${quotedField}, "_doc_id") VALUES (coalesce(NEW.${quotedField}, ''), NEW."_id"); END`,
+          );
+          if (!existed) {
+            this.db.exec(
+              `INSERT INTO ${quotedFts} (${quotedField}, "_doc_id") SELECT coalesce(${quotedField}, ''), "_id" FROM ${quotedTable}`,
+            );
+          }
+        } catch {
+          // Host SQLite build may lack FTS5; appSearch falls back cleanly to token scoring.
+        }
+      }
+    }
+  }
+
+  appApplySchema(snapshot: SchemaSnapshot, opts?: AppApplySchemaOptions): AppApplySchemaResult {
     const prev = this.readSchemaRecord();
-    const diff = diffSchemas(prev.snapshot, snapshot, "sqlite");
+    if (opts?.expectedVersion !== undefined) {
+      if (
+        typeof opts.expectedVersion !== "number" ||
+        !Number.isInteger(opts.expectedVersion) ||
+        opts.expectedVersion < 0
+      ) {
+        throw new AndromedusError("invalid", "expectedVersion must be a non-negative integer.");
+      }
+      if (opts.expectedVersion !== prev.version) {
+        throw new AndromedusError(
+          "conflict",
+          `Schema version conflict: expected version ${opts.expectedVersion}, but current version is ${prev.version}.`,
+          { status: 409, details: { expectedVersion: opts.expectedVersion, currentVersion: prev.version } },
+        );
+      }
+    }
+
+    const compatibility = validateSchemaCompatibility(prev.snapshot, snapshot);
+    if (!compatibility.safe && !opts?.allowBreaking) {
+      throw new AndromedusError(
+        "conflict",
+        "Breaking schema migration blocked (pass allowBreaking: true to override).",
+        { status: 409, details: { compatibility } },
+      );
+    }
+
+    const diff = diffSchemas(prev.snapshot, snapshot, "sqlite", { includeFts: false });
 
     for (const stmt of diff.statements) {
       this.db.exec(stmt);
     }
+
+    this.applyFtsIndexesBestEffort(snapshot);
 
     const prevJson = prev.snapshot ? JSON.stringify(prev.snapshot) : null;
     const nextJson = JSON.stringify(snapshot);
@@ -2028,13 +2604,422 @@ class SqliteDevStorage implements DevStorage {
     );
     this.cachedSchema = { version: nextVersion, snapshot, updatedAt: now };
 
+    this.run(
+      `INSERT OR REPLACE INTO dev_schema_history
+        (version, applied_at, level, statements_json, warnings_json, snapshot_json)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+      nextVersion,
+      now,
+      compatibility.level,
+      JSON.stringify(diff.statements),
+      JSON.stringify(diff.warnings),
+      nextJson,
+    );
+
     return {
       version: nextVersion,
+      compatibility,
       appliedStatements: diff.statements,
       warnings: diff.warnings,
       destructiveChanges: diff.destructiveChanges,
       tables: Object.keys(snapshot.tables).sort(),
     };
+  }
+
+  appGetSchemaHistory(limit = 50): SchemaHistoryEntry[] {
+    const capped = Math.max(1, Math.min(200, Math.floor(limit)));
+    const rows = this.all<{
+      version: number;
+      applied_at: number;
+      level: string;
+      statements_json: string;
+      warnings_json: string;
+      snapshot_json: string;
+    }>(
+      `SELECT version, applied_at, level, statements_json, warnings_json, snapshot_json
+       FROM dev_schema_history
+       ORDER BY version DESC
+       LIMIT ?`,
+      capped,
+    );
+    return rows.map((row) => ({
+      version: Number(row.version),
+      appliedAt: Number(row.applied_at),
+      level: row.level as SchemaCompatibilityLevel,
+      statements: JSON.parse(row.statements_json) as string[],
+      warnings: JSON.parse(row.warnings_json) as string[],
+      snapshot: JSON.parse(row.snapshot_json) as Record<string, unknown>,
+    }));
+  }
+
+  appCreateSnapshot(label?: string): SnapshotMetadata {
+    let cleanLabel: string | null = null;
+    if (label !== undefined && label !== null) {
+      if (typeof label !== "string" || label.trim().length > 128) {
+        throw new AndromedusError("invalid", "Snapshot label must be a string up to 128 characters.");
+      }
+      cleanLabel = label.trim() || null;
+    }
+
+    const rec = this.readSchemaRecord();
+    const schemaVersion = rec.version;
+    const schemaSnapshot = rec.snapshot;
+    const tablesData: Record<string, Record<string, unknown>[]> = {};
+    let tableCount = 0;
+    let rowCount = 0;
+
+    if (schemaSnapshot) {
+      for (const tableName of Object.keys(schemaSnapshot.tables).sort()) {
+        validateTableName(tableName);
+        try {
+          const rows = this.appQuery(tableName).items;
+          tablesData[tableName] = rows;
+          tableCount += 1;
+          rowCount += rows.length;
+        } catch {
+          tablesData[tableName] = [];
+          tableCount += 1;
+        }
+      }
+    }
+
+    const payloadJson = JSON.stringify({
+      schemaVersion,
+      snapshot: schemaSnapshot,
+      tables: tablesData,
+    });
+    const sizeBytes = Buffer.byteLength(payloadJson, "utf8");
+    const id = `snap_${randomUUID().replace(/-/g, "").slice(0, 16)}`;
+    const createdAt = Date.now();
+
+    this.run(
+      `INSERT INTO dev_snapshots
+        (id, label, schema_version, table_count, row_count, size_bytes, payload_json, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      id,
+      cleanLabel,
+      schemaVersion,
+      tableCount,
+      rowCount,
+      sizeBytes,
+      payloadJson,
+      createdAt,
+    );
+
+    this.run(
+      `DELETE FROM dev_snapshots WHERE id NOT IN (
+        SELECT id FROM dev_snapshots ORDER BY created_at DESC, rowid DESC LIMIT ?
+      )`,
+      MAX_RETAINED_SNAPSHOTS,
+    );
+
+    return {
+      id,
+      label: cleanLabel,
+      schemaVersion,
+      tableCount,
+      rowCount,
+      sizeBytes,
+      createdAt,
+    };
+  }
+
+  appListSnapshots(limit = 25): SnapshotMetadata[] {
+    const capped = Math.max(1, Math.min(100, Math.floor(limit)));
+    const rows = this.all<{
+      id: string;
+      label: string | null;
+      schema_version: number;
+      table_count: number;
+      row_count: number;
+      size_bytes: number;
+      created_at: number;
+    }>(
+      `SELECT id, label, schema_version, table_count, row_count, size_bytes, created_at
+       FROM dev_snapshots
+       ORDER BY created_at DESC, rowid DESC
+       LIMIT ?`,
+      capped,
+    );
+    return rows.map((r) => ({
+      id: r.id,
+      label: r.label,
+      schemaVersion: Number(r.schema_version),
+      tableCount: Number(r.table_count),
+      rowCount: Number(r.row_count),
+      sizeBytes: Number(r.size_bytes),
+      createdAt: Number(r.created_at),
+    }));
+  }
+
+  appRestoreSnapshot(snapshotId: string): AppRestoreSnapshotResult {
+    if (typeof snapshotId !== "string" || snapshotId.trim().length === 0) {
+      throw new AndromedusError("invalid", "appRestoreSnapshot requires a non-empty snapshotId.");
+    }
+    const cleanId = snapshotId.trim();
+    const snapRow = this.all<{
+      id: string;
+      schema_version: number;
+      payload_json: string;
+    }>(`SELECT id, schema_version, payload_json FROM dev_snapshots WHERE id = ?`, cleanId)[0];
+
+    if (!snapRow) {
+      throw new AndromedusError("not_found", `Snapshot ${JSON.stringify(cleanId)} not found.`, { status: 404 });
+    }
+
+    let parsed: {
+      schemaVersion?: number;
+      snapshot?: SchemaSnapshot | null;
+      tables?: Record<string, Record<string, unknown>[]>;
+    };
+    try {
+      parsed = JSON.parse(snapRow.payload_json) as typeof parsed;
+    } catch {
+      throw new AndromedusError("invalid", `Snapshot ${JSON.stringify(cleanId)} payload is corrupted.`);
+    }
+
+    const restoredTables: string[] = [];
+    let restoredRows = 0;
+    const restoredChanges: RowChange[] = [];
+    const ts = Date.now();
+    const inTx = this.txLocal.getStore() === true;
+    const sp = inTx ? `sp_${++this.txSavepointSeq}` : null;
+
+    if (inTx) {
+      this.db.exec(`SAVEPOINT ${sp}`);
+    } else {
+      this.db.exec("BEGIN IMMEDIATE");
+    }
+
+    try {
+      if (parsed.snapshot) {
+        this.appApplySchema(parsed.snapshot, { allowBreaking: true });
+      }
+
+      const tablesMap = parsed.tables && typeof parsed.tables === "object" ? parsed.tables : {};
+      for (const [tableName, rows] of Object.entries(tablesMap)) {
+        validateTableName(tableName);
+        this.ensureAppTableExists(tableName);
+        const beforeRows = this.appQuery(tableName).items;
+        const beforeById = new Map<string, Record<string, unknown>>();
+        for (const r of beforeRows) {
+          if (typeof r._id === "string") beforeById.set(r._id, r);
+        }
+
+        this.run(`DELETE FROM ${quoteSqlIdent(tableName)}`);
+        restoredTables.push(tableName);
+
+        const afterIds = new Set<string>();
+        if (Array.isArray(rows)) {
+          for (const row of rows) {
+            if (!row || typeof row !== "object" || Array.isArray(row)) continue;
+            const inserted = this.appInsert(tableName, row);
+            restoredRows += 1;
+            const rowId = String(inserted._id);
+            afterIds.add(rowId);
+            const prev = beforeById.get(rowId) ?? null;
+            restoredChanges.push({
+              table: tableName,
+              op: prev ? "update" : "insert",
+              id: rowId,
+              before: prev,
+              after: inserted,
+              ts,
+            });
+          }
+        }
+        for (const [oldId, oldRow] of beforeById.entries()) {
+          if (!afterIds.has(oldId)) {
+            restoredChanges.push({
+              table: tableName,
+              op: "delete",
+              id: oldId,
+              before: oldRow,
+              after: null,
+              ts,
+            });
+          }
+        }
+      }
+
+      if (restoredChanges.length > 0) {
+        this.appRecordChanges(restoredChanges, { source: "snapshot_restore" });
+      }
+
+      if (inTx) {
+        this.db.exec(`RELEASE SAVEPOINT ${sp}`);
+      } else {
+        this.db.exec("COMMIT");
+      }
+    } catch (err) {
+      try {
+        if (inTx) {
+          this.db.exec(`ROLLBACK TO SAVEPOINT ${sp}`);
+          this.db.exec(`RELEASE SAVEPOINT ${sp}`);
+        } else {
+          this.db.exec("ROLLBACK");
+        }
+      } catch {
+        // Ignore rollback cleanup failure
+      }
+      this.cachedSchema = null;
+      throw err;
+    }
+
+    return {
+      ok: true,
+      snapshotId: cleanId,
+      restoredTables: restoredTables.sort(),
+      restoredRows,
+      schemaVersion: parsed.schemaVersion ?? Number(snapRow.schema_version),
+      restoredChanges,
+    };
+  }
+
+  appSearch(table: string, opts: AppSearchOptions): AppSearchResult {
+    const tableSnap = this.ensureAppTableExists(table);
+    if (!opts || typeof opts !== "object") {
+      throw new AndromedusError("invalid", "appSearch requires options.");
+    }
+    if (typeof opts.query !== "string") {
+      throw new AndromedusError("invalid", "appSearch requires a string query.");
+    }
+    const limit = Math.max(1, Math.min(200, Math.floor(opts.limit ?? 20)));
+    const searchIndex = tableSnap?.searchIndexes?.find(
+      (si) => si.name.toLowerCase() === opts.indexName.toLowerCase(),
+    );
+    if (!searchIndex && !opts.searchField) {
+      throw new AndromedusError(
+        "not_found",
+        `Search index "${opts.indexName}" not found on table "${table}".`,
+        { status: 404 },
+      );
+    }
+    const resolvedSearchField = opts.searchField ?? searchIndex!.searchField;
+    const normalizedFilter = validateIndexFilter(
+      table,
+      tableSnap,
+      opts.filter,
+      searchIndex?.filterFields,
+    );
+
+    const tokens = opts.query
+      .trim()
+      .split(/[^a-zA-Z0-9_]+/)
+      .filter((t) => t.length > 0);
+    if (tokens.length === 0) {
+      return { items: [], engine: "token" };
+    }
+
+    const colMap = new Map<string, ColumnSnapshot>();
+    if (tableSnap) {
+      for (const col of tableSnap.columns) {
+        colMap.set(col.name, col);
+      }
+    }
+
+    // Try FTS5 when the search index matches the declared schema index
+    if (searchIndex && resolvedSearchField === searchIndex.searchField) {
+      const ftsName = `fts_${table}_${searchIndex.name}`;
+      const matchExpr = tokens.map((t) => `"${t.replace(/"/g, '""')}"*`).join(" OR ");
+      const filterClauses: string[] = [];
+      const filterParams: unknown[] = [];
+      for (const [k, v] of Object.entries(normalizedFilter)) {
+        if (v === null) {
+          filterClauses.push(`t.${quoteSqlIdent(k)} IS NULL`);
+        } else {
+          filterClauses.push(`t.${quoteSqlIdent(k)} = ?`);
+          filterParams.push(serializeColumnValue(v, colMap.get(k)));
+        }
+      }
+      const whereParts = [`${quoteSqlIdent(ftsName)} MATCH ?`, ...filterClauses];
+      try {
+        const rawRows = this.all<Record<string, unknown>>(
+          `SELECT t.*, -bm25(${quoteSqlIdent(ftsName)}) AS "_score"
+           FROM ${quoteSqlIdent(ftsName)} f
+           INNER JOIN ${quoteSqlIdent(table)} t ON t."_id" = f."_doc_id"
+           WHERE ${whereParts.join(" AND ")}
+           ORDER BY bm25(${quoteSqlIdent(ftsName)}) ASC, t."_creationTime" DESC
+           LIMIT ?`,
+          matchExpr,
+          ...filterParams,
+          limit,
+        );
+        const items = rawRows.map((r) => deserializeSqlRow(r, tableSnap));
+        return { items, engine: "fts5" };
+      } catch {
+        // Fall through to pure JS token relevance fallback
+      }
+    }
+
+    const candidates = this.appQuery(table, {
+      ...(Object.keys(normalizedFilter).length > 0 ? { where: normalizedFilter } : {}),
+    }).items;
+    const items = rankFullTextRows(candidates, resolvedSearchField, opts.query, limit);
+    return { items, engine: "token" };
+  }
+
+  appVectorSearch(
+    table: string,
+    opts: AppVectorSearchOptions,
+  ): Array<VectorSearchHit<Record<string, unknown>>> {
+    const tableSnap = this.ensureAppTableExists(table);
+    if (!opts || typeof opts !== "object") {
+      throw new AndromedusError("invalid", "appVectorSearch requires options.");
+    }
+    if (!Array.isArray(opts.vector) || opts.vector.length === 0) {
+      throw new AndromedusError("invalid", "appVectorSearch requires a non-empty numeric vector.");
+    }
+    for (let i = 0; i < opts.vector.length; i++) {
+      if (typeof opts.vector[i] !== "number" || !Number.isFinite(opts.vector[i])) {
+        throw new AndromedusError("invalid", `Vector element at index ${i} must be a finite number.`);
+      }
+    }
+    const metric: VectorMetric = opts.metric ?? "cosine";
+    if (metric !== "cosine" && metric !== "dot" && metric !== "euclidean") {
+      throw new AndromedusError("invalid", `Invalid vector similarity metric ${JSON.stringify(metric)}.`);
+    }
+    const limit = Math.max(1, Math.min(200, Math.floor(opts.limit ?? 10)));
+    if (opts.minScore !== undefined && (typeof opts.minScore !== "number" || !Number.isFinite(opts.minScore))) {
+      throw new AndromedusError("invalid", "minScore must be a finite number.");
+    }
+
+    const vectorIndex = tableSnap?.vectorIndexes?.find(
+      (vi) => vi.name.toLowerCase() === opts.indexName.toLowerCase(),
+    );
+    if (!vectorIndex) {
+      throw new AndromedusError(
+        "not_found",
+        `Vector index "${opts.indexName}" not found on table "${table}".`,
+        { status: 404 },
+      );
+    }
+    if (opts.vector.length !== vectorIndex.dimensions) {
+      throw new AndromedusError(
+        "invalid",
+        `Query vector length (${opts.vector.length}) does not match vector index "${vectorIndex.name}" dimensions (${vectorIndex.dimensions}).`,
+      );
+    }
+
+    const normalizedFilter = validateIndexFilter(
+      table,
+      tableSnap,
+      opts.filter,
+      vectorIndex.filterFields,
+    );
+    const candidates = this.appQuery(table, {
+      ...(Object.keys(normalizedFilter).length > 0 ? { where: normalizedFilter } : {}),
+    }).items;
+
+    return scoreVectorCandidates(
+      candidates,
+      vectorIndex.vectorField,
+      vectorIndex.dimensions,
+      opts.vector,
+      metric,
+      limit,
+      opts.minScore,
+    );
   }
 
   appGetSchema(): AppSchemaInfo {
@@ -2654,6 +3639,397 @@ class SqliteDevStorage implements DevStorage {
     };
   }
 
+  // -------------------------------------------------------------------------
+  // Phase 4: Built-In File Storage (SQLite metadata + LocalBlobStore bytes)
+  // -------------------------------------------------------------------------
+
+  private mapStorageFileRow(row: {
+    id: string;
+    content_type: string;
+    size_bytes: number;
+    sha256: string;
+    access: string;
+    metadata_json: string | null;
+    owner_id: string | null;
+    created_at: number;
+  }): StorageFileMetadata {
+    let metadata: Record<string, unknown> | undefined;
+    if (row.metadata_json) {
+      try {
+        const parsed = JSON.parse(row.metadata_json);
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          metadata = parsed as Record<string, unknown>;
+        }
+      } catch {
+        // Ignore malformed metadata
+      }
+    }
+    return {
+      storageId: row.id,
+      contentType: row.content_type,
+      sizeBytes: Number(row.size_bytes),
+      sha256: row.sha256,
+      access: normalizeStorageAccess(row.access as StorageAccess),
+      ...(metadata !== undefined ? { metadata } : {}),
+      ownerId: row.owner_id,
+      createdAt: Number(row.created_at),
+    };
+  }
+
+  storageTotalBytes(): number {
+    const row = this.all<{ total: number | null }>(
+      `SELECT SUM(size_bytes) AS total FROM dev_storage_files`,
+    )[0];
+    return Number(row?.total ?? 0) || 0;
+  }
+
+  storagePutFile(input: StoragePutFileInput): StorageFileMetadata {
+    const bytes =
+      input.bytes instanceof Uint8Array ? input.bytes : new Uint8Array(input.bytes);
+    if (input.maxStorageBytes !== undefined) {
+      const used = this.storageTotalBytes();
+      if (used + bytes.byteLength > input.maxStorageBytes) {
+        throw new AndromedusError(
+          "limit_exceeded",
+          `Storage quota exceeded (${used + bytes.byteLength} bytes > max ${input.maxStorageBytes} bytes).`,
+          { status: 429 },
+        );
+      }
+    }
+    const storageId =
+      typeof input.id === "string" && input.id.trim().length > 0
+        ? input.id.trim()
+        : `st_${randomUUID().replace(/-/g, "")}`;
+    const contentType =
+      typeof input.contentType === "string" && input.contentType.trim().length > 0
+        ? input.contentType.trim()
+        : "application/octet-stream";
+    const access = normalizeStorageAccess(input.access);
+    const sha256 = sha256Hex(bytes);
+    const metadataJson =
+      input.metadata && typeof input.metadata === "object" && !Array.isArray(input.metadata)
+        ? JSON.stringify(input.metadata)
+        : null;
+    const ownerId =
+      typeof input.ownerId === "string" && input.ownerId.trim().length > 0
+        ? input.ownerId.trim()
+        : null;
+    const createdAt = Date.now();
+
+    this.blobs.putFile(storageId, bytes);
+    this.run(
+      `INSERT OR REPLACE INTO dev_storage_files
+        (id, content_type, size_bytes, sha256, access, metadata_json, owner_id, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      storageId,
+      contentType,
+      bytes.byteLength,
+      sha256,
+      access,
+      metadataJson,
+      ownerId,
+      createdAt,
+    );
+
+    return {
+      storageId,
+      contentType,
+      sizeBytes: bytes.byteLength,
+      sha256,
+      access,
+      ...(input.metadata !== undefined ? { metadata: structuredClone(input.metadata) } : {}),
+      ownerId,
+      createdAt,
+    };
+  }
+
+  storageGetMetadata(id: string): StorageFileMetadata | null {
+    const cleanId = typeof id === "string" ? id.trim() : "";
+    if (!cleanId) return null;
+    const row = this.all<{
+      id: string;
+      content_type: string;
+      size_bytes: number;
+      sha256: string;
+      access: string;
+      metadata_json: string | null;
+      owner_id: string | null;
+      created_at: number;
+    }>(
+      `SELECT id, content_type, size_bytes, sha256, access, metadata_json, owner_id, created_at
+       FROM dev_storage_files WHERE id = ?`,
+      cleanId,
+    )[0];
+    return row ? this.mapStorageFileRow(row) : null;
+  }
+
+  storageGetFile(id: string): { bytes: Uint8Array; metadata: StorageFileMetadata } | null {
+    const metadata = this.storageGetMetadata(id);
+    if (!metadata) return null;
+    const bytes = this.blobs.getFile(metadata.storageId);
+    if (!bytes) return null;
+    return { bytes, metadata };
+  }
+
+  storageListFiles(opts?: { limit?: number; prefix?: string }): StorageFileMetadata[] {
+    const limit = Math.max(1, Math.min(200, Math.floor(opts?.limit ?? 50)));
+    const prefix = typeof opts?.prefix === "string" && opts.prefix.length > 0 ? opts.prefix : null;
+    let rows: Array<{
+      id: string;
+      content_type: string;
+      size_bytes: number;
+      sha256: string;
+      access: string;
+      metadata_json: string | null;
+      owner_id: string | null;
+      created_at: number;
+    }>;
+    if (prefix) {
+      const escaped = prefix.replace(/[\\%_]/g, "\\$&");
+      rows = this.all(
+        `SELECT id, content_type, size_bytes, sha256, access, metadata_json, owner_id, created_at
+         FROM dev_storage_files
+         WHERE id LIKE ? ESCAPE '\\'
+         ORDER BY created_at DESC, id DESC
+         LIMIT ?`,
+        `${escaped}%`,
+        limit,
+      );
+    } else {
+      rows = this.all(
+        `SELECT id, content_type, size_bytes, sha256, access, metadata_json, owner_id, created_at
+         FROM dev_storage_files
+         ORDER BY created_at DESC, id DESC
+         LIMIT ?`,
+        limit,
+      );
+    }
+    return rows.map((r) => this.mapStorageFileRow(r));
+  }
+
+  storageDeleteFile(id: string): boolean {
+    const cleanId = typeof id === "string" ? id.trim() : "";
+    if (!cleanId) return false;
+    const existing = this.storageGetMetadata(cleanId);
+    if (!existing) return false;
+    this.run(`DELETE FROM dev_storage_files WHERE id = ?`, cleanId);
+    this.blobs.deleteFile(cleanId);
+    return true;
+  }
+
+  storageCreateMultipart(input: StorageCreateMultipartInput): MultipartUploadInit {
+    const uploadId = `mpu_${randomUUID().replace(/-/g, "")}`;
+    const contentType =
+      typeof input.contentType === "string" && input.contentType.trim().length > 0
+        ? input.contentType.trim()
+        : "application/octet-stream";
+    const access = normalizeStorageAccess(input.access);
+    const metadataJson =
+      input.metadata && typeof input.metadata === "object" && !Array.isArray(input.metadata)
+        ? JSON.stringify(input.metadata)
+        : null;
+    const ownerId =
+      typeof input.ownerId === "string" && input.ownerId.trim().length > 0
+        ? input.ownerId.trim()
+        : null;
+    const now = Date.now();
+
+    this.run(
+      `INSERT INTO dev_storage_multiparts
+        (upload_id, content_type, access, metadata_json, owner_id, expires_at, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      uploadId,
+      contentType,
+      access,
+      metadataJson,
+      ownerId,
+      input.expiresAt,
+      now,
+    );
+
+    return {
+      uploadId,
+      contentType,
+      maxPartBytes: DEFAULT_MAX_PART_BYTES,
+      expiresAt: input.expiresAt,
+    };
+  }
+
+  storageUploadPart(
+    uploadId: string,
+    partNumber: number,
+    bytes: Uint8Array,
+    maxStorageBytes?: number,
+  ): MultipartPartResult {
+    const cleanId = typeof uploadId === "string" ? uploadId.trim() : "";
+    if (!cleanId) {
+      throw new AndromedusError("invalid", "uploadId must be a non-empty string.");
+    }
+    if (!Number.isInteger(partNumber) || partNumber < 1 || partNumber > 10_000) {
+      throw new AndromedusError("invalid", "partNumber must be an integer between 1 and 10000.");
+    }
+    const mp = this.all<{ upload_id: string; expires_at: number }>(
+      `SELECT upload_id, expires_at FROM dev_storage_multiparts WHERE upload_id = ?`,
+      cleanId,
+    )[0];
+    if (!mp) {
+      throw new AndromedusError("not_found", `Multipart upload ${JSON.stringify(cleanId)} not found.`, {
+        status: 404,
+      });
+    }
+    if (Number(mp.expires_at) <= Date.now()) {
+      throw new AndromedusError("invalid", `Multipart upload ${JSON.stringify(cleanId)} has expired.`);
+    }
+
+    const buf = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+    if (maxStorageBytes !== undefined) {
+      const otherRow = this.all<{ total: number | null }>(
+        `SELECT SUM(size_bytes) AS total FROM dev_storage_multipart_parts WHERE upload_id = ? AND part_number != ?`,
+        cleanId,
+        partNumber,
+      )[0];
+      const pendingBytes = (Number(otherRow?.total ?? 0) || 0) + buf.byteLength;
+      const used = this.storageTotalBytes();
+      if (used + pendingBytes > maxStorageBytes) {
+        throw new AndromedusError(
+          "limit_exceeded",
+          `Storage quota exceeded (${used + pendingBytes} bytes > max ${maxStorageBytes} bytes).`,
+          { status: 429 },
+        );
+      }
+    }
+
+    const etag = sha256Hex(buf);
+    this.blobs.putPart(cleanId, partNumber, buf);
+    this.run(
+      `INSERT OR REPLACE INTO dev_storage_multipart_parts
+        (upload_id, part_number, etag, size_bytes)
+       VALUES (?, ?, ?, ?)`,
+      cleanId,
+      partNumber,
+      etag,
+      buf.byteLength,
+    );
+
+    return {
+      partNumber,
+      etag,
+      sizeBytes: buf.byteLength,
+    };
+  }
+
+  storageCompleteMultipart(
+    uploadId: string,
+    parts: ReadonlyArray<{ partNumber: number; etag: string }>,
+    maxStorageBytes?: number,
+  ): StorageFileMetadata {
+    const cleanId = typeof uploadId === "string" ? uploadId.trim() : "";
+    if (!cleanId) {
+      throw new AndromedusError("invalid", "uploadId must be a non-empty string.");
+    }
+    const mp = this.all<{
+      upload_id: string;
+      content_type: string;
+      access: string;
+      metadata_json: string | null;
+      owner_id: string | null;
+      expires_at: number;
+    }>(`SELECT * FROM dev_storage_multiparts WHERE upload_id = ?`, cleanId)[0];
+    if (!mp) {
+      throw new AndromedusError("not_found", `Multipart upload ${JSON.stringify(cleanId)} not found.`, {
+        status: 404,
+      });
+    }
+
+    const uploadedRows = this.all<{ part_number: number; etag: string; size_bytes: number }>(
+      `SELECT part_number, etag, size_bytes FROM dev_storage_multipart_parts WHERE upload_id = ? ORDER BY part_number ASC`,
+      cleanId,
+    );
+
+    let orderedParts = uploadedRows;
+    if (Array.isArray(parts) && parts.length > 0) {
+      const byPart = new Map(uploadedRows.map((r) => [Number(r.part_number), r]));
+      const sortedReq = [...parts].sort((a, b) => a.partNumber - b.partNumber);
+      orderedParts = sortedReq.map((req) => {
+        const found = byPart.get(req.partNumber);
+        if (!found) {
+          throw new AndromedusError("invalid", `Multipart part ${req.partNumber} has not been uploaded.`);
+        }
+        if (req.etag && found.etag !== req.etag) {
+          throw new AndromedusError("conflict", `Multipart part ${req.partNumber} etag mismatch.`, {
+            status: 409,
+          });
+        }
+        return found;
+      });
+    }
+
+    if (orderedParts.length === 0) {
+      throw new AndromedusError("invalid", "Cannot complete multipart upload with zero parts.");
+    }
+
+    const chunks: Uint8Array[] = [];
+    let totalBytes = 0;
+    for (const part of orderedParts) {
+      const data = this.blobs.getPart(cleanId, Number(part.part_number));
+      if (!data) {
+        throw new AndromedusError("not_found", `Multipart part ${part.part_number} data missing.`, {
+          status: 404,
+        });
+      }
+      chunks.push(data);
+      totalBytes += data.byteLength;
+    }
+
+    const combined = new Uint8Array(totalBytes);
+    let offset = 0;
+    for (const chunk of chunks) {
+      combined.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+
+    let metadata: Record<string, unknown> | undefined;
+    if (mp.metadata_json) {
+      try {
+        const parsed = JSON.parse(mp.metadata_json);
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          metadata = parsed as Record<string, unknown>;
+        }
+      } catch {
+        // Ignore
+      }
+    }
+
+    const stored = this.storagePutFile({
+      bytes: combined,
+      contentType: mp.content_type,
+      access: normalizeStorageAccess(mp.access as StorageAccess),
+      metadata,
+      ownerId: mp.owner_id,
+      maxStorageBytes,
+    });
+
+    this.run(`DELETE FROM dev_storage_multipart_parts WHERE upload_id = ?`, cleanId);
+    this.run(`DELETE FROM dev_storage_multiparts WHERE upload_id = ?`, cleanId);
+    this.blobs.deleteUploadParts(cleanId);
+
+    return stored;
+  }
+
+  storageAbortMultipart(uploadId: string): boolean {
+    const cleanId = typeof uploadId === "string" ? uploadId.trim() : "";
+    if (!cleanId) return false;
+    const mp = this.all<{ upload_id: string }>(
+      `SELECT upload_id FROM dev_storage_multiparts WHERE upload_id = ?`,
+      cleanId,
+    )[0];
+    if (!mp) return false;
+    this.run(`DELETE FROM dev_storage_multipart_parts WHERE upload_id = ?`, cleanId);
+    this.run(`DELETE FROM dev_storage_multiparts WHERE upload_id = ?`, cleanId);
+    this.blobs.deleteUploadParts(cleanId);
+    return true;
+  }
+
   close(): void {
     if (this.closed) return;
     this.closed = true;
@@ -2686,6 +4062,34 @@ interface StoredCdcDedupRow {
   createdAt: number;
 }
 
+interface StoredJsonSnapshotRow {
+  id: string;
+  label: string | null;
+  schemaVersion: number;
+  tableCount: number;
+  rowCount: number;
+  sizeBytes: number;
+  payloadJson: string;
+  createdAt: number;
+}
+
+interface StoredJsonMultipartRow {
+  uploadId: string;
+  contentType: string;
+  access: StorageAccess;
+  metadata?: Record<string, unknown>;
+  ownerId: string | null;
+  expiresAt: number;
+  createdAt: number;
+}
+
+interface StoredJsonMultipartPartRow {
+  uploadId: string;
+  partNumber: number;
+  etag: string;
+  sizeBytes: number;
+}
+
 interface JsonStorageSnapshot {
   version: 1;
   nextLogId: number;
@@ -2707,6 +4111,11 @@ interface JsonStorageSnapshot {
   changeLog: StoredChangeLogRow[];
   cdcCursors: StoredCdcCursor[];
   cdcDedup: StoredCdcDedupRow[];
+  schemaHistory: SchemaHistoryEntry[];
+  snapshots: StoredJsonSnapshotRow[];
+  storageFiles: StorageFileMetadata[];
+  storageMultiparts: StoredJsonMultipartRow[];
+  storageMultipartParts: StoredJsonMultipartPartRow[];
 }
 
 function emptyJsonSnapshot(): JsonStorageSnapshot {
@@ -2731,6 +4140,11 @@ function emptyJsonSnapshot(): JsonStorageSnapshot {
     changeLog: [],
     cdcCursors: [],
     cdcDedup: [],
+    schemaHistory: [],
+    snapshots: [],
+    storageFiles: [],
+    storageMultiparts: [],
+    storageMultipartParts: [],
   };
 }
 
@@ -2751,12 +4165,14 @@ class JsonDevStorage implements DevStorage {
   readonly backend = "json" as const;
   readonly path: string;
   private data: JsonStorageSnapshot;
+  private readonly blobs: LocalBlobStore;
   private readonly txLocal = new AsyncLocalStorage<boolean>();
   private txQueue: Promise<void> = Promise.resolve();
   private inTransaction = false;
 
   constructor(filePath: string) {
     this.path = filePath;
+    this.blobs = new LocalBlobStore(filePath);
     this.data = emptyJsonSnapshot();
     if (filePath !== ":memory:" && existsSync(filePath)) {
       try {
@@ -3189,6 +4605,25 @@ class JsonDevStorage implements DevStorage {
       .map((s) => ({ ...s }));
   }
 
+  workflowGetStep(hub: string, instanceId: string, stepName: string): StoredWorkflowStepRow | null {
+    const found = this.data.workflowSteps.find(
+      (s) => s.hub === hub && s.instanceId === instanceId && s.stepName === stepName,
+    );
+    return found ? { ...found } : null;
+  }
+
+  workflowUpsertStep(row: StoredWorkflowStepRow): void {
+    const idx = this.data.workflowSteps.findIndex(
+      (s) => s.hub === row.hub && s.instanceId === row.instanceId && s.stepName === row.stepName,
+    );
+    if (idx !== -1) {
+      this.data.workflowSteps[idx] = { ...row };
+    } else {
+      this.data.workflowSteps.push({ ...row });
+    }
+    this.persist();
+  }
+
   workflowInsertEvent(hub: string, instanceId: string, eventType: string, payloadJson: string, now: number): number {
     const id = this.data.nextWorkflowEventId++;
     this.data.workflowEvents.push({
@@ -3291,9 +4726,35 @@ class JsonDevStorage implements DevStorage {
     }
   }
 
-  appApplySchema(snapshot: SchemaSnapshot): AppApplySchemaResult {
+  appApplySchema(snapshot: SchemaSnapshot, opts?: AppApplySchemaOptions): AppApplySchemaResult {
     const prev = this.data.appSchema;
-    const diff = diffSchemas(prev.snapshot, snapshot, "sqlite");
+    if (opts?.expectedVersion !== undefined) {
+      if (
+        typeof opts.expectedVersion !== "number" ||
+        !Number.isInteger(opts.expectedVersion) ||
+        opts.expectedVersion < 0
+      ) {
+        throw new AndromedusError("invalid", "expectedVersion must be a non-negative integer.");
+      }
+      if (opts.expectedVersion !== prev.version) {
+        throw new AndromedusError(
+          "conflict",
+          `Schema version conflict: expected version ${opts.expectedVersion}, but current version is ${prev.version}.`,
+          { status: 409, details: { expectedVersion: opts.expectedVersion, currentVersion: prev.version } },
+        );
+      }
+    }
+
+    const compatibility = validateSchemaCompatibility(prev.snapshot, snapshot);
+    if (!compatibility.safe && !opts?.allowBreaking) {
+      throw new AndromedusError(
+        "conflict",
+        "Breaking schema migration blocked (pass allowBreaking: true to override).",
+        { status: 409, details: { compatibility } },
+      );
+    }
+
+    const diff = diffSchemas(prev.snapshot, snapshot, "sqlite", { includeFts: false });
 
     for (const tableName of Object.keys(snapshot.tables)) {
       if (!this.data.appTables[tableName]) {
@@ -3316,15 +4777,323 @@ class JsonDevStorage implements DevStorage {
       snapshot: structuredClone(snapshot),
       updatedAt: now,
     };
+
+    const historyEntry: SchemaHistoryEntry = {
+      version: nextVersion,
+      appliedAt: now,
+      level: compatibility.level,
+      statements: [...diff.statements],
+      warnings: [...diff.warnings],
+      snapshot: structuredClone(snapshot) as unknown as Record<string, unknown>,
+    };
+    const existingIdx = this.data.schemaHistory.findIndex((h) => h.version === nextVersion);
+    if (existingIdx !== -1) {
+      this.data.schemaHistory[existingIdx] = historyEntry;
+    } else {
+      this.data.schemaHistory.push(historyEntry);
+    }
+
     this.persist();
 
     return {
       version: nextVersion,
+      compatibility,
       appliedStatements: diff.statements,
       warnings: diff.warnings,
       destructiveChanges: diff.destructiveChanges,
       tables: Object.keys(snapshot.tables).sort(),
     };
+  }
+
+  appGetSchemaHistory(limit = 50): SchemaHistoryEntry[] {
+    const capped = Math.max(1, Math.min(200, Math.floor(limit)));
+    return [...this.data.schemaHistory]
+      .sort((a, b) => b.version - a.version)
+      .slice(0, capped)
+      .map((h) => structuredClone(h));
+  }
+
+  appCreateSnapshot(label?: string): SnapshotMetadata {
+    let cleanLabel: string | null = null;
+    if (label !== undefined && label !== null) {
+      if (typeof label !== "string" || label.trim().length > 128) {
+        throw new AndromedusError("invalid", "Snapshot label must be a string up to 128 characters.");
+      }
+      cleanLabel = label.trim() || null;
+    }
+
+    const rec = this.data.appSchema;
+    const schemaVersion = rec.version;
+    const schemaSnapshot = rec.snapshot ? structuredClone(rec.snapshot) : null;
+    const tablesData: Record<string, Record<string, unknown>[]> = {};
+    let tableCount = 0;
+    let rowCount = 0;
+
+    if (schemaSnapshot) {
+      for (const tableName of Object.keys(schemaSnapshot.tables).sort()) {
+        validateTableName(tableName);
+        const rows = (this.data.appTables[tableName] ?? []).map((r) => structuredClone(r));
+        tablesData[tableName] = rows;
+        tableCount += 1;
+        rowCount += rows.length;
+      }
+    }
+
+    const payloadJson = JSON.stringify({
+      schemaVersion,
+      snapshot: schemaSnapshot,
+      tables: tablesData,
+    });
+    const sizeBytes = Buffer.byteLength(payloadJson, "utf8");
+    const id = `snap_${randomUUID().replace(/-/g, "").slice(0, 16)}`;
+    const createdAt = Date.now();
+
+    this.data.snapshots.push({
+      id,
+      label: cleanLabel,
+      schemaVersion,
+      tableCount,
+      rowCount,
+      sizeBytes,
+      payloadJson,
+      createdAt,
+    });
+
+    if (this.data.snapshots.length > MAX_RETAINED_SNAPSHOTS) {
+      this.data.snapshots = this.data.snapshots.slice(-MAX_RETAINED_SNAPSHOTS);
+    }
+
+    this.persist();
+
+    return {
+      id,
+      label: cleanLabel,
+      schemaVersion,
+      tableCount,
+      rowCount,
+      sizeBytes,
+      createdAt,
+    };
+  }
+
+  appListSnapshots(limit = 25): SnapshotMetadata[] {
+    const capped = Math.max(1, Math.min(100, Math.floor(limit)));
+    return [...this.data.snapshots]
+      .reverse()
+      .sort((a, b) => b.createdAt - a.createdAt)
+      .slice(0, capped)
+      .map((s) => ({
+        id: s.id,
+        label: s.label,
+        schemaVersion: s.schemaVersion,
+        tableCount: s.tableCount,
+        rowCount: s.rowCount,
+        sizeBytes: s.sizeBytes,
+        createdAt: s.createdAt,
+      }));
+  }
+
+  appRestoreSnapshot(snapshotId: string): AppRestoreSnapshotResult {
+    if (typeof snapshotId !== "string" || snapshotId.trim().length === 0) {
+      throw new AndromedusError("invalid", "appRestoreSnapshot requires a non-empty snapshotId.");
+    }
+    const cleanId = snapshotId.trim();
+    const snapRow = this.data.snapshots.find((s) => s.id === cleanId);
+    if (!snapRow) {
+      throw new AndromedusError("not_found", `Snapshot ${JSON.stringify(cleanId)} not found.`, { status: 404 });
+    }
+
+    let parsed: {
+      schemaVersion?: number;
+      snapshot?: SchemaSnapshot | null;
+      tables?: Record<string, Record<string, unknown>[]>;
+    };
+    try {
+      parsed = JSON.parse(snapRow.payloadJson) as typeof parsed;
+    } catch {
+      throw new AndromedusError("invalid", `Snapshot ${JSON.stringify(cleanId)} payload is corrupted.`);
+    }
+
+    const backup = structuredClone(this.data);
+    const wasInTx = this.inTransaction;
+    this.inTransaction = true;
+    const restoredTables: string[] = [];
+    let restoredRows = 0;
+    const restoredChanges: RowChange[] = [];
+    const ts = Date.now();
+
+    try {
+      if (parsed.snapshot) {
+        this.appApplySchema(parsed.snapshot, { allowBreaking: true });
+      }
+
+      const tablesMap = parsed.tables && typeof parsed.tables === "object" ? parsed.tables : {};
+      for (const [tableName, rows] of Object.entries(tablesMap)) {
+        validateTableName(tableName);
+        if (!this.data.appTables[tableName]) {
+          this.data.appTables[tableName] = [];
+        }
+        const beforeRows = this.data.appTables[tableName]!.map((r) => structuredClone(r));
+        const beforeById = new Map<string, Record<string, unknown>>();
+        for (const r of beforeRows) {
+          if (typeof r._id === "string") beforeById.set(r._id, r);
+        }
+
+        this.data.appTables[tableName] = [];
+        restoredTables.push(tableName);
+
+        const afterIds = new Set<string>();
+        if (Array.isArray(rows)) {
+          for (const row of rows) {
+            if (!row || typeof row !== "object" || Array.isArray(row)) continue;
+            const inserted = this.appInsert(tableName, row);
+            restoredRows += 1;
+            const rowId = String(inserted._id);
+            afterIds.add(rowId);
+            const prev = beforeById.get(rowId) ?? null;
+            restoredChanges.push({
+              table: tableName,
+              op: prev ? "update" : "insert",
+              id: rowId,
+              before: prev,
+              after: inserted,
+              ts,
+            });
+          }
+        }
+        for (const [oldId, oldRow] of beforeById.entries()) {
+          if (!afterIds.has(oldId)) {
+            restoredChanges.push({
+              table: tableName,
+              op: "delete",
+              id: oldId,
+              before: oldRow,
+              after: null,
+              ts,
+            });
+          }
+        }
+      }
+
+      if (restoredChanges.length > 0) {
+        this.appRecordChanges(restoredChanges, { source: "snapshot_restore" });
+      }
+
+      this.inTransaction = wasInTx;
+      this.persist();
+    } catch (err) {
+      this.data = backup;
+      this.inTransaction = wasInTx;
+      throw err;
+    }
+
+    return {
+      ok: true,
+      snapshotId: cleanId,
+      restoredTables: restoredTables.sort(),
+      restoredRows,
+      schemaVersion: parsed.schemaVersion ?? snapRow.schemaVersion,
+      restoredChanges,
+    };
+  }
+
+  appSearch(table: string, opts: AppSearchOptions): AppSearchResult {
+    const { rows, snap } = this.ensureJsonTable(table);
+    if (!opts || typeof opts !== "object") {
+      throw new AndromedusError("invalid", "appSearch requires options.");
+    }
+    if (typeof opts.query !== "string") {
+      throw new AndromedusError("invalid", "appSearch requires a string query.");
+    }
+    const limit = Math.max(1, Math.min(200, Math.floor(opts.limit ?? 20)));
+    const searchIndex = snap?.searchIndexes?.find(
+      (si) => si.name.toLowerCase() === opts.indexName.toLowerCase(),
+    );
+    if (!searchIndex && !opts.searchField) {
+      throw new AndromedusError(
+        "not_found",
+        `Search index "${opts.indexName}" not found on table "${table}".`,
+        { status: 404 },
+      );
+    }
+    const resolvedSearchField = opts.searchField ?? searchIndex!.searchField;
+    const normalizedFilter = validateIndexFilter(
+      table,
+      snap,
+      opts.filter,
+      searchIndex?.filterFields,
+    );
+
+    const candidates =
+      Object.keys(normalizedFilter).length > 0
+        ? rows.filter((r) => matchesWhere(r, normalizedFilter)).map((r) => structuredClone(r))
+        : rows.map((r) => structuredClone(r));
+    const items = rankFullTextRows(candidates, resolvedSearchField, opts.query, limit);
+    return { items, engine: "token" };
+  }
+
+  appVectorSearch(
+    table: string,
+    opts: AppVectorSearchOptions,
+  ): Array<VectorSearchHit<Record<string, unknown>>> {
+    const { rows, snap } = this.ensureJsonTable(table);
+    if (!opts || typeof opts !== "object") {
+      throw new AndromedusError("invalid", "appVectorSearch requires options.");
+    }
+    if (!Array.isArray(opts.vector) || opts.vector.length === 0) {
+      throw new AndromedusError("invalid", "appVectorSearch requires a non-empty numeric vector.");
+    }
+    for (let i = 0; i < opts.vector.length; i++) {
+      if (typeof opts.vector[i] !== "number" || !Number.isFinite(opts.vector[i])) {
+        throw new AndromedusError("invalid", `Vector element at index ${i} must be a finite number.`);
+      }
+    }
+    const metric: VectorMetric = opts.metric ?? "cosine";
+    if (metric !== "cosine" && metric !== "dot" && metric !== "euclidean") {
+      throw new AndromedusError("invalid", `Invalid vector similarity metric ${JSON.stringify(metric)}.`);
+    }
+    const limit = Math.max(1, Math.min(200, Math.floor(opts.limit ?? 10)));
+    if (opts.minScore !== undefined && (typeof opts.minScore !== "number" || !Number.isFinite(opts.minScore))) {
+      throw new AndromedusError("invalid", "minScore must be a finite number.");
+    }
+
+    const vectorIndex = snap?.vectorIndexes?.find(
+      (vi) => vi.name.toLowerCase() === opts.indexName.toLowerCase(),
+    );
+    if (!vectorIndex) {
+      throw new AndromedusError(
+        "not_found",
+        `Vector index "${opts.indexName}" not found on table "${table}".`,
+        { status: 404 },
+      );
+    }
+    if (opts.vector.length !== vectorIndex.dimensions) {
+      throw new AndromedusError(
+        "invalid",
+        `Query vector length (${opts.vector.length}) does not match vector index "${vectorIndex.name}" dimensions (${vectorIndex.dimensions}).`,
+      );
+    }
+
+    const normalizedFilter = validateIndexFilter(
+      table,
+      snap,
+      opts.filter,
+      vectorIndex.filterFields,
+    );
+    const candidates =
+      Object.keys(normalizedFilter).length > 0
+        ? rows.filter((r) => matchesWhere(r, normalizedFilter)).map((r) => structuredClone(r))
+        : rows.map((r) => structuredClone(r));
+
+    return scoreVectorCandidates(
+      candidates,
+      vectorIndex.vectorField,
+      vectorIndex.dimensions,
+      opts.vector,
+      metric,
+      limit,
+      opts.minScore,
+    );
   }
 
   appGetSchema(): AppSchemaInfo {
@@ -3733,6 +5502,286 @@ class JsonDevStorage implements DevStorage {
       tables,
       kv,
     };
+  }
+
+  // -------------------------------------------------------------------------
+  // Phase 4: Built-In File Storage (JSON metadata + LocalBlobStore bytes)
+  // -------------------------------------------------------------------------
+
+  storageTotalBytes(): number {
+    return this.data.storageFiles.reduce((acc, f) => acc + f.sizeBytes, 0);
+  }
+
+  storagePutFile(input: StoragePutFileInput): StorageFileMetadata {
+    const bytes =
+      input.bytes instanceof Uint8Array ? input.bytes : new Uint8Array(input.bytes);
+    if (input.maxStorageBytes !== undefined) {
+      const used = this.storageTotalBytes();
+      if (used + bytes.byteLength > input.maxStorageBytes) {
+        throw new AndromedusError(
+          "limit_exceeded",
+          `Storage quota exceeded (${used + bytes.byteLength} bytes > max ${input.maxStorageBytes} bytes).`,
+          { status: 429 },
+        );
+      }
+    }
+    const storageId =
+      typeof input.id === "string" && input.id.trim().length > 0
+        ? input.id.trim()
+        : `st_${randomUUID().replace(/-/g, "")}`;
+    const contentType =
+      typeof input.contentType === "string" && input.contentType.trim().length > 0
+        ? input.contentType.trim()
+        : "application/octet-stream";
+    const access = normalizeStorageAccess(input.access);
+    const sha256 = sha256Hex(bytes);
+    const ownerId =
+      typeof input.ownerId === "string" && input.ownerId.trim().length > 0
+        ? input.ownerId.trim()
+        : null;
+    const createdAt = Date.now();
+
+    const meta: StorageFileMetadata = {
+      storageId,
+      contentType,
+      sizeBytes: bytes.byteLength,
+      sha256,
+      access,
+      ...(input.metadata !== undefined ? { metadata: structuredClone(input.metadata) } : {}),
+      ownerId,
+      createdAt,
+    };
+
+    this.blobs.putFile(storageId, bytes);
+    const idx = this.data.storageFiles.findIndex((f) => f.storageId === storageId);
+    if (idx !== -1) {
+      this.data.storageFiles[idx] = meta;
+    } else {
+      this.data.storageFiles.push(meta);
+    }
+    this.persist();
+    return structuredClone(meta);
+  }
+
+  storageGetMetadata(id: string): StorageFileMetadata | null {
+    const cleanId = typeof id === "string" ? id.trim() : "";
+    if (!cleanId) return null;
+    const found = this.data.storageFiles.find((f) => f.storageId === cleanId);
+    return found ? structuredClone(found) : null;
+  }
+
+  storageGetFile(id: string): { bytes: Uint8Array; metadata: StorageFileMetadata } | null {
+    const metadata = this.storageGetMetadata(id);
+    if (!metadata) return null;
+    const bytes = this.blobs.getFile(metadata.storageId);
+    if (!bytes) return null;
+    return { bytes, metadata };
+  }
+
+  storageListFiles(opts?: { limit?: number; prefix?: string }): StorageFileMetadata[] {
+    const limit = Math.max(1, Math.min(200, Math.floor(opts?.limit ?? 50)));
+    const prefix = typeof opts?.prefix === "string" && opts.prefix.length > 0 ? opts.prefix : null;
+    return this.data.storageFiles
+      .filter((f) => (prefix ? f.storageId.startsWith(prefix) : true))
+      .sort((a, b) => (b.createdAt !== a.createdAt ? b.createdAt - a.createdAt : b.storageId.localeCompare(a.storageId)))
+      .slice(0, limit)
+      .map((f) => structuredClone(f));
+  }
+
+  storageDeleteFile(id: string): boolean {
+    const cleanId = typeof id === "string" ? id.trim() : "";
+    if (!cleanId) return false;
+    const before = this.data.storageFiles.length;
+    this.data.storageFiles = this.data.storageFiles.filter((f) => f.storageId !== cleanId);
+    if (this.data.storageFiles.length === before) return false;
+    this.blobs.deleteFile(cleanId);
+    this.persist();
+    return true;
+  }
+
+  storageCreateMultipart(input: StorageCreateMultipartInput): MultipartUploadInit {
+    const uploadId = `mpu_${randomUUID().replace(/-/g, "")}`;
+    const contentType =
+      typeof input.contentType === "string" && input.contentType.trim().length > 0
+        ? input.contentType.trim()
+        : "application/octet-stream";
+    const access = normalizeStorageAccess(input.access);
+    const ownerId =
+      typeof input.ownerId === "string" && input.ownerId.trim().length > 0
+        ? input.ownerId.trim()
+        : null;
+
+    this.data.storageMultiparts.push({
+      uploadId,
+      contentType,
+      access,
+      ...(input.metadata !== undefined ? { metadata: structuredClone(input.metadata) } : {}),
+      ownerId,
+      expiresAt: input.expiresAt,
+      createdAt: Date.now(),
+    });
+    this.persist();
+
+    return {
+      uploadId,
+      contentType,
+      maxPartBytes: DEFAULT_MAX_PART_BYTES,
+      expiresAt: input.expiresAt,
+    };
+  }
+
+  storageUploadPart(
+    uploadId: string,
+    partNumber: number,
+    bytes: Uint8Array,
+    maxStorageBytes?: number,
+  ): MultipartPartResult {
+    const cleanId = typeof uploadId === "string" ? uploadId.trim() : "";
+    if (!cleanId) {
+      throw new AndromedusError("invalid", "uploadId must be a non-empty string.");
+    }
+    if (!Number.isInteger(partNumber) || partNumber < 1 || partNumber > 10_000) {
+      throw new AndromedusError("invalid", "partNumber must be an integer between 1 and 10000.");
+    }
+    const mp = this.data.storageMultiparts.find((m) => m.uploadId === cleanId);
+    if (!mp) {
+      throw new AndromedusError("not_found", `Multipart upload ${JSON.stringify(cleanId)} not found.`, {
+        status: 404,
+      });
+    }
+    if (mp.expiresAt <= Date.now()) {
+      throw new AndromedusError("invalid", `Multipart upload ${JSON.stringify(cleanId)} has expired.`);
+    }
+
+    const buf = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+    if (maxStorageBytes !== undefined) {
+      const otherBytes = this.data.storageMultipartParts
+        .filter((p) => p.uploadId === cleanId && p.partNumber !== partNumber)
+        .reduce((acc, p) => acc + p.sizeBytes, 0);
+      const used = this.storageTotalBytes();
+      if (used + otherBytes + buf.byteLength > maxStorageBytes) {
+        throw new AndromedusError(
+          "limit_exceeded",
+          `Storage quota exceeded (${used + otherBytes + buf.byteLength} bytes > max ${maxStorageBytes} bytes).`,
+          { status: 429 },
+        );
+      }
+    }
+
+    const etag = sha256Hex(buf);
+    this.blobs.putPart(cleanId, partNumber, buf);
+    const idx = this.data.storageMultipartParts.findIndex(
+      (p) => p.uploadId === cleanId && p.partNumber === partNumber,
+    );
+    const row: StoredJsonMultipartPartRow = {
+      uploadId: cleanId,
+      partNumber,
+      etag,
+      sizeBytes: buf.byteLength,
+    };
+    if (idx !== -1) {
+      this.data.storageMultipartParts[idx] = row;
+    } else {
+      this.data.storageMultipartParts.push(row);
+    }
+    this.persist();
+
+    return {
+      partNumber,
+      etag,
+      sizeBytes: buf.byteLength,
+    };
+  }
+
+  storageCompleteMultipart(
+    uploadId: string,
+    parts: ReadonlyArray<{ partNumber: number; etag: string }>,
+    maxStorageBytes?: number,
+  ): StorageFileMetadata {
+    const cleanId = typeof uploadId === "string" ? uploadId.trim() : "";
+    if (!cleanId) {
+      throw new AndromedusError("invalid", "uploadId must be a non-empty string.");
+    }
+    const mp = this.data.storageMultiparts.find((m) => m.uploadId === cleanId);
+    if (!mp) {
+      throw new AndromedusError("not_found", `Multipart upload ${JSON.stringify(cleanId)} not found.`, {
+        status: 404,
+      });
+    }
+
+    const uploadedRows = this.data.storageMultipartParts
+      .filter((p) => p.uploadId === cleanId)
+      .sort((a, b) => a.partNumber - b.partNumber);
+
+    let orderedParts = uploadedRows;
+    if (Array.isArray(parts) && parts.length > 0) {
+      const byPart = new Map(uploadedRows.map((p) => [p.partNumber, p]));
+      const sortedReq = [...parts].sort((a, b) => a.partNumber - b.partNumber);
+      orderedParts = sortedReq.map((req) => {
+        const found = byPart.get(req.partNumber);
+        if (!found) {
+          throw new AndromedusError("invalid", `Multipart part ${req.partNumber} has not been uploaded.`);
+        }
+        if (req.etag && found.etag !== req.etag) {
+          throw new AndromedusError("conflict", `Multipart part ${req.partNumber} etag mismatch.`, {
+            status: 409,
+          });
+        }
+        return found;
+      });
+    }
+
+    if (orderedParts.length === 0) {
+      throw new AndromedusError("invalid", "Cannot complete multipart upload with zero parts.");
+    }
+
+    const chunks: Uint8Array[] = [];
+    let totalBytes = 0;
+    for (const part of orderedParts) {
+      const data = this.blobs.getPart(cleanId, part.partNumber);
+      if (!data) {
+        throw new AndromedusError("not_found", `Multipart part ${part.partNumber} data missing.`, {
+          status: 404,
+        });
+      }
+      chunks.push(data);
+      totalBytes += data.byteLength;
+    }
+
+    const combined = new Uint8Array(totalBytes);
+    let offset = 0;
+    for (const chunk of chunks) {
+      combined.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+
+    const stored = this.storagePutFile({
+      bytes: combined,
+      contentType: mp.contentType,
+      access: mp.access,
+      metadata: mp.metadata,
+      ownerId: mp.ownerId,
+      maxStorageBytes,
+    });
+
+    this.data.storageMultipartParts = this.data.storageMultipartParts.filter((p) => p.uploadId !== cleanId);
+    this.data.storageMultiparts = this.data.storageMultiparts.filter((m) => m.uploadId !== cleanId);
+    this.blobs.deleteUploadParts(cleanId);
+    this.persist();
+
+    return stored;
+  }
+
+  storageAbortMultipart(uploadId: string): boolean {
+    const cleanId = typeof uploadId === "string" ? uploadId.trim() : "";
+    if (!cleanId) return false;
+    const before = this.data.storageMultiparts.length;
+    this.data.storageMultiparts = this.data.storageMultiparts.filter((m) => m.uploadId !== cleanId);
+    if (this.data.storageMultiparts.length === before) return false;
+    this.data.storageMultipartParts = this.data.storageMultipartParts.filter((p) => p.uploadId !== cleanId);
+    this.blobs.deleteUploadParts(cleanId);
+    this.persist();
+    return true;
   }
 
   close(): void {

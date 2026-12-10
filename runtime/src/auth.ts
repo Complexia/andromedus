@@ -35,6 +35,13 @@ export async function sha256Hex(input: string): Promise<string> {
   return bytesToHex(new Uint8Array(digest));
 }
 
+export async function sha256HexBytes(bytes: Uint8Array): Promise<string> {
+  const copy = new Uint8Array(bytes.byteLength);
+  copy.set(bytes);
+  const digest = await crypto.subtle.digest("SHA-256", copy);
+  return bytesToHex(new Uint8Array(digest));
+}
+
 const BASE64URL_RE = /^[A-Za-z0-9_-]*$/;
 
 export function base64UrlEncodeBytes(bytes: Uint8Array): string {
@@ -285,6 +292,70 @@ export async function signHs256Jwt(
   return `${signingInput}.${base64UrlEncodeBytes(sigBytes)}`;
 }
 
+/**
+ * Signs a compact HMAC-SHA256 token (`<payloadB64>.<sigB64>`) for signed storage
+ * upload/download URLs and external workflow callbacks.
+ */
+export async function signHmacToken(payload: Record<string, unknown>, secret: string): Promise<string> {
+  if (!secret) {
+    throw new LiveError("unavailable", "Signing secret is not configured.", 503);
+  }
+  const payloadB64 = base64UrlEncodeString(JSON.stringify(payload));
+  const sigBytes = await computeHmacSha256(secret, encoder.encode(payloadB64));
+  return `${payloadB64}.${base64UrlEncodeBytes(sigBytes)}`;
+}
+
+/**
+ * Verifies a compact HMAC-SHA256 token signed by `signHmacToken`, validating
+ * signature integrity and optional `exp` (epoch ms) expiration.
+ */
+export async function verifyHmacToken<T extends Record<string, unknown>>(
+  token: string,
+  secret: string,
+  nowMs = Date.now(),
+): Promise<T> {
+  if (typeof token !== "string" || token.trim().length === 0) {
+    throw new LiveError("unauthorized", "Missing signed token.", 401);
+  }
+  if (!secret) {
+    throw new LiveError("unavailable", "Signing secret is not configured.", 503);
+  }
+  const parts = token.trim().split(".");
+  if (parts.length !== 2 || !parts[0] || !parts[1]) {
+    throw new LiveError("unauthorized", "Malformed signed token.", 401);
+  }
+  const [payloadB64, sigB64] = parts as [string, string];
+  const expectedSig = await computeHmacSha256(secret, encoder.encode(payloadB64));
+  let providedSig: Uint8Array;
+  try {
+    providedSig = base64UrlDecodeToBytes(sigB64);
+  } catch {
+    throw new LiveError("unauthorized", "Invalid signed token signature encoding.", 401);
+  }
+  if (!timingSafeEqual(expectedSig, providedSig)) {
+    throw new LiveError("unauthorized", "Invalid signed token signature.", 401);
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(base64UrlDecodeString(payloadB64));
+  } catch {
+    throw new LiveError("unauthorized", "Invalid signed token payload.", 401);
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new LiveError("unauthorized", "Invalid signed token payload.", 401);
+  }
+  const obj = parsed as Record<string, unknown>;
+  if (obj.exp !== undefined) {
+    if (typeof obj.exp !== "number" || !Number.isFinite(obj.exp)) {
+      throw new LiveError("unauthorized", "Invalid signed token expiration.", 401);
+    }
+    if (nowMs >= obj.exp) {
+      throw new LiveError("unauthorized", "Signed token has expired.", 401);
+    }
+  }
+  return obj as T;
+}
+
 export interface VerifiedJwtResult {
   user: LiveUser;
   expiresAt: number | null;
@@ -505,10 +576,10 @@ export function buildCorsHeaders(origin: string | null, allowedOrigins: string[]
   } else if (!origin && allowedOrigins.includes("*")) {
     headers.set("access-control-allow-origin", "*");
   }
-  headers.set("access-control-allow-methods", "GET, POST, OPTIONS");
+  headers.set("access-control-allow-methods", "GET, POST, PUT, DELETE, OPTIONS");
   headers.set(
     "access-control-allow-headers",
-    "Authorization, Content-Type, X-Andromedus-Key, X-Andromedus-Publishable-Key, X-Durango-Live-Key, X-Durango-Publishable-Key",
+    "Authorization, Content-Type, X-Andromedus-Key, X-Andromedus-Publishable-Key, X-Andromedus-Callback-Token, X-Durango-Live-Key, X-Durango-Publishable-Key",
   );
   headers.set("access-control-max-age", "86400");
   return headers;

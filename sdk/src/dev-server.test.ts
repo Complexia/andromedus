@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -1505,6 +1506,681 @@ export const moveRoom = mutation({
     } finally {
       wsClient.disconnect();
       await dev.close();
+    }
+  });
+
+  test("Phase 4 E2E: schema fencing & history, snapshots restore + WS invalidation, /db/search & /db/vector-search", async () => {
+    const dev = await startLocalDevServer({
+      port: 0,
+      project: "phase4-search-snap",
+      dbPath: ":memory:",
+      tickIntervalMs: 0,
+      functionsDir: false,
+    });
+
+    const base = `${dev.url}/v1/projects/${dev.project}`;
+    const secHeaders = {
+      Authorization: `Bearer ${dev.credentials.secretKey}`,
+      "Content-Type": "application/json",
+    };
+
+    const wsClient = createLiveClient({
+      url: dev.url,
+      project: dev.project,
+      publishableKey: dev.credentials.publishableKey,
+      pingIntervalMs: 0,
+      idleCloseMs: 60_000,
+    });
+
+    try {
+      const schemaV1 = {
+        version: 1,
+        tables: {
+          docs: {
+            name: "docs",
+            columns: [
+              { name: "title", kind: "string", sqlType: "TEXT", optional: false, nullable: false, jsonSchema: { type: "string" } },
+              { name: "body", kind: "string", sqlType: "TEXT", optional: false, nullable: false, jsonSchema: { type: "string" } },
+              { name: "org", kind: "string", sqlType: "TEXT", optional: false, nullable: false, jsonSchema: { type: "string" } },
+              { name: "embedding", kind: "array", sqlType: "JSON", optional: false, nullable: false, jsonSchema: { type: "array" } },
+            ],
+            indexes: [{ name: "by_org", fields: ["org"], unique: false }],
+            searchIndexes: [{ name: "search_body", searchField: "body", filterFields: ["org"] }],
+            vectorIndexes: [{ name: "vec_embedding", vectorField: "embedding", dimensions: 3, filterFields: ["org"] }],
+          },
+        },
+      };
+
+      // 1. Apply v1 with expectedVersion = 0
+      const apply1Res = await fetch(`${base}/schema/apply`, {
+        method: "POST",
+        headers: secHeaders,
+        body: JSON.stringify({ snapshot: schemaV1, expectedVersion: 0 }),
+      });
+      expect(apply1Res.status).toBe(200);
+      const apply1 = (await apply1Res.json()) as { version: number; compatibility: { level: string; safe: boolean } };
+      expect(apply1.version).toBe(1);
+      expect(apply1.compatibility.safe).toBe(true);
+
+      // 2. Wrong expectedVersion -> 409 conflict
+      const conflictVerRes = await fetch(`${base}/schema/apply`, {
+        method: "POST",
+        headers: secHeaders,
+        body: JSON.stringify({ snapshot: schemaV1, expectedVersion: 0 }),
+      });
+      expect(conflictVerRes.status).toBe(409);
+
+      // 3. Breaking migration (drop column) blocked unless allowBreaking: true
+      const breakingSchema = {
+        version: 1,
+        tables: {
+          docs: {
+            ...schemaV1.tables.docs,
+            columns: schemaV1.tables.docs.columns.filter((c) => c.name !== "org"),
+            indexes: [],
+            searchIndexes: [{ name: "search_body", searchField: "body", filterFields: [] }],
+            vectorIndexes: [{ name: "vec_embedding", vectorField: "embedding", dimensions: 3, filterFields: [] }],
+          },
+        },
+      };
+      const blockedRes = await fetch(`${base}/schema/apply`, {
+        method: "POST",
+        headers: secHeaders,
+        body: JSON.stringify({ snapshot: breakingSchema }),
+      });
+      expect(blockedRes.status).toBe(409);
+      const blockedBody = (await blockedRes.json()) as {
+        error: string;
+        details?: { compatibility?: { level: string; safe: boolean } };
+      };
+      expect(blockedBody.error).toBe("conflict");
+      expect(blockedBody.details?.compatibility?.level).toBe("breaking");
+      expect(blockedBody.details?.compatibility?.safe).toBe(false);
+
+      // 4. Safe additive column with expectedVersion = 1 -> version 2
+      const schemaV2 = {
+        version: 1,
+        tables: {
+          docs: {
+            ...schemaV1.tables.docs,
+            columns: [
+              ...schemaV1.tables.docs.columns,
+              { name: "summary", kind: "optional", sqlType: "TEXT", optional: true, nullable: false, jsonSchema: { type: "string" } },
+            ],
+          },
+        },
+      };
+      const apply2Res = await fetch(`${base}/schema/apply`, {
+        method: "POST",
+        headers: secHeaders,
+        body: JSON.stringify({ snapshot: schemaV2, expectedVersion: 1 }),
+      });
+      expect(apply2Res.status).toBe(200);
+      expect(((await apply2Res.json()) as { version: number }).version).toBe(2);
+
+      // 5. GET /schema/history returns versions [2, 1]
+      const histRes = await fetch(`${base}/schema/history`, { headers: secHeaders });
+      expect(histRes.status).toBe(200);
+      const hist = (await histRes.json()) as { history: Array<{ version: number; level: string }> };
+      expect(hist.history.map((h) => h.version)).toEqual([2, 1]);
+
+      // 6. Insert rows via /db/mutate
+      const now = Date.now();
+      const seedRes = await fetch(`${base}/db/mutate`, {
+        method: "POST",
+        headers: secHeaders,
+        body: JSON.stringify({
+          statements: [
+            {
+              sql: `INSERT INTO "docs" ("_id", "_creationTime", "title", "body", "org", "embedding") VALUES (?, ?, ?, ?, ?, ?)`,
+              params: ["d1", now, "Vector Search", "Cosine similarity vector search over SQLite edge hubs", "acme", JSON.stringify([1, 0, 0])],
+            },
+            {
+              sql: `INSERT INTO "docs" ("_id", "_creationTime", "title", "body", "org", "embedding") VALUES (?, ?, ?, ?, ?, ?)`,
+              params: ["d2", now + 1, "Full Text", "Full text FTS5 search with BM25 relevance ranking", "acme", JSON.stringify([0.9, 0.4, 0])],
+            },
+            {
+              sql: `INSERT INTO "docs" ("_id", "_creationTime", "title", "body", "org", "embedding") VALUES (?, ?, ?, ?, ?, ?)`,
+              params: ["d3", now + 2, "Other Org", "Vector search docs belonging to another tenant", "beta", JSON.stringify([1, 0, 0])],
+            },
+          ],
+        }),
+      });
+      expect(seedRes.status).toBe(200);
+
+      // 7. POST /db/search
+      const searchRes = await fetch(`${base}/db/search`, {
+        method: "POST",
+        headers: secHeaders,
+        body: JSON.stringify({
+          table: "docs",
+          indexName: "search_body",
+          query: "BM25 relevance",
+          filter: { org: "acme" },
+        }),
+      });
+      expect(searchRes.status).toBe(200);
+      const searchJson = (await searchRes.json()) as { items: Array<{ _id: string }>; engine: string };
+      expect(searchJson.items).toHaveLength(1);
+      expect(searchJson.items[0]!._id).toBe("d2");
+
+      // 8. POST /db/vector-search
+      const vecRes = await fetch(`${base}/db/vector-search`, {
+        method: "POST",
+        headers: secHeaders,
+        body: JSON.stringify({
+          table: "docs",
+          indexName: "vec_embedding",
+          vector: [1, 0, 0],
+          filter: { org: "acme" },
+          minScore: 0.85,
+        }),
+      });
+      expect(vecRes.status).toBe(200);
+      const vecJson = (await vecRes.json()) as { hits: Array<{ _id: string; _score: number }> };
+      expect(vecJson.hits).toHaveLength(2);
+      expect(vecJson.hits[0]!._id).toBe("d1");
+      expect(vecJson.hits[0]!._score).toBeCloseTo(1, 5);
+      expect(vecJson.hits[1]!._id).toBe("d2");
+
+      // 9. Snapshots: create -> delete all rows -> restore -> verify rows + WS invalidation
+      const createSnapRes = await fetch(`${base}/snapshots/create`, {
+        method: "POST",
+        headers: secHeaders,
+        body: JSON.stringify({ label: "checkpoint-1" }),
+      });
+      expect(createSnapRes.status).toBe(200);
+      const snap = (await createSnapRes.json()) as { id: string; rowCount: number; label: string };
+      expect(snap.rowCount).toBe(3);
+      expect(snap.label).toBe("checkpoint-1");
+
+      const listSnapRes = await fetch(`${base}/snapshots`, { headers: secHeaders });
+      expect(listSnapRes.status).toBe(200);
+      const listedSnaps = (await listSnapRes.json()) as { snapshots: Array<{ id: string }> };
+      expect(listedSnaps.snapshots.some((s) => s.id === snap.id)).toBe(true);
+
+      // Delete all rows
+      const delRes = await fetch(`${base}/db/mutate`, {
+        method: "POST",
+        headers: secHeaders,
+        body: JSON.stringify({ sql: `DELETE FROM "docs"` }),
+      });
+      expect(delRes.status).toBe(200);
+
+      const emptyCheck = await fetch(`${base}/db/query`, {
+        method: "POST",
+        headers: secHeaders,
+        body: JSON.stringify({ table: "docs" }),
+      });
+      expect(((await emptyCheck.json()) as { items: unknown[] }).items).toHaveLength(0);
+
+      // Subscribe WS to __fn:table:docs before restore
+      const tableEvents: LiveEventMessage[] = [];
+      const unsub = wsClient.subscribe("__fn:table:docs", {
+        onEvent: (e) => tableEvents.push(e),
+      });
+      await new Promise((r) => setTimeout(r, 60));
+
+      try {
+        const restoreRes = await fetch(`${base}/snapshots/${encodeURIComponent(snap.id)}/restore`, {
+          method: "POST",
+          headers: secHeaders,
+          body: JSON.stringify({}),
+        });
+        expect(restoreRes.status).toBe(200);
+        const restored = (await restoreRes.json()) as {
+          ok: boolean;
+          restoredRows: number;
+          restoredTables: string[];
+        };
+        expect(restored.ok).toBe(true);
+        expect(restored.restoredRows).toBe(3);
+        expect(restored.restoredTables).toEqual(["docs"]);
+
+        await waitFor(() => tableEvents.some((e) => e.kind === "invalidate"));
+
+        const afterRestore = await fetch(`${base}/db/query`, {
+          method: "POST",
+          headers: secHeaders,
+          body: JSON.stringify({ table: "docs" }),
+        });
+        expect(((await afterRestore.json()) as { items: unknown[] }).items).toHaveLength(3);
+      } finally {
+        unsub();
+      }
+    } finally {
+      wsClient.disconnect();
+      await dev.close();
+    }
+  });
+
+  test("Phase 4 E2E: built-in file storage (signed upload/download, public access, multipart, quota, and ctx.storage)", async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "andromedus-p4-storage-srv-"));
+    const fnDir = join(tmpDir, "andromedus");
+    mkdirSync(fnDir, { recursive: true });
+    writeFileSync(
+      join(fnDir, "files.ts"),
+      `
+import { action, query } from "andromedus/server";
+import { v } from "andromedus/values";
+
+export const storeNote = action({
+  args: { text: v.string() },
+  handler: async (ctx, args) => {
+    const meta = await ctx.storage.store(args.text, {
+      contentType: "text/plain",
+      access: "signed",
+      metadata: { from: "action" },
+    });
+    const url = await ctx.storage.getUrl(meta.storageId);
+    return { storageId: meta.storageId, url, sha256: meta.sha256 };
+  },
+});
+
+export const getInfo = query({
+  args: { storageId: v.string() },
+  handler: async (ctx, args) => {
+    const meta = await ctx.storage.getMetadata(args.storageId);
+    const url = await ctx.storage.getUrl(args.storageId);
+    return { meta, url };
+  },
+});
+`,
+      "utf8",
+    );
+
+    const dev = await startLocalDevServer({
+      cwd: tmpDir,
+      port: 0,
+      project: "phase4-storage",
+      dbPath: join(tmpDir, ".andromedus", "dev.db"),
+      maxStorageBytes: 256,
+      tickIntervalMs: 0,
+      functionsDir: fnDir,
+    });
+
+    const base = `${dev.url}/v1/projects/${dev.project}`;
+    const secHeaders = {
+      Authorization: `Bearer ${dev.credentials.secretKey}`,
+      "Content-Type": "application/json",
+    };
+
+    try {
+      // 1. Signed upload URL -> raw binary upload -> private download protection -> signed download URL
+      const upUrlRes = await fetch(`${base}/storage/upload-url`, {
+        method: "POST",
+        headers: secHeaders,
+        body: JSON.stringify({
+          contentType: "text/plain",
+          maxBytes: 64,
+          access: "private",
+          metadata: { tag: "alpha" },
+        }),
+      });
+      expect(upUrlRes.status).toBe(200);
+      const upUrl = (await upUrlRes.json()) as { uploadUrl: string; token: string; maxBytes: number };
+      expect(upUrl.maxBytes).toBe(64);
+
+      // Exceeding maxBytes in signed token -> 413
+      const tooBigRes = await fetch(upUrl.uploadUrl, {
+        method: "POST",
+        headers: { "Content-Type": "text/plain" },
+        body: new Uint8Array(70),
+      });
+      expect(tooBigRes.status).toBe(413);
+
+      // Valid signed upload (no secret key header!)
+      const content = "signed-upload-bytes";
+      const uploadedRes = await fetch(upUrl.uploadUrl, {
+        method: "POST",
+        headers: { "Content-Type": "text/plain" },
+        body: content,
+      });
+      expect(uploadedRes.status).toBe(200);
+      const uploaded = (await uploadedRes.json()) as {
+        storageId: string;
+        sha256: string;
+        sizeBytes: number;
+        access: string;
+        metadata?: { tag?: string };
+      };
+      expect(uploaded.sizeBytes).toBe(content.length);
+      expect(uploaded.sha256).toBe(createHash("sha256").update(content).digest("hex"));
+      expect(uploaded.metadata?.tag).toBe("alpha");
+
+      // Unauthenticated GET on private file -> 401
+      const unauthGet = await fetch(`${base}/storage/files/${uploaded.storageId}`);
+      expect(unauthGet.status).toBe(401);
+
+      // Mint signed download URL -> GET succeeds without secret key!
+      const dlUrlRes = await fetch(`${base}/storage/files/${uploaded.storageId}/url`, {
+        method: "POST",
+        headers: secHeaders,
+        body: JSON.stringify({ expiresInSeconds: 120 }),
+      });
+      expect(dlUrlRes.status).toBe(200);
+      const dlUrl = (await dlUrlRes.json()) as { url: string; token: string };
+      const dlRes = await fetch(dlUrl.url);
+      expect(dlRes.status).toBe(200);
+      expect(await dlRes.text()).toBe(content);
+      expect(dlRes.headers.get("x-andromedus-sha256")).toBe(uploaded.sha256);
+
+      // GET metadata & list
+      const metaRes = await fetch(`${base}/storage/files/${uploaded.storageId}/metadata`, {
+        headers: secHeaders,
+      });
+      expect(metaRes.status).toBe(200);
+      expect(((await metaRes.json()) as { storageId: string }).storageId).toBe(uploaded.storageId);
+
+      // 2. Public file upload via secret key -> readable with NO token/key!
+      const pubRes = await fetch(`${base}/storage/upload?access=public`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${dev.credentials.secretKey}`,
+          "Content-Type": "text/plain",
+        },
+        body: "public-hello",
+      });
+      expect(pubRes.status).toBe(200);
+      const pubFile = (await pubRes.json()) as { storageId: string; access: string };
+      expect(pubFile.access).toBe("public");
+      const pubGet = await fetch(`${base}/storage/files/${pubFile.storageId}`);
+      expect(pubGet.status).toBe(200);
+      expect(await pubGet.text()).toBe("public-hello");
+
+      // 3. Multipart upload E2E (create -> part 1 & 2 -> complete -> verify)
+      const mpCreateRes = await fetch(`${base}/storage/multipart/create`, {
+        method: "POST",
+        headers: secHeaders,
+        body: JSON.stringify({ contentType: "application/octet-stream", access: "private" }),
+      });
+      expect(mpCreateRes.status).toBe(200);
+      const mpInit = (await mpCreateRes.json()) as { uploadId: string };
+
+      const p1Res = await fetch(`${base}/storage/multipart/${mpInit.uploadId}/part/1`, {
+        method: "PUT",
+        headers: { Authorization: `Bearer ${dev.credentials.secretKey}` },
+        body: "part-A:",
+      });
+      expect(p1Res.status).toBe(200);
+      const p1 = (await p1Res.json()) as { partNumber: number; etag: string };
+
+      const p2Res = await fetch(`${base}/storage/multipart/${mpInit.uploadId}/part/2`, {
+        method: "PUT",
+        headers: { Authorization: `Bearer ${dev.credentials.secretKey}` },
+        body: "part-B",
+      });
+      expect(p2Res.status).toBe(200);
+      const p2 = (await p2Res.json()) as { partNumber: number; etag: string };
+
+      const mpCompleteRes = await fetch(`${base}/storage/multipart/${mpInit.uploadId}/complete`, {
+        method: "POST",
+        headers: secHeaders,
+        body: JSON.stringify({
+          parts: [
+            { partNumber: 1, etag: p1.etag },
+            { partNumber: 2, etag: p2.etag },
+          ],
+        }),
+      });
+      expect(mpCompleteRes.status).toBe(200);
+      const mpFile = (await mpCompleteRes.json()) as { storageId: string; sha256: string };
+      expect(mpFile.sha256).toBe(createHash("sha256").update("part-A:part-B").digest("hex"));
+
+      const mpDownload = await fetch(`${base}/storage/files/${mpFile.storageId}`, {
+        headers: { Authorization: `Bearer ${dev.credentials.secretKey}` },
+      });
+      expect(mpDownload.status).toBe(200);
+      expect(await mpDownload.text()).toBe("part-A:part-B");
+
+      // Multipart abort
+      const mpAbortCreate = await fetch(`${base}/storage/multipart/create`, {
+        method: "POST",
+        headers: secHeaders,
+        body: JSON.stringify({ contentType: "text/plain" }),
+      });
+      const mpAbortInit = (await mpAbortCreate.json()) as { uploadId: string };
+      const abortRes = await fetch(`${base}/storage/multipart/${mpAbortInit.uploadId}`, {
+        method: "DELETE",
+        headers: secHeaders,
+      });
+      expect(abortRes.status).toBe(200);
+      expect(((await abortRes.json()) as { aborted: boolean }).aborted).toBe(true);
+
+      // 4. Backend function ctx.storage E2E via /fn/action & /fn/query
+      const fnActRes = await fetch(`${base}/fn/action`, {
+        method: "POST",
+        headers: secHeaders,
+        body: JSON.stringify({ path: "files:storeNote", args: { text: "from-fn" } }),
+      });
+      expect(fnActRes.status).toBe(200);
+      const fnAct = (await fnActRes.json()) as {
+        value: { storageId: string; url: string; sha256: string };
+      };
+      expect(fnAct.value.url).toContain("/storage/files/");
+      const fnSignedDownload = await fetch(fnAct.value.url);
+      expect(fnSignedDownload.status).toBe(200);
+      expect(await fnSignedDownload.text()).toBe("from-fn");
+
+      const fnQueryRes = await fetch(`${base}/fn/query`, {
+        method: "POST",
+        headers: secHeaders,
+        body: JSON.stringify({ path: "files:getInfo", args: { storageId: fnAct.value.storageId } }),
+      });
+      expect(fnQueryRes.status).toBe(200);
+      const fnQuery = (await fnQueryRes.json()) as {
+        value: { meta: { storageId: string } | null; url: string | null };
+      };
+      expect(fnQuery.value.meta?.storageId).toBe(fnAct.value.storageId);
+
+      // 5. Quota enforcement (maxStorageBytes = 256 -> uploading 240 bytes exceeds quota -> 429)
+      const overQuotaRes = await fetch(`${base}/storage/upload`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${dev.credentials.secretKey}`,
+          "Content-Type": "application/octet-stream",
+        },
+        body: new Uint8Array(240),
+      });
+      expect(overQuotaRes.status).toBe(429);
+      expect(((await overQuotaRes.json()) as { error: string }).error).toBe("limit_exceeded");
+
+      // 6. Delete file frees quota
+      const delFileRes = await fetch(`${base}/storage/files/${uploaded.storageId}`, {
+        method: "DELETE",
+        headers: secHeaders,
+      });
+      expect(delFileRes.status).toBe(200);
+      expect(((await delFileRes.json()) as { deleted: boolean }).deleted).toBe(true);
+
+      const listRes = await fetch(`${base}/storage/files`, { headers: secHeaders });
+      expect(listRes.status).toBe(200);
+      const listJson = (await listRes.json()) as { files: Array<{ storageId: string }>; usedBytes: number };
+      expect(listJson.files.some((f) => f.storageId === uploaded.storageId)).toBe(false);
+    } finally {
+      await dev.close();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test("Phase 4 E2E: heavy-compute workflow external bridge (signed dispatch -> callback completion & failure)", async () => {
+    const receivedDispatches: Array<{
+      rawBody: string;
+      parsed: {
+        workflowId: string;
+        stepName: string;
+        payload: unknown;
+        callbackUrl: string;
+        callbackToken: string;
+      };
+      sigHeader: string | null;
+      tsHeader: string | null;
+      customHeader: string | null;
+    }> = [];
+
+    const runnerServer = createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on("data", (chunk: Buffer) => chunks.push(chunk));
+      req.on("end", () => {
+        const rawBody = Buffer.concat(chunks).toString("utf8");
+        receivedDispatches.push({
+          rawBody,
+          parsed: JSON.parse(rawBody),
+          sigHeader: (req.headers[WEBHOOK_SIGNATURE_HEADER.toLowerCase()] as string) ?? null,
+          tsHeader: (req.headers[WEBHOOK_TIMESTAMP_HEADER.toLowerCase()] as string) ?? null,
+          customHeader: (req.headers["x-worker-tier"] as string) ?? null,
+        });
+        res.writeHead(202, { "content-type": "application/json" });
+        res.end(JSON.stringify({ accepted: true }));
+      });
+    });
+
+    await new Promise<void>((resolveListen) => runnerServer.listen(0, "127.0.0.1", resolveListen));
+    const runnerPort = (runnerServer.address() as AddressInfo).port;
+    const runnerUrl = `http://127.0.0.1:${runnerPort}/compute`;
+
+    const dev = await startLocalDevServer({
+      port: 0,
+      project: "phase4-workflows",
+      dbPath: ":memory:",
+      tickIntervalMs: 0,
+      functionsDir: false,
+    });
+
+    const base = `${dev.url}/v1/projects/${dev.project}`;
+    const secHeaders = {
+      Authorization: `Bearer ${dev.credentials.secretKey}`,
+      "Content-Type": "application/json",
+    };
+
+    try {
+      // 1. Create workflow
+      const createRes = await fetch(`${base}/workflows/create`, {
+        method: "POST",
+        headers: secHeaders,
+        body: JSON.stringify({ id: "wf_gpu_1", name: "render-movie", params: { fps: 60 } }),
+      });
+      expect(createRes.status).toBe(200);
+
+      // 2. Dispatch external compute step
+      const dispatchRes = await fetch(`${base}/workflows/wf_gpu_1/dispatch-external`, {
+        method: "POST",
+        headers: secHeaders,
+        body: JSON.stringify({
+          stepName: "ffmpeg_encode",
+          url: runnerUrl,
+          payload: { codec: "h264", width: 1920 },
+          headers: { "X-Worker-Tier": "a100" },
+          timeoutMs: 60_000,
+        }),
+      });
+      expect(dispatchRes.status).toBe(200);
+      const dispatched = (await dispatchRes.json()) as {
+        workflowId: string;
+        stepName: string;
+        callbackUrl: string;
+        callbackToken: string;
+        status: string;
+      };
+      expect(dispatched.workflowId).toBe("wf_gpu_1");
+      expect(dispatched.stepName).toBe("ffmpeg_encode");
+      expect(dispatched.status).toBe("waiting_callback");
+      expect(dispatched.callbackUrl).toContain("/workflows/wf_gpu_1/callback/ffmpeg_encode");
+
+      // Verify external worker received valid HMAC-SHA256 signed POST
+      expect(receivedDispatches).toHaveLength(1);
+      const recv = receivedDispatches[0]!;
+      expect(recv.customHeader).toBe("a100");
+      expect(recv.parsed.payload).toEqual({ codec: "h264", width: 1920 });
+      expect(recv.parsed.callbackUrl).toBe(dispatched.callbackUrl);
+      expect(recv.parsed.callbackToken).toBe(dispatched.callbackToken);
+
+      const sigValid = await verifyWebhookSignature({
+        secret: dev.credentials.signingSecret,
+        signatureHeader: recv.sigHeader,
+        timestampHeader: recv.tsHeader,
+        rawBody: recv.rawBody,
+      });
+      expect(sigValid).toBe(true);
+
+      // Verify workflow state is waiting with waiting_callback step
+      const wfWaitingRes = await fetch(`${base}/workflows/get`, {
+        method: "POST",
+        headers: secHeaders,
+        body: JSON.stringify({ id: "wf_gpu_1" }),
+      });
+      const wfWaiting = (await wfWaitingRes.json()) as {
+        instance: { status: string; waitingStepName: string; steps: Array<{ name: string; status: string }> };
+      };
+      expect(wfWaiting.instance.status).toBe("waiting");
+      expect(wfWaiting.instance.waitingStepName).toBe("ffmpeg_encode");
+      expect(wfWaiting.instance.steps[0]!.status).toBe("waiting_callback");
+
+      // 3. Unauthorized callback without token -> 401
+      const badCb = await fetch(dispatched.callbackUrl, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ok: true, output: { hacked: true } }),
+      });
+      expect(badCb.status).toBe(401);
+
+      // 4. External worker posts completion callback with X-Andromedus-Callback-Token
+      const cbRes = await fetch(dispatched.callbackUrl, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Andromedus-Callback-Token": dispatched.callbackToken,
+        },
+        body: JSON.stringify({
+          ok: true,
+          output: { frames: 240, outputUrl: "https://cdn.example/out.mp4" },
+        }),
+      });
+      expect(cbRes.status).toBe(200);
+      const completedDetail = (await cbRes.json()) as {
+        status: string;
+        steps: Array<{ name: string; status: string; output?: { frames: number; outputUrl: string } }>;
+      };
+      expect(completedDetail.status).toBe("running");
+      expect(completedDetail.steps[0]!.status).toBe("completed");
+      expect(completedDetail.steps[0]!.output).toEqual({
+        frames: 240,
+        outputUrl: "https://cdn.example/out.mp4",
+      });
+
+      // 5. Failed non-retryable callback transitions workflow to "errored"
+      const dispatch2Res = await fetch(`${base}/workflows/wf_gpu_1/dispatch-external`, {
+        method: "POST",
+        headers: secHeaders,
+        body: JSON.stringify({ stepName: "upscale", url: runnerUrl, payload: {} }),
+      });
+      expect(dispatch2Res.status).toBe(200);
+      const dispatched2 = (await dispatch2Res.json()) as {
+        callbackUrl: string;
+        callbackToken: string;
+      };
+      const failCb = await fetch(
+        `${dispatched2.callbackUrl}?token=${encodeURIComponent(dispatched2.callbackToken)}`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ ok: false, error: "GPU OOM", nonRetryable: true }),
+        },
+      );
+      expect(failCb.status).toBe(200);
+      const errored = (await failCb.json()) as {
+        status: string;
+        error: string;
+        steps: Array<{ name: string; status: string; error: string | null }>;
+      };
+      expect(errored.status).toBe("errored");
+      expect(errored.error).toBe("GPU OOM");
+      const upscaleStep = errored.steps.find((s) => s.name === "upscale")!;
+      expect(upscaleStep.status).toBe("failed");
+      expect(upscaleStep.error).toBe("GPU OOM");
+    } finally {
+      await dev.close();
+      await new Promise<void>((resolveClose) => runnerServer.close(() => resolveClose()));
     }
   });
 });

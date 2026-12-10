@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, test } from "bun:test";
-import { sha256Hex, signHs256Jwt } from "./auth";
+import { sha256Hex, sha256HexBytes, signHs256Jwt, verifyWebhookSignature, WEBHOOK_SIGNATURE_HEADER, WEBHOOK_TIMESTAMP_HEADER } from "./auth";
 import { invalidateProjectConfig } from "./config-store";
 import {
   StandaloneLiveHubCore,
@@ -60,7 +60,11 @@ interface MockDoInstance {
   sockets: InMemoryWs[];
 }
 
-function createMockLiveHubNamespace() {
+function createMockLiveHubNamespace(opts?: {
+  fetchImpl?: typeof fetch;
+  now?: () => number;
+  storageBucket?: R2Bucket;
+}) {
   const instances = new Map<string, MockDoInstance>();
 
   const getInstance = (name: string): MockDoInstance => {
@@ -71,6 +75,9 @@ function createMockLiveHubNamespace() {
         sql: createSqliteBackend(),
         sockets: { list: () => sockets },
         alarm: { set: async () => {}, delete: async () => {} },
+        fetchImpl: opts?.fetchImpl,
+        now: opts?.now,
+        storageBucket: opts?.storageBucket,
       });
       core.initSchema();
       inst = { name, core, sockets };
@@ -552,6 +559,7 @@ describe("Worker entrypoint routing, auth, CORS, cache invalidation, and Server 
       maxRingEventsPerTopic: 333,
       maxPendingJobs: 777,
       maxShards: 16,
+      maxStorageBytes: 50 * 1024 * 1024 * 1024,
     });
   });
 
@@ -1514,5 +1522,787 @@ describe("Worker entrypoint routing, auth, CORS, cache invalidation, and Server 
     expect(status.reactivity.activeSubscriptions).toBe(2);
     expect(status.reactivity.totalDeltasPushed).toBe(4);
     expect(status.reactivity.totalSkippedNonMatching).toBe(2);
+  });
+});
+
+describe("Phase 4: Schema fencing/history, Snapshots, Full-Text & Vector Search, File Storage, and External Workflow Bridge", () => {
+  test("enforces schema compatibility checks, expectedVersion 409 fencing, allowBreaking override, and /schema/history", async () => {
+    const mockNs = createMockLiveHubNamespace();
+    const { config, serverKey } = await makeProjectConfig({
+      allowedOrigins: ["*"],
+      authConfig: { mode: "open", jwksUrl: null, issuer: null, audience: null, allowAnonymous: true },
+    });
+    const env: LiveEnv = {
+      LIVE_HUB: mockNs.namespace,
+      LIVE_DOMAIN: "api.andromedus.dev",
+      DURANGO_LIVE_STATIC_PROJECTS_JSON: JSON.stringify([config]),
+    };
+
+    const call = (path: string, method: "GET" | "POST", body?: unknown) =>
+      handleWorkerFetch(
+        new Request(`https://api.andromedus.dev/v1/projects/acme${path}`, {
+          method,
+          headers: {
+            authorization: `Bearer ${serverKey}`,
+            ...(body !== undefined ? { "content-type": "application/json" } : {}),
+          },
+          body: body === undefined ? undefined : JSON.stringify(body),
+        }),
+        env,
+      );
+
+    // v1: initial schema (safe)
+    const v1Res = await call("/schema/apply", "POST", {
+      expectedVersion: 0,
+      snapshot: {
+        version: 1,
+        tables: [
+          {
+            name: "posts",
+            columns: [
+              { name: "title", sqlType: "TEXT", optional: false, nullable: false },
+              { name: "subtitle", sqlType: "TEXT", optional: true, nullable: false },
+              { name: "embedding", sqlType: "JSON", optional: true, nullable: true },
+            ],
+            indexes: [{ name: "by_title", fields: ["title"] }],
+            vectorIndexes: [{ name: "vec_emb", vectorField: "embedding", dimensions: 3 }],
+          },
+        ],
+      },
+    });
+    expect(v1Res.status).toBe(200);
+    const v1Body = (await v1Res.json()) as { version: number; compatibility: { level: string; safe: boolean } };
+    expect(v1Body.version).toBe(1);
+    expect(v1Body.compatibility.level).toBe("safe");
+    expect(v1Body.compatibility.safe).toBe(true);
+
+    // Stale expectedVersion: 0 when current is 1 -> 409 conflict
+    const staleRes = await call("/schema/apply", "POST", {
+      expectedVersion: 0,
+      snapshot: {
+        version: 2,
+        tables: [
+          {
+            name: "posts",
+            columns: [
+              { name: "title", sqlType: "TEXT", optional: false, nullable: false },
+              { name: "subtitle", sqlType: "TEXT", optional: true, nullable: false },
+              { name: "embedding", sqlType: "JSON", optional: true, nullable: true },
+            ],
+            indexes: [{ name: "by_title", fields: ["title"] }],
+            vectorIndexes: [{ name: "vec_emb", vectorField: "embedding", dimensions: 3 }],
+          },
+        ],
+      },
+    });
+    expect(staleRes.status).toBe(409);
+    expect(await staleRes.json()).toMatchObject({ error: "conflict", currentVersion: 1, expectedVersion: 0 });
+
+    // v2: add required column with matching expectedVersion: 1 -> requires_backfill (allowed)
+    const v2Res = await call("/schema/apply", "POST", {
+      expectedVersion: 1,
+      snapshot: {
+        version: 2,
+        tables: [
+          {
+            name: "posts",
+            columns: [
+              { name: "title", sqlType: "TEXT", optional: false, nullable: false },
+              { name: "subtitle", sqlType: "TEXT", optional: true, nullable: false },
+              { name: "embedding", sqlType: "JSON", optional: true, nullable: true },
+              { name: "views", sqlType: "INTEGER", optional: false, nullable: false },
+            ],
+            indexes: [{ name: "by_title", fields: ["title"] }],
+            vectorIndexes: [{ name: "vec_emb", vectorField: "embedding", dimensions: 3 }],
+          },
+        ],
+      },
+    });
+    expect(v2Res.status).toBe(200);
+    const v2Body = (await v2Res.json()) as {
+      version: number;
+      compatibility: { level: string; safe: boolean; requiresBackfill: boolean };
+    };
+    expect(v2Body.version).toBe(2);
+    expect(v2Body.compatibility.level).toBe("requires_backfill");
+    expect(v2Body.compatibility.safe).toBe(true);
+    expect(v2Body.compatibility.requiresBackfill).toBe(true);
+
+    // Breaking change (drop subtitle + change vector dimensions) blocked without allowBreaking
+    const breakingSnapshot = {
+      version: 3,
+      tables: [
+        {
+          name: "posts",
+          columns: [
+            { name: "title", sqlType: "TEXT", optional: false, nullable: false },
+            { name: "embedding", sqlType: "JSON", optional: true, nullable: true },
+            { name: "views", sqlType: "INTEGER", optional: false, nullable: false },
+          ],
+          indexes: [{ name: "by_title", fields: ["title"] }],
+          vectorIndexes: [{ name: "vec_emb", vectorField: "embedding", dimensions: 8 }],
+        },
+      ],
+    };
+    const blockedRes = await call("/schema/apply", "POST", {
+      expectedVersion: 2,
+      snapshot: breakingSnapshot,
+    });
+    expect(blockedRes.status).toBe(409);
+    const blockedBody = (await blockedRes.json()) as {
+      error: string;
+      compatibility: { level: string; safe: boolean; breaking: boolean; issues: Array<{ code: string }> };
+    };
+    expect(blockedBody.error).toBe("conflict");
+    expect(blockedBody.compatibility.level).toBe("breaking");
+    expect(blockedBody.compatibility.safe).toBe(false);
+    expect(blockedBody.compatibility.breaking).toBe(true);
+    expect(blockedBody.compatibility.issues.map((i) => i.code)).toContain("column_dropped");
+    expect(blockedBody.compatibility.issues.map((i) => i.code)).toContain("vector_dimensions_changed");
+
+    // Override with allowBreaking: true -> succeeds at version 3
+    const overrideRes = await call("/schema/apply", "POST", {
+      expectedVersion: 2,
+      allowBreaking: true,
+      snapshot: breakingSnapshot,
+    });
+    expect(overrideRes.status).toBe(200);
+    const overrideBody = (await overrideRes.json()) as { version: number; compatibility: { level: string } };
+    expect(overrideBody.version).toBe(3);
+    expect(overrideBody.compatibility.level).toBe("breaking");
+
+    // GET /schema/history returns all 3 versions in descending order
+    const histRes = await call("/schema/history", "GET");
+    expect(histRes.status).toBe(200);
+    const histBody = (await histRes.json()) as {
+      history: Array<{ version: number; level: string; appliedStatements: string[] }>;
+    };
+    expect(histBody.history.map((h) => ({ version: h.version, level: h.level }))).toEqual([
+      { version: 3, level: "breaking" },
+      { version: 2, level: "requires_backfill" },
+      { version: 1, level: "safe" },
+    ]);
+  });
+
+  test("creates snapshots, restores mutated/deleted rows, and broadcasts reactive invalidations", async () => {
+    const mockNs = createMockLiveHubNamespace();
+    const { config, pubKey, serverKey } = await makeProjectConfig({
+      allowedOrigins: ["*"],
+      authConfig: { mode: "open", jwksUrl: null, issuer: null, audience: null, allowAnonymous: true },
+    });
+    const env: LiveEnv = {
+      LIVE_HUB: mockNs.namespace,
+      LIVE_DOMAIN: "api.andromedus.dev",
+      DURANGO_LIVE_STATIC_PROJECTS_JSON: JSON.stringify([config]),
+    };
+
+    const call = (path: string, method: "GET" | "POST", body?: unknown) =>
+      handleWorkerFetch(
+        new Request(`https://api.andromedus.dev/v1/projects/acme${path}`, {
+          method,
+          headers: {
+            authorization: `Bearer ${serverKey}`,
+            ...(body !== undefined ? { "content-type": "application/json" } : {}),
+          },
+          body: body === undefined ? undefined : JSON.stringify(body),
+        }),
+        env,
+      );
+
+    await call("/schema/apply", "POST", {
+      snapshot: {
+        version: 1,
+        tables: [
+          {
+            name: "notes",
+            columns: [{ name: "body", sqlType: "TEXT", optional: false, nullable: false }],
+            indexes: [],
+          },
+        ],
+      },
+    });
+
+    await call("/db/mutate", "POST", {
+      statements: [
+        { sql: `INSERT INTO notes (_id, _creationTime, body) VALUES (?, ?, ?)`, params: ["n1", 1000, "Original note 1"] },
+        { sql: `INSERT INTO notes (_id, _creationTime, body) VALUES (?, ?, ?)`, params: ["n2", 2000, "Original note 2"] },
+      ],
+    });
+
+    // Register a reactive subscription + connect WS listening to both __fn:table:notes and the sub topic
+    const regRes = await call("/reactivity/subscribe", "POST", {
+      functionName: "notes/list",
+      argsHash: "all",
+      mode: "row_list",
+      dependencies: [{ kind: "scan", table: "notes" }],
+    });
+    const sub = (await regRes.json()) as { subscriptionTopic: string };
+
+    await handleWorkerFetch(
+      new Request(`https://api.andromedus.dev/v1/projects/acme/ws?publishableKey=${pubKey}`, {
+        headers: { upgrade: "websocket" },
+      }),
+      env,
+    );
+    const inst = mockNs.getInstance("proj:proj_acme:hub:global");
+    const ws = inst.sockets[0]!;
+    await inst.core.onMessage(ws, JSON.stringify({ type: "subscribe", topic: "__fn:table:notes" }));
+    await inst.core.onMessage(ws, JSON.stringify({ type: "subscribe", topic: sub.subscriptionTopic }));
+
+    // Create snapshot
+    const snapRes = await call("/snapshots/create", "POST", { label: "pre-cleanup" });
+    expect(snapRes.status).toBe(200);
+    const snap = (await snapRes.json()) as {
+      id: string;
+      label: string;
+      schemaVersion: number;
+      tableCount: number;
+      rowCount: number;
+      sizeBytes: number;
+    };
+    expect(snap.id).toMatch(/^snap_/);
+    expect(snap.label).toBe("pre-cleanup");
+    expect(snap.schemaVersion).toBe(1);
+    expect(snap.tableCount).toBe(1);
+    expect(snap.rowCount).toBe(2);
+    expect(snap.sizeBytes).toBeGreaterThan(0);
+
+    // List snapshots
+    const listRes = await call("/snapshots", "GET");
+    expect(listRes.status).toBe(200);
+    const listed = (await listRes.json()) as { snapshots: Array<{ id: string }> };
+    expect(listed.snapshots).toHaveLength(1);
+    expect(listed.snapshots[0]!.id).toBe(snap.id);
+
+    // Mutate and delete rows
+    await call("/db/mutate", "POST", {
+      statements: [
+        { sql: `UPDATE notes SET body = ? WHERE _id = ?`, params: ["Corrupted note 1", "n1"] },
+        { sql: `DELETE FROM notes WHERE _id = ?`, params: ["n2"] },
+      ],
+    });
+    const afterMut = (await (
+      await call("/db/query", "POST", { sql: `SELECT _id, body FROM notes ORDER BY _id ASC` })
+    ).json()) as { rows: Array<{ _id: string; body: string }> };
+    expect(afterMut.rows).toEqual([{ _id: "n1", body: "Corrupted note 1" }]);
+
+    // Clear WS messages before restore
+    ws.sent = [];
+
+    // Restore snapshot
+    const restoreRes = await call(`/snapshots/${snap.id}/restore`, "POST");
+    expect(restoreRes.status).toBe(200);
+    expect(await restoreRes.json()).toEqual({
+      ok: true,
+      snapshotId: snap.id,
+      restoredTables: ["notes"],
+      restoredRows: 2,
+      schemaVersion: 1,
+    });
+
+    // Verify original rows are back
+    const afterRestore = (await (
+      await call("/db/query", "POST", { sql: `SELECT _id, body FROM notes ORDER BY _id ASC` })
+    ).json()) as { rows: Array<{ _id: string; body: string }> };
+    expect(afterRestore.rows).toEqual([
+      { _id: "n1", body: "Original note 1" },
+      { _id: "n2", body: "Original note 2" },
+    ]);
+
+    // Verify WS received invalidations on both __fn:table:notes and reactive subscription topic
+    const wsEvents = ws.sent.map((m) => JSON.parse(m) as { kind: string; topic: string });
+    const invalidatedTopics = wsEvents.filter((e) => e.kind === "invalidate").map((e) => e.topic);
+    expect(invalidatedTopics).toContain("__fn:table:notes");
+    expect(invalidatedTopics).toContain(sub.subscriptionTopic);
+  });
+
+  test("executes unified full-text /db/search and vector /db/vector-search with filterFields and minScore", async () => {
+    const mockNs = createMockLiveHubNamespace();
+    const { config, serverKey } = await makeProjectConfig({
+      allowedOrigins: ["*"],
+      authConfig: { mode: "open", jwksUrl: null, issuer: null, audience: null, allowAnonymous: true },
+    });
+    const env: LiveEnv = {
+      LIVE_HUB: mockNs.namespace,
+      LIVE_DOMAIN: "api.andromedus.dev",
+      DURANGO_LIVE_STATIC_PROJECTS_JSON: JSON.stringify([config]),
+    };
+
+    const call = (path: string, method: "GET" | "POST", body?: unknown) =>
+      handleWorkerFetch(
+        new Request(`https://api.andromedus.dev/v1/projects/acme${path}`, {
+          method,
+          headers: {
+            authorization: `Bearer ${serverKey}`,
+            ...(body !== undefined ? { "content-type": "application/json" } : {}),
+          },
+          body: body === undefined ? undefined : JSON.stringify(body),
+        }),
+        env,
+      );
+
+    await call("/schema/apply", "POST", {
+      snapshot: {
+        version: 1,
+        tables: [
+          {
+            name: "docs",
+            columns: [
+              { name: "category", sqlType: "TEXT", optional: false, nullable: false },
+              { name: "content", sqlType: "TEXT", optional: false, nullable: false },
+              { name: "embedding", sqlType: "JSON", optional: false, nullable: false },
+            ],
+            indexes: [],
+            searchIndexes: [{ name: "search_content", searchField: "content", filterFields: ["category"] }],
+            vectorIndexes: [{ name: "vec_embedding", vectorField: "embedding", dimensions: 3, filterFields: ["category"] }],
+          },
+        ],
+      },
+    });
+
+    await call("/db/mutate", "POST", {
+      statements: [
+        {
+          sql: `INSERT INTO docs (_id, _creationTime, category, content, embedding) VALUES (?, ?, ?, ?, ?)`,
+          params: ["d1", 100, "ai", "Neural vector embeddings for semantic search", JSON.stringify([1, 0, 0])],
+        },
+        {
+          sql: `INSERT INTO docs (_id, _creationTime, category, content, embedding) VALUES (?, ?, ?, ?, ?)`,
+          params: ["d2", 200, "ai", "Semantic search ranking with cosine similarity", JSON.stringify([0.8, 0.6, 0])],
+        },
+        {
+          sql: `INSERT INTO docs (_id, _creationTime, category, content, embedding) VALUES (?, ?, ?, ?, ?)`,
+          params: ["d3", 300, "db", "Semantic search over SQLite Durable Objects", JSON.stringify([0.99, 0.05, 0])],
+        },
+        {
+          sql: `INSERT INTO docs (_id, _creationTime, category, content, embedding) VALUES (?, ?, ?, ?, ?)`,
+          params: ["d4", 400, "ai", "Unrelated cooking recipe", JSON.stringify([0, 0, 1])],
+        },
+      ],
+    });
+
+    // 1. Full-text search filtered to category = "ai"
+    const searchRes = await call("/db/search", "POST", {
+      table: "docs",
+      indexName: "search_content",
+      query: "semantic search",
+      filter: { category: "ai" },
+      limit: 5,
+    });
+    expect(searchRes.status).toBe(200);
+    const searchBody = (await searchRes.json()) as {
+      items: Array<{ _id: string; category: string }>;
+      engine: "fts5" | "token";
+    };
+    expect(["fts5", "token"]).toContain(searchBody.engine);
+    expect(searchBody.items).toHaveLength(2);
+    expect(searchBody.items.every((item) => item.category === "ai")).toBe(true);
+    expect(searchBody.items.map((i) => i._id).sort()).toEqual(["d1", "d2"]);
+
+    // 2. Vector search (cosine) filtered to category = "ai" with minScore: 0.7
+    const vecRes = await call("/db/vector-search", "POST", {
+      table: "docs",
+      indexName: "vec_embedding",
+      vector: [1, 0, 0],
+      filter: { category: "ai" },
+      metric: "cosine",
+      minScore: 0.7,
+      limit: 5,
+    });
+    expect(vecRes.status).toBe(200);
+    const vecBody = (await vecRes.json()) as {
+      hits: Array<{ _id: string; _score: number; doc: { category: string } }>;
+    };
+    expect(vecBody.hits).toHaveLength(2);
+    expect(vecBody.hits[0]!._id).toBe("d1");
+    expect(vecBody.hits[0]!._score).toBeCloseTo(1, 5);
+    expect(vecBody.hits[1]!._id).toBe("d2");
+    expect(vecBody.hits[1]!._score).toBeCloseTo(0.8, 5);
+    // d3 excluded by filterFields (category="db"), d4 excluded by minScore (score 0)
+
+    // 3. Vector dimension mismatch rejected with 400 invalid
+    const badVecRes = await call("/db/vector-search", "POST", {
+      table: "docs",
+      indexName: "vec_embedding",
+      vector: [1, 0],
+    });
+    expect(badVecRes.status).toBe(400);
+    expect(await badVecRes.json()).toMatchObject({ error: "invalid" });
+  });
+
+  test("handles signed single-shot uploads, signed/public downloads, token tampering/expiry, multipart uploads, and storage quota", async () => {
+    let currentNow = 1_760_000_000_000;
+    const mockNs = createMockLiveHubNamespace({ now: () => currentNow });
+    const { config, serverKey } = await makeProjectConfig({
+      allowedOrigins: ["*"],
+      authConfig: { mode: "open", jwksUrl: null, issuer: null, audience: null, allowAnonymous: true },
+      limits: resolveProjectLimits("free", { maxStorageBytes: 120 }),
+    });
+    const env: LiveEnv = {
+      LIVE_HUB: mockNs.namespace,
+      LIVE_DOMAIN: "api.andromedus.dev",
+      DURANGO_LIVE_STATIC_PROJECTS_JSON: JSON.stringify([config]),
+    };
+
+    const callSecret = (path: string, method: "GET" | "POST" | "PUT" | "DELETE", body?: unknown) =>
+      handleWorkerFetch(
+        new Request(`https://api.andromedus.dev/v1/projects/acme${path}`, {
+          method,
+          headers: {
+            authorization: `Bearer ${serverKey}`,
+            ...(body !== undefined ? { "content-type": "application/json" } : {}),
+          },
+          body: body === undefined ? undefined : JSON.stringify(body),
+        }),
+        env,
+        { now: () => currentNow },
+      );
+
+    // 1. Mint signed upload URL (private file)
+    const upUrlRes = await callSecret("/storage/upload-url", "POST", {
+      contentType: "text/plain",
+      access: "private",
+      metadata: { purpose: "avatar-caption" },
+      ownerId: "user_42",
+      expiresInSeconds: 60,
+    });
+    expect(upUrlRes.status).toBe(200);
+    const upUrlData = (await upUrlRes.json()) as {
+      uploadUrl: string;
+      token: string;
+      expiresAt: number;
+      maxBytes: number;
+    };
+    expect(upUrlData.uploadUrl).toContain("https://api.andromedus.dev/v1/projects/acme/storage/upload?token=");
+
+    // 2. Upload bytes directly to signed uploadUrl WITHOUT any API key
+    const payloadBytes = new TextEncoder().encode("Hello Andromedus Storage!");
+    const expectedSha = await sha256HexBytes(payloadBytes);
+    const uploadRes = await handleWorkerFetch(
+      new Request(upUrlData.uploadUrl, {
+        method: "POST",
+        headers: { "content-type": "text/plain" },
+        body: payloadBytes,
+      }),
+      env,
+      { now: () => currentNow },
+    );
+    expect(uploadRes.status).toBe(200);
+    const uploaded = (await uploadRes.json()) as {
+      storageId: string;
+      contentType: string;
+      sizeBytes: number;
+      sha256: string;
+      access: string;
+      metadata: Record<string, unknown>;
+      ownerId: string;
+      storageBackend: string;
+    };
+    expect(uploaded.storageId).toMatch(/^st_/);
+    expect(uploaded.contentType).toBe("text/plain");
+    expect(uploaded.sizeBytes).toBe(payloadBytes.byteLength);
+    expect(uploaded.sha256).toBe(expectedSha);
+    expect(uploaded.access).toBe("private");
+    expect(uploaded.metadata).toEqual({ purpose: "avatar-caption" });
+    expect(uploaded.ownerId).toBe("user_42");
+    expect(uploaded.storageBackend).toBe("sqlite");
+
+    // 3. GET /storage/files/:id/metadata
+    const metaRes = await callSecret(`/storage/files/${uploaded.storageId}/metadata`, "GET");
+    expect(metaRes.status).toBe(200);
+    expect(await metaRes.json()).toMatchObject({
+      storageId: uploaded.storageId,
+      sha256: expectedSha,
+      sizeBytes: payloadBytes.byteLength,
+    });
+
+    // 4. Unauthenticated GET /storage/files/:id rejected for private file
+    const unauthDownload = await handleWorkerFetch(
+      new Request(`https://api.andromedus.dev/v1/projects/acme/storage/files/${uploaded.storageId}`),
+      env,
+      { now: () => currentNow },
+    );
+    expect(unauthDownload.status).toBe(401);
+
+    // 5. Generate signed download URL -> download without API key
+    const dlUrlRes = await callSecret(`/storage/files/${uploaded.storageId}/url`, "POST", {
+      expiresInSeconds: 30,
+    });
+    expect(dlUrlRes.status).toBe(200);
+    const dlUrlData = (await dlUrlRes.json()) as { url: string; token: string; expiresAt: number };
+    expect(dlUrlData.url).toContain(`/storage/files/${uploaded.storageId}?token=`);
+
+    const dlRes = await handleWorkerFetch(new Request(dlUrlData.url), env, { now: () => currentNow });
+    expect(dlRes.status).toBe(200);
+    expect(dlRes.headers.get("content-type")).toBe("text/plain");
+    expect(dlRes.headers.get("x-andromedus-sha256")).toBe(expectedSha);
+    expect(await dlRes.text()).toBe("Hello Andromedus Storage!");
+
+    // 6. Tampered token rejected with 401
+    const tamperedUrl = `${dlUrlData.url.slice(0, -4)}XXXX`;
+    const tamperedRes = await handleWorkerFetch(new Request(tamperedUrl), env, { now: () => currentNow });
+    expect(tamperedRes.status).toBe(401);
+
+    // 7. Expired download token rejected with 401 after advancing clock
+    currentNow += 31_000;
+    const expiredRes = await handleWorkerFetch(new Request(dlUrlData.url), env, { now: () => currentNow });
+    expect(expiredRes.status).toBe(401);
+
+    // 8. Multipart upload: create -> 2 parts -> complete -> download reassembled bytes
+    const mpCreateRes = await callSecret("/storage/multipart/create", "POST", {
+      contentType: "text/plain",
+      access: "public",
+    });
+    expect(mpCreateRes.status).toBe(200);
+    const mp = (await mpCreateRes.json()) as { uploadId: string };
+    expect(mp.uploadId).toMatch(/^mpu_/);
+
+    const part1Bytes = new TextEncoder().encode("Multipart part 1 + ");
+    const part2Bytes = new TextEncoder().encode("Multipart part 2!");
+    const part1Res = await handleWorkerFetch(
+      new Request(`https://api.andromedus.dev/v1/projects/acme/storage/multipart/${mp.uploadId}/part/1`, {
+        method: "PUT",
+        headers: { authorization: `Bearer ${serverKey}` },
+        body: part1Bytes,
+      }),
+      env,
+      { now: () => currentNow },
+    );
+    expect(part1Res.status).toBe(200);
+    const p1 = (await part1Res.json()) as { partNumber: number; etag: string };
+
+    const part2Res = await handleWorkerFetch(
+      new Request(`https://api.andromedus.dev/v1/projects/acme/storage/multipart/${mp.uploadId}/part/2`, {
+        method: "PUT",
+        headers: { authorization: `Bearer ${serverKey}` },
+        body: part2Bytes,
+      }),
+      env,
+      { now: () => currentNow },
+    );
+    expect(part2Res.status).toBe(200);
+    const p2 = (await part2Res.json()) as { partNumber: number; etag: string };
+
+    const mpCompleteRes = await callSecret(`/storage/multipart/${mp.uploadId}/complete`, "POST", {
+      parts: [
+        { partNumber: p2.partNumber, etag: p2.etag },
+        { partNumber: p1.partNumber, etag: p1.etag },
+      ],
+    });
+    expect(mpCompleteRes.status).toBe(200);
+    const mpFile = (await mpCompleteRes.json()) as { storageId: string; sizeBytes: number; sha256: string };
+    const fullMpText = "Multipart part 1 + Multipart part 2!";
+    expect(mpFile.sizeBytes).toBe(new TextEncoder().encode(fullMpText).byteLength);
+    expect(mpFile.sha256).toBe(await sha256HexBytes(new TextEncoder().encode(fullMpText)));
+
+    // Public file is downloadable without token or API key
+    const publicDl = await handleWorkerFetch(
+      new Request(`https://api.andromedus.dev/v1/projects/acme/storage/files/${mpFile.storageId}`),
+      env,
+      { now: () => currentNow },
+    );
+    expect(publicDl.status).toBe(200);
+    expect(await publicDl.text()).toBe(fullMpText);
+
+    // 9. Quota rejection: used = 25 + 36 = 61 bytes, maxStorageBytes = 120 -> uploading 70 bytes fails with 429 limit_exceeded
+    const overQuotaRes = await handleWorkerFetch(
+      new Request("https://api.andromedus.dev/v1/projects/acme/storage/upload", {
+        method: "POST",
+        headers: { authorization: `Bearer ${serverKey}`, "content-type": "application/octet-stream" },
+        body: new Uint8Array(70),
+      }),
+      env,
+      { now: () => currentNow },
+    );
+    expect(overQuotaRes.status).toBe(429);
+    expect(await overQuotaRes.json()).toMatchObject({ error: "limit_exceeded" });
+
+    // 10. Delete file frees quota
+    const delRes = await callSecret(`/storage/files/${mpFile.storageId}`, "DELETE");
+    expect(delRes.status).toBe(200);
+    expect(await delRes.json()).toEqual({ deleted: true, storageId: mpFile.storageId });
+  });
+
+  test("bridges heavy-compute external workflow steps with signed outgoing POST and token-authenticated callback", async () => {
+    const dispatchedRequests: Array<{
+      url: string;
+      body: string;
+      signature: string | null;
+      timestamp: string | null;
+      customHeader: string | null;
+    }> = [];
+
+    const mockExternalFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const targetUrl = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const headers = new Headers(init?.headers);
+      const body = typeof init?.body === "string" ? init.body : "";
+      dispatchedRequests.push({
+        url: targetUrl,
+        body,
+        signature: headers.get(WEBHOOK_SIGNATURE_HEADER),
+        timestamp: headers.get(WEBHOOK_TIMESTAMP_HEADER),
+        customHeader: headers.get("x-runner-tier"),
+      });
+      return Response.json({ accepted: true }, { status: 202 });
+    }) as unknown as typeof fetch;
+
+    const mockNs = createMockLiveHubNamespace({ fetchImpl: mockExternalFetch });
+    const { config, serverKey } = await makeProjectConfig({
+      allowedOrigins: ["*"],
+      authConfig: { mode: "open", jwksUrl: null, issuer: null, audience: null, allowAnonymous: true },
+    });
+    const env: LiveEnv = {
+      LIVE_HUB: mockNs.namespace,
+      LIVE_DOMAIN: "api.andromedus.dev",
+      DURANGO_LIVE_STATIC_PROJECTS_JSON: JSON.stringify([config]),
+    };
+
+    const callSecret = (path: string, body: unknown) =>
+      handleWorkerFetch(
+        new Request(`https://api.andromedus.dev/v1/projects/acme${path}`, {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${serverKey}`,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify(body),
+        }),
+        env,
+      );
+
+    // 1. Create workflow instance
+    const createRes = await callSecret("/workflows/create", {
+      id: "wf-video-42",
+      name: "render-movie",
+      params: { projectId: "mov_1" },
+    });
+    expect(createRes.status).toBe(200);
+
+    // 2. Dispatch heavy-compute external step
+    const dispatchRes = await callSecret("/workflows/wf-video-42/dispatch-external", {
+      stepName: "gpu-transcode",
+      url: "https://gpu.acme.io/jobs/transcode",
+      payload: { codec: "h265", resolution: "4k" },
+      headers: { "x-runner-tier": "a100" },
+      timeoutMs: 60_000,
+    });
+    expect(dispatchRes.status).toBe(200);
+    const dispatchBody = (await dispatchRes.json()) as {
+      workflowId: string;
+      stepName: string;
+      callbackUrl: string;
+      callbackToken: string;
+      status: string;
+      timeoutAt: number;
+    };
+    expect(dispatchBody.workflowId).toBe("wf-video-42");
+    expect(dispatchBody.stepName).toBe("gpu-transcode");
+    expect(dispatchBody.status).toBe("waiting_callback");
+    expect(dispatchBody.callbackUrl).toBe(
+      "https://api.andromedus.dev/v1/projects/acme/workflows/wf-video-42/callback/gpu-transcode",
+    );
+
+    // Verify signed outgoing POST to external compute runner
+    expect(dispatchedRequests).toHaveLength(1);
+    const sent = dispatchedRequests[0]!;
+    expect(sent.url).toBe("https://gpu.acme.io/jobs/transcode");
+    expect(sent.customHeader).toBe("a100");
+    expect(sent.signature).toBeTruthy();
+    expect(sent.timestamp).toBeTruthy();
+    expect(
+      await verifyWebhookSignature(config.signingSecret, sent.timestamp!, sent.body, sent.signature!),
+    ).toBe(true);
+    const sentJson = JSON.parse(sent.body) as {
+      workflowId: string;
+      workflowName: string;
+      stepName: string;
+      payload: { codec: string };
+      callbackUrl: string;
+      callbackToken: string;
+      attempt: number;
+    };
+    expect(sentJson).toMatchObject({
+      workflowId: "wf-video-42",
+      workflowName: "render-movie",
+      stepName: "gpu-transcode",
+      payload: { codec: "h265", resolution: "4k" },
+      callbackUrl: dispatchBody.callbackUrl,
+      callbackToken: dispatchBody.callbackToken,
+      attempt: 1,
+    });
+
+    // 3. Reject tampered callback token (NO server API key)
+    const badCallback = await handleWorkerFetch(
+      new Request(sentJson.callbackUrl, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-andromedus-callback-token": `${sentJson.callbackToken.slice(0, -4)}AAAA`,
+        },
+        body: JSON.stringify({ ok: true, output: { videoUrl: "https://evil.example/out.mp4" } }),
+      }),
+      env,
+    );
+    expect(badCallback.status).toBe(401);
+
+    // 4. External compute runner completes callback with callbackToken ONLY (NO secret key!)
+    const okCallback = await handleWorkerFetch(
+      new Request(sentJson.callbackUrl, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-andromedus-callback-token": sentJson.callbackToken,
+        },
+        body: JSON.stringify({
+          ok: true,
+          output: { videoUrl: "https://cdn.acme.io/renders/mov_1.mp4", durationSec: 42 },
+        }),
+      }),
+      env,
+    );
+    expect(okCallback.status).toBe(200);
+    const updatedWf = (await okCallback.json()) as {
+      id: string;
+      status: string;
+      steps: Array<{ name: string; kind: string; status: string; output?: Record<string, unknown> }>;
+    };
+    expect(updatedWf.id).toBe("wf-video-42");
+    expect(updatedWf.status).toBe("running");
+    expect(updatedWf.steps).toHaveLength(1);
+    expect(updatedWf.steps[0]).toMatchObject({
+      name: "gpu-transcode",
+      kind: "external",
+      status: "completed",
+      output: { videoUrl: "https://cdn.acme.io/renders/mov_1.mp4", durationSec: 42 },
+    });
+
+    // 5. Non-retryable external failure transitions workflow to errored
+    const dispatch2 = (await (
+      await callSecret("/workflows/wf-video-42/dispatch-external", {
+        stepName: "audio-master",
+        url: "https://gpu.acme.io/jobs/audio",
+      })
+    ).json()) as { callbackUrl: string; callbackToken: string };
+
+    const failCallback = await handleWorkerFetch(
+      new Request(`${dispatch2.callbackUrl}?token=${encodeURIComponent(dispatch2.callbackToken)}`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ ok: false, error: "Unsupported audio codec", nonRetryable: true }),
+      }),
+      env,
+    );
+    expect(failCallback.status).toBe(200);
+    const erroredWf = (await failCallback.json()) as {
+      status: string;
+      error: string | null;
+      steps: Array<{ name: string; status: string; error: string | null }>;
+    };
+    expect(erroredWf.status).toBe("errored");
+    expect(erroredWf.error).toBe("Unsupported audio codec");
+    expect(erroredWf.steps.find((s) => s.name === "audio-master")).toMatchObject({
+      status: "failed",
+      error: "Unsupported audio codec",
+    });
   });
 });

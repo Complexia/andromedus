@@ -55,6 +55,7 @@ function normalizeProjectConfig(raw: Record<string, unknown>): LiveProjectConfig
             (rawLimits.maxPendingJobs as number | undefined) ??
             (rawLimits.maxPendingJobsPerHub as number | undefined),
           maxShards: rawLimits.maxShards as number | undefined,
+          maxStorageBytes: rawLimits.maxStorageBytes as number | undefined,
         }
       : undefined,
   );

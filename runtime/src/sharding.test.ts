@@ -67,6 +67,7 @@ describe("Multi-tenant DO isolation & deterministic sharding", () => {
   });
 
   test("tier presets match Free, Pro, and Scale specifications", () => {
+    const GIB = 1024 * 1024 * 1024;
     expect(TIER_LIMIT_PRESETS.free).toEqual({
       maxConnectionsPerProject: 50,
       monthlyEvents: 100_000,
@@ -75,6 +76,7 @@ describe("Multi-tenant DO isolation & deterministic sharding", () => {
       maxRingEventsPerTopic: 100,
       maxPendingJobs: 250,
       maxShards: 4,
+      maxStorageBytes: 1 * GIB,
     });
     expect(TIER_LIMIT_PRESETS.pro).toEqual({
       maxConnectionsPerProject: 2_500,
@@ -84,6 +86,7 @@ describe("Multi-tenant DO isolation & deterministic sharding", () => {
       maxRingEventsPerTopic: 500,
       maxPendingJobs: 2_500,
       maxShards: 64,
+      maxStorageBytes: 50 * GIB,
     });
     expect(TIER_LIMIT_PRESETS.scale).toEqual({
       maxConnectionsPerProject: 25_000,
@@ -93,6 +96,7 @@ describe("Multi-tenant DO isolation & deterministic sharding", () => {
       maxRingEventsPerTopic: 2_000,
       maxPendingJobs: 10_000,
       maxShards: 512,
+      maxStorageBytes: 500 * GIB,
     });
 
     const overridden = resolveProjectLimits("free", { maxPendingJobs: 10, maxShards: 2 });

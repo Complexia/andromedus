@@ -1,5 +1,12 @@
 import { describe, expect, test } from "bun:test";
-import { AndromedusError } from "./types.js";
+import {
+  AndromedusError,
+  type MultipartPartResult,
+  type MultipartUploadInit,
+  type StorageFileMetadata,
+  type StorageUploadUrlResult,
+  type VectorSearchHit,
+} from "./types.js";
 import { v, type StandardSchemaV1 } from "./values.js";
 import {
   defineSchema,
@@ -16,6 +23,7 @@ import {
   createFilterBuilder,
   createFunctionBuilders,
   createIndexRangeBuilder,
+  createSearchQueryBuilder,
   cronJobs,
   defineQueue,
   defineWorkflow,
@@ -41,6 +49,9 @@ import {
   type FunctionArgs,
   type FunctionReference,
   type FunctionReturnType,
+  type FunctionStorageActionCtx,
+  type FunctionStorageReader,
+  type FunctionStorageWriter,
 } from "./functions.js";
 
 type AssertEqual<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2
@@ -491,5 +502,156 @@ describe("functions: cronJobs() & httpRouter()", () => {
         handler: healthHandler,
       } as never),
     ).toThrow(AndromedusError);
+  });
+});
+
+describe("functions: Phase 4 search, vectorSearch, storage contexts & external workflow steps", () => {
+  test("createSearchQueryBuilder builds immutable search and eq clauses", () => {
+    const base = createSearchQueryBuilder();
+    expect(base.clauses).toEqual([]);
+    expect(base.searchField).toBeUndefined();
+    expect(base.searchQuery).toBeUndefined();
+    expect(base.filters).toEqual({});
+
+    const built = base.search("body", "hello world").eq("roomId", "r1").eq("archived", false);
+    expect(base.clauses).toEqual([]);
+    expect(built.clauses).toEqual([
+      { op: "search", field: "body", query: "hello world" },
+      { op: "eq", field: "roomId", value: "r1" },
+      { op: "eq", field: "archived", value: false },
+    ]);
+    expect(built.searchField).toBe("body");
+    expect(built.searchQuery).toBe("hello world");
+    expect(built.filters).toEqual({ roomId: "r1", archived: false });
+  });
+
+  test("withSearchIndex, vectorSearch, ctx.storage & step.dispatchExternal type-check cleanly", () => {
+    const schema = defineSchema({
+      messages: defineTable({
+        roomId: v.string(),
+        body: v.string(),
+        embedding: v.optional(v.array(v.number())),
+      })
+        .searchIndex("by_body", { searchField: "body", filterFields: ["roomId"] })
+        .vectorIndex("by_embedding", {
+          vectorField: "embedding",
+          dimensions: 3,
+          filterFields: ["roomId"],
+        }),
+    });
+    type DM = DataModelFromSchema<typeof schema>;
+    const typed = createFunctionBuilders<DM>();
+
+    const searchMessages = typed.query({
+      args: { roomId: v.string(), term: v.string(), fileId: v.string() },
+      handler: async (ctx, args) => {
+        assertType<AssertEqual<typeof ctx.storage, FunctionStorageReader>>(true);
+
+        const matches = await ctx.db
+          .query("messages")
+          .withSearchIndex("by_body", (q) => q.search("body", args.term).eq("roomId", args.roomId))
+          .take(10);
+        assertType<AssertEqual<typeof matches, Doc<DM, "messages">[]>>(true);
+
+        const hits = await ctx.db.vectorSearch("messages", "by_embedding", {
+          vector: [0.1, 0.2, 0.3],
+          limit: 5,
+          filter: { roomId: args.roomId },
+          metric: "cosine",
+          minScore: 0.5,
+        });
+        assertType<AssertEqual<typeof hits, Array<VectorSearchHit<Doc<DM, "messages">>>>>(true);
+
+        const url = await ctx.storage.getUrl(args.fileId, { expiresInSeconds: 60 });
+        assertType<AssertEqual<typeof url, string | null>>(true);
+        const meta = await ctx.storage.getMetadata(args.fileId);
+        assertType<AssertEqual<typeof meta, StorageFileMetadata | null>>(true);
+        const files = await ctx.storage.list({ limit: 20, prefix: "uploads/" });
+        assertType<AssertEqual<typeof files, StorageFileMetadata[]>>(true);
+
+        return { matches, hits, url, meta, files };
+      },
+    });
+
+    const createUpload = typed.mutation({
+      args: { contentType: v.string(), oldFileId: v.optional(v.string()) },
+      handler: async (ctx, args) => {
+        assertType<AssertEqual<typeof ctx.storage, FunctionStorageWriter>>(true);
+        const upload = await ctx.storage.generateUploadUrl({
+          contentType: args.contentType,
+          maxBytes: 1024 * 1024,
+          access: "signed",
+        });
+        assertType<AssertEqual<typeof upload, StorageUploadUrlResult>>(true);
+        if (args.oldFileId) {
+          const deleted = await ctx.storage.delete(args.oldFileId);
+          assertType<AssertEqual<typeof deleted, boolean>>(true);
+        }
+        return upload;
+      },
+    });
+
+    const uploadAction = typed.action({
+      args: { text: v.string() },
+      handler: async (ctx, args) => {
+        assertType<AssertEqual<typeof ctx.storage, FunctionStorageActionCtx>>(true);
+        const stored = await ctx.storage.store(args.text, {
+          contentType: "text/plain",
+          access: "public",
+        });
+        assertType<AssertEqual<typeof stored, StorageFileMetadata>>(true);
+
+        const fetched = await ctx.storage.get(stored.storageId);
+        assertType<
+          AssertEqual<typeof fetched, { bytes: Uint8Array; metadata: StorageFileMetadata } | null>
+        >(true);
+
+        const init = await ctx.storage.createMultipartUpload({
+          contentType: "application/octet-stream",
+        });
+        assertType<AssertEqual<typeof init, MultipartUploadInit>>(true);
+
+        const part = await ctx.storage.uploadPart(init.uploadId, 1, new Uint8Array([1, 2, 3]));
+        assertType<AssertEqual<typeof part, MultipartPartResult>>(true);
+
+        const completed = await ctx.storage.completeMultipartUpload(init.uploadId, [
+          { partNumber: part.partNumber, etag: part.etag },
+        ]);
+        assertType<AssertEqual<typeof completed, StorageFileMetadata>>(true);
+
+        const aborted = await ctx.storage.abortMultipartUpload(init.uploadId);
+        assertType<AssertEqual<typeof aborted, boolean>>(true);
+
+        return completed;
+      },
+    });
+
+    const uploadHttp = httpAction(async (ctx) => {
+      assertType<AssertEqual<typeof ctx.storage, FunctionStorageActionCtx>>(true);
+      const list = await ctx.storage.list({ limit: 5 });
+      return new Response(JSON.stringify(list));
+    });
+
+    const renderWorkflow = defineWorkflow({
+      name: "video-render",
+      args: { projectId: v.string() },
+      handler: async (ctx, params) => {
+        const result = await ctx.step.dispatchExternal<{ videoUrl: string }>("render-video", {
+          url: "https://worker.example.com/render",
+          payload: { projectId: params.projectId },
+          headers: { "x-priority": "high" },
+          timeoutMs: 60_000,
+          maxRetries: 3,
+        });
+        assertType<AssertEqual<typeof result, { videoUrl: string }>>(true);
+        return result.videoUrl;
+      },
+    });
+
+    expect(isRegisteredFunction(searchMessages)).toBe(true);
+    expect(isRegisteredFunction(createUpload)).toBe(true);
+    expect(isRegisteredFunction(uploadAction)).toBe(true);
+    expect(isRegisteredHttpAction(uploadHttp)).toBe(true);
+    expect(isRegisteredWorkflow(renderWorkflow)).toBe(true);
   });
 });

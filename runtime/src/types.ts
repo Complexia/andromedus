@@ -12,6 +12,7 @@ export interface LiveProjectLimits {
   maxRingEventsPerTopic: number;
   maxPendingJobs: number;
   maxShards: number;
+  maxStorageBytes: number;
 }
 
 export interface LiveProjectAuthConfig {
@@ -69,6 +70,7 @@ export interface LiveHubRuntimeContext {
 
 export interface LiveEnv {
   LIVE_HUB: DurableObjectNamespace;
+  STORAGE_BUCKET?: R2Bucket;
   DURANGO_CONTROL_PLANE_URL?: string;
   DURANGO_LIVE_CONTROL_SECRET?: string;
   DURANGO_LIVE_STATIC_PROJECTS_JSON?: string;
@@ -90,12 +92,21 @@ export type LiveErrorCode =
 export class LiveError extends Error {
   readonly code: LiveErrorCode;
   readonly status: number;
+  readonly details?: Record<string, unknown>;
 
-  constructor(code: LiveErrorCode, message: string, status = codeToStatus(code)) {
+  constructor(
+    code: LiveErrorCode,
+    message: string,
+    status = codeToStatus(code),
+    details?: Record<string, unknown>,
+  ) {
     super(message);
     this.name = "LiveError";
     this.code = code;
     this.status = status;
+    if (details !== undefined) {
+      this.details = details;
+    }
   }
 }
 
@@ -288,8 +299,15 @@ export type WorkflowStatus =
   | "errored"
   | "terminated";
 
-export type WorkflowStepKind = "do" | "sleep" | "sleepUntil" | "waitForEvent";
-export type WorkflowStepStatus = "running" | "retrying" | "sleeping" | "waiting" | "completed" | "failed";
+export type WorkflowStepKind = "do" | "sleep" | "sleepUntil" | "waitForEvent" | "external";
+export type WorkflowStepStatus =
+  | "running"
+  | "retrying"
+  | "sleeping"
+  | "waiting"
+  | "waiting_callback"
+  | "completed"
+  | "failed";
 
 export interface WorkflowEvent<Params = unknown> {
   readonly instanceId: string;
@@ -374,6 +392,7 @@ export interface HubStats {
 export const INTERNAL_CONTEXT_HEADER = "x-durango-live-context";
 export const INTERNAL_USER_HEADER = "x-durango-live-user";
 export const INTERNAL_SUBPROTOCOL_HEADER = "x-durango-live-subprotocol";
+export const INTERNAL_SECRET_AUTHED_HEADER = "x-durango-live-secret-authed";
 export const WS_SUBPROTOCOL_V1 = "durango-live.v1";
 export const WS_SUBPROTOCOL_PK_PREFIX = "durango-live.pk.";
 export const WS_SUBPROTOCOL_AUTH_PREFIX = "durango-live.auth.";

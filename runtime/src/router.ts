@@ -10,6 +10,7 @@ import { validateQueueName, validateWorkflowId } from "./hub-core";
 import { projectHubObjectName, resolveHubName, validateHub } from "./sharding";
 import {
   INTERNAL_CONTEXT_HEADER,
+  INTERNAL_SECRET_AUTHED_HEADER,
   INTERNAL_SUBPROTOCOL_HEADER,
   INTERNAL_USER_HEADER,
   LiveError,
@@ -53,12 +54,21 @@ function attachCorsToResponse(response: Response, corsHeaders: Headers): Respons
   corsHeaders.forEach((value, key) => {
     headers.set(key, value);
   });
-  headers.set("cache-control", "no-store");
+  if (!headers.has("cache-control")) {
+    headers.set("cache-control", "no-store");
+  }
   return new Response(response.body, {
     status: response.status,
     statusText: response.statusText,
     headers,
   });
+}
+
+function projectBaseUrl(url: URL, route: ParsedProjectRoute, project: LiveProjectConfig): string {
+  if (route.via === "path") {
+    return `${url.origin}/v1/projects/${encodeURIComponent(project.slug)}`;
+  }
+  return url.origin;
 }
 
 function extractBearerToken(request: Request): string | null {
@@ -175,13 +185,19 @@ async function forwardRpc(
   env: LiveEnv,
   project: LiveProjectConfig,
   hub: string,
-  method: "GET" | "POST",
+  method: "GET" | "POST" | "PUT" | "DELETE",
   internalPath: string,
   body?: unknown,
+  extraHeaders?: Record<string, string>,
 ): Promise<Response> {
   const stub = getHubStub(env, project, hub);
   const headers = new Headers();
   headers.set(INTERNAL_CONTEXT_HEADER, JSON.stringify(buildRuntimeContext(project, hub)));
+  if (extraHeaders) {
+    for (const [k, v] of Object.entries(extraHeaders)) {
+      headers.set(k, v);
+    }
+  }
   if (body !== undefined) {
     headers.set("content-type", "application/json");
   }
@@ -190,6 +206,37 @@ async function forwardRpc(
       method,
       headers,
       body: body === undefined ? undefined : JSON.stringify(body),
+    }),
+  );
+}
+
+async function forwardRawToHub(
+  env: LiveEnv,
+  project: LiveProjectConfig,
+  hub: string,
+  method: "GET" | "POST" | "PUT" | "DELETE",
+  internalPath: string,
+  request: Request,
+  extraHeaders?: Record<string, string>,
+): Promise<Response> {
+  const stub = getHubStub(env, project, hub);
+  const headers = new Headers();
+  const contentType = request.headers.get("content-type");
+  if (contentType) headers.set("content-type", contentType);
+  const contentLength = request.headers.get("content-length");
+  if (contentLength) headers.set("content-length", contentLength);
+  headers.set(INTERNAL_CONTEXT_HEADER, JSON.stringify(buildRuntimeContext(project, hub)));
+  if (extraHeaders) {
+    for (const [k, v] of Object.entries(extraHeaders)) {
+      headers.set(k, v);
+    }
+  }
+  const hasBody = method === "POST" || method === "PUT";
+  return stub.fetch(
+    new Request(`https://durango-live.internal${internalPath}`, {
+      method,
+      headers,
+      body: hasBody ? request.body : undefined,
     }),
   );
 }
@@ -231,6 +278,10 @@ const POST_DB_SCHEMA_MANIFEST_ROUTES = new Set([
   "/manifest",
   "/db/query",
   "/db/mutate",
+  "/db/search",
+  "/db/vector-search",
+  "/snapshots/create",
+  "/snapshots/restore",
   "/cdc/ingest",
   "/reactivity/subscribe",
   "/reactivity/unsubscribe",
@@ -238,6 +289,8 @@ const POST_DB_SCHEMA_MANIFEST_ROUTES = new Set([
 
 const GET_SCHEMA_MANIFEST_ROUTES = new Set([
   "/schema",
+  "/schema/history",
+  "/snapshots",
   "/manifest",
   "/cdc/status",
   "/reactivity/stats",
@@ -434,13 +487,96 @@ export async function handleWorkerFetch(
     }
   }
 
-  // 5. Server HTTP API (requires server or admin API key)
+  // 4b. Token-or-secret routes (signed upload, signed/public download, external workflow callbacks)
   const serverKey =
     extractBearerToken(request) ||
     request.headers.get("x-andromedus-key")?.trim() ||
     request.headers.get("x-durango-live-key")?.trim() ||
     null;
   const matchedServerKey = await verifyApiKey(serverKey, project.apiKeys, ["server", "admin"]);
+
+  try {
+    // POST /storage/upload (?token=... OR server API key; streams raw binary body to DO)
+    if (route.subpath === "/storage/upload" && request.method === "POST") {
+      const hub = resolveHubName({
+        hub: url.searchParams.get("hub"),
+        shardKey: url.searchParams.get("shardKey"),
+        shardConfig: project.shardConfig,
+        maxShards: project.limits.maxShards,
+      });
+      const res = await forwardRawToHub(
+        env,
+        project,
+        hub,
+        "POST",
+        `/__live/storage/upload${url.search}`,
+        request,
+        matchedServerKey ? { [INTERNAL_SECRET_AUTHED_HEADER]: "1" } : undefined,
+      );
+      return attachCorsToResponse(res, corsHeaders);
+    }
+
+    // GET /storage/files/:id (?token=... OR server API key OR public file)
+    const publicStorageFileMatch = /^\/storage\/files\/([^/]+)$/.exec(route.subpath);
+    if (publicStorageFileMatch && request.method === "GET") {
+      const storageId = decodeURIComponent(publicStorageFileMatch[1]!);
+      const hub = resolveHubName({
+        hub: url.searchParams.get("hub"),
+        shardKey: url.searchParams.get("shardKey"),
+        shardConfig: project.shardConfig,
+        maxShards: project.limits.maxShards,
+      });
+      const res = await forwardRawToHub(
+        env,
+        project,
+        hub,
+        "GET",
+        `/__live/storage/files/${encodeURIComponent(storageId)}${url.search}`,
+        request,
+        matchedServerKey ? { [INTERNAL_SECRET_AUTHED_HEADER]: "1" } : undefined,
+      );
+      return attachCorsToResponse(res, corsHeaders);
+    }
+
+    // POST /workflows/:id/callback/:stepName (?token=... / X-Andromedus-Callback-Token / Bearer callback token OR server API key)
+    const wfCallbackMatch = /^\/workflows\/([^/]+)\/callback\/([^/]+)$/.exec(route.subpath);
+    if (wfCallbackMatch && request.method === "POST") {
+      const workflowId = validateWorkflowId(decodeURIComponent(wfCallbackMatch[1]!));
+      const stepName = decodeURIComponent(wfCallbackMatch[2]!);
+      const body = await readOptionalJsonObject(request);
+      const callbackToken =
+        url.searchParams.get("token")?.trim() ||
+        request.headers.get("x-andromedus-callback-token")?.trim() ||
+        (typeof body.token === "string" && body.token.trim() ? body.token.trim() : null) ||
+        (!matchedServerKey ? extractBearerToken(request) : null);
+      const hub = `wf:${workflowId}`;
+      const extraHeaders: Record<string, string> = {};
+      if (matchedServerKey) {
+        extraHeaders[INTERNAL_SECRET_AUTHED_HEADER] = "1";
+      }
+      if (callbackToken) {
+        extraHeaders["x-andromedus-callback-token"] = callbackToken;
+      }
+      const res = await forwardRpc(
+        env,
+        project,
+        hub,
+        "POST",
+        `/__live/workflows/${encodeURIComponent(workflowId)}/callback/${encodeURIComponent(stepName)}`,
+        body,
+        extraHeaders,
+      );
+      return attachCorsToResponse(res, corsHeaders);
+    }
+  } catch (err) {
+    if (err instanceof LiveError) {
+      return jsonWithCors({ error: err.code, message: err.message, ...(err.details ?? {}) }, err.status, corsHeaders);
+    }
+    const message = err instanceof Error ? err.message : "Internal Durango Live error.";
+    return jsonWithCors({ error: "invalid", message }, 400, corsHeaders);
+  }
+
+  // 5. Server HTTP API (requires server or admin API key)
   if (!matchedServerKey) {
     return jsonWithCors(
       { error: "unauthorized", message: "Valid server or admin API key required." },
@@ -628,7 +764,7 @@ export async function handleWorkerFetch(
       return attachCorsToResponse(res, corsHeaders);
     }
 
-    // GET /schema, /manifest
+    // GET /schema, /schema/history, /snapshots, /manifest, /cdc/status, /reactivity/stats
     if (GET_SCHEMA_MANIFEST_ROUTES.has(route.subpath) && request.method === "GET") {
       const hub = resolveHubName({
         hub: url.searchParams.get("hub"),
@@ -636,11 +772,11 @@ export async function handleWorkerFetch(
         shardConfig: project.shardConfig,
         maxShards: project.limits.maxShards,
       });
-      const res = await forwardRpc(env, project, hub, "GET", `/__live${route.subpath}`);
+      const res = await forwardRpc(env, project, hub, "GET", `/__live${route.subpath}${url.search}`);
       return attachCorsToResponse(res, corsHeaders);
     }
 
-    // POST /schema/apply, /manifest, /db/query, /db/mutate
+    // POST /schema/apply, /manifest, /db/query, /db/mutate, /db/search, /db/vector-search, /snapshots/create, /snapshots/restore
     if (POST_DB_SCHEMA_MANIFEST_ROUTES.has(route.subpath) && request.method === "POST") {
       const body = await readOptionalJsonObject(request);
       const hub = resolveHubName({
@@ -653,10 +789,204 @@ export async function handleWorkerFetch(
       return attachCorsToResponse(res, corsHeaders);
     }
 
+    // POST /snapshots/:id/restore
+    const snapshotRestoreMatch = /^\/snapshots\/([^/]+)\/restore$/.exec(route.subpath);
+    if (snapshotRestoreMatch && request.method === "POST") {
+      const snapshotId = decodeURIComponent(snapshotRestoreMatch[1]!);
+      const body = await readOptionalJsonObject(request);
+      const hub = resolveHubName({
+        hub: typeof body.hub === "string" ? body.hub : url.searchParams.get("hub"),
+        shardKey: typeof body.shardKey === "string" ? body.shardKey : url.searchParams.get("shardKey"),
+        shardConfig: project.shardConfig,
+        maxShards: project.limits.maxShards,
+      });
+      const res = await forwardRpc(env, project, hub, "POST", "/__live/snapshots/restore", {
+        ...body,
+        snapshotId,
+      });
+      return attachCorsToResponse(res, corsHeaders);
+    }
+
+    // Phase 4: Secret-key Storage routes
+    if (route.subpath === "/storage/upload-url" && request.method === "POST") {
+      const body = await readOptionalJsonObject(request);
+      const hub = resolveHubName({
+        hub: typeof body.hub === "string" ? body.hub : undefined,
+        shardKey: typeof body.shardKey === "string" ? body.shardKey : undefined,
+        shardConfig: project.shardConfig,
+        maxShards: project.limits.maxShards,
+      });
+      const res = await forwardRpc(env, project, hub, "POST", "/__live/storage/upload-url", {
+        ...body,
+        baseUrl: projectBaseUrl(url, route, project),
+      });
+      return attachCorsToResponse(res, corsHeaders);
+    }
+
+    if (route.subpath === "/storage/files" && request.method === "GET") {
+      const hub = resolveHubName({
+        hub: url.searchParams.get("hub"),
+        shardKey: url.searchParams.get("shardKey"),
+        shardConfig: project.shardConfig,
+        maxShards: project.limits.maxShards,
+      });
+      const res = await forwardRpc(env, project, hub, "GET", `/__live/storage/files${url.search}`);
+      return attachCorsToResponse(res, corsHeaders);
+    }
+
+    if (route.subpath === "/storage/multipart/create" && request.method === "POST") {
+      const body = await readOptionalJsonObject(request);
+      const hub = resolveHubName({
+        hub: typeof body.hub === "string" ? body.hub : undefined,
+        shardKey: typeof body.shardKey === "string" ? body.shardKey : undefined,
+        shardConfig: project.shardConfig,
+        maxShards: project.limits.maxShards,
+      });
+      const res = await forwardRpc(env, project, hub, "POST", "/__live/storage/multipart/create", body);
+      return attachCorsToResponse(res, corsHeaders);
+    }
+
+    const mpPartMatch = /^\/storage\/multipart\/([^/]+)\/part\/(\d+)$/.exec(route.subpath);
+    if (mpPartMatch && request.method === "PUT") {
+      const uploadId = decodeURIComponent(mpPartMatch[1]!);
+      const partNumber = mpPartMatch[2]!;
+      const hub = resolveHubName({
+        hub: url.searchParams.get("hub"),
+        shardKey: url.searchParams.get("shardKey"),
+        shardConfig: project.shardConfig,
+        maxShards: project.limits.maxShards,
+      });
+      const res = await forwardRawToHub(
+        env,
+        project,
+        hub,
+        "PUT",
+        `/__live/storage/multipart/${encodeURIComponent(uploadId)}/part/${partNumber}`,
+        request,
+      );
+      return attachCorsToResponse(res, corsHeaders);
+    }
+
+    const mpCompleteMatch = /^\/storage\/multipart\/([^/]+)\/complete$/.exec(route.subpath);
+    if (mpCompleteMatch && request.method === "POST") {
+      const uploadId = decodeURIComponent(mpCompleteMatch[1]!);
+      const body = await readOptionalJsonObject(request);
+      const hub = resolveHubName({
+        hub: typeof body.hub === "string" ? body.hub : url.searchParams.get("hub"),
+        shardKey: typeof body.shardKey === "string" ? body.shardKey : url.searchParams.get("shardKey"),
+        shardConfig: project.shardConfig,
+        maxShards: project.limits.maxShards,
+      });
+      const res = await forwardRpc(
+        env,
+        project,
+        hub,
+        "POST",
+        `/__live/storage/multipart/${encodeURIComponent(uploadId)}/complete`,
+        body,
+      );
+      return attachCorsToResponse(res, corsHeaders);
+    }
+
+    const mpAbortMatch = /^\/storage\/multipart\/([^/]+)$/.exec(route.subpath);
+    if (mpAbortMatch && request.method === "DELETE") {
+      const uploadId = decodeURIComponent(mpAbortMatch[1]!);
+      const hub = resolveHubName({
+        hub: url.searchParams.get("hub"),
+        shardKey: url.searchParams.get("shardKey"),
+        shardConfig: project.shardConfig,
+        maxShards: project.limits.maxShards,
+      });
+      const res = await forwardRpc(
+        env,
+        project,
+        hub,
+        "DELETE",
+        `/__live/storage/multipart/${encodeURIComponent(uploadId)}`,
+      );
+      return attachCorsToResponse(res, corsHeaders);
+    }
+
+    const storageMetaMatch = /^\/storage\/files\/([^/]+)\/metadata$/.exec(route.subpath);
+    if (storageMetaMatch && request.method === "GET") {
+      const storageId = decodeURIComponent(storageMetaMatch[1]!);
+      const hub = resolveHubName({
+        hub: url.searchParams.get("hub"),
+        shardKey: url.searchParams.get("shardKey"),
+        shardConfig: project.shardConfig,
+        maxShards: project.limits.maxShards,
+      });
+      const res = await forwardRpc(
+        env,
+        project,
+        hub,
+        "GET",
+        `/__live/storage/files/${encodeURIComponent(storageId)}/metadata`,
+      );
+      return attachCorsToResponse(res, corsHeaders);
+    }
+
+    const storageUrlMatch = /^\/storage\/files\/([^/]+)\/url$/.exec(route.subpath);
+    if (storageUrlMatch && request.method === "POST") {
+      const storageId = decodeURIComponent(storageUrlMatch[1]!);
+      const body = await readOptionalJsonObject(request);
+      const hub = resolveHubName({
+        hub: typeof body.hub === "string" ? body.hub : url.searchParams.get("hub"),
+        shardKey: typeof body.shardKey === "string" ? body.shardKey : url.searchParams.get("shardKey"),
+        shardConfig: project.shardConfig,
+        maxShards: project.limits.maxShards,
+      });
+      const res = await forwardRpc(
+        env,
+        project,
+        hub,
+        "POST",
+        `/__live/storage/files/${encodeURIComponent(storageId)}/url`,
+        { ...body, baseUrl: projectBaseUrl(url, route, project) },
+      );
+      return attachCorsToResponse(res, corsHeaders);
+    }
+
+    const storageDeleteMatch = /^\/storage\/files\/([^/]+)$/.exec(route.subpath);
+    if (storageDeleteMatch && request.method === "DELETE") {
+      const storageId = decodeURIComponent(storageDeleteMatch[1]!);
+      const hub = resolveHubName({
+        hub: url.searchParams.get("hub"),
+        shardKey: url.searchParams.get("shardKey"),
+        shardConfig: project.shardConfig,
+        maxShards: project.limits.maxShards,
+      });
+      const res = await forwardRpc(
+        env,
+        project,
+        hub,
+        "DELETE",
+        `/__live/storage/files/${encodeURIComponent(storageId)}`,
+      );
+      return attachCorsToResponse(res, corsHeaders);
+    }
+
+    // POST /workflows/:id/dispatch-external
+    const wfDispatchMatch = /^\/workflows\/([^/]+)\/dispatch-external$/.exec(route.subpath);
+    if (wfDispatchMatch && request.method === "POST") {
+      const workflowId = validateWorkflowId(decodeURIComponent(wfDispatchMatch[1]!));
+      const body = await readOptionalJsonObject(request);
+      const hub = `wf:${workflowId}`;
+      const res = await forwardRpc(
+        env,
+        project,
+        hub,
+        "POST",
+        `/__live/workflows/${encodeURIComponent(workflowId)}/dispatch-external`,
+        { ...body, baseUrl: projectBaseUrl(url, route, project) },
+      );
+      return attachCorsToResponse(res, corsHeaders);
+    }
+
     return jsonWithCors({ error: "not_found", message: "Unknown Durango Live API route." }, 404, corsHeaders);
   } catch (err) {
     if (err instanceof LiveError) {
-      return jsonWithCors({ error: err.code, message: err.message }, err.status, corsHeaders);
+      return jsonWithCors({ error: err.code, message: err.message, ...(err.details ?? {}) }, err.status, corsHeaders);
     }
     const message = err instanceof Error ? err.message : "Internal Durango Live error.";
     return jsonWithCors({ error: "invalid", message }, 400, corsHeaders);

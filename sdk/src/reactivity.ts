@@ -1116,6 +1116,22 @@ export function isRowDiffPayload(value: unknown): value is RowDiffPayload {
   return true;
 }
 
+function compareRowsByOrder(
+  a: Record<string, unknown>,
+  b: Record<string, unknown>,
+  order?: QueryOrder,
+): number {
+  const orderField = order?.field ?? "_creationTime";
+  const mult = order?.direction === "desc" ? -1 : 1;
+  const primary = compareSqlValues(getFieldPath(a, orderField), getFieldPath(b, orderField));
+  if (primary !== 0) return primary * mult;
+  if (orderField !== "_id") {
+    const tie = compareSqlValues(a._id, b._id);
+    if (tie !== 0) return tie;
+  }
+  return 0;
+}
+
 function patchRowArray(
   previousItems: readonly unknown[],
   ops: readonly RowDiffOp[],
@@ -1144,18 +1160,7 @@ function patchRowArray(
     }
   }
 
-  const orderField = order?.field ?? "_creationTime";
-  const mult = order?.direction === "desc" ? -1 : 1;
-
-  let next = Array.from(byId.values()).sort((a, b) => {
-    const primary = compareSqlValues(getFieldPath(a, orderField), getFieldPath(b, orderField));
-    if (primary !== 0) return primary * mult;
-    if (orderField !== "_id") {
-      const tie = compareSqlValues(a._id, b._id);
-      if (tie !== 0) return tie;
-    }
-    return 0;
-  });
+  let next = Array.from(byId.values()).sort((a, b) => compareRowsByOrder(a, b, order));
 
   if (limit !== undefined && limit >= 0 && next.length > limit) {
     next = next.slice(0, limit);
@@ -1234,4 +1239,225 @@ export function applyRowDiffToCache(
   }
 
   return { handled: false };
+}
+
+// ---------------------------------------------------------------------------
+// Phase 4: Multi-Page Reactive Cursor Pagination Patcher
+// ---------------------------------------------------------------------------
+
+export interface PaginatedPage<T = Record<string, unknown>> {
+  items: T[];
+  nextCursor: string | null;
+  isDone: boolean;
+}
+
+/**
+ * Flattens multi-page cursor pagination results into a single array,
+ * deduplicating items across page boundaries by `_id` while preserving order.
+ */
+export function flattenPaginatedPages<T extends { _id?: string }>(
+  pages: readonly PaginatedPage<T>[],
+): T[] {
+  const result: T[] = [];
+  const seen = new Set<string>();
+  for (const page of pages) {
+    if (!page || !Array.isArray(page.items)) continue;
+    for (const item of page.items) {
+      const id = item && typeof item === "object" ? item._id : undefined;
+      if (typeof id === "string") {
+        if (seen.has(id)) continue;
+        seen.add(id);
+      }
+      result.push(item);
+    }
+  }
+  return result;
+}
+
+function findItemInPages<T extends Record<string, unknown>>(
+  pages: readonly PaginatedPage<T>[],
+  id: string,
+): { pageIndex: number; itemIndex: number; item: T } | null {
+  for (let p = 0; p < pages.length; p++) {
+    const items = pages[p]!.items;
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i]!;
+      if (item._id === id) {
+        return { pageIndex: p, itemIndex: i, item };
+      }
+    }
+  }
+  return null;
+}
+
+function removeItemFromPages<T extends Record<string, unknown>>(
+  pages: PaginatedPage<T>[],
+  id: string,
+): void {
+  for (const page of pages) {
+    if (page.items.some((item) => item._id === id)) {
+      page.items = page.items.filter((item) => item._id !== id);
+    }
+  }
+}
+
+function findLastLoadedItem<T extends Record<string, unknown>>(
+  pages: readonly PaginatedPage<T>[],
+): T | null {
+  for (let p = pages.length - 1; p >= 0; p--) {
+    const items = pages[p]!.items;
+    if (items.length > 0) {
+      return items[items.length - 1]!;
+    }
+  }
+  return null;
+}
+
+function findTargetPageIndex<T extends Record<string, unknown>>(
+  pages: readonly PaginatedPage<T>[],
+  row: T,
+  order?: QueryOrder,
+): number {
+  for (let p = 0; p < pages.length; p++) {
+    const items = pages[p]!.items;
+    if (items.length === 0) continue;
+    const pageTail = items[items.length - 1]!;
+    if (compareRowsByOrder(row, pageTail, order) <= 0) {
+      return p;
+    }
+  }
+  return pages.length - 1;
+}
+
+function insertSortedIntoPage<T extends Record<string, unknown>>(
+  page: PaginatedPage<T>,
+  row: T,
+  order?: QueryOrder,
+): void {
+  const rowId = typeof row._id === "string" ? row._id : undefined;
+  const items =
+    rowId !== undefined ? page.items.filter((item) => item._id !== rowId) : [...page.items];
+
+  let insertAt = items.length;
+  for (let i = 0; i < items.length; i++) {
+    if (compareRowsByOrder(row, items[i]!, order) <= 0) {
+      insertAt = i;
+      break;
+    }
+  }
+  items.splice(insertAt, 0, row);
+  page.items = items;
+}
+
+/**
+ * Pure multi-page reactive cursor pagination cache patcher for `useLivePaginatedQuery`.
+ *
+ * - Updates to items already in any loaded page update in-place (or re-sort cleanly across pages
+ *   if the sort key changed) without creating duplicates.
+ * - Deletes remove items cleanly from whichever page held them with zero cursor shift.
+ * - Inserts within the loaded sort boundary (or anywhere when `lastPage.isDone === true`) are
+ *   placed into the exact sorted page/position; inserts beyond an unloaded tail (`!lastPage.isDone`)
+ *   are ignored cleanly until `loadMore()` fetches future pages.
+ */
+export function applyRowDiffToPaginatedPages<
+  T extends Record<string, unknown> = Record<string, unknown>,
+>(
+  pages: readonly PaginatedPage<T>[],
+  payload: RowDiffPayload,
+  spec: Pick<QueryReactivitySpec, "order"> = {},
+): { handled: true; pages: PaginatedPage<T>[] } | { handled: false } {
+  if (!isRowDiffPayload(payload) || !Array.isArray(pages)) {
+    return { handled: false };
+  }
+
+  if (pages.length === 0) {
+    return payload.ops.length === 0 ? { handled: true, pages: [] } : { handled: false };
+  }
+
+  for (const page of pages) {
+    if (!page || !Array.isArray(page.items) || typeof page.isDone !== "boolean") {
+      return { handled: false };
+    }
+    for (const item of page.items) {
+      if (!isRecordWithId(item)) {
+        return { handled: false };
+      }
+    }
+  }
+
+  const nextPages: PaginatedPage<T>[] = pages.map((p) => ({
+    ...p,
+    items: [...p.items],
+  }));
+
+  if (payload.ops.length === 0) {
+    return { handled: true, pages: nextPages };
+  }
+
+  const order = spec?.order;
+  let boundaryTail: T | null = findLastLoadedItem(nextPages);
+
+  for (const op of payload.ops) {
+    if (op.op === "remove" || (op.op === "set" && op.row === null)) {
+      removeItemFromPages(nextPages, op.id);
+      continue;
+    }
+
+    const rawRow = op.row;
+    if (!isRecordWithId(rawRow)) {
+      return { handled: false };
+    }
+    const row = rawRow as T;
+    const existing = findItemInPages(nextPages, op.id);
+
+    if (existing !== null) {
+      if (compareRowsByOrder(existing.item, row, order) === 0) {
+        // Sort key unchanged: update in-place and ensure no duplicates in other pages
+        nextPages[existing.pageIndex]!.items[existing.itemIndex] = row;
+        for (let p = 0; p < nextPages.length; p++) {
+          const items = nextPages[p]!.items;
+          if (p === existing.pageIndex) {
+            nextPages[p]!.items = items.filter(
+              (item, idx) => idx === existing.itemIndex || item._id !== op.id,
+            );
+          } else if (items.some((item) => item._id === op.id)) {
+            nextPages[p]!.items = items.filter((item) => item._id !== op.id);
+          }
+        }
+      } else {
+        // Sort key changed: remove old occurrence and re-insert into the proper sorted page
+        removeItemFromPages(nextPages, op.id);
+        const targetIdx = findTargetPageIndex(nextPages, row, order);
+        insertSortedIntoPage(nextPages[targetIdx]!, row, order);
+        const currentTail = findLastLoadedItem(nextPages);
+        if (
+          currentTail !== null &&
+          (boundaryTail === null || compareRowsByOrder(currentTail, boundaryTail, order) > 0)
+        ) {
+          boundaryTail = currentTail;
+        }
+      }
+      continue;
+    }
+
+    // Insert of an item not yet present in any loaded page
+    const lastPage = nextPages[nextPages.length - 1]!;
+    if (lastPage.isDone) {
+      const targetIdx = findTargetPageIndex(nextPages, row, order);
+      insertSortedIntoPage(nextPages[targetIdx]!, row, order);
+      const currentTail = findLastLoadedItem(nextPages);
+      if (
+        currentTail !== null &&
+        (boundaryTail === null || compareRowsByOrder(currentTail, boundaryTail, order) > 0)
+      ) {
+        boundaryTail = currentTail;
+      }
+    } else if (boundaryTail !== null && compareRowsByOrder(row, boundaryTail, order) <= 0) {
+      const targetIdx = findTargetPageIndex(nextPages, row, order);
+      insertSortedIntoPage(nextPages[targetIdx]!, row, order);
+    }
+    // Otherwise: sorts after the unloaded tail with !isDone -> ignore cleanly until loadMore()
+  }
+
+  return { handled: true, pages: nextPages };
 }

@@ -393,9 +393,16 @@ export type WorkflowStatus =
   | "errored"
   | "terminated";
 
-export type WorkflowStepKind = "do" | "sleep" | "sleepUntil" | "waitForEvent";
+export type WorkflowStepKind = "do" | "sleep" | "sleepUntil" | "waitForEvent" | "external";
 
-export type WorkflowStepStatus = "running" | "retrying" | "sleeping" | "waiting" | "completed" | "failed";
+export type WorkflowStepStatus =
+  | "running"
+  | "retrying"
+  | "sleeping"
+  | "waiting"
+  | "waiting_callback"
+  | "completed"
+  | "failed";
 
 export interface WorkflowStepTrace {
   name: string;
@@ -448,6 +455,7 @@ export interface LiveProjectLimits {
   maxRingEventsPerTopic: number;
   maxPendingJobs: number;
   maxShards: number;
+  maxStorageBytes?: number;
 }
 
 export interface ProjectHubStats {
@@ -463,4 +471,132 @@ export interface ProjectHubStats {
   deadLetterMessages: number;
   activeWorkflows: number;
   limits?: LiveProjectLimits;
+}
+
+// ---------------------------------------------------------------------------
+// Phase 4: Vector search, File storage, External workflows, Schema & Snapshots
+// ---------------------------------------------------------------------------
+
+export type VectorMetric = "cosine" | "dot" | "euclidean";
+
+export interface VectorSearchOptions {
+  vector: readonly number[];
+  limit?: number;
+  filter?: Record<string, unknown>;
+  metric?: VectorMetric;
+  minScore?: number;
+}
+
+export interface VectorSearchHit<TDoc = Record<string, unknown>> {
+  _id: string;
+  _score: number;
+  doc: TDoc;
+}
+
+export type StorageAccess = "signed" | "public" | "private";
+
+export interface StorageFileMetadata {
+  storageId: string;
+  contentType: string;
+  sizeBytes: number;
+  sha256: string;
+  access: StorageAccess;
+  metadata?: Record<string, unknown>;
+  ownerId?: string | null;
+  createdAt: number;
+}
+
+export interface StorageUploadUrlResult {
+  uploadUrl: string;
+  token: string;
+  expiresAt: number;
+  maxBytes: number;
+}
+
+export interface StorageUrlResult {
+  url: string;
+  expiresAt: number | null;
+}
+
+export interface MultipartUploadInit {
+  uploadId: string;
+  contentType: string;
+  maxPartBytes: number;
+  expiresAt: number;
+}
+
+export interface MultipartPartResult {
+  partNumber: number;
+  etag: string;
+  sizeBytes: number;
+}
+
+export interface WorkflowExternalStepOptions {
+  url: string;
+  payload?: unknown;
+  headers?: Record<string, string>;
+  timeoutMs?: number;
+  maxRetries?: number;
+}
+
+export interface WorkflowExternalDispatchResult {
+  workflowId: string;
+  stepName: string;
+  callbackUrl: string;
+  callbackToken: string;
+  status: "waiting_callback";
+  timeoutAt: number | null;
+}
+
+export interface WorkflowCallbackPayload {
+  ok: boolean;
+  output?: unknown;
+  error?: string;
+  nonRetryable?: boolean;
+}
+
+export type SchemaCompatibilityLevel = "safe" | "requires_backfill" | "breaking";
+
+export interface SchemaCompatibilityIssue {
+  level: SchemaCompatibilityLevel;
+  kind: string;
+  table: string;
+  column?: string;
+  index?: string;
+  message: string;
+}
+
+export interface SchemaCompatibilityReport {
+  level: SchemaCompatibilityLevel;
+  safe: boolean;
+  issues: SchemaCompatibilityIssue[];
+  breakingChanges: SchemaCompatibilityIssue[];
+  backfillColumns: SchemaCompatibilityIssue[];
+}
+
+export interface SchemaHistoryEntry {
+  version: number;
+  appliedAt: number;
+  level: SchemaCompatibilityLevel;
+  statements: string[];
+  warnings: string[];
+  snapshot: Record<string, unknown>;
+}
+
+export interface SnapshotMetadata {
+  id: string;
+  label: string | null;
+  schemaVersion: number;
+  tableCount: number;
+  rowCount: number;
+  sizeBytes: number;
+  createdAt: number;
+}
+
+export interface SnapshotRestoreResult {
+  ok: true;
+  snapshotId: string;
+  restoredTables: string[];
+  restoredRows: number;
+  schemaVersion: number;
 }

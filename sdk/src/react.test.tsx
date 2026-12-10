@@ -13,12 +13,15 @@ import {
   useLiveAuth,
   useLiveEvent,
   useLiveMutation,
+  useLivePaginatedQuery,
   useLiveQuery,
   useLiveStatus,
   usePresence,
   type ClientFetchLike,
   type LiveActionHandle,
   type LiveMutationHandle,
+  type PaginateResult,
+  type UseLivePaginatedQueryResult,
 } from "./react.js";
 import { ROW_DIFF_EVENT, type QueryReactivitySpec } from "./reactivity.js";
 import { AndromedusError } from "./types.js";
@@ -936,5 +939,515 @@ describe("React hooks & SSR", () => {
     expect(subscribedTopics).toContain("__fn:sub:s_room_a");
     expect(subscribedTopics).toContain("__fn:sub:s_room_b");
     expect(unsubscribedTopics).toContain("__fn:sub:s_room_a");
+  });
+
+  test("Phase 4 useLiveMutation optimisticUpdate + .withOptimisticUpdate(): instant 0ms UI, automatic rollback on error, and reconciliation on success", async () => {
+    const container = setupDom();
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false, staleTime: 60_000 } },
+    });
+
+    type TaskRow = { _id: string; _creationTime: number; title: string; roomId: string };
+    const listTasksRef = makeFunctionReference<"query", { roomId: string }, TaskRow[]>(
+      "tasks:list",
+    );
+    const createTaskRef = makeFunctionReference<
+      "mutation",
+      { roomId: string; title: string },
+      { _id: string }
+    >("tasks:create");
+
+    const serverTasks: TaskRow[] = [
+      { _id: "t1", _creationTime: 10, title: "Alpha", roomId: "r1" },
+    ];
+    let queryFetches = 0;
+    let pendingResolve: ((res: Response) => void) | null = null;
+    const spec: QueryReactivitySpec = {
+      subscriptionId: "s_opt_r1",
+      subscriptionTopic: "__fn:sub:s_opt_r1",
+      mode: "row_list",
+      table: "tasks",
+      order: { field: "_creationTime", direction: "asc" },
+      readSet: [{ kind: "scan", table: "tasks", where: { roomId: "r1" }, resultShape: "list" }],
+      tables: ["tasks"],
+    };
+
+    const mockFetch: ClientFetchLike = async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes("/fn/query")) {
+        queryFetches += 1;
+        return new Response(
+          JSON.stringify({ value: [...serverTasks], tables: ["tasks"], reactivity: spec }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.includes("/fn/mutation")) {
+        return new Promise<Response>((resolve) => {
+          pendingResolve = resolve;
+        });
+      }
+      return new Response("Not found", { status: 404 });
+    };
+
+    let optionsMut!: LiveMutationHandle<{ roomId: string; title: string }, { _id: string }>;
+    let fluentMut!: LiveMutationHandle<{ roomId: string; title: string }, { _id: string }>;
+    let seenAllQueriesCount = 0;
+
+    function Board() {
+      const q = useLiveQuery(listTasksRef, { roomId: "r1" });
+      const createViaOptions = useLiveMutation(createTaskRef, {
+        optimisticUpdate: (store, args) => {
+          const all = store.getAllQueries(listTasksRef);
+          seenAllQueriesCount = all.length;
+          const prev = store.getQuery(listTasksRef, { roomId: args.roomId }) ?? [];
+          store.setQuery(listTasksRef, { roomId: args.roomId }, [
+            ...prev,
+            { _id: "temp_opt", _creationTime: 999, title: `${args.title} (optimistic)`, roomId: args.roomId },
+          ]);
+        },
+      });
+      const createViaFluent = useLiveMutation(createTaskRef).withOptimisticUpdate((store, args) => {
+        const prev = store.getQuery(listTasksRef, { roomId: args.roomId }) ?? [];
+        store.setQuery(listTasksRef, { roomId: args.roomId }, [
+          ...prev,
+          { _id: "temp_fluent", _creationTime: 1000, title: `${args.title} (fluent)`, roomId: args.roomId },
+        ]);
+      });
+
+      optionsMut = createViaOptions;
+      fluentMut = createViaFluent;
+
+      return <div id="opt">{(q.data ?? []).map((t) => t.title).join(",")}</div>;
+    }
+
+    activeRoot = createRoot(container);
+    await act(async () => {
+      activeRoot!.render(
+        <QueryClientProvider client={queryClient}>
+          <AndromedusProvider
+            url="https://api.andromedus.dev"
+            project="demo"
+            WebSocket={MockReactWebSocket}
+            fetch={mockFetch}
+            lifecycle={{ subscribe: () => () => {} }}
+            pingIntervalMs={0}
+          >
+            <Board />
+          </AndromedusProvider>
+        </QueryClientProvider>,
+      );
+      await flushUpdates();
+    });
+
+    const ws = MockReactWebSocket.instances[0]!;
+    await act(async () => {
+      ws.simulateOpen();
+      await flushUpdates();
+    });
+
+    expect(queryFetches).toBe(1);
+    expect(container.textContent).toBe("Alpha");
+
+    // 1. Instant 0ms optimistic update -> then automatic rollback on mutation error!
+    let failedPromise!: Promise<{ _id: string }>;
+    await act(async () => {
+      failedPromise = optionsMut({ roomId: "r1", title: "Doomed" });
+      await flushUpdates();
+    });
+    expect(seenAllQueriesCount).toBe(1);
+    // UI already shows optimistic row while server request is still pending!
+    expect(container.textContent).toBe("Alpha,Doomed (optimistic)");
+    expect(queryFetches).toBe(1);
+
+    await act(async () => {
+      pendingResolve!(
+        new Response(JSON.stringify({ error: "forbidden", message: "Nope" }), {
+          status: 403,
+          headers: { "content-type": "application/json" },
+        }),
+      );
+      await expect(failedPromise).rejects.toThrow("Nope");
+      await flushUpdates();
+    });
+    // Rolled back automatically to pre-optimistic snapshot with zero extra fetches!
+    expect(container.textContent).toBe("Alpha");
+    expect(queryFetches).toBe(1);
+
+    // 2. Fluent .withOptimisticUpdate() -> instant UI update, then clean invalidation reconciliation on success
+    let okPromise!: Promise<{ _id: string }>;
+    await act(async () => {
+      okPromise = fluentMut({ roomId: "r1", title: "Beta" });
+      await flushUpdates();
+    });
+    expect(container.textContent).toBe("Alpha,Beta (fluent)");
+
+    serverTasks.push({ _id: "t2", _creationTime: 20, title: "Beta (server)", roomId: "r1" });
+    await act(async () => {
+      pendingResolve!(
+        new Response(JSON.stringify({ value: { _id: "t2" } }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      );
+      expect(await okPromise).toEqual({ _id: "t2" });
+      await flushUpdates();
+    });
+    // Reconciled cleanly with authoritative server data via invalidation!
+    expect(queryFetches).toBe(2);
+    expect(container.textContent).toBe("Alpha,Beta (server)");
+
+    // 3. When an authoritative row.diff arrives while mutation is in flight, no redundant refetch is triggered!
+    let diffPromise!: Promise<{ _id: string }>;
+    await act(async () => {
+      diffPromise = fluentMut({ roomId: "r1", title: "Gamma" });
+      await flushUpdates();
+    });
+    expect(container.textContent).toBe("Alpha,Beta (server),Gamma (fluent)");
+
+    await act(async () => {
+      ws.simulateServerMessage({
+        type: "event",
+        topic: "__fn:sub:s_opt_r1",
+        seq: 1,
+        kind: "delta",
+        event: ROW_DIFF_EVENT,
+        payload: {
+          table: "tasks",
+          mode: "row_list",
+          commitSeq: 5,
+          ops: [
+            { op: "remove", id: "temp_fluent" },
+            {
+              op: "upsert",
+              id: "t3",
+              row: { _id: "t3", _creationTime: 30, title: "Gamma (diff)", roomId: "r1" },
+            },
+          ],
+        },
+        ts: Date.now(),
+      });
+      await flushUpdates();
+    });
+
+    await act(async () => {
+      pendingResolve!(
+        new Response(JSON.stringify({ value: { _id: "t3" } }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      );
+      await diffPromise;
+      await flushUpdates();
+    });
+    // Zero extra HTTP fetches because server row.diff already updated the touched key!
+    expect(queryFetches).toBe(2);
+    expect(container.textContent).toBe("Alpha,Beta (server),Gamma (diff)");
+  });
+
+  test("Phase 4 useLivePaginatedQuery loads pages, patches row.diff across loaded pages with zero refetches/duplicates, and respects unloaded tail", async () => {
+    const container = setupDom();
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false, staleTime: 60_000 } },
+    });
+
+    type MsgRow = { _id: string; _creationTime: number; body: string; roomId: string };
+    const feedRef = makeFunctionReference<
+      "query",
+      { roomId: string; cursor?: string | null; limit: number },
+      PaginateResult<MsgRow>
+    >("messages:feed");
+
+    const spec: QueryReactivitySpec = {
+      subscriptionId: "s_feed_r1",
+      subscriptionTopic: "__fn:sub:s_feed_r1",
+      mode: "row_paginated",
+      table: "messages",
+      order: { field: "_creationTime", direction: "asc" },
+      readSet: [{ kind: "scan", table: "messages", where: { roomId: "r1" }, resultShape: "paginated" }],
+      tables: ["messages"],
+    };
+
+    const page1Data: PaginateResult<MsgRow> = {
+      items: [
+        { _id: "m1", _creationTime: 10, body: "One", roomId: "r1" },
+        { _id: "m2", _creationTime: 20, body: "Two", roomId: "r1" },
+      ],
+      nextCursor: "cur_p2",
+      isDone: false,
+    };
+    const page2Data: PaginateResult<MsgRow> = {
+      items: [
+        { _id: "m3", _creationTime: 30, body: "Three", roomId: "r1" },
+        { _id: "m4", _creationTime: 40, body: "Four", roomId: "r1" },
+      ],
+      nextCursor: null,
+      isDone: true,
+    };
+
+    let fetchCount = 0;
+    const seenArgs: Array<{ cursor: string | null; limit: number }> = [];
+    const mockFetch: ClientFetchLike = async (_input, init) => {
+      fetchCount += 1;
+      const body = JSON.parse(String(init?.body ?? "{}")) as {
+        args: { roomId: string; cursor: string | null; limit: number };
+      };
+      seenArgs.push({ cursor: body.args.cursor, limit: body.args.limit });
+      if (body.args.cursor === null) {
+        return new Response(
+          JSON.stringify({ value: page1Data, tables: ["messages"], reactivity: spec }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(
+        JSON.stringify({ value: page2Data, tables: ["messages"] }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    };
+
+    let latestFeed!: UseLivePaginatedQueryResult<MsgRow>;
+
+    function Feed() {
+      const feed = useLivePaginatedQuery(feedRef, { roomId: "r1" }, { initialNumItems: 2 });
+      latestFeed = feed;
+      return (
+        <div id="feed">
+          {feed.status}|{feed.results.map((m) => `${m._id}:${m.body}`).join(",")}
+        </div>
+      );
+    }
+
+    activeRoot = createRoot(container);
+    await act(async () => {
+      activeRoot!.render(
+        <QueryClientProvider client={queryClient}>
+          <AndromedusProvider
+            url="https://api.andromedus.dev"
+            project="demo"
+            WebSocket={MockReactWebSocket}
+            fetch={mockFetch}
+            lifecycle={{ subscribe: () => () => {} }}
+            pingIntervalMs={0}
+          >
+            <Feed />
+          </AndromedusProvider>
+        </QueryClientProvider>,
+      );
+      await flushUpdates();
+    });
+
+    const ws = MockReactWebSocket.instances[0]!;
+    await act(async () => {
+      ws.simulateOpen();
+      await flushUpdates();
+    });
+
+    // Page 1 loaded -> CanLoadMore
+    expect(fetchCount).toBe(1);
+    expect(seenArgs[0]).toEqual({ cursor: null, limit: 2 });
+    expect(latestFeed.status).toBe("CanLoadMore");
+    expect(latestFeed.isLoading).toBe(false);
+    expect(latestFeed.pages).toHaveLength(1);
+    expect(container.textContent).toBe("CanLoadMore|m1:One,m2:Two");
+
+    // Insert beyond unloaded tail (creationTime 50 > tail 20 while CanLoadMore) -> IGNORED cleanly!
+    await act(async () => {
+      ws.simulateServerMessage({
+        type: "event",
+        topic: "__fn:sub:s_feed_r1",
+        seq: 1,
+        kind: "delta",
+        event: ROW_DIFF_EVENT,
+        payload: {
+          table: "messages",
+          mode: "row_paginated",
+          commitSeq: 1,
+          ops: [
+            {
+              op: "upsert",
+              id: "m99",
+              row: { _id: "m99", _creationTime: 50, body: "BeyondTail", roomId: "r1" },
+            },
+          ],
+        },
+        ts: Date.now(),
+      });
+      await flushUpdates();
+    });
+    expect(fetchCount).toBe(1);
+    expect(container.textContent).toBe("CanLoadMore|m1:One,m2:Two");
+
+    // Load page 2 -> Exhausted
+    await act(async () => {
+      await latestFeed.loadMore(2);
+      await flushUpdates();
+    });
+    expect(fetchCount).toBe(2);
+    expect(seenArgs[1]).toEqual({ cursor: "cur_p2", limit: 2 });
+    expect(latestFeed.status).toBe("Exhausted");
+    expect(latestFeed.pages).toHaveLength(2);
+    expect(container.textContent).toBe("Exhausted|m1:One,m2:Two,m3:Three,m4:Four");
+
+    // Live row.diff: update m2 in page 1, delete m3 in page 2, insert m2b between page 1 & 2, insert m5 at tail (now Exhausted!)
+    // ZERO extra HTTP fetches, ZERO duplicates!
+    await act(async () => {
+      ws.simulateServerMessage({
+        type: "event",
+        topic: "__fn:sub:s_feed_r1",
+        seq: 2,
+        kind: "delta",
+        event: ROW_DIFF_EVENT,
+        payload: {
+          table: "messages",
+          mode: "row_paginated",
+          commitSeq: 2,
+          ops: [
+            {
+              op: "upsert",
+              id: "m2",
+              row: { _id: "m2", _creationTime: 20, body: "TwoEdited", roomId: "r1" },
+            },
+            { op: "remove", id: "m3" },
+            {
+              op: "upsert",
+              id: "m2b",
+              row: { _id: "m2b", _creationTime: 25, body: "TwoPointFive", roomId: "r1" },
+            },
+            {
+              op: "upsert",
+              id: "m5",
+              row: { _id: "m5", _creationTime: 50, body: "Five", roomId: "r1" },
+            },
+          ],
+        },
+        ts: Date.now(),
+      });
+      await flushUpdates();
+    });
+
+    expect(fetchCount).toBe(2); // Zero extra HTTP fetches!
+    expect(latestFeed.results.map((r) => r._id)).toEqual(["m1", "m2", "m2b", "m4", "m5"]);
+    expect(new Set(latestFeed.results.map((r) => r._id)).size).toBe(5); // Zero duplicates!
+    expect(container.textContent).toBe(
+      "Exhausted|m1:One,m2:TwoEdited,m2b:TwoPointFive,m4:Four,m5:Five",
+    );
+
+    // Invalidation refreshes BOTH loaded pages sequentially (preserving the user's 2-page window)
+    await act(async () => {
+      ws.simulateServerMessage({
+        type: "event",
+        topic: "__fn:sub:s_feed_r1",
+        seq: 3,
+        kind: "invalidate",
+        event: "invalidate",
+        payload: null,
+        ts: Date.now(),
+      });
+      await flushUpdates();
+    });
+    expect(fetchCount).toBe(4); // Re-fetched page 1 + page 2!
+    expect(latestFeed.pages).toHaveLength(2);
+    expect(container.textContent).toBe("Exhausted|m1:One,m2:Two,m3:Three,m4:Four");
+  });
+
+  test("Phase 4 OptimisticLocalStore.updatePaginatedQuery updates and rolls back useLivePaginatedQuery seamlessly", async () => {
+    const container = setupDom();
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false, staleTime: 60_000 } },
+    });
+
+    type MsgRow = { _id: string; _creationTime: number; body: string; roomId: string };
+    const feedRef = makeFunctionReference<
+      "query",
+      { roomId: string; cursor?: string | null; limit: number },
+      PaginateResult<MsgRow>
+    >("messages:feed");
+    const sendMsgRef = makeFunctionReference<
+      "mutation",
+      { roomId: string; body: string },
+      { _id: string }
+    >("messages:send");
+
+    let rejectSend!: (res: Response) => void;
+    const mockFetch: ClientFetchLike = async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes("/fn/query")) {
+        return new Response(
+          JSON.stringify({
+            value: {
+              items: [{ _id: "m1", _creationTime: 10, body: "First", roomId: "r1" }],
+              nextCursor: null,
+              isDone: true,
+            },
+            tables: ["messages"],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Promise<Response>((resolve) => {
+        rejectSend = resolve;
+      });
+    };
+
+    let sendMut!: LiveMutationHandle<{ roomId: string; body: string }, { _id: string }>;
+    function PaginatedOptView() {
+      const feed = useLivePaginatedQuery(feedRef, { roomId: "r1" }, { initialNumItems: 10 });
+      const send = useLiveMutation(sendMsgRef).withOptimisticUpdate((store, args) => {
+        store.updatePaginatedQuery(feedRef, { roomId: args.roomId }, (pages) => {
+          if (pages.length === 0) return pages;
+          const last = pages[pages.length - 1]!;
+          return [
+            ...pages.slice(0, -1),
+            {
+              ...last,
+              items: [
+                ...last.items,
+                { _id: "tmp_m", _creationTime: 99, body: args.body, roomId: args.roomId },
+              ],
+            },
+          ];
+        });
+      });
+      sendMut = send;
+      return <div id="pag-opt">{feed.results.map((m) => m.body).join(",")}</div>;
+    }
+
+    activeRoot = createRoot(container);
+    await act(async () => {
+      activeRoot!.render(
+        <QueryClientProvider client={queryClient}>
+          <AndromedusProvider
+            url="https://api.andromedus.dev"
+            project="demo"
+            WebSocket={MockReactWebSocket}
+            fetch={mockFetch}
+            lifecycle={{ subscribe: () => () => {} }}
+            pingIntervalMs={0}
+          >
+            <PaginatedOptView />
+          </AndromedusProvider>
+        </QueryClientProvider>,
+      );
+      await flushUpdates();
+    });
+    expect(container.textContent).toBe("First");
+
+    let sendPromise!: Promise<{ _id: string }>;
+    await act(async () => {
+      sendPromise = sendMut({ roomId: "r1", body: "OptimisticMsg" });
+      await flushUpdates();
+    });
+    expect(container.textContent).toBe("First,OptimisticMsg");
+
+    await act(async () => {
+      rejectSend(
+        new Response(JSON.stringify({ error: "invalid", message: "Too long" }), {
+          status: 400,
+          headers: { "content-type": "application/json" },
+        }),
+      );
+      await expect(sendPromise).rejects.toThrow("Too long");
+      await flushUpdates();
+    });
+    expect(container.textContent).toBe("First");
   });
 });

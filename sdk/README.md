@@ -39,10 +39,10 @@ Optional peer dependencies (only install what your runtime uses):
 | Import | Target |
 |---|---|
 | `andromedus` | Isomorphic core `AndromedusClient`, `createAndromedusClient`, `createLiveClient`, wire & domain types |
-| `andromedus/react` | `AndromedusProvider`, `useLiveQuery`, `useLiveMutation`, `useLiveAction`, `usePresence`, `useLiveEvent`, `useLiveStatus`, `useLiveAuth`, `anyApi` |
+| `andromedus/react` | `AndromedusProvider`, `useLiveQuery`, `useLivePaginatedQuery`, `useLiveMutation` (with `OptimisticLocalStore`), `useLiveAction`, `usePresence`, `useLiveEvent`, `useLiveStatus`, `useLiveAuth`, `anyApi` |
 | `andromedus/react-native` | `createReactNativeLiveClient`, `createReactNativeAndromedusClient`, `createReactNativeLifecycle` (`AppState` + `NetInfo`) |
-| `andromedus/server` | `AndromedusServer`, `createLiveServer`, `createClientToken` (HS256 JWT), `verifyWebhookSignature`, plus function builders (`query`, `mutation`, `action`, `httpRouter`, `cronJobs`, `defineQueue`, `defineWorkflow`) |
-| `andromedus/schema` | `defineSchema`, `defineTable`, SQLite/Postgres SQL compiler, forward migration differ (`diffSchemas`) |
+| `andromedus/server` | `AndromedusServer`, `createLiveServer` (`fn`, `schema`, `db`, `storage`, `snapshots`, `cdc`, `reactivity`, `workflows`, `queues`, `scheduler`, `state`), `createClientToken` (HS256 JWT), `verifyWebhookSignature`, plus function builders (`query`, `mutation`, `action`, `httpRouter`, `cronJobs`, `defineQueue`, `defineWorkflow`) |
+| `andromedus/schema` | `defineSchema`, `defineTable`, SQLite/Postgres SQL compiler, forward migration differ (`diffSchemas`), `validateSchemaCompatibility` |
 | `andromedus/values` | Zero-dep runtime validators (`v.string()`, `v.id()`, `v.object()`, etc.) + Standard Schema v1 (Zod, Valibot, ArkType) interoperability |
 | `andromedus/functions` | Typed function builders, `anyApi`, `makeFunctionReference`, and `ApiFromModules` types |
 | `andromedus/reactivity` | Fine-grained SQL reactivity engine (`ReactivityEngine`), row-diff cache patching (`applyRowDiffToCache`, `isRowDiffPayload`), and subscription topic helpers |
@@ -211,6 +211,31 @@ const cdcStatus = await live.cdc.status();
 const reactivityStats = await live.reactivity.stats();
 ```
 
+## Phase 4 Ecosystem Primitives
+
+- **Optimistic Updates (`useLiveMutation` + `OptimisticLocalStore`):** Pass `{ optimisticUpdate: (localStore, args) => ... }` or chain `.withOptimisticUpdate(...)` on any mutation handle. `localStore` provides `getQuery`, `setQuery`, `getAllQueries`, and `updatePaginatedQuery` with automatic rollback on error and clean server reconciliation on success.
+- **Reactive Cursor Pagination (`useLivePaginatedQuery`):** `useLivePaginatedQuery(api.messages.listPaginated, args | "skip", { initialNumItems })` returns `{ results, pages, status, loadMore, isLoading, error, liveStatus }` with stable cursor boundaries and zero-refetch in-place `row.diff` patching across loaded pages (no duplicates or scroll jumps).
+- **Unified Full-Text & Vector Search:** Declare `.searchIndex(...)` (SQLite FTS5 + sync triggers / Postgres GIN `tsvector`) and `.vectorIndex(...)` (`cosine` / `dot` / `euclidean` + Postgres `pgvector` HNSW) in `schema.ts`. Query via `ctx.db.query("docs").withSearchIndex("by_body", (q) => q.search("body", "...").eq(...))` and `ctx.db.vectorSearch("docs", "by_embedding", { vector, limit, filter, metric, minScore })`, or directly via `live.db.search` & `live.db.vectorSearch`.
+- **Built-In File Storage (`ctx.storage` & `live.storage`):** R2-first in production (with local `.andromedus/blobs/` and DO-SQLite fallback), HMAC-signed upload/download URLs, resumable multipart uploads (`createMultipartUpload`, `uploadPart`, `completeMultipartUpload`, `abortMultipartUpload`), SHA-256 metadata, per-file access modes (`"signed" | "public" | "private"`), and tier storage quotas (`maxStorageBytes`).
+- **Heavy-Compute Durable Workflow Bridge:** Call `step.dispatchExternal(name, { url, payload, timeoutMs })` inside `defineWorkflow` (or `live.workflows.dispatchExternal` / `completeCallback` via Server SDK) to suspend durably on DO Alarms while external sandboxes/containers execute `ffmpeg`, Rust compute, or long AI jobs and resume on HMAC-signed callback.
+- **Schema Compatibility Fencing & Point-in-Time Snapshots:** Classify migrations with `validateSchemaCompatibility` (`"safe" | "requires_backfill" | "breaking"`), fence upgrades with `expectedVersion` (`409 conflict`) and `allowBreaking` on `schema push` / `deploy`, inspect immutable `schema history`, and capture/restore state via `live.snapshots.{create,list,restore}`.
+
+```tsx
+// Optimistic update + reactive cursor pagination
+const { results, status, loadMore } = useLivePaginatedQuery(
+  api.messages.listPaginated,
+  { roomId },
+  { initialNumItems: 25 },
+);
+const sendMessage = useLiveMutation(api.messages.send, {
+  optimisticUpdate: (localStore, args) => {
+    localStore.updatePaginatedQuery(api.messages.listPaginated, { roomId: args.roomId }, (pages) =>
+      pages.map((p, i) => (i === 0 ? { ...p, items: [{ _id: "tmp", ...args }, ...p.items] } : p)),
+    );
+  },
+});
+```
+
 ## CLI Reference
 
 The `andromedus` CLI auto-loads `.env.local` (then `.env`) from the working directory (`CLI flags > process.env > .env.local > .env > andromedus.json`):
@@ -227,8 +252,10 @@ bunx andromedus codegen [--dir <dir>] [--check] [--json]
 bunx andromedus fn list [--dir <dir>] [--json]
 bunx andromedus fn run <path> [json-args] [--kind query|mutation|action] [--json]
 bunx andromedus schema diff [--dir <dir>] [--dialect sqlite|postgres] [--json]
-bunx andromedus schema push [--dir <dir>] [--json]
+bunx andromedus schema check [--dir <dir>] [--json]
+bunx andromedus schema push [--dir <dir>] [--expected-version <n>] [--allow-breaking] [--json]
 bunx andromedus schema status [--json]
+bunx andromedus schema history [--limit <n>] [--json]
 bunx andromedus logs [--limit 50] [--kind mutation] [--path tasks:create] [--errors] [--json]
 bunx andromedus env list [--preview <branch>] [--reveal] [--json]
 bunx andromedus env get <KEY> [--preview <branch>] [--json]
@@ -238,11 +265,20 @@ bunx andromedus export [--out snapshot.json] [--preview <branch>] [--json]
 bunx andromedus preview create [branch] [--cloud] [--json]
 bunx andromedus preview list [--json]
 bunx andromedus preview delete <branch> [--json]
-bunx andromedus deploy [--dir <dir>] [--preview <branch>] [--dry-run] [--json]
+bunx andromedus deploy [--dir <dir>] [--preview <branch>] [--dry-run] [--expected-version <n>] [--allow-breaking] [--json]
 
 # Postgres CDC & fine-grained reactivity
 bunx andromedus cdc sql [--outbox|--wal|--full] [--dir <dir>] [--tables <t1,t2>] [--out <file>]
 bunx andromedus cdc status [--shard <key>] [--json]
+
+# Snapshots & file storage
+bunx andromedus snapshot create [label] [--json]
+bunx andromedus snapshot list [--limit <n>] [--json]
+bunx andromedus snapshot restore <snapshotId> [--json]
+bunx andromedus storage list [--limit <n>] [--prefix <p>] [--json]
+bunx andromedus storage upload <filePath> [--content-type <ct>] [--access signed|public|private] [--json]
+bunx andromedus storage url <storageId> [--expires <seconds>] [--json]
+bunx andromedus storage delete <storageId> [--json]
 
 # Runtime primitives & ops
 bunx andromedus status

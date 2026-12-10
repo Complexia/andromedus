@@ -1,5 +1,8 @@
 import type { LiveProjectLimits, LiveTier } from "./types";
 
+const GIB = 1024 * 1024 * 1024;
+export const DEFAULT_MAX_STORAGE_BYTES = 1 * GIB;
+
 export const TIER_LIMIT_PRESETS: Record<LiveTier, LiveProjectLimits> = {
   free: {
     maxConnectionsPerProject: 50,
@@ -9,6 +12,7 @@ export const TIER_LIMIT_PRESETS: Record<LiveTier, LiveProjectLimits> = {
     maxRingEventsPerTopic: 100,
     maxPendingJobs: 250,
     maxShards: 4,
+    maxStorageBytes: 1 * GIB,
   },
   pro: {
     maxConnectionsPerProject: 2_500,
@@ -18,6 +22,7 @@ export const TIER_LIMIT_PRESETS: Record<LiveTier, LiveProjectLimits> = {
     maxRingEventsPerTopic: 500,
     maxPendingJobs: 2_500,
     maxShards: 64,
+    maxStorageBytes: 50 * GIB,
   },
   scale: {
     maxConnectionsPerProject: 25_000,
@@ -27,6 +32,7 @@ export const TIER_LIMIT_PRESETS: Record<LiveTier, LiveProjectLimits> = {
     maxRingEventsPerTopic: 2_000,
     maxPendingJobs: 10_000,
     maxShards: 512,
+    maxStorageBytes: 500 * GIB,
   },
 };
 
@@ -55,5 +61,6 @@ export function resolveProjectLimits(
     maxRingEventsPerTopic: positiveInt(overrides.maxRingEventsPerTopic, base.maxRingEventsPerTopic),
     maxPendingJobs: positiveInt(overrides.maxPendingJobs, base.maxPendingJobs),
     maxShards: positiveInt(overrides.maxShards, base.maxShards),
+    maxStorageBytes: positiveInt(overrides.maxStorageBytes, base.maxStorageBytes ?? DEFAULT_MAX_STORAGE_BYTES),
   };
 }

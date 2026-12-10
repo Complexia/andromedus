@@ -138,6 +138,15 @@ relay.start();
 const wal = createPostgresWalCdcProcessor({ target: live.cdc, tables: ["tasks"] });
 ```
 
+## Phase 4 Ecosystem Primitives
+
+- **Optimistic Updates:** `useLiveMutation(fn, { optimisticUpdate })` or `.withOptimisticUpdate(...)` with `OptimisticLocalStore` (`getQuery`, `setQuery`, `getAllQueries`, `updatePaginatedQuery`), automatic rollback on error, and server reconciliation on success.
+- **Reactive Cursor Pagination:** `useLivePaginatedQuery(api.messages.listPaginated, args | "skip", { initialNumItems })` returns `{ results, status, loadMore, isLoading, liveStatus }` with stable cursor boundaries and zero-refetch in-place `row.diff` patching across loaded pages.
+- **Unified Full-Text & Vector Search:** `.searchIndex(...)` (SQLite FTS5 + triggers / Postgres GIN `tsvector`) via `ctx.db.query(...).withSearchIndex(...)` and `.vectorIndex(...)` (`cosine` / `dot` / `euclidean` + Postgres `pgvector` HNSW) via `ctx.db.vectorSearch(...)`, plus `live.db.search` & `live.db.vectorSearch`.
+- **Built-In File Storage (`ctx.storage` & `live.storage`):** R2-first (with `.andromedus/blobs/` and DO-SQLite fallback), HMAC-signed upload/download URLs, resumable multipart uploads (`createMultipartUpload`, `uploadPart`, `completeMultipartUpload`, `abortMultipartUpload`), SHA-256 metadata, `signed | public | private` access modes, and tier `maxStorageBytes` quotas.
+- **Heavy-Compute Durable Workflow Bridge:** `step.dispatchExternal(name, { url, payload, timeoutMs })` and `live.workflows.{dispatchExternal,completeCallback}` suspend durably on DO Alarms while external sandboxes/containers run `ffmpeg`, Rust compute, or long AI jobs and resume on HMAC-signed callback.
+- **Schema Compatibility Fencing & Snapshots:** `validateSchemaCompatibility` (`safe | requires_backfill | breaking`), `expectedVersion` (`409 conflict`) + `allowBreaking` guards on `schema push` & `deploy`, immutable `schema history`, and point-in-time `live.snapshots.{create,list,restore}`.
+
 ## CLI Highlights
 
 ```bash
@@ -145,14 +154,16 @@ bunx andromedus init --backend                  # Scaffold schema.ts, tasks.ts, 
 bunx andromedus dev [--once] [--preview feat]   # Local SQLite server, codegen & hot reload
 bunx andromedus codegen [--check]               # Generate/verify _generated/{api,dataModel,server}.ts
 bunx andromedus fn list | fn run tasks:list '{"roomId":"alpha"}'
-bunx andromedus schema diff | push | status     # Inspect & apply forward SQLite/Postgres migrations
+bunx andromedus schema diff | check | push | status | history
 bunx andromedus logs [--errors] [--limit 50]    # View function execution logs
 bunx andromedus env set|get|list|unset          # Manage .andromedus/env.json & preview env
 bunx andromedus export [--out backup.json]      # Export tables, schema & KV snapshot
 bunx andromedus preview create|list|delete      # Isolated local or --cloud preview branches
-bunx andromedus deploy [--dry-run] [--preview]  # Validate, codegen, and deploy schema + manifest
+bunx andromedus deploy [--dry-run] [--preview] [--expected-version <n>] [--allow-breaking]
 bunx andromedus cdc sql [--outbox|--wal|--full] # Generate Postgres outbox triggers or WAL publication SQL
 bunx andromedus cdc status                      # Inspect live CDC cursors & reactivity engine stats
+bunx andromedus snapshot create|list|restore    # Create, list, or restore point-in-time DB snapshots
+bunx andromedus storage list|upload|url|delete  # Manage blobs & signed URLs in Andromedus Storage
 ```
 
 See [`sdk/README.md`](./sdk/README.md) for the full SDK & CLI reference.

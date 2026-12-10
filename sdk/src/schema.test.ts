@@ -2,13 +2,16 @@ import { describe, expect, test } from "bun:test";
 import { AndromedusError } from "./types.js";
 import { v } from "./values.js";
 import {
+  compilePostgresExtensionsSql,
   compileSchemaSql,
+  computeVectorSimilarity,
   defineSchema,
   defineTable,
   diffSchemas,
   isSchemaDefinition,
   isTableDefinition,
   validateColumnName,
+  validateSchemaCompatibility,
   validateTableName,
   type DataModelFromSchema,
   type Doc,
@@ -307,5 +310,270 @@ describe("schema: forward migration differ (diffSchemas)", () => {
       "drop_table",
     ]);
     expect(diff.warnings).toHaveLength(4);
+  });
+});
+
+describe("schema: Phase 4 search/vector DDL, extensions, compatibility & vector similarity", () => {
+  const aiSchema = defineSchema({
+    messages: defineTable({
+      roomId: v.string(),
+      authorId: v.string(),
+      body: v.string(),
+      embedding: v.optional(v.array(v.number())),
+    })
+      .searchIndex("by_body", { searchField: "body", filterFields: ["roomId"] })
+      .vectorIndex("by_embedding", {
+        vectorField: "embedding",
+        dimensions: 384,
+        filterFields: ["roomId", "authorId"],
+      }),
+  });
+
+  test("SQLite emits FTS5 virtual table + sync triggers and vector filter index, and honors includeFts: false", () => {
+    const snap = aiSchema.toSnapshot();
+    const withFts = compileSchemaSql(snap, "sqlite");
+
+    expect(withFts).toContain(
+      'CREATE VIRTUAL TABLE IF NOT EXISTS "fts_messages_by_body" USING fts5("body", "_doc_id" UNINDEXED)',
+    );
+    expect(withFts.some((s) => s.includes('CREATE TRIGGER IF NOT EXISTS "trg_fts_messages_by_body_ai"'))).toBe(true);
+    expect(withFts.some((s) => s.includes('CREATE TRIGGER IF NOT EXISTS "trg_fts_messages_by_body_ad"'))).toBe(true);
+    expect(withFts.some((s) => s.includes('CREATE TRIGGER IF NOT EXISTS "trg_fts_messages_by_body_au"'))).toBe(true);
+    expect(withFts).toContain(
+      'CREATE INDEX IF NOT EXISTS "idx_messages_by_body_filters" ON "messages" ("roomId")',
+    );
+    expect(withFts).toContain(
+      'CREATE INDEX IF NOT EXISTS "idx_messages_by_embedding_filters" ON "messages" ("roomId", "authorId")',
+    );
+
+    // includeFts: false skips FTS5 virtual table and triggers while keeping normal filter indexes
+    const withoutFts = compileSchemaSql(snap, "sqlite", { includeFts: false });
+    expect(withoutFts.some((s) => s.includes("fts5"))).toBe(false);
+    expect(withoutFts.some((s) => s.includes("CREATE TRIGGER"))).toBe(false);
+    expect(withoutFts).toContain(
+      'CREATE INDEX IF NOT EXISTS "idx_messages_by_embedding_filters" ON "messages" ("roomId", "authorId")',
+    );
+  });
+
+  test("Postgres emits GIN tsvector search index, pgvector HNSW index, filter indexes & extension DDL", () => {
+    const snap = aiSchema.toSnapshot();
+    const pgSql = compileSchemaSql(snap, "postgres");
+
+    expect(pgSql).toContain(
+      'CREATE INDEX IF NOT EXISTS "fts_messages_by_body" ON "messages" USING GIN (to_tsvector(\'english\', coalesce("body", \'\')))',
+    );
+    expect(pgSql).toContain(
+      'CREATE INDEX IF NOT EXISTS "idx_messages_by_body_filters" ON "messages" ("roomId")',
+    );
+    expect(pgSql).toContain(
+      'CREATE INDEX IF NOT EXISTS "vec_messages_by_embedding" ON "messages" USING hnsw (("embedding"::vector(384)) vector_cosine_ops)',
+    );
+    expect(pgSql).toContain(
+      'CREATE INDEX IF NOT EXISTS "idx_messages_by_embedding_filters" ON "messages" ("roomId", "authorId")',
+    );
+
+    expect(compilePostgresExtensionsSql(snap)).toEqual([
+      "CREATE EXTENSION IF NOT EXISTS vector;",
+      "CREATE EXTENSION IF NOT EXISTS pg_trgm;",
+    ]);
+
+    const plainSnap = defineSchema({
+      notes: defineTable({ title: v.string() }),
+    }).toSnapshot();
+    expect(compilePostgresExtensionsSql(plainSnap)).toEqual([]);
+
+    const vectorOnlySnap = defineSchema({
+      docs: defineTable({ emb: v.array(v.number()) }).vectorIndex("v", {
+        vectorField: "emb",
+        dimensions: 4,
+      }),
+    }).toSnapshot();
+    expect(compilePostgresExtensionsSql(vectorOnlySnap)).toEqual([
+      "CREATE EXTENSION IF NOT EXISTS vector;",
+    ]);
+  });
+
+  test("diffSchemas emits DDL for newly added search and vector indexes on existing tables", () => {
+    const s1 = defineSchema({
+      messages: defineTable({
+        roomId: v.string(),
+        body: v.string(),
+        embedding: v.optional(v.array(v.number())),
+      }),
+    });
+    const s2 = defineSchema({
+      messages: defineTable({
+        roomId: v.string(),
+        body: v.string(),
+        embedding: v.optional(v.array(v.number())),
+      })
+        .searchIndex("by_body", { searchField: "body", filterFields: ["roomId"] })
+        .vectorIndex("by_embedding", {
+          vectorField: "embedding",
+          dimensions: 128,
+          filterFields: ["roomId"],
+        }),
+    });
+
+    const sqliteDiff = diffSchemas(s1.toSnapshot(), s2.toSnapshot(), "sqlite");
+    expect(sqliteDiff.destructiveChanges).toEqual([]);
+    expect(sqliteDiff.changes.map((c) => c.kind)).toEqual([
+      "create_search_index",
+      "create_vector_index",
+    ]);
+    expect(sqliteDiff.statements.some((s) => s.includes('fts_messages_by_body'))).toBe(true);
+    expect(sqliteDiff.statements.some((s) => s.includes('idx_messages_by_embedding_filters'))).toBe(true);
+
+    const pgDiff = diffSchemas(s1.toSnapshot(), s2.toSnapshot(), "postgres");
+    expect(pgDiff.destructiveChanges).toEqual([]);
+    expect(pgDiff.statements).toContain(
+      'CREATE INDEX IF NOT EXISTS "vec_messages_by_embedding" ON "messages" USING hnsw (("embedding"::vector(128)) vector_cosine_ops)',
+    );
+  });
+
+  test("validateSchemaCompatibility classifies safe, requires_backfill, and breaking evolutions", () => {
+    const base = defineSchema({
+      tasks: defineTable({
+        title: v.string(),
+        priority: v.int(),
+        notes: v.optional(v.string()),
+        embedding: v.optional(v.array(v.number())),
+      }).vectorIndex("by_emb", { vectorField: "embedding", dimensions: 64 }),
+      legacy: defineTable({ name: v.string() }),
+    });
+
+    // 1. previous === null -> safe
+    expect(validateSchemaCompatibility(null, base.toSnapshot())).toEqual({
+      level: "safe",
+      safe: true,
+      issues: [],
+      breakingChanges: [],
+      backfillColumns: [],
+    });
+
+    // 2. Additive safe changes: new table, new optional/nullable columns, non-unique/search/vector indexes
+    const safeNext = defineSchema({
+      tasks: defineTable({
+        title: v.string(),
+        priority: v.int(),
+        notes: v.optional(v.string()),
+        summary: v.nullable(v.string()),
+        tag: v.optional(v.string()),
+        embedding: v.optional(v.array(v.number())),
+      })
+        .index("by_priority", ["priority"])
+        .searchIndex("search_title", { searchField: "title" })
+        .vectorIndex("by_emb", { vectorField: "embedding", dimensions: 64 }),
+      legacy: defineTable({ name: v.string() }),
+      comments: defineTable({
+        body: v.string(), // required column on a BRAND NEW table is safe
+      }).uniqueIndex("by_body", ["body"]), // unique index on a BRAND NEW table is safe
+    });
+
+    const safeReport = validateSchemaCompatibility(base.toSnapshot(), safeNext.toSnapshot());
+    expect(safeReport).toEqual({
+      level: "safe",
+      safe: true,
+      issues: [],
+      breakingChanges: [],
+      backfillColumns: [],
+    });
+
+    // 3. New required column on existing table -> requires_backfill (safe to apply with default)
+    const backfillNext = defineSchema({
+      tasks: defineTable({
+        title: v.string(),
+        priority: v.int(),
+        notes: v.optional(v.string()),
+        embedding: v.optional(v.array(v.number())),
+        status: v.string(), // required non-nullable column on existing table
+      }).vectorIndex("by_emb", { vectorField: "embedding", dimensions: 64 }),
+      legacy: defineTable({ name: v.string() }),
+    });
+
+    const backfillReport = validateSchemaCompatibility(base.toSnapshot(), backfillNext.toSnapshot());
+    expect(backfillReport.level).toBe("requires_backfill");
+    expect(backfillReport.safe).toBe(true);
+    expect(backfillReport.breakingChanges).toEqual([]);
+    expect(backfillReport.backfillColumns).toHaveLength(1);
+    expect(backfillReport.backfillColumns[0]).toMatchObject({
+      level: "requires_backfill",
+      kind: "add_required_column",
+      table: "tasks",
+      column: "status",
+    });
+
+    // 4. Breaking changes: dropped table, dropped column, type change, nullability tightening,
+    //    new unique index on existing table, vector dimension change
+    const breakingNext = defineSchema({
+      tasks: defineTable({
+        title: v.string(),
+        priority: v.string(), // INTEGER -> TEXT
+        notes: v.string(), // optional -> required
+        embedding: v.optional(v.array(v.number())),
+        // (simulate removed column by dropping title? Keep title so unique index tests cleanly)
+      })
+        .uniqueIndex("uniq_title", ["title"])
+        .vectorIndex("by_emb", { vectorField: "embedding", dimensions: 128 }), // 64 -> 128
+      // legacy table dropped
+    });
+
+    const breakingReport = validateSchemaCompatibility(base.toSnapshot(), breakingNext.toSnapshot());
+    expect(breakingReport.level).toBe("breaking");
+    expect(breakingReport.safe).toBe(false);
+    expect(breakingReport.breakingChanges.map((c) => c.kind).sort()).toEqual([
+      "add_unique_index",
+      "alter_column_nullability",
+      "alter_column_type",
+      "alter_vector_dimensions",
+      "drop_table",
+    ]);
+
+    // Dropped column specifically
+    const dropColNext = defineSchema({
+      tasks: defineTable({
+        title: v.string(),
+        // priority removed
+        notes: v.optional(v.string()),
+        embedding: v.optional(v.array(v.number())),
+      }).vectorIndex("by_emb", { vectorField: "embedding", dimensions: 64 }),
+      legacy: defineTable({ name: v.string() }),
+    });
+    const dropColReport = validateSchemaCompatibility(base.toSnapshot(), dropColNext.toSnapshot());
+    expect(dropColReport.level).toBe("breaking");
+    expect(dropColReport.safe).toBe(false);
+    expect(dropColReport.breakingChanges).toHaveLength(1);
+    expect(dropColReport.breakingChanges[0]).toMatchObject({
+      kind: "drop_column",
+      table: "tasks",
+      column: "priority",
+    });
+  });
+
+  test("computeVectorSimilarity computes cosine, dot, and negative-euclidean scores and validates inputs", () => {
+    // Cosine
+    expect(computeVectorSimilarity([1, 0, 0], [1, 0, 0])).toBeCloseTo(1, 10);
+    expect(computeVectorSimilarity([1, 0, 0], [0, 1, 0], "cosine")).toBeCloseTo(0, 10);
+    expect(computeVectorSimilarity([1, 0], [-1, 0], "cosine")).toBeCloseTo(-1, 10);
+    expect(computeVectorSimilarity([0, 0], [1, 2], "cosine")).toBe(0);
+
+    // Dot product
+    expect(computeVectorSimilarity([1, 2, 3], [4, 5, 6], "dot")).toBe(32);
+
+    // Euclidean (negative distance: higher is better, identical = 0)
+    expect(computeVectorSimilarity([1, 2], [1, 2], "euclidean")).toBe(0);
+    expect(computeVectorSimilarity([0, 0], [3, 4], "euclidean")).toBeCloseTo(-5, 10);
+    expect(
+      computeVectorSimilarity([0, 0], [1, 0], "euclidean") >
+        computeVectorSimilarity([0, 0], [3, 4], "euclidean"),
+    ).toBe(true);
+
+    // Validation errors
+    expect(() => computeVectorSimilarity([], [])).toThrow(AndromedusError);
+    expect(() => computeVectorSimilarity([1, 2], [1, 2, 3])).toThrow(AndromedusError);
+    expect(() => computeVectorSimilarity([1, Number.NaN], [1, 2])).toThrow(AndromedusError);
+    expect(() => computeVectorSimilarity([1, 2], [1, Number.POSITIVE_INFINITY])).toThrow(
+      AndromedusError,
+    );
   });
 });

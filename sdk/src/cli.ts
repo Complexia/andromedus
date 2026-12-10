@@ -9,7 +9,7 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
-import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+import { basename, dirname, extname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   DEFAULT_FUNCTIONS_DIR,
@@ -57,6 +57,7 @@ import {
 import {
   compileSchemaSql,
   diffSchemas,
+  validateSchemaCompatibility,
   type SchemaDefinition,
   type SchemaSnapshot,
   type SqlDialect,
@@ -66,12 +67,13 @@ import {
   AndromedusServer,
   createClientToken,
   createLiveServer,
+  type ApplySchemaOptions,
   type ApplySchemaResult,
   type FetchLike,
   type FunctionLogEntry,
   type RuntimeSchemaSnapshot,
 } from "./server.js";
-import { AndromedusError } from "./types.js";
+import { AndromedusError, type StorageAccess } from "./types.js";
 
 export {
   detectProjectFrameworks,
@@ -91,7 +93,7 @@ export {
 const DEFAULT_EDGE_URL = "https://api.andromedus.dev";
 const DEFAULT_CONTROL_URL = "https://andromedus.dev";
 const CONSOLE_URL = "https://andromedus.dev";
-const CLI_VERSION = "0.4.0";
+const CLI_VERSION = "0.5.0";
 
 const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
@@ -116,6 +118,7 @@ const BOOLEAN_FLAGS = new Set([
   "outbox",
   "wal",
   "full",
+  "allow-breaking",
 ]);
 
 export interface AndromedusConfigFile {
@@ -731,14 +734,97 @@ function normalizeSchemaSnapshot(
   };
 }
 
+function parseExpectedVersionFlag(flags: Record<string, string | boolean>): number | undefined {
+  const raw = flagString(flags, "expected-version");
+  if (raw === undefined) {
+    if (flags["expected-version"] === true) {
+      throw new Error("Missing value for --expected-version. Expected a non-negative integer.");
+    }
+    return undefined;
+  }
+  const parsed = Number(raw);
+  if (!Number.isInteger(parsed) || parsed < 0) {
+    throw new Error(
+      `Invalid --expected-version value ${JSON.stringify(raw)}. Expected a non-negative integer.`,
+    );
+  }
+  return parsed;
+}
+
+function parsePositiveIntFlag(
+  flags: Record<string, string | boolean>,
+  key: string,
+): number | undefined {
+  const raw = flagString(flags, key);
+  if (raw === undefined) {
+    if (flags[key] === true) {
+      throw new Error(`Missing value for --${key}. Expected a positive integer.`);
+    }
+    return undefined;
+  }
+  const parsed = Number(raw);
+  if (!Number.isInteger(parsed) || parsed <= 0) {
+    throw new Error(
+      `Invalid --${key} value ${JSON.stringify(raw)}. Expected a positive integer.`,
+    );
+  }
+  return parsed;
+}
+
+function inferContentType(filePath: string): string {
+  switch (extname(filePath).toLowerCase()) {
+    case ".json":
+      return "application/json";
+    case ".txt":
+    case ".log":
+      return "text/plain; charset=utf-8";
+    case ".md":
+      return "text/markdown; charset=utf-8";
+    case ".html":
+    case ".htm":
+      return "text/html; charset=utf-8";
+    case ".css":
+      return "text/css; charset=utf-8";
+    case ".js":
+    case ".mjs":
+      return "application/javascript; charset=utf-8";
+    case ".ts":
+      return "text/typescript; charset=utf-8";
+    case ".csv":
+      return "text/csv; charset=utf-8";
+    case ".png":
+      return "image/png";
+    case ".jpg":
+    case ".jpeg":
+      return "image/jpeg";
+    case ".gif":
+      return "image/gif";
+    case ".webp":
+      return "image/webp";
+    case ".svg":
+      return "image/svg+xml";
+    case ".pdf":
+      return "application/pdf";
+    case ".mp4":
+      return "video/mp4";
+    case ".mp3":
+      return "audio/mpeg";
+    case ".zip":
+      return "application/zip";
+    default:
+      return "application/octet-stream";
+  }
+}
+
 async function applySchemaCompatible(
   server: AndromedusServer,
   schema: SchemaDefinition<any>,
   secretKey: string,
   fetchImpl?: FetchLike,
+  applyOpts?: ApplySchemaOptions,
 ): Promise<ApplySchemaResult> {
   try {
-    return await server.schema.apply(schema);
+    return await server.schema.apply(schema, applyOpts);
   } catch (err) {
     // Local dev-server expects `tables` as Record<string, TableSnapshot>, whereas
     // cloud edge runtime expects `tables` as TableSnapshot[] (sent by server.schema.apply).
@@ -749,13 +835,16 @@ async function applySchemaCompatible(
     ) {
       const fetchFn = fetchImpl ?? globalThis.fetch;
       if (!fetchFn) throw err;
+      const body: Record<string, unknown> = { snapshot: schema.toSnapshot() };
+      if (applyOpts?.expectedVersion !== undefined) body.expectedVersion = applyOpts.expectedVersion;
+      if (applyOpts?.allowBreaking !== undefined) body.allowBreaking = applyOpts.allowBreaking;
       const res = await fetchFn(`${server.baseUrl}/schema/apply`, {
         method: "POST",
         headers: {
           "content-type": "application/json",
           authorization: `Bearer ${secretKey}`,
         },
-        body: JSON.stringify({ snapshot: schema.toSnapshot() }),
+        body: JSON.stringify(body),
       });
       const parsed = await safeParseJsonResponse<Record<string, unknown>>(res);
       if (!res.ok) {
@@ -763,7 +852,9 @@ async function applySchemaCompatible(
           (typeof parsed?.message === "string" && parsed.message) ||
           (typeof parsed?.error === "string" && parsed.error) ||
           `HTTP ${res.status}`;
-        throw new AndromedusError("invalid", detail, { status: res.status });
+        throw new AndromedusError(res.status === 409 ? "conflict" : "invalid", detail, {
+          status: res.status,
+        });
       }
       return (parsed ?? {
         version: 1,
@@ -923,8 +1014,11 @@ function printHelp(stdout: (line: string) => void): void {
       "  fn run <path> [json-args] [--kind query|mutation|action]",
       "                                                         Invoke a backend function directly",
       "  schema diff [--dir <dir>] [--dialect sqlite|postgres]  Diff local schema.ts against target database",
-      "  schema push [--dir <dir>]                              Apply local schema.ts migrations to target server",
+      "  schema check [--dir <dir>]                             Validate forward schema compatibility (exits 1 if breaking)",
+      "  schema push [--dir <dir>] [--expected-version <n>] [--allow-breaking]",
+      "                                                         Apply local schema.ts migrations to target server",
       "  schema status                                          Show applied schema version & table row counts",
+      "  schema history [--limit <n>]                           Show schema revision history",
       "  logs [--limit <n>] [--kind <kind>] [--path <fn>] [--errors]",
       "                                                         Inspect recent function execution logs",
       "  env list [--preview <branch>] [--reveal]               List project or preview environment variables",
@@ -936,13 +1030,24 @@ function printHelp(stdout: (line: string) => void): void {
       "  preview create [branch] [--cloud] [--control-url <url>] Create an isolated local or cloud preview branch",
       "  preview list                                           List preview environments",
       "  preview delete <branch>                                Delete a preview environment",
-      "  deploy [--dir <dir>] [--preview <branch>] [--dry-run]  Validate, codegen, and deploy schema & manifest",
+      "  deploy [--dir <dir>] [--preview <branch>] [--dry-run] [--expected-version <n>] [--allow-breaking]",
+      "                                                         Validate, codegen, and deploy schema & manifest",
       "",
       "Postgres CDC & fine-grained reactivity (Phase 3):",
       "  cdc sql [--outbox|--wal|--full] [--dir <dir>] [--tables <t1,t2>]",
       "          [--schema <pgSchema>] [--publication <name>] [--out <file>]",
       "                                                         Generate Postgres outbox, WAL publication, or full setup SQL",
       "  cdc status [--shard <key>]                             Inspect CDC cursors & fine-grained reactivity stats",
+      "",
+      "Snapshots & file storage (Phase 4):",
+      "  snapshot create [label]                                Create a point-in-time database snapshot",
+      "  snapshot list [--limit <n>]                            List available database snapshots",
+      "  snapshot restore <snapshotId>                          Restore database state from a snapshot",
+      "  storage list [--limit <n>] [--prefix <p>]              List stored files and metadata",
+      "  storage upload <filePath> [--content-type <ct>] [--access signed|public|private]",
+      "                                                         Upload a local file to Andromedus Storage",
+      "  storage url <storageId> [--expires <seconds>]          Generate a download URL for a stored file",
+      "  storage delete <storageId>                             Delete a file from Andromedus Storage",
       "",
       "Runtime primitives & ops:",
       "  status                                                 Show resolved project & environment config",
@@ -1754,8 +1859,23 @@ async function runSchemaCommand(
       }
       throw new Error(`No schema.ts found in ${local.functionsDir}.`);
     }
+    const expectedVersion = parseExpectedVersionFlag(flags);
+    const allowBreaking = flags["allow-breaking"] === true;
+    const applyOpts: ApplySchemaOptions | undefined =
+      expectedVersion !== undefined || allowBreaking
+        ? {
+            ...(expectedVersion !== undefined ? { expectedVersion } : {}),
+            ...(allowBreaking ? { allowBreaking: true } : {}),
+          }
+        : undefined;
     const server = requireServerClient(flags, io);
-    const result = await applySchemaCompatible(server, local.loaded.schema, cfg.secretKey!, io.fetch);
+    const result = await applySchemaCompatible(
+      server,
+      local.loaded.schema,
+      cfg.secretKey!,
+      io.fetch,
+      applyOpts,
+    );
 
     if (asJson) {
       io.stdout(JSON.stringify({ ok: true, ...result }, null, 2));
@@ -1780,6 +1900,85 @@ async function runSchemaCommand(
     }
     io.stdout(lines.join("\n"));
     return 0;
+  }
+
+  if (sub === "history") {
+    const limit = parsePositiveIntFlag(flags, "limit");
+    const server = requireServerClient(flags, io);
+    const history = await server.schema.history(limit);
+    if (asJson) {
+      io.stdout(JSON.stringify({ ok: true, history }, null, 2));
+      return 0;
+    }
+    if (history.length === 0) {
+      io.stdout("(no schema history)");
+      return 0;
+    }
+    const lines = [`Schema history (${history.length} revision(s)):`];
+    for (const entry of history) {
+      const ts = typeof entry.appliedAt === "number" ? new Date(entry.appliedAt).toISOString() : "-";
+      const stmtCount = Array.isArray(entry.statements) ? entry.statements.length : 0;
+      lines.push(`  • v${entry.version} [${entry.level}] ${ts} — ${stmtCount} statement(s)`);
+    }
+    io.stdout(lines.join("\n"));
+    return 0;
+  }
+
+  if (sub === "check") {
+    const local = await loadLocalBackendSnapshot(io.cwd, cfg.functionsDir);
+    if (!local.loaded.schema) {
+      const schemaErr = local.loaded.errors.find((e) => e.file.startsWith("schema."));
+      if (schemaErr) {
+        throw new Error(`Failed to load ${schemaErr.file}: ${schemaErr.message}`);
+      }
+      throw new Error(`No schema.ts found in ${local.functionsDir}.`);
+    }
+
+    let previousSnapshot: SchemaSnapshot | null = null;
+    let source: "remote" | "empty" = "empty";
+    if (cfg.project && cfg.secretKey) {
+      try {
+        const server = createLiveServer({
+          url: cfg.url,
+          project: cfg.project,
+          secretKey: cfg.secretKey,
+          fetch: io.fetch,
+        });
+        const current = await server.schema.get();
+        previousSnapshot = normalizeSchemaSnapshot(current.snapshot);
+        if (previousSnapshot) source = "remote";
+      } catch {
+        previousSnapshot = null;
+      }
+    }
+
+    const report = validateSchemaCompatibility(previousSnapshot, local.loaded.schema.toSnapshot());
+    const ok = report.level !== "breaking";
+
+    if (asJson) {
+      io.stdout(JSON.stringify({ ok, source, ...report }, null, 2));
+      return ok ? 0 : 1;
+    }
+
+    const lines = [`Schema compatibility: ${report.level} (base: ${source})`];
+    if (report.issues.length === 0) {
+      lines.push("  ✓ No compatibility issues detected.");
+    } else {
+      if (report.breakingChanges.length > 0) {
+        lines.push("", `  Breaking changes (${report.breakingChanges.length}):`);
+        for (const issue of report.breakingChanges) {
+          lines.push(`    ✗ [${issue.kind}] ${issue.message}`);
+        }
+      }
+      if (report.backfillColumns.length > 0) {
+        lines.push("", `  Requires backfill (${report.backfillColumns.length}):`);
+        for (const issue of report.backfillColumns) {
+          lines.push(`    ! [${issue.kind}] ${issue.message}`);
+        }
+      }
+    }
+    io.stdout(lines.join("\n"));
+    return ok ? 0 : 1;
   }
 
   if (sub === "status") {
@@ -1809,7 +2008,7 @@ async function runSchemaCommand(
     return 0;
   }
 
-  throw new Error("Unknown schema subcommand. Use: diff, push, or status.");
+  throw new Error("Unknown schema subcommand. Use: diff, push, status, history, or check.");
 }
 
 function isLogEntryError(entry: FunctionLogEntry): boolean {
@@ -2336,9 +2535,25 @@ async function runDeployCommand(flags: Record<string, string | boolean>, io: Cli
     fetch: io.fetch,
   });
 
+  const expectedVersion = parseExpectedVersionFlag(flags);
+  const allowBreaking = flags["allow-breaking"] === true;
+  const applyOpts: ApplySchemaOptions | undefined =
+    expectedVersion !== undefined || allowBreaking
+      ? {
+          ...(expectedVersion !== undefined ? { expectedVersion } : {}),
+          ...(allowBreaking ? { allowBreaking: true } : {}),
+        }
+      : undefined;
+
   let schemaResult: ApplySchemaResult | null = null;
   if (local.loaded.schema) {
-    schemaResult = await applySchemaCompatible(server, local.loaded.schema, targetSecretKey, io.fetch);
+    schemaResult = await applySchemaCompatible(
+      server,
+      local.loaded.schema,
+      targetSecretKey,
+      io.fetch,
+      applyOpts,
+    );
   }
 
   const manifestResult = await server.manifest.set(
@@ -2547,6 +2762,204 @@ async function runCdcCommand(
   throw new Error("Unknown cdc subcommand. Use: sql or status.");
 }
 
+async function runSnapshotCommand(
+  sub: string | undefined,
+  arg1: string | undefined,
+  flags: Record<string, string | boolean>,
+  io: CliIo,
+  asJson: boolean,
+): Promise<number> {
+  const server = requireServerClient(flags, io);
+  const shardKey = flagString(flags, "shard");
+  const hub = flagString(flags, "hub");
+  const routing =
+    shardKey || hub
+      ? { ...(hub ? { hub } : {}), ...(shardKey ? { shardKey } : {}) }
+      : undefined;
+
+  if (sub === "create") {
+    const label = arg1 ?? flagString(flags, "label");
+    const snapshot = await server.snapshots.create(label, routing);
+    if (asJson) {
+      io.stdout(JSON.stringify({ ok: true, snapshot }, null, 2));
+      return 0;
+    }
+    const ts = typeof snapshot.createdAt === "number" ? new Date(snapshot.createdAt).toISOString() : "-";
+    const lines = [
+      `Created snapshot ${snapshot.id}`,
+      ...(snapshot.label ? [`  Label:          ${snapshot.label}`] : []),
+      `  Schema version: ${snapshot.schemaVersion}`,
+      `  Tables / rows:  ${snapshot.tableCount} table(s), ${snapshot.rowCount} row(s)`,
+      `  Size:           ${snapshot.sizeBytes} byte(s)`,
+      `  Created at:     ${ts}`,
+    ];
+    io.stdout(lines.join("\n"));
+    return 0;
+  }
+
+  if (sub === "list") {
+    const limit = parsePositiveIntFlag(flags, "limit");
+    const snapshots = await server.snapshots.list(limit, routing);
+    if (asJson) {
+      io.stdout(JSON.stringify({ ok: true, snapshots }, null, 2));
+      return 0;
+    }
+    if (snapshots.length === 0) {
+      io.stdout("(no snapshots)");
+      return 0;
+    }
+    const lines = [`Snapshots (${snapshots.length}):`];
+    for (const snap of snapshots) {
+      const ts = typeof snap.createdAt === "number" ? new Date(snap.createdAt).toISOString() : "-";
+      const labelPart = snap.label ? ` "${snap.label}"` : "";
+      lines.push(
+        `  • ${snap.id}${labelPart} (v${snap.schemaVersion}, ${snap.tableCount} table(s), ${snap.rowCount} row(s), ${snap.sizeBytes}B, ${ts})`,
+      );
+    }
+    io.stdout(lines.join("\n"));
+    return 0;
+  }
+
+  if (sub === "restore") {
+    if (!arg1) {
+      throw new Error("Usage: andromedus snapshot restore <snapshotId>");
+    }
+    const result = await server.snapshots.restore(arg1, routing);
+    if (asJson) {
+      io.stdout(JSON.stringify(result, null, 2));
+      return 0;
+    }
+    const lines = [
+      `Restored snapshot ${result.snapshotId}`,
+      `  Schema version: ${result.schemaVersion}`,
+      `  Tables:         ${result.restoredTables.length > 0 ? result.restoredTables.join(", ") : "(none)"}`,
+      `  Rows restored:  ${result.restoredRows}`,
+    ];
+    io.stdout(lines.join("\n"));
+    return 0;
+  }
+
+  throw new Error("Unknown snapshot subcommand. Use: create, list, or restore.");
+}
+
+async function runStorageCommand(
+  sub: string | undefined,
+  arg1: string | undefined,
+  flags: Record<string, string | boolean>,
+  io: CliIo,
+  asJson: boolean,
+): Promise<number> {
+  const server = requireServerClient(flags, io);
+  const shardKey = flagString(flags, "shard");
+  const hub = flagString(flags, "hub");
+  const routing =
+    shardKey || hub
+      ? { ...(hub ? { hub } : {}), ...(shardKey ? { shardKey } : {}) }
+      : undefined;
+
+  if (sub === "list") {
+    const limit = parsePositiveIntFlag(flags, "limit");
+    const prefix = flagString(flags, "prefix");
+    const files = await server.storage.list(
+      {
+        ...(limit !== undefined ? { limit } : {}),
+        ...(prefix !== undefined ? { prefix } : {}),
+      },
+      routing,
+    );
+    if (asJson) {
+      io.stdout(JSON.stringify({ ok: true, files }, null, 2));
+      return 0;
+    }
+    if (files.length === 0) {
+      io.stdout("(no storage files)");
+      return 0;
+    }
+    const lines = [`Storage files (${files.length}):`];
+    for (const file of files) {
+      const ts = typeof file.createdAt === "number" ? new Date(file.createdAt).toISOString() : "-";
+      lines.push(
+        `  • ${file.storageId} (${file.contentType}, ${file.sizeBytes}B, ${file.access}, ${ts})`,
+      );
+    }
+    io.stdout(lines.join("\n"));
+    return 0;
+  }
+
+  if (sub === "upload") {
+    if (!arg1) {
+      throw new Error(
+        "Usage: andromedus storage upload <filePath> [--content-type <ct>] [--access signed|public|private]",
+      );
+    }
+    const fullPath = isAbsolute(arg1) ? arg1 : resolve(io.cwd, arg1);
+    if (!existsSync(fullPath)) {
+      throw new Error(`File not found: ${fullPath}`);
+    }
+    const accessRaw = flagString(flags, "access");
+    let access: StorageAccess | undefined;
+    if (accessRaw !== undefined) {
+      if (accessRaw !== "signed" && accessRaw !== "public" && accessRaw !== "private") {
+        throw new Error(
+          `Invalid --access value ${JSON.stringify(accessRaw)}. Expected "signed", "public", or "private".`,
+        );
+      }
+      access = accessRaw;
+    }
+    const contentType = flagString(flags, "content-type") ?? inferContentType(fullPath);
+    const rawBuf = readFileSync(fullPath);
+    const bytes = new Uint8Array(rawBuf.buffer, rawBuf.byteOffset, rawBuf.byteLength);
+    const file = await server.storage.upload(bytes, { contentType, access }, routing);
+
+    if (asJson) {
+      io.stdout(JSON.stringify({ ok: true, file }, null, 2));
+      return 0;
+    }
+    const lines = [
+      `Uploaded ${file.storageId}`,
+      `  Content-Type: ${file.contentType}`,
+      `  Size:         ${file.sizeBytes} byte(s)`,
+      `  Access:       ${file.access}`,
+      `  SHA-256:      ${file.sha256}`,
+    ];
+    io.stdout(lines.join("\n"));
+    return 0;
+  }
+
+  if (sub === "url") {
+    if (!arg1) {
+      throw new Error("Usage: andromedus storage url <storageId> [--expires <seconds>]");
+    }
+    const expiresInSeconds = parsePositiveIntFlag(flags, "expires");
+    const result = await server.storage.getUrl(
+      arg1,
+      expiresInSeconds !== undefined ? { expiresInSeconds } : undefined,
+      routing,
+    );
+    if (asJson) {
+      io.stdout(JSON.stringify({ ok: true, storageId: arg1, ...result }, null, 2));
+      return 0;
+    }
+    io.stdout(result.url);
+    return 0;
+  }
+
+  if (sub === "delete") {
+    if (!arg1) {
+      throw new Error("Usage: andromedus storage delete <storageId>");
+    }
+    const result = await server.storage.delete(arg1, routing);
+    if (asJson) {
+      io.stdout(JSON.stringify({ ok: true, storageId: arg1, ...result }, null, 2));
+      return 0;
+    }
+    io.stdout(result.deleted ? `Deleted ${arg1}` : `${arg1} was not found`);
+    return 0;
+  }
+
+  throw new Error("Unknown storage subcommand. Use: list, upload, url, or delete.");
+}
+
 // ---------------------------------------------------------------------------
 // Main CLI entry
 // ---------------------------------------------------------------------------
@@ -2630,6 +3043,14 @@ export async function runCli(argv: readonly string[], customIo?: Partial<CliIo>)
 
     if (cmd === "cdc") {
       return await runCdcCommand(sub, flags, io, asJson);
+    }
+
+    if (cmd === "snapshot") {
+      return await runSnapshotCommand(sub, arg1, flags, io, asJson);
+    }
+
+    if (cmd === "storage") {
+      return await runStorageCommand(sub, arg1, flags, io, asJson);
     }
 
     if (cmd === "init") {

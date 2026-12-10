@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runCodegen, scaffoldBackendProject } from "./codegen.js";
@@ -15,6 +16,7 @@ import {
   createIndexRangeBuilder,
   cronJobs,
   defineQueue,
+  defineWorkflow,
   httpRouter,
   internalMutation,
   mutation,
@@ -1043,6 +1045,512 @@ describe("BackendRuntime Phase 3 fine-grained reactivity & atomic change log", (
       expect(stats.activeSubscriptions).toBeGreaterThanOrEqual(7);
       expect(stats.totalDeltasPushed).toBeGreaterThanOrEqual(4);
       expect(stats.totalSkippedNonMatching).toBeGreaterThanOrEqual(1);
+    } finally {
+      runtime.close();
+      storage.close();
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("Phase 4: Search, Vector Search, Storage, Schema History, Snapshots & External Workflows", () => {
+  for (const backend of ["sqlite", "json"] as const) {
+    test(`[${backend}] supports withSearchIndex, vectorSearch, schema fencing/history, and snapshots`, async () => {
+      const cwd = mkdtempSync(join(tmpdir(), `andromedus-p4-fn-${backend}-`));
+      const storage = await createDevStorage({ dbPath: ":memory:", backend });
+      const mock = createMockLiveBridge();
+      const runtime = createBackendRuntime({
+        cwd,
+        functionsDir: join(cwd, "andromedus"),
+        storage,
+        liveBridge: mock.bridge,
+      });
+
+      try {
+        const schemaV1 = defineSchema({
+          articles: defineTable({
+            title: v.string(),
+            body: v.string(),
+            category: v.string(),
+            published: v.boolean(),
+            embedding: v.array(v.number()),
+          })
+            .searchIndex("search_body", {
+              searchField: "body",
+              filterFields: ["category", "published"],
+            })
+            .vectorIndex("by_embedding", {
+              vectorField: "embedding",
+              dimensions: 3,
+              filterFields: ["category"],
+            }),
+        });
+
+        runtime.registerModulesInMemory({
+          schema: schemaV1,
+          modules: {
+            articles: {
+              create: mutation({
+                args: {
+                  title: v.string(),
+                  body: v.string(),
+                  category: v.string(),
+                  published: v.boolean(),
+                  embedding: v.array(v.number()),
+                },
+                handler: async (ctx, args) => {
+                  return ctx.db.insert("articles", args);
+                },
+              }),
+              search: query({
+                args: {
+                  q: v.string(),
+                  category: v.optional(v.string()),
+                  onlyPublished: v.optional(v.boolean()),
+                  limit: v.optional(v.int()),
+                },
+                handler: async (ctx, args) => {
+                  let qb = ctx.db.query("articles").withSearchIndex("search_body", (s) => {
+                    let next = s.search("body", args.q);
+                    if (args.category !== undefined) {
+                      next = next.eq("category", args.category);
+                    }
+                    return next;
+                  });
+                  if (args.onlyPublished) {
+                    qb = qb.filter((f) => f.eq("published", true));
+                  }
+                  if (args.limit !== undefined) {
+                    return qb.take(args.limit);
+                  }
+                  return qb.collect();
+                },
+              }),
+              searchFirst: query({
+                args: { q: v.string() },
+                handler: async (ctx, args) => {
+                  return ctx.db
+                    .query("articles")
+                    .withSearchIndex("search_body", (s) => s.search("body", args.q))
+                    .first();
+                },
+              }),
+              searchCount: query({
+                args: { q: v.string() },
+                handler: async (ctx, args) => {
+                  return ctx.db
+                    .query("articles")
+                    .withSearchIndex("search_body", (s) => s.search("body", args.q))
+                    .count();
+                },
+              }),
+              semanticSearch: query({
+                args: {
+                  vector: v.array(v.number()),
+                  category: v.optional(v.string()),
+                  minScore: v.optional(v.number()),
+                  limit: v.optional(v.int()),
+                },
+                handler: async (ctx, args) => {
+                  return ctx.db.vectorSearch("articles", "by_embedding", {
+                    vector: args.vector,
+                    ...(args.category !== undefined ? { filter: { category: args.category } } : {}),
+                    ...(args.minScore !== undefined ? { minScore: args.minScore } : {}),
+                    ...(args.limit !== undefined ? { limit: args.limit } : {}),
+                  });
+                },
+              }),
+              remove: mutation({
+                args: { id: v.string() },
+                handler: async (ctx, args) => ctx.db.delete("articles", args.id),
+              }),
+            },
+          },
+        });
+
+        const id1 = (
+          await runtime.runMutation<string>("articles:create", {
+            title: "Edge Realtime Guide",
+            body: "Andromedus realtime edge database syncs SQLite state with zero latency",
+            category: "tech",
+            published: true,
+            embedding: [1, 0, 0],
+          })
+        ).value;
+        const id2 = (
+          await runtime.runMutation<string>("articles:create", {
+            title: "Draft Realtime Notes",
+            body: "Realtime architecture draft notes for distributed edge syncing",
+            category: "tech",
+            published: false,
+            embedding: [0.85, 0.52, 0],
+          })
+        ).value;
+        await runtime.runMutation("articles:create", {
+          title: "Sourdough Baking",
+          body: "Realtime bread fermentation guide with wild yeast starter",
+          category: "food",
+          published: true,
+          embedding: [0, 0, 1],
+        });
+
+        // 1. Direct appSearch engine verification (FTS5 on sqlite, token on json)
+        const directSearch = storage.appSearch("articles", {
+          indexName: "search_body",
+          query: "realtime edge",
+          filter: { category: "tech" },
+        });
+        expect(directSearch.engine).toBe(backend === "sqlite" ? "fts5" : "token");
+        expect(directSearch.items).toHaveLength(2);
+
+        // 2. withSearchIndex inside query + chained filter + take + first + count + readTables tracking
+        const searchAll = await runtime.runQuery<Array<{ _id: string; title: string }>>(
+          "articles:search",
+          { q: "realtime", category: "tech", onlyPublished: true },
+        );
+        expect(searchAll.tables).toEqual(["articles"]);
+        expect(searchAll.reactivity.tables).toEqual(["articles"]);
+        expect(searchAll.value).toHaveLength(1);
+        expect(searchAll.value[0]!._id).toBe(id1);
+
+        const searchTake = await runtime.runQuery<Array<{ _id: string }>>("articles:search", {
+          q: "realtime",
+          limit: 2,
+        });
+        expect(searchTake.value).toHaveLength(2);
+
+        const searchFirst = await runtime.runQuery<{ _id: string } | null>("articles:searchFirst", {
+          q: "sourdough fermentation yeast",
+        });
+        expect(searchFirst.value).not.toBeNull();
+        expect(searchFirst.tables).toEqual(["articles"]);
+
+        const searchCount = await runtime.runQuery<number>("articles:searchCount", {
+          q: "realtime",
+        });
+        expect(searchCount.value).toBe(3);
+
+        // 3. vectorSearch (cosine ranking + filter + minScore + readTables tracking)
+        const vecHits = await runtime.runQuery<Array<{ _id: string; _score: number; doc: { title: string } }>>(
+          "articles:semanticSearch",
+          { vector: [1, 0, 0], category: "tech", minScore: 0.7 },
+        );
+        expect(vecHits.tables).toEqual(["articles"]);
+        expect(vecHits.value).toHaveLength(2);
+        expect(vecHits.value[0]!._id).toBe(id1);
+        expect(vecHits.value[0]!._score).toBeCloseTo(1, 5);
+        expect(vecHits.value[1]!._id).toBe(id2);
+        expect(vecHits.value[1]!._score).toBeGreaterThan(0.8);
+
+        // Dimension mismatch rejects with invalid
+        await expect(
+          runtime.runQuery("articles:semanticSearch", { vector: [1, 0] }),
+        ).rejects.toThrow(/dimensions/i);
+
+        // 4. Schema compatibility fencing & history
+        const schemaV2Breaking = defineSchema({
+          articles: defineTable({
+            title: v.string(),
+            // dropped `body`, `category`, `published`, `embedding`
+          }),
+        });
+
+        // Wrong expectedVersion -> 409 conflict
+        let versionErr: unknown;
+        try {
+          storage.appApplySchema(schemaV1.toSnapshot(), { expectedVersion: 99 });
+        } catch (err) {
+          versionErr = err;
+        }
+        expect(versionErr).toBeInstanceOf(AndromedusError);
+        expect((versionErr as AndromedusError).status).toBe(409);
+
+        // Breaking change blocked without allowBreaking
+        let breakingErr: unknown;
+        try {
+          storage.appApplySchema(schemaV2Breaking.toSnapshot());
+        } catch (err) {
+          breakingErr = err;
+        }
+        expect(breakingErr).toBeInstanceOf(AndromedusError);
+        expect((breakingErr as AndromedusError).status).toBe(409);
+        expect(
+          ((breakingErr as AndromedusError).details as { compatibility?: { safe: boolean } })?.compatibility?.safe,
+        ).toBe(false);
+
+        // Safe additive column with expectedVersion === 1 succeeds
+        const schemaV2Safe = defineSchema({
+          articles: defineTable({
+            title: v.string(),
+            body: v.string(),
+            category: v.string(),
+            published: v.boolean(),
+            embedding: v.array(v.number()),
+            author: v.optional(v.string()),
+          })
+            .searchIndex("search_body", {
+              searchField: "body",
+              filterFields: ["category", "published"],
+            })
+            .vectorIndex("by_embedding", {
+              vectorField: "embedding",
+              dimensions: 3,
+              filterFields: ["category"],
+            }),
+        });
+        const appliedSafe = storage.appApplySchema(schemaV2Safe.toSnapshot(), { expectedVersion: 1 });
+        expect(appliedSafe.version).toBe(2);
+        expect(appliedSafe.compatibility.safe).toBe(true);
+
+        const history = storage.appGetSchemaHistory();
+        expect(history.length).toBeGreaterThanOrEqual(2);
+        expect(history[0]!.version).toBe(2);
+        expect(history[1]!.version).toBe(1);
+
+        // 5. Snapshots & Restore
+        const snap = storage.appCreateSnapshot("before-delete");
+        expect(snap.rowCount).toBe(3);
+        expect(snap.tableCount).toBe(1);
+        expect(snap.label).toBe("before-delete");
+        expect(storage.appListSnapshots().some((s) => s.id === snap.id)).toBe(true);
+
+        // Delete 2 rows
+        await runtime.runMutation("articles:remove", { id: id1 });
+        await runtime.runMutation("articles:remove", { id: id2 });
+        expect(storage.appQuery("articles").items).toHaveLength(1);
+
+        // Restore snapshot
+        const restored = storage.appRestoreSnapshot(snap.id);
+        expect(restored.ok).toBe(true);
+        expect(restored.restoredRows).toBe(3);
+        expect(restored.restoredTables).toEqual(["articles"]);
+        expect(restored.restoredChanges.length).toBeGreaterThanOrEqual(2);
+        expect(storage.appQuery("articles").items).toHaveLength(3);
+      } finally {
+        runtime.close();
+        storage.close();
+        rmSync(cwd, { recursive: true, force: true });
+      }
+    });
+  }
+
+  test("ctx.storage works across action, mutation, and query with disk blobs, multipart, and quota", async () => {
+    const cwd = mkdtempSync(join(tmpdir(), "andromedus-p4-storage-"));
+    const dbPath = join(cwd, ".andromedus", "dev.db");
+    const storage = await createDevStorage({ dbPath, backend: "sqlite" });
+    const mock = createMockLiveBridge();
+    const runtime = createBackendRuntime({
+      cwd,
+      functionsDir: join(cwd, "andromedus"),
+      storage,
+      liveBridge: mock.bridge,
+    });
+
+    try {
+      runtime.registerModulesInMemory({
+        modules: {
+          files: {
+            upload: action({
+              args: { text: v.string(), access: v.optional(v.string()) },
+              handler: async (ctx, args) => {
+                const meta = await ctx.storage.store(args.text, {
+                  contentType: "text/plain",
+                  access: (args.access as "public" | "private" | "signed" | undefined) ?? "private",
+                  metadata: { source: "unit-test" },
+                });
+                const fetched = await ctx.storage.get(meta.storageId);
+                return {
+                  meta,
+                  roundTrip: fetched ? new TextDecoder().decode(fetched.bytes) : null,
+                };
+              },
+            }),
+            multipart: action({
+              args: { part1: v.string(), part2: v.string() },
+              handler: async (ctx, args) => {
+                const init = await ctx.storage.createMultipartUpload({
+                  contentType: "text/plain",
+                  metadata: { kind: "mp" },
+                });
+                const p1 = await ctx.storage.uploadPart(
+                  init.uploadId,
+                  1,
+                  new TextEncoder().encode(args.part1),
+                );
+                const p2 = await ctx.storage.uploadPart(
+                  init.uploadId,
+                  2,
+                  new TextEncoder().encode(args.part2),
+                );
+                const completed = await ctx.storage.completeMultipartUpload(init.uploadId, [
+                  { partNumber: 1, etag: p1.etag },
+                  { partNumber: 2, etag: p2.etag },
+                ]);
+                const got = await ctx.storage.get(completed.storageId);
+                return {
+                  completed,
+                  text: got ? new TextDecoder().decode(got.bytes) : null,
+                };
+              },
+            }),
+            inspect: query({
+              args: { storageId: v.string() },
+              handler: async (ctx, args) => {
+                const meta = await ctx.storage.getMetadata(args.storageId);
+                const url = await ctx.storage.getUrl(args.storageId);
+                const all = await ctx.storage.list();
+                return { meta, url, count: all.length };
+              },
+            }),
+            remove: mutation({
+              args: { storageId: v.string() },
+              handler: async (ctx, args) => {
+                const uploadUrl = await ctx.storage.generateUploadUrl({ contentType: "image/png" });
+                const deleted = await ctx.storage.delete(args.storageId);
+                return { uploadUrl: uploadUrl.uploadUrl, deleted };
+              },
+            }),
+          },
+        },
+      });
+
+      const uploaded = await runtime.runAction<{
+        meta: { storageId: string; sha256: string; sizeBytes: number };
+        roundTrip: string | null;
+      }>("files:upload", { text: "hello blob disk!" });
+
+      expect(uploaded.value.roundTrip).toBe("hello blob disk!");
+      expect(uploaded.value.meta.sha256).toBe(
+        createHash("sha256").update("hello blob disk!").digest("hex"),
+      );
+      expect(existsSync(join(cwd, ".andromedus", "blobs", uploaded.value.meta.storageId))).toBe(true);
+
+      const mp = await runtime.runAction<{
+        completed: { storageId: string; sizeBytes: number };
+        text: string | null;
+      }>("files:multipart", { part1: "chunk-one-", part2: "chunk-two" });
+      expect(mp.value.text).toBe("chunk-one-chunk-two");
+      expect(mp.value.completed.sizeBytes).toBe("chunk-one-chunk-two".length);
+
+      const inspected = await runtime.runQuery<{
+        meta: { storageId: string } | null;
+        url: string | null;
+        count: number;
+      }>("files:inspect", { storageId: uploaded.value.meta.storageId });
+      expect(inspected.value.meta?.storageId).toBe(uploaded.value.meta.storageId);
+      expect(inspected.value.url).toContain(uploaded.value.meta.storageId);
+      expect(inspected.value.count).toBe(2);
+
+      // Quota enforcement directly on storage
+      expect(() =>
+        storage.storagePutFile({
+          bytes: new Uint8Array(100),
+          contentType: "application/octet-stream",
+          maxStorageBytes: 50,
+        }),
+      ).toThrow(/quota/i);
+
+      const removed = await runtime.runMutation<{ uploadUrl: string; deleted: boolean }>(
+        "files:remove",
+        { storageId: uploaded.value.meta.storageId },
+      );
+      expect(removed.value.deleted).toBe(true);
+      expect(removed.value.uploadUrl).toContain("/storage/upload?token=");
+      expect(existsSync(join(cwd, ".andromedus", "blobs", uploaded.value.meta.storageId))).toBe(false);
+    } finally {
+      runtime.close();
+      storage.close();
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
+  test("step.dispatchExternal dispatches external compute and replays completed step output", async () => {
+    const cwd = mkdtempSync(join(tmpdir(), "andromedus-p4-wf-"));
+    const storage = await createDevStorage({ dbPath: ":memory:", backend: "sqlite" });
+    const mock = createMockLiveBridge();
+    const dispatchedCalls: Array<{ url: string; body: Record<string, unknown> }> = [];
+    const runtime = createBackendRuntime({
+      cwd,
+      functionsDir: join(cwd, "andromedus"),
+      storage,
+      liveBridge: mock.bridge,
+      fetch: async (input, init) => {
+        dispatchedCalls.push({
+          url: String(input),
+          body: JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>,
+        });
+        return new Response(JSON.stringify({ accepted: true }), { status: 202 });
+      },
+    });
+
+    try {
+      const videoPipeline = defineWorkflow({
+        name: "video-pipeline",
+        args: { sourceId: v.string() },
+        handler: async (ctx, params) => {
+          const prep = await ctx.step.do("prepare", () => ({ ready: params.sourceId }));
+          const encoded = await ctx.step.dispatchExternal<{ url: string }>("transcode", {
+            url: "https://gpu.example.com/render",
+            payload: { source: prep.ready },
+          });
+          return { prep, encoded };
+        },
+      });
+
+      runtime.registerModulesInMemory({
+        modules: {
+          workflows: { videoPipeline },
+        },
+      });
+
+      const wfId = "wf_ext_test_1";
+      const now = Date.now();
+      storage.workflowCreate({
+        hub: `wf:${wfId}`,
+        id: wfId,
+        name: "video-pipeline",
+        status: "running",
+        params: JSON.stringify({ sourceId: "clip_42" }),
+        output: null,
+        error: null,
+        wakeAt: null,
+        waitingEventType: null,
+        waitingStepName: null,
+        waitingTimeoutAt: null,
+        createdAt: now,
+        updatedAt: now,
+        completedAt: null,
+      });
+
+      const firstRun = await runtime.runWorkflow<{
+        prep: { ready: string };
+        encoded: { status: string; stepName: string };
+      }>("video-pipeline", wfId, { sourceId: "clip_42" });
+
+      expect(firstRun.prep).toEqual({ ready: "clip_42" });
+      expect(firstRun.encoded.status).toBe("waiting_callback");
+      expect(dispatchedCalls).toHaveLength(1);
+      expect(dispatchedCalls[0]!.url).toBe("https://gpu.example.com/render");
+      expect(dispatchedCalls[0]!.body.payload).toEqual({ source: "clip_42" });
+
+      // Simulate external runner completing the step
+      const stepRow = storage.workflowGetStep(`wf:${wfId}`, wfId, "transcode")!;
+      expect(stepRow.status).toBe("waiting_callback");
+      storage.workflowUpsertStep({
+        ...stepRow,
+        status: "completed",
+        output: JSON.stringify({ url: "https://cdn.example.com/clip_42.mp4" }),
+        completedAt: Date.now(),
+        durationMs: 120,
+      });
+
+      // Replay workflow -> cached output returned without re-dispatching external URL!
+      const replay = await runtime.runWorkflow<{
+        prep: { ready: string };
+        encoded: { url: string };
+      }>("video-pipeline", wfId, { sourceId: "clip_42" });
+      expect(replay.encoded).toEqual({ url: "https://cdn.example.com/clip_42.mp4" });
+      expect(dispatchedCalls).toHaveLength(1);
     } finally {
       runtime.close();
       storage.close();

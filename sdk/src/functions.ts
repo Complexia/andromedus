@@ -7,6 +7,8 @@ import {
   type LiveRoutingOptions,
   type LiveStateEntry,
   type LiveUser,
+  type MultipartPartResult,
+  type MultipartUploadInit,
   type PublishInput,
   type PublishResult,
   type QueueBatchItem,
@@ -18,7 +20,13 @@ import {
   type StateDeleteOptions,
   type StateLogEntry,
   type StateWriteOptions,
+  type StorageAccess,
+  type StorageFileMetadata,
+  type StorageUploadUrlResult,
+  type VectorSearchHit,
+  type VectorSearchOptions,
   type WorkflowCreateOptions,
+  type WorkflowExternalStepOptions,
   type WorkflowInstanceDetail,
   type WorkflowInstanceStatus,
 } from "./types.js";
@@ -294,6 +302,48 @@ export function createIndexRangeBuilder(
   });
 }
 
+export type SearchQueryClause =
+  | { readonly op: "search"; readonly field: string; readonly query: string }
+  | { readonly op: "eq"; readonly field: string; readonly value: unknown };
+
+export interface SearchQueryBuilder {
+  readonly clauses: readonly SearchQueryClause[];
+  readonly searchField?: string;
+  readonly searchQuery?: string;
+  readonly filters: Readonly<Record<string, unknown>>;
+  search(field: string, query: string): SearchQueryBuilder;
+  eq(field: string, value: unknown): SearchQueryBuilder;
+}
+
+export function createSearchQueryBuilder(
+  clauses: readonly SearchQueryClause[] = [],
+): SearchQueryBuilder {
+  const frozen = Object.freeze([...clauses]);
+  let searchField: string | undefined;
+  let searchQuery: string | undefined;
+  const filters: Record<string, unknown> = {};
+
+  for (const clause of frozen) {
+    if (clause.op === "search") {
+      searchField = clause.field;
+      searchQuery = clause.query;
+    } else if (clause.op === "eq") {
+      filters[clause.field] = clause.value;
+    }
+  }
+
+  return Object.freeze({
+    clauses: frozen,
+    ...(searchField !== undefined ? { searchField } : {}),
+    ...(searchQuery !== undefined ? { searchQuery } : {}),
+    filters: Object.freeze(filters),
+    search: (field: string, query: string) =>
+      createSearchQueryBuilder([...frozen, { op: "search", field, query }]),
+    eq: (field: string, value: unknown) =>
+      createSearchQueryBuilder([...frozen, { op: "eq", field, value }]),
+  });
+}
+
 export type FilterValueExpr =
   | { readonly type: "field"; readonly path: string }
   | { readonly type: "literal"; readonly value: unknown };
@@ -452,6 +502,10 @@ export interface TableQueryBuilder<TDoc extends Record<string, unknown>> {
     indexName: string,
     range?: (q: IndexRangeBuilder) => IndexRangeBuilder,
   ): TableQueryBuilder<TDoc>;
+  withSearchIndex(
+    indexName: string,
+    query: (q: SearchQueryBuilder) => SearchQueryBuilder,
+  ): TableQueryBuilder<TDoc>;
   filter(predicate: (q: FilterBuilder) => FilterExpression): TableQueryBuilder<TDoc>;
   where(match: Partial<TDoc>): TableQueryBuilder<TDoc>;
   order(direction: "asc" | "desc", field?: keyof TDoc & string): TableQueryBuilder<TDoc>;
@@ -469,6 +523,11 @@ export interface DatabaseReader<DM extends GenericDataModel = GenericDataModel> 
     id: Id<T> | string,
   ): Promise<Doc<DM, T> | null>;
   query<T extends TableNamesInDataModel<DM>>(table: T): TableQueryBuilder<Doc<DM, T>>;
+  vectorSearch<T extends TableNamesInDataModel<DM>>(
+    table: T,
+    indexName: string,
+    opts: VectorSearchOptions,
+  ): Promise<Array<VectorSearchHit<Doc<DM, T>>>>;
   sql<Row extends Record<string, unknown> = Record<string, unknown>>(
     statement: string,
     params?: readonly unknown[],
@@ -615,6 +674,50 @@ export interface FunctionWorkflowsCtx {
   ): Promise<{ accepted: boolean }>;
 }
 
+export interface FunctionStorageReader {
+  getUrl(storageId: string, opts?: { expiresInSeconds?: number }): Promise<string | null>;
+  getMetadata(storageId: string): Promise<StorageFileMetadata | null>;
+  list(opts?: { limit?: number; prefix?: string }): Promise<StorageFileMetadata[]>;
+}
+
+export interface FunctionStorageWriter extends FunctionStorageReader {
+  generateUploadUrl(opts?: {
+    contentType?: string;
+    maxBytes?: number;
+    access?: StorageAccess;
+    metadata?: Record<string, unknown>;
+    expiresInSeconds?: number;
+  }): Promise<StorageUploadUrlResult>;
+  delete(storageId: string): Promise<boolean>;
+}
+
+export interface FunctionStorageActionCtx extends FunctionStorageWriter {
+  store(
+    data: Uint8Array | ArrayBuffer | string | Blob,
+    opts?: {
+      contentType?: string;
+      access?: StorageAccess;
+      metadata?: Record<string, unknown>;
+    },
+  ): Promise<StorageFileMetadata>;
+  get(storageId: string): Promise<{ bytes: Uint8Array; metadata: StorageFileMetadata } | null>;
+  createMultipartUpload(opts: {
+    contentType: string;
+    access?: StorageAccess;
+    metadata?: Record<string, unknown>;
+  }): Promise<MultipartUploadInit>;
+  uploadPart(
+    uploadId: string,
+    partNumber: number,
+    data: Uint8Array | ArrayBuffer,
+  ): Promise<MultipartPartResult>;
+  completeMultipartUpload(
+    uploadId: string,
+    parts: ReadonlyArray<{ partNumber: number; etag: string }>,
+  ): Promise<StorageFileMetadata>;
+  abortMultipartUpload(uploadId: string): Promise<boolean>;
+}
+
 export interface BaseFunctionCtx {
   auth: FunctionAuthCtx;
   state: FunctionStateCtx;
@@ -628,14 +731,17 @@ export interface BaseFunctionCtx {
 export interface QueryCtx<DM extends GenericDataModel = GenericDataModel>
   extends BaseFunctionCtx {
   db: DatabaseReader<DM>;
+  storage: FunctionStorageReader;
 }
 
 export interface MutationCtx<DM extends GenericDataModel = GenericDataModel>
   extends BaseFunctionCtx {
   db: DatabaseWriter<DM>;
+  storage: FunctionStorageWriter;
 }
 
 export interface ActionCtx extends BaseFunctionCtx {
+  storage: FunctionStorageActionCtx;
   runQuery<Ref extends FunctionReference<"query", any, any, any>>(
     ref: Ref,
     ...args: OptionalArgsTuple<FunctionArgs<Ref>>
@@ -750,6 +856,10 @@ export interface WorkflowStepCtx {
   waitForEvent<T = unknown>(
     name: string,
     opts: { type: string; timeoutMs?: number },
+  ): Promise<T>;
+  dispatchExternal<T = unknown>(
+    name: string,
+    options: WorkflowExternalStepOptions,
   ): Promise<T>;
 }
 

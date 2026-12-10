@@ -31,6 +31,8 @@ import {
   type LiveRoutingOptions,
   type LiveStateEntry,
   type LiveUser,
+  type MultipartPartResult,
+  type MultipartUploadInit,
   type ProjectHubStats,
   type PublishInput,
   type PublishResult,
@@ -42,10 +44,23 @@ import {
   type ScheduleListFilter,
   type ScheduleOptions,
   type ScheduledJob,
+  type SchemaCompatibilityReport,
+  type SchemaHistoryEntry,
+  type SnapshotMetadata,
+  type SnapshotRestoreResult,
   type StateDeleteOptions,
   type StateLogEntry,
   type StateWriteOptions,
+  type StorageAccess,
+  type StorageFileMetadata,
+  type StorageUploadUrlResult,
+  type StorageUrlResult,
+  type VectorSearchHit,
+  type VectorSearchOptions,
+  type WorkflowCallbackPayload,
   type WorkflowCreateOptions,
+  type WorkflowExternalDispatchResult,
+  type WorkflowExternalStepOptions,
   type WorkflowInstanceDetail,
   type WorkflowInstanceStatus,
 } from "./types.js";
@@ -161,6 +176,18 @@ export interface AndromedusWorkflowsClient {
   pause: (id: string, opts?: LiveRoutingOptions) => Promise<WorkflowInstanceStatus>;
   resume: (id: string, opts?: LiveRoutingOptions) => Promise<WorkflowInstanceStatus>;
   terminate: (id: string, opts?: LiveRoutingOptions) => Promise<WorkflowInstanceStatus>;
+  dispatchExternal: (
+    workflowId: string,
+    stepName: string,
+    opts: WorkflowExternalStepOptions,
+    routing?: LiveRoutingOptions,
+  ) => Promise<WorkflowExternalDispatchResult>;
+  completeCallback: (
+    workflowId: string,
+    stepName: string,
+    payload: WorkflowCallbackPayload,
+    opts?: LiveRoutingOptions & { callbackToken?: string },
+  ) => Promise<WorkflowInstanceDetail>;
 }
 
 export interface FunctionLogsFilter extends LiveRoutingOptions {
@@ -248,20 +275,29 @@ export interface ServerSchemaInfo {
   tables: ServerSchemaTableInfo[];
 }
 
+export interface ApplySchemaOptions extends LiveRoutingOptions {
+  /** Optimistic concurrency fence: reject apply with 409 if server schema version !== expectedVersion. */
+  expectedVersion?: number;
+  /** Explicitly allow breaking schema changes when applying. */
+  allowBreaking?: boolean;
+}
+
 export interface ApplySchemaResult {
   version: number;
   appliedStatements: string[];
   warnings: string[];
   destructiveChanges: string[];
   tables: string[];
+  compatibility?: SchemaCompatibilityReport;
 }
 
 export interface AndromedusSchemaClient {
   get: (opts?: LiveRoutingOptions) => Promise<ServerSchemaInfo>;
   apply: (
     schemaOrSnapshot: SchemaApplyInput,
-    opts?: LiveRoutingOptions,
+    opts?: ApplySchemaOptions,
   ) => Promise<ApplySchemaResult>;
+  history: (limit?: number, opts?: LiveRoutingOptions) => Promise<SchemaHistoryEntry[]>;
 }
 
 export interface ServerManifestInfo {
@@ -300,6 +336,13 @@ export interface DbMutateResult {
   invalidatedTables: string[];
 }
 
+export interface DbSearchOptions {
+  indexName: string;
+  query: string;
+  filter?: Record<string, unknown>;
+  limit?: number;
+}
+
 export interface AndromedusDbClient {
   query: <Row extends Record<string, unknown> = Record<string, unknown>>(
     sql: string,
@@ -311,6 +354,95 @@ export interface AndromedusDbClient {
     invalidateTables?: string[],
     opts?: LiveRoutingOptions,
   ) => Promise<DbMutateResult>;
+  search: <TDoc = Record<string, unknown>>(
+    table: string,
+    opts: DbSearchOptions,
+    routing?: LiveRoutingOptions,
+  ) => Promise<TDoc[]>;
+  vectorSearch: <TDoc = Record<string, unknown>>(
+    table: string,
+    indexName: string,
+    opts: VectorSearchOptions,
+    routing?: LiveRoutingOptions,
+  ) => Promise<VectorSearchHit<TDoc>[]>;
+}
+
+export interface StorageUploadUrlOptions {
+  contentType?: string;
+  maxBytes?: number;
+  access?: StorageAccess;
+  metadata?: Record<string, unknown>;
+  ownerId?: string;
+  expiresInSeconds?: number;
+}
+
+export interface StorageUploadOptions {
+  contentType?: string;
+  access?: StorageAccess;
+  metadata?: Record<string, unknown>;
+  ownerId?: string;
+}
+
+export interface StorageMultipartCreateOptions {
+  contentType?: string;
+  access?: StorageAccess;
+  metadata?: Record<string, unknown>;
+  ownerId?: string;
+}
+
+export interface AndromedusStorageClient {
+  generateUploadUrl: (
+    opts?: StorageUploadUrlOptions,
+    routing?: LiveRoutingOptions,
+  ) => Promise<StorageUploadUrlResult>;
+  upload: (
+    bytes: Uint8Array | ArrayBuffer | string,
+    opts?: StorageUploadOptions,
+    routing?: LiveRoutingOptions,
+  ) => Promise<StorageFileMetadata>;
+  get: (storageId: string, routing?: LiveRoutingOptions) => Promise<Uint8Array>;
+  getMetadata: (
+    storageId: string,
+    routing?: LiveRoutingOptions,
+  ) => Promise<StorageFileMetadata | null>;
+  getUrl: (
+    storageId: string,
+    opts?: { expiresInSeconds?: number },
+    routing?: LiveRoutingOptions,
+  ) => Promise<StorageUrlResult>;
+  list: (
+    opts?: { limit?: number; prefix?: string; ownerId?: string; access?: StorageAccess },
+    routing?: LiveRoutingOptions,
+  ) => Promise<StorageFileMetadata[]>;
+  delete: (
+    storageId: string,
+    routing?: LiveRoutingOptions,
+  ) => Promise<{ deleted: boolean; storageId?: string }>;
+  createMultipart: (
+    opts?: StorageMultipartCreateOptions,
+    routing?: LiveRoutingOptions,
+  ) => Promise<MultipartUploadInit>;
+  uploadPart: (
+    uploadId: string,
+    partNumber: number,
+    bytes: Uint8Array | ArrayBuffer | string,
+    routing?: LiveRoutingOptions,
+  ) => Promise<MultipartPartResult>;
+  completeMultipart: (
+    uploadId: string,
+    parts?: ReadonlyArray<{ partNumber: number; etag: string }>,
+    routing?: LiveRoutingOptions,
+  ) => Promise<StorageFileMetadata>;
+  abortMultipart: (
+    uploadId: string,
+    routing?: LiveRoutingOptions,
+  ) => Promise<{ aborted: boolean; uploadId?: string }>;
+}
+
+export interface AndromedusSnapshotsClient {
+  create: (label?: string, routing?: LiveRoutingOptions) => Promise<SnapshotMetadata>;
+  list: (limit?: number, routing?: LiveRoutingOptions) => Promise<SnapshotMetadata[]>;
+  restore: (snapshotId: string, routing?: LiveRoutingOptions) => Promise<SnapshotRestoreResult>;
 }
 
 export interface CdcCursorInfo {
@@ -437,6 +569,8 @@ export class AndromedusServer {
   readonly db: AndromedusDbClient;
   readonly cdc: AndromedusCdcClient;
   readonly reactivity: AndromedusReactivityClient;
+  readonly storage: AndromedusStorageClient;
+  readonly snapshots: AndromedusSnapshotsClient;
 
   constructor(options: AndromedusServerOptions) {
     if (!options?.secretKey || typeof options.secretKey !== "string") {
@@ -742,6 +876,46 @@ export class AndromedusServer {
         this.request<WorkflowInstanceStatus>("POST", "/workflows/resume", { id }, opts),
       terminate: (id: string, opts?: LiveRoutingOptions) =>
         this.request<WorkflowInstanceStatus>("POST", "/workflows/terminate", { id }, opts),
+      dispatchExternal: (
+        workflowId: string,
+        stepName: string,
+        opts: WorkflowExternalStepOptions,
+        routing?: LiveRoutingOptions,
+      ) =>
+        this.request<WorkflowExternalDispatchResult>(
+          "POST",
+          `/workflows/${encodeURIComponent(workflowId)}/dispatch-external`,
+          {
+            stepName,
+            url: opts.url,
+            payload: opts.payload,
+            headers: opts.headers,
+            timeoutMs: opts.timeoutMs,
+            maxRetries: opts.maxRetries,
+          },
+          routing,
+        ),
+      completeCallback: (
+        workflowId: string,
+        stepName: string,
+        payload: WorkflowCallbackPayload,
+        opts?: LiveRoutingOptions & { callbackToken?: string },
+      ) =>
+        this.request<WorkflowInstanceDetail>(
+          "POST",
+          `/workflows/${encodeURIComponent(workflowId)}/callback/${encodeURIComponent(stepName)}`,
+          {
+            ok: payload.ok,
+            output: payload.output,
+            error: payload.error,
+            nonRetryable: payload.nonRetryable,
+          },
+          opts,
+          undefined,
+          opts?.callbackToken
+            ? { "X-Andromedus-Callback-Token": opts.callbackToken }
+            : undefined,
+        ),
     };
 
     const callFunction = async <T>(
@@ -807,13 +981,29 @@ export class AndromedusServer {
     this.schema = {
       get: (opts?: LiveRoutingOptions) =>
         this.request<ServerSchemaInfo>("GET", "/schema", undefined, opts),
-      apply: (schemaOrSnapshot: SchemaApplyInput, opts?: LiveRoutingOptions) =>
+      apply: (schemaOrSnapshot: SchemaApplyInput, opts?: ApplySchemaOptions) =>
         this.request<ApplySchemaResult>(
           "POST",
           "/schema/apply",
-          { snapshot: toRuntimeSchemaSnapshot(schemaOrSnapshot) },
+          {
+            snapshot: toRuntimeSchemaSnapshot(schemaOrSnapshot),
+            expectedVersion: opts?.expectedVersion,
+            allowBreaking: opts?.allowBreaking,
+          },
           opts,
         ),
+      history: async (limit?: number, opts?: LiveRoutingOptions) => {
+        const res = await this.request<SchemaHistoryEntry[] | { history: SchemaHistoryEntry[] }>(
+          "GET",
+          "/schema/history",
+          undefined,
+          opts,
+          {
+            limit: limit !== undefined ? String(limit) : undefined,
+          },
+        );
+        return Array.isArray(res) ? res : (res.history ?? []);
+      },
     };
 
     this.manifest = {
@@ -854,6 +1044,49 @@ export class AndromedusServer {
           },
           opts,
         ),
+      search: async <TDoc = Record<string, unknown>>(
+        table: string,
+        opts: DbSearchOptions,
+        routing?: LiveRoutingOptions,
+      ) => {
+        const res = await this.request<TDoc[] | { items: TDoc[]; engine?: string }>(
+          "POST",
+          "/db/search",
+          {
+            table,
+            indexName: opts.indexName,
+            query: opts.query,
+            filter: opts.filter,
+            limit: opts.limit,
+          },
+          routing,
+        );
+        return Array.isArray(res) ? res : (res.items ?? []);
+      },
+      vectorSearch: async <TDoc = Record<string, unknown>>(
+        table: string,
+        indexName: string,
+        opts: VectorSearchOptions,
+        routing?: LiveRoutingOptions,
+      ) => {
+        const res = await this.request<
+          VectorSearchHit<TDoc>[] | { hits: VectorSearchHit<TDoc>[] }
+        >(
+          "POST",
+          "/db/vector-search",
+          {
+            table,
+            indexName,
+            vector: [...opts.vector],
+            limit: opts.limit,
+            filter: opts.filter,
+            metric: opts.metric,
+            minScore: opts.minScore,
+          },
+          routing,
+        );
+        return Array.isArray(res) ? res : (res.hits ?? []);
+      },
     };
 
     this.cdc = {
@@ -898,6 +1131,189 @@ export class AndromedusServer {
         ),
       stats: (opts?: LiveRoutingOptions) =>
         this.request<ReactivityEngineStats>("GET", "/reactivity/stats", undefined, opts),
+    };
+
+    const toBinaryBody = (bytes: Uint8Array | ArrayBuffer | string): Uint8Array => {
+      if (typeof bytes === "string") return textEncoder.encode(bytes);
+      if (bytes instanceof ArrayBuffer) return new Uint8Array(bytes);
+      return bytes;
+    };
+
+    this.storage = {
+      generateUploadUrl: (opts?: StorageUploadUrlOptions, routing?: LiveRoutingOptions) =>
+        this.request<StorageUploadUrlResult>(
+          "POST",
+          "/storage/upload-url",
+          {
+            contentType: opts?.contentType,
+            maxBytes: opts?.maxBytes,
+            access: opts?.access,
+            metadata: opts?.metadata,
+            ownerId: opts?.ownerId,
+            expiresInSeconds: opts?.expiresInSeconds,
+          },
+          routing,
+        ),
+      upload: async (
+        bytes: Uint8Array | ArrayBuffer | string,
+        opts?: StorageUploadOptions,
+        routing?: LiveRoutingOptions,
+      ) => {
+        const body = toBinaryBody(bytes);
+        const extraHeaders: Record<string, string> = {
+          "Content-Type": opts?.contentType ?? "application/octet-stream",
+          Accept: "application/json",
+        };
+        if (opts?.access) {
+          extraHeaders["X-Andromedus-Access"] = opts.access;
+        }
+        if (opts?.metadata !== undefined) {
+          extraHeaders["X-Andromedus-Metadata"] = JSON.stringify(opts.metadata);
+        }
+        const res = await this.requestRaw(
+          "POST",
+          "/storage/upload",
+          body,
+          routing,
+          {
+            access: opts?.access,
+            ownerId: opts?.ownerId,
+          },
+          extraHeaders,
+        );
+        return (await this.parseJsonResponse<StorageFileMetadata>(res)) as StorageFileMetadata;
+      },
+      get: async (storageId: string, routing?: LiveRoutingOptions) => {
+        const res = await this.requestRaw(
+          "GET",
+          `/storage/files/${encodeURIComponent(storageId)}`,
+          undefined,
+          routing,
+        );
+        return new Uint8Array(await res.arrayBuffer());
+      },
+      getMetadata: async (storageId: string, routing?: LiveRoutingOptions) => {
+        try {
+          return await this.request<StorageFileMetadata>(
+            "GET",
+            `/storage/files/${encodeURIComponent(storageId)}/metadata`,
+            undefined,
+            routing,
+          );
+        } catch (err) {
+          if (err instanceof AndromedusError && err.code === "not_found") {
+            return null;
+          }
+          throw err;
+        }
+      },
+      getUrl: (
+        storageId: string,
+        opts?: { expiresInSeconds?: number },
+        routing?: LiveRoutingOptions,
+      ) =>
+        this.request<StorageUrlResult>(
+          "POST",
+          `/storage/files/${encodeURIComponent(storageId)}/url`,
+          { expiresInSeconds: opts?.expiresInSeconds },
+          routing,
+        ),
+      list: async (
+        opts?: { limit?: number; prefix?: string; ownerId?: string; access?: StorageAccess },
+        routing?: LiveRoutingOptions,
+      ) => {
+        const res = await this.request<
+          StorageFileMetadata[] | { files: StorageFileMetadata[] }
+        >("GET", "/storage/files", undefined, routing, {
+          limit: opts?.limit !== undefined ? String(opts.limit) : undefined,
+          prefix: opts?.prefix,
+          ownerId: opts?.ownerId,
+          access: opts?.access,
+        });
+        return Array.isArray(res) ? res : (res.files ?? []);
+      },
+      delete: (storageId: string, routing?: LiveRoutingOptions) =>
+        this.request<{ deleted: boolean; storageId?: string }>(
+          "DELETE",
+          `/storage/files/${encodeURIComponent(storageId)}`,
+          undefined,
+          routing,
+        ),
+      createMultipart: (opts?: StorageMultipartCreateOptions, routing?: LiveRoutingOptions) =>
+        this.request<MultipartUploadInit>(
+          "POST",
+          "/storage/multipart/create",
+          {
+            contentType: opts?.contentType,
+            access: opts?.access,
+            metadata: opts?.metadata,
+            ownerId: opts?.ownerId,
+          },
+          routing,
+        ),
+      uploadPart: async (
+        uploadId: string,
+        partNumber: number,
+        bytes: Uint8Array | ArrayBuffer | string,
+        routing?: LiveRoutingOptions,
+      ) => {
+        const body = toBinaryBody(bytes);
+        const res = await this.requestRaw(
+          "PUT",
+          `/storage/multipart/${encodeURIComponent(uploadId)}/part/${partNumber}`,
+          body,
+          routing,
+          undefined,
+          {
+            "Content-Type": "application/octet-stream",
+            Accept: "application/json",
+          },
+        );
+        return (await this.parseJsonResponse<MultipartPartResult>(res)) as MultipartPartResult;
+      },
+      completeMultipart: (
+        uploadId: string,
+        parts?: ReadonlyArray<{ partNumber: number; etag: string }>,
+        routing?: LiveRoutingOptions,
+      ) =>
+        this.request<StorageFileMetadata>(
+          "POST",
+          `/storage/multipart/${encodeURIComponent(uploadId)}/complete`,
+          { parts: parts ? [...parts] : undefined },
+          routing,
+        ),
+      abortMultipart: (uploadId: string, routing?: LiveRoutingOptions) =>
+        this.request<{ aborted: boolean; uploadId?: string }>(
+          "DELETE",
+          `/storage/multipart/${encodeURIComponent(uploadId)}`,
+          undefined,
+          routing,
+        ),
+    };
+
+    this.snapshots = {
+      create: (label?: string, routing?: LiveRoutingOptions) =>
+        this.request<SnapshotMetadata>(
+          "POST",
+          "/snapshots/create",
+          { label },
+          routing,
+        ),
+      list: async (limit?: number, routing?: LiveRoutingOptions) => {
+        const res = await this.request<
+          SnapshotMetadata[] | { snapshots: SnapshotMetadata[] }
+        >("GET", "/snapshots", undefined, routing, {
+          limit: limit !== undefined ? String(limit) : undefined,
+        });
+        return Array.isArray(res) ? res : (res.snapshots ?? []);
+      },
+      restore: (snapshotId: string, routing?: LiveRoutingOptions) =>
+        this.request<SnapshotRestoreResult>(
+          "POST",
+          `/snapshots/${encodeURIComponent(snapshotId)}/restore`,
+          {},
+          routing,
+        ),
     };
   }
 
@@ -950,11 +1366,12 @@ export class AndromedusServer {
   }
 
   private async request<T>(
-    method: "GET" | "POST",
+    method: "GET" | "POST" | "PUT" | "DELETE",
     path: string,
     body?: Record<string, unknown>,
     routing?: LiveRoutingOptions,
     extraQuery?: Record<string, string | undefined>,
+    extraHeaders?: Record<string, string>,
   ): Promise<T> {
     const target = new URL(`${this.baseUrl}${path}`);
 
@@ -973,10 +1390,11 @@ export class AndromedusServer {
     const headers: Record<string, string> = {
       Authorization: `Bearer ${this.secretKey}`,
       Accept: "application/json",
+      ...(extraHeaders ?? {}),
     };
 
     let serializedBody: string | undefined;
-    if (method === "POST") {
+    if (method === "POST" || method === "PUT") {
       headers["Content-Type"] = "application/json";
       const payload: Record<string, unknown> = { ...(body ?? {}) };
       if (routing?.hub !== undefined) payload.hub = routing.hub;
@@ -988,18 +1406,68 @@ export class AndromedusServer {
       serializedBody = JSON.stringify(payload);
     }
 
+    const res = await this.sendFetch(method, path, target.toString(), headers, serializedBody);
+    return this.parseJsonResponse<T>(res);
+  }
+
+  private async requestRaw(
+    method: "GET" | "POST" | "PUT" | "DELETE",
+    path: string,
+    body?: Uint8Array,
+    routing?: LiveRoutingOptions,
+    extraQuery?: Record<string, string | undefined>,
+    extraHeaders?: Record<string, string>,
+  ): Promise<Response> {
+    const target = new URL(`${this.baseUrl}${path}`);
+
+    if (routing?.hub) {
+      target.searchParams.set("hub", routing.hub);
+    }
+    if (routing?.shardKey) {
+      target.searchParams.set("shardKey", routing.shardKey);
+    }
+    if (extraQuery) {
+      for (const [k, v] of Object.entries(extraQuery)) {
+        if (v !== undefined) target.searchParams.set(k, v);
+      }
+    }
+
+    const headers: Record<string, string> = {
+      Authorization: `Bearer ${this.secretKey}`,
+      ...(extraHeaders ?? {}),
+    };
+
+    const res = await this.sendFetch(
+      method,
+      path,
+      target.toString(),
+      headers,
+      body as BodyInit | undefined,
+    );
+    if (!res.ok) {
+      await this.throwHttpError(res);
+    }
+    return res;
+  }
+
+  private async sendFetch(
+    method: string,
+    path: string,
+    url: string,
+    headers: Record<string, string>,
+    body?: BodyInit,
+  ): Promise<Response> {
     const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
     const timer =
       controller && this.timeoutMs > 0 && Number.isFinite(this.timeoutMs)
         ? setTimeout(() => controller.abort(), this.timeoutMs)
         : null;
 
-    let res: Response;
     try {
-      res = await this.fetchImpl(target.toString(), {
+      return await this.fetchImpl(url, {
         method,
         headers,
-        body: serializedBody,
+        body,
         signal: controller?.signal,
       });
     } catch (err) {
@@ -1015,7 +1483,9 @@ export class AndromedusServer {
     } finally {
       if (timer) clearTimeout(timer);
     }
+  }
 
+  private async throwHttpError(res: Response): Promise<never> {
     const rawText = await res.text();
     let parsed: unknown = {};
     if (rawText) {
@@ -1025,22 +1495,33 @@ export class AndromedusServer {
         parsed = { message: rawText };
       }
     }
+    const errBody = (parsed && typeof parsed === "object" ? parsed : {}) as {
+      error?: string;
+      code?: string;
+      message?: string;
+      topic?: string;
+    };
+    const code = mapHttpErrorCode(res.status, errBody.code ?? errBody.error);
+    throw new AndromedusError(
+      code,
+      errBody.message ?? `Andromedus request failed (${res.status}).`,
+      { status: res.status, topic: errBody.topic, details: parsed },
+    );
+  }
 
+  private async parseJsonResponse<T>(res: Response): Promise<T> {
     if (!res.ok) {
-      const errBody = (parsed && typeof parsed === "object" ? parsed : {}) as {
-        error?: string;
-        code?: string;
-        message?: string;
-        topic?: string;
-      };
-      const code = mapHttpErrorCode(res.status, errBody.code ?? errBody.error);
-      throw new AndromedusError(
-        code,
-        errBody.message ?? `Andromedus request failed (${res.status}).`,
-        { status: res.status, topic: errBody.topic, details: parsed },
-      );
+      return this.throwHttpError(res);
     }
-
+    const rawText = await res.text();
+    let parsed: unknown = {};
+    if (rawText) {
+      try {
+        parsed = JSON.parse(rawText);
+      } catch {
+        parsed = { message: rawText };
+      }
+    }
     return parsed as T;
   }
 }
@@ -1336,14 +1817,19 @@ export {
   type AndromedusDbClient as DurangoLiveDbClient,
   type AndromedusCdcClient as DurangoLiveCdcClient,
   type AndromedusReactivityClient as DurangoLiveReactivityClient,
+  type AndromedusStorageClient as DurangoLiveStorageClient,
+  type AndromedusSnapshotsClient as DurangoLiveSnapshotsClient,
 };
 
 export {
   ROW_DIFF_EVENT,
   ReactivityEngine,
   applyRowDiffToCache,
+  applyRowDiffToPaginatedPages,
+  flattenPaginatedPages,
   isRowDiffPayload,
   matchesReadDependency,
+  type PaginatedPage,
   type QueryReactivitySpec,
   type ReadDependency,
   type ReactivityEngineStats,
@@ -1414,7 +1900,9 @@ export {
 export {
   SCHEMA_DEF_SYMBOL,
   TABLE_DEF_SYMBOL,
+  compilePostgresExtensionsSql,
   compileSchemaSql,
+  computeVectorSimilarity,
   defineSchema,
   defineTable,
   diffSchemas,
@@ -1422,8 +1910,10 @@ export {
   isTableDefinition,
   mapSqlColumnType,
   validateColumnName,
+  validateSchemaCompatibility,
   validateTableName,
   type ColumnSnapshot,
+  type CompileSchemaSqlOptions,
   type DataModelFromSchema,
   type Doc,
   type DocumentFromTable,
@@ -1454,6 +1944,7 @@ export {
   createFilterBuilder,
   createFunctionBuilders,
   createIndexRangeBuilder,
+  createSearchQueryBuilder,
   cronJobs,
   defineQueue,
   defineWorkflow,
@@ -1499,6 +1990,9 @@ export {
   type FunctionReturnType,
   type FunctionSchedulerCtx,
   type FunctionStateCtx,
+  type FunctionStorageActionCtx,
+  type FunctionStorageReader,
+  type FunctionStorageWriter,
   type FunctionVisibility,
   type FunctionWorkflowsCtx,
   type HttpActionCtx,
@@ -1521,6 +2015,8 @@ export {
   type RegisteredHttpAction,
   type RegisteredQueue,
   type RegisteredWorkflow,
+  type SearchQueryBuilder,
+  type SearchQueryClause,
   type TableQueryBuilder,
   type WorkflowDefinitionConfig,
   type WorkflowRunCtx,
@@ -1549,6 +2045,8 @@ export type {
   LiveStateEntry,
   LiveTier,
   LiveUser,
+  MultipartPartResult,
+  MultipartUploadInit,
   ProjectHubStats,
   PublishInput,
   PublishResult,
@@ -1560,10 +2058,26 @@ export type {
   ScheduleListFilter,
   ScheduleOptions,
   ScheduledJob,
+  SchemaCompatibilityIssue,
+  SchemaCompatibilityLevel,
+  SchemaCompatibilityReport,
+  SchemaHistoryEntry,
+  SnapshotMetadata,
+  SnapshotRestoreResult,
   StateDeleteOptions,
   StateLogEntry,
   StateWriteOptions,
+  StorageAccess,
+  StorageFileMetadata,
+  StorageUploadUrlResult,
+  StorageUrlResult,
+  VectorMetric,
+  VectorSearchHit,
+  VectorSearchOptions,
+  WorkflowCallbackPayload,
   WorkflowCreateOptions,
+  WorkflowExternalDispatchResult,
+  WorkflowExternalStepOptions,
   WorkflowInstanceDetail,
   WorkflowInstanceStatus,
   WorkflowStatus,

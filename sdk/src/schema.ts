@@ -1,4 +1,10 @@
-import { AndromedusError } from "./types.js";
+import {
+  AndromedusError,
+  type SchemaCompatibilityIssue,
+  type SchemaCompatibilityLevel,
+  type SchemaCompatibilityReport,
+  type VectorMetric,
+} from "./types.js";
 import {
   isValidator,
   v,
@@ -205,6 +211,11 @@ export interface TableDefinition<
   ): TableDefinition<Fields, Indexes>;
 }
 
+export interface CompileSchemaSqlOptions {
+  /** Whether to emit SQLite FTS5 virtual tables and sync triggers for search indexes (default true). */
+  includeFts?: boolean;
+}
+
 export interface SchemaDefinition<
   Tables extends Record<string, TableDefinition<any, any>> = Record<
     string,
@@ -214,7 +225,7 @@ export interface SchemaDefinition<
   readonly [SCHEMA_DEF_SYMBOL]: true;
   readonly tables: Tables;
   toSnapshot(): SchemaSnapshot;
-  toSql(dialect?: SqlDialect): string[];
+  toSql(dialect?: SqlDialect, options?: CompileSchemaSqlOptions): string[];
 }
 
 // ---------------------------------------------------------------------------
@@ -537,8 +548,8 @@ export function defineSchema<Tables extends Record<string, TableDefinition<any, 
     };
   };
 
-  const toSql = (dialect: SqlDialect = "sqlite"): string[] => {
-    return compileSchemaSql(toSnapshot(), dialect);
+  const toSql = (dialect: SqlDialect = "sqlite", options?: CompileSchemaSqlOptions): string[] => {
+    return compileSchemaSql(toSnapshot(), dialect, options);
   };
 
   const schema: SchemaDefinition<Tables> = {
@@ -627,6 +638,113 @@ function compileCreateIndex(
   return `CREATE ${uniqueSql}INDEX IF NOT EXISTS ${quoteIdent(idxName)} ON ${quoteIdent(tableName)} (${cols})`;
 }
 
+function compileSearchIndexSql(
+  tableName: string,
+  index: SearchIndexSpec,
+  dialect: SqlDialect,
+  options?: CompileSchemaSqlOptions,
+): string[] {
+  const stmts: string[] = [];
+  const ftsName = `fts_${tableName}_${index.name}`;
+  const filterIdxName = `idx_${tableName}_${index.name}_filters`;
+  const quotedTable = quoteIdent(tableName);
+  const quotedField = quoteIdent(index.searchField);
+  const quotedFts = quoteIdent(ftsName);
+
+  if (dialect === "postgres") {
+    stmts.push(
+      `CREATE INDEX IF NOT EXISTS ${quotedFts} ON ${quotedTable} USING GIN (to_tsvector('english', coalesce(${quotedField}, '')))`,
+    );
+    if (index.filterFields.length > 0) {
+      const filterCols = index.filterFields.map(quoteIdent).join(", ");
+      stmts.push(
+        `CREATE INDEX IF NOT EXISTS ${quoteIdent(filterIdxName)} ON ${quotedTable} (${filterCols})`,
+      );
+    }
+    return stmts;
+  }
+
+  const includeFts = options?.includeFts ?? true;
+  if (includeFts) {
+    const aiName = quoteIdent(`trg_${ftsName}_ai`);
+    const adName = quoteIdent(`trg_${ftsName}_ad`);
+    const auName = quoteIdent(`trg_${ftsName}_au`);
+    stmts.push(
+      `CREATE VIRTUAL TABLE IF NOT EXISTS ${quotedFts} USING fts5(${quotedField}, "_doc_id" UNINDEXED)`,
+    );
+    stmts.push(
+      `CREATE TRIGGER IF NOT EXISTS ${aiName} AFTER INSERT ON ${quotedTable} BEGIN INSERT INTO ${quotedFts} (${quotedField}, "_doc_id") VALUES (coalesce(NEW.${quotedField}, ''), NEW."_id"); END`,
+    );
+    stmts.push(
+      `CREATE TRIGGER IF NOT EXISTS ${adName} AFTER DELETE ON ${quotedTable} BEGIN DELETE FROM ${quotedFts} WHERE "_doc_id" = OLD."_id"; END`,
+    );
+    stmts.push(
+      `CREATE TRIGGER IF NOT EXISTS ${auName} AFTER UPDATE ON ${quotedTable} BEGIN DELETE FROM ${quotedFts} WHERE "_doc_id" = OLD."_id"; INSERT INTO ${quotedFts} (${quotedField}, "_doc_id") VALUES (coalesce(NEW.${quotedField}, ''), NEW."_id"); END`,
+    );
+  }
+
+  if (index.filterFields.length > 0) {
+    const filterCols = index.filterFields.map(quoteIdent).join(", ");
+    stmts.push(
+      `CREATE INDEX IF NOT EXISTS ${quoteIdent(filterIdxName)} ON ${quotedTable} (${filterCols})`,
+    );
+  }
+
+  return stmts;
+}
+
+function compileVectorIndexSql(
+  tableName: string,
+  index: VectorIndexSpec,
+  dialect: SqlDialect,
+): string[] {
+  const stmts: string[] = [];
+  const quotedTable = quoteIdent(tableName);
+  const filterIdxName = `idx_${tableName}_${index.name}_filters`;
+
+  if (dialect === "postgres") {
+    const vecIdxName = `vec_${tableName}_${index.name}`;
+    stmts.push(
+      `CREATE INDEX IF NOT EXISTS ${quoteIdent(vecIdxName)} ON ${quotedTable} USING hnsw ((${quoteIdent(index.vectorField)}::vector(${index.dimensions})) vector_cosine_ops)`,
+    );
+  }
+
+  if (index.filterFields.length > 0) {
+    const filterCols = index.filterFields.map(quoteIdent).join(", ");
+    stmts.push(
+      `CREATE INDEX IF NOT EXISTS ${quoteIdent(filterIdxName)} ON ${quotedTable} (${filterCols})`,
+    );
+  }
+
+  return stmts;
+}
+
+/**
+ * Returns Postgres extension DDL required for vector and/or full-text search indexes in `snapshot`.
+ */
+export function compilePostgresExtensionsSql(snapshot: SchemaSnapshot): string[] {
+  let hasVector = false;
+  let hasSearch = false;
+
+  for (const table of Object.values(snapshot.tables)) {
+    if ((table.vectorIndexes?.length ?? 0) > 0) {
+      hasVector = true;
+    }
+    if ((table.searchIndexes?.length ?? 0) > 0) {
+      hasSearch = true;
+    }
+  }
+
+  const statements: string[] = [];
+  if (hasVector) {
+    statements.push("CREATE EXTENSION IF NOT EXISTS vector;");
+  }
+  if (hasSearch) {
+    statements.push("CREATE EXTENSION IF NOT EXISTS pg_trgm;");
+  }
+  return statements;
+}
+
 function compileAddColumn(
   tableName: string,
   col: ColumnSnapshot,
@@ -644,6 +762,7 @@ function compileAddColumn(
 export function compileSchemaSql(
   snapshot: SchemaSnapshot,
   dialect: SqlDialect = "sqlite",
+  options?: CompileSchemaSqlOptions,
 ): string[] {
   const statements: string[] = [];
   const tableNames = Object.keys(snapshot.tables).sort();
@@ -654,6 +773,12 @@ export function compileSchemaSql(
     for (const index of table.indexes) {
       statements.push(compileCreateIndex(table.name, index));
     }
+    for (const searchIndex of table.searchIndexes ?? []) {
+      statements.push(...compileSearchIndexSql(table.name, searchIndex, dialect, options));
+    }
+    for (const vectorIndex of table.vectorIndexes ?? []) {
+      statements.push(...compileVectorIndexSql(table.name, vectorIndex, dialect));
+    }
   }
 
   return statements;
@@ -663,12 +788,18 @@ export type SchemaChangeKind =
   | "create_table"
   | "add_column"
   | "create_index"
+  | "create_search_index"
+  | "create_vector_index"
   | "drop_table"
   | "drop_column"
   | "alter_column_type"
   | "alter_column_nullability"
   | "drop_index"
-  | "alter_index";
+  | "alter_index"
+  | "drop_search_index"
+  | "alter_search_index"
+  | "drop_vector_index"
+  | "alter_vector_index";
 
 export interface SchemaChange {
   kind: SchemaChangeKind;
@@ -698,6 +829,7 @@ export function diffSchemas(
   previous: SchemaSnapshot | null,
   next: SchemaSnapshot,
   dialect: SqlDialect = "sqlite",
+  options?: CompileSchemaSqlOptions,
 ): SchemaDiffResult {
   const statements: string[] = [];
   const changes: SchemaChange[] = [];
@@ -708,6 +840,28 @@ export function diffSchemas(
     changes.push(change);
     destructiveChanges.push(change);
     warnings.push(change.detail);
+  };
+
+  const emitSearchIndex = (tableName: string, searchIndex: SearchIndexSpec) => {
+    changes.push({
+      kind: "create_search_index",
+      table: tableName,
+      index: searchIndex.name,
+      destructive: false,
+      detail: `Create search index "${searchIndex.name}" on "${tableName}" (${searchIndex.searchField})`,
+    });
+    statements.push(...compileSearchIndexSql(tableName, searchIndex, dialect, options));
+  };
+
+  const emitVectorIndex = (tableName: string, vectorIndex: VectorIndexSpec) => {
+    changes.push({
+      kind: "create_vector_index",
+      table: tableName,
+      index: vectorIndex.name,
+      destructive: false,
+      detail: `Create vector index "${vectorIndex.name}" on "${tableName}" (${vectorIndex.vectorField}, dim=${vectorIndex.dimensions})`,
+    });
+    statements.push(...compileVectorIndexSql(tableName, vectorIndex, dialect));
   };
 
   const nextTableNames = Object.keys(next.tables).sort();
@@ -732,6 +886,14 @@ export function diffSchemas(
           detail: `Create ${index.unique ? "unique " : ""}index "${index.name}" on "${tableName}" (${index.fields.join(", ")})`,
         });
         statements.push(compileCreateIndex(tableName, index));
+      }
+
+      for (const searchIndex of table.searchIndexes ?? []) {
+        emitSearchIndex(tableName, searchIndex);
+      }
+
+      for (const vectorIndex of table.vectorIndexes ?? []) {
+        emitVectorIndex(tableName, vectorIndex);
       }
     }
 
@@ -760,6 +922,14 @@ export function diffSchemas(
           detail: `Create ${index.unique ? "unique " : ""}index "${index.name}" on "${tableName}" (${index.fields.join(", ")})`,
         });
         statements.push(compileCreateIndex(tableName, index));
+      }
+
+      for (const searchIndex of nextTable.searchIndexes ?? []) {
+        emitSearchIndex(tableName, searchIndex);
+      }
+
+      for (const vectorIndex of nextTable.vectorIndexes ?? []) {
+        emitVectorIndex(tableName, vectorIndex);
       }
       continue;
     }
@@ -853,6 +1023,73 @@ export function diffSchemas(
         });
       }
     }
+
+    const prevSearchIndexes = new Map((prevTable.searchIndexes ?? []).map((i) => [i.name, i]));
+    const nextSearchIndexes = new Map((nextTable.searchIndexes ?? []).map((i) => [i.name, i]));
+
+    for (const nextSearch of nextTable.searchIndexes ?? []) {
+      const prevSearch = prevSearchIndexes.get(nextSearch.name);
+      if (!prevSearch) {
+        emitSearchIndex(tableName, nextSearch);
+      } else if (
+        prevSearch.searchField !== nextSearch.searchField ||
+        !arraysEqual(prevSearch.filterFields, nextSearch.filterFields)
+      ) {
+        recordDestructive({
+          kind: "alter_search_index",
+          table: tableName,
+          index: nextSearch.name,
+          destructive: true,
+          detail: `Search index "${nextSearch.name}" on "${tableName}" changed definition; skipped automatic drop/recreate.`,
+        });
+      }
+    }
+
+    for (const prevSearch of prevTable.searchIndexes ?? []) {
+      if (!nextSearchIndexes.has(prevSearch.name)) {
+        recordDestructive({
+          kind: "drop_search_index",
+          table: tableName,
+          index: prevSearch.name,
+          destructive: true,
+          detail: `Search index "${prevSearch.name}" on "${tableName}" was removed from schema; skipped automatic drop.`,
+        });
+      }
+    }
+
+    const prevVectorIndexes = new Map((prevTable.vectorIndexes ?? []).map((i) => [i.name, i]));
+    const nextVectorIndexes = new Map((nextTable.vectorIndexes ?? []).map((i) => [i.name, i]));
+
+    for (const nextVec of nextTable.vectorIndexes ?? []) {
+      const prevVec = prevVectorIndexes.get(nextVec.name);
+      if (!prevVec) {
+        emitVectorIndex(tableName, nextVec);
+      } else if (
+        prevVec.vectorField !== nextVec.vectorField ||
+        prevVec.dimensions !== nextVec.dimensions ||
+        !arraysEqual(prevVec.filterFields, nextVec.filterFields)
+      ) {
+        recordDestructive({
+          kind: "alter_vector_index",
+          table: tableName,
+          index: nextVec.name,
+          destructive: true,
+          detail: `Vector index "${nextVec.name}" on "${tableName}" changed definition; skipped automatic drop/recreate.`,
+        });
+      }
+    }
+
+    for (const prevVec of prevTable.vectorIndexes ?? []) {
+      if (!nextVectorIndexes.has(prevVec.name)) {
+        recordDestructive({
+          kind: "drop_vector_index",
+          table: tableName,
+          index: prevVec.name,
+          destructive: true,
+          detail: `Vector index "${prevVec.name}" on "${tableName}" was removed from schema; skipped automatic drop.`,
+        });
+      }
+    }
   }
 
   const prevTableNames = Object.keys(previous.tables).sort();
@@ -868,4 +1105,238 @@ export function diffSchemas(
   }
 
   return { statements, changes, warnings, destructiveChanges };
+}
+
+// ---------------------------------------------------------------------------
+// Phase 4: Schema compatibility validator & vector similarity
+// ---------------------------------------------------------------------------
+
+/**
+ * Classifies forward schema compatibility between `previous` and `next` snapshots:
+ * - `"safe"`: additive tables, optional/nullable columns, non-unique/search/vector indexes.
+ * - `"requires_backfill"`: new required (non-optional, non-nullable) column on an existing table.
+ * - `"breaking"`: dropped table/column, column type change, nullability tightening, new unique index
+ *   on an existing table, or vector index dimension/field change.
+ */
+export function validateSchemaCompatibility(
+  previous: SchemaSnapshot | null,
+  next: SchemaSnapshot,
+): SchemaCompatibilityReport {
+  if (previous === null) {
+    return {
+      level: "safe",
+      safe: true,
+      issues: [],
+      breakingChanges: [],
+      backfillColumns: [],
+    };
+  }
+
+  const issues: SchemaCompatibilityIssue[] = [];
+  const breakingChanges: SchemaCompatibilityIssue[] = [];
+  const backfillColumns: SchemaCompatibilityIssue[] = [];
+
+  const record = (issue: SchemaCompatibilityIssue) => {
+    issues.push(issue);
+    if (issue.level === "breaking") {
+      breakingChanges.push(issue);
+    } else if (issue.level === "requires_backfill") {
+      backfillColumns.push(issue);
+    }
+  };
+
+  const nextTableNames = Object.keys(next.tables).sort();
+
+  for (const tableName of nextTableNames) {
+    const nextTable = next.tables[tableName]!;
+    const prevTable = previous.tables[tableName];
+
+    // New table is always safe
+    if (!prevTable) {
+      continue;
+    }
+
+    const prevCols = new Map(prevTable.columns.map((c) => [c.name, c]));
+    const nextCols = new Map(nextTable.columns.map((c) => [c.name, c]));
+
+    for (const nextCol of nextTable.columns) {
+      const prevCol = prevCols.get(nextCol.name);
+      if (!prevCol) {
+        if (!nextCol.optional && !nextCol.nullable) {
+          record({
+            level: "requires_backfill",
+            kind: "add_required_column",
+            table: tableName,
+            column: nextCol.name,
+            message: `Required column "${tableName}.${nextCol.name}" added to existing table; existing rows will receive a default value until backfilled.`,
+          });
+        }
+      } else {
+        if (prevCol.sqlType !== nextCol.sqlType) {
+          record({
+            level: "breaking",
+            kind: "alter_column_type",
+            table: tableName,
+            column: nextCol.name,
+            message: `Column "${tableName}.${nextCol.name}" changed SQL type from ${prevCol.sqlType} to ${nextCol.sqlType}.`,
+          });
+        }
+        const wasNullable = prevCol.optional || prevCol.nullable;
+        const isNullable = nextCol.optional || nextCol.nullable;
+        if (wasNullable && !isNullable) {
+          record({
+            level: "breaking",
+            kind: "alter_column_nullability",
+            table: tableName,
+            column: nextCol.name,
+            message: `Column "${tableName}.${nextCol.name}" changed from optional/nullable to required NOT NULL.`,
+          });
+        }
+      }
+    }
+
+    for (const prevCol of prevTable.columns) {
+      if (!nextCols.has(prevCol.name)) {
+        record({
+          level: "breaking",
+          kind: "drop_column",
+          table: tableName,
+          column: prevCol.name,
+          message: `Column "${tableName}.${prevCol.name}" was removed from table "${tableName}".`,
+        });
+      }
+    }
+
+    const prevIndexes = new Map(prevTable.indexes.map((i) => [i.name, i]));
+    for (const nextIdx of nextTable.indexes) {
+      const prevIdx = prevIndexes.get(nextIdx.name);
+      if (!prevIdx && nextIdx.unique) {
+        record({
+          level: "breaking",
+          kind: "add_unique_index",
+          table: tableName,
+          index: nextIdx.name,
+          message: `Unique index "${nextIdx.name}" added on existing table "${tableName}" (${nextIdx.fields.join(", ")}) may fail if duplicate values exist.`,
+        });
+      } else if (prevIdx && !prevIdx.unique && nextIdx.unique) {
+        record({
+          level: "breaking",
+          kind: "tighten_unique_index",
+          table: tableName,
+          index: nextIdx.name,
+          message: `Index "${nextIdx.name}" on "${tableName}" changed from non-unique to unique.`,
+        });
+      }
+    }
+
+    const prevVectors = new Map((prevTable.vectorIndexes ?? []).map((v) => [v.name, v]));
+    for (const nextVec of nextTable.vectorIndexes ?? []) {
+      const prevVec = prevVectors.get(nextVec.name);
+      if (prevVec && prevVec.dimensions !== nextVec.dimensions) {
+        record({
+          level: "breaking",
+          kind: "alter_vector_dimensions",
+          table: tableName,
+          index: nextVec.name,
+          message: `Vector index "${nextVec.name}" on "${tableName}" changed dimensions from ${prevVec.dimensions} to ${nextVec.dimensions}.`,
+        });
+      }
+    }
+  }
+
+  const prevTableNames = Object.keys(previous.tables).sort();
+  for (const prevTableName of prevTableNames) {
+    if (!(prevTableName in next.tables)) {
+      record({
+        level: "breaking",
+        kind: "drop_table",
+        table: prevTableName,
+        message: `Table "${prevTableName}" was removed from schema.`,
+      });
+    }
+  }
+
+  const level: SchemaCompatibilityLevel =
+    breakingChanges.length > 0
+      ? "breaking"
+      : backfillColumns.length > 0
+        ? "requires_backfill"
+        : "safe";
+
+  return {
+    level,
+    safe: breakingChanges.length === 0,
+    issues,
+    breakingChanges,
+    backfillColumns,
+  };
+}
+
+/**
+ * Pure vector similarity scorer supporting `"cosine"`, `"dot"`, and `"euclidean"`
+ * (negative Euclidean distance mapped to higher-is-better score).
+ * Validates that both vectors are non-empty, equal length, and contain only finite numbers.
+ */
+export function computeVectorSimilarity(
+  a: readonly number[],
+  b: readonly number[],
+  metric: VectorMetric = "cosine",
+): number {
+  if (!Array.isArray(a) || !Array.isArray(b)) {
+    throw new AndromedusError("invalid", "Vector similarity requires array inputs.");
+  }
+  if (a.length === 0 || b.length === 0) {
+    throw new AndromedusError("invalid", "Vector similarity requires non-empty vectors.");
+  }
+  if (a.length !== b.length) {
+    throw new AndromedusError(
+      "invalid",
+      `Vector dimension mismatch: expected ${a.length}, got ${b.length}.`,
+    );
+  }
+
+  let dot = 0;
+  let normA = 0;
+  let normB = 0;
+  let sumSqDiff = 0;
+
+  for (let i = 0; i < a.length; i++) {
+    const va = a[i];
+    const vb = b[i];
+    if (typeof va !== "number" || !Number.isFinite(va)) {
+      throw new AndromedusError(
+        "invalid",
+        `Vector "a" contains non-finite value at index ${i}.`,
+      );
+    }
+    if (typeof vb !== "number" || !Number.isFinite(vb)) {
+      throw new AndromedusError(
+        "invalid",
+        `Vector "b" contains non-finite value at index ${i}.`,
+      );
+    }
+    dot += va * vb;
+    normA += va * va;
+    normB += vb * vb;
+    const diff = va - vb;
+    sumSqDiff += diff * diff;
+  }
+
+  switch (metric) {
+    case "cosine": {
+      if (normA === 0 || normB === 0) return 0;
+      return dot / (Math.sqrt(normA) * Math.sqrt(normB));
+    }
+    case "dot":
+      return dot;
+    case "euclidean": {
+      const dist = Math.sqrt(sumSqDiff);
+      return dist === 0 ? 0 : -dist;
+    }
+    default:
+      throw new AndromedusError(
+        "invalid",
+        `Unsupported vector similarity metric "${String(metric)}".`,
+      );
+  }
 }

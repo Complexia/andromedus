@@ -57,6 +57,40 @@ export interface SchemaDiffResult {
   tables: string[];
 }
 
+export type SchemaCompatibilityLevel = "safe" | "requires_backfill" | "breaking";
+
+export interface SchemaCompatibilityIssue {
+  level: SchemaCompatibilityLevel;
+  code:
+    | "table_dropped"
+    | "column_dropped"
+    | "column_type_changed"
+    | "column_tightened_not_null"
+    | "column_added_requires_backfill"
+    | "unique_index_added"
+    | "index_dropped"
+    | "index_changed"
+    | "search_index_dropped"
+    | "search_index_changed"
+    | "vector_index_dropped"
+    | "vector_dimensions_changed"
+    | "vector_index_changed";
+  table: string;
+  field?: string;
+  index?: string;
+  message: string;
+}
+
+export interface SchemaCompatibilityReport {
+  level: SchemaCompatibilityLevel;
+  safe: boolean;
+  requiresBackfill: boolean;
+  breaking: boolean;
+  issues: SchemaCompatibilityIssue[];
+}
+
+export type VectorMetric = "cosine" | "dot" | "euclidean";
+
 export type SqlValidationMode = "read" | "write";
 
 export interface ValidatedSqlQuery {
@@ -449,6 +483,57 @@ function compileIndexDdl(tableName: string, index: SchemaIndexSpec): string {
   return `CREATE ${uniqueSql}INDEX IF NOT EXISTS ${idxIdent} ON ${quoteIdent(tableName)} (${colsSql})`;
 }
 
+function compileFilterIndexDdl(
+  tableName: string,
+  kind: "search" | "vector",
+  indexName: string,
+  filterFields: readonly string[] | undefined,
+): string | null {
+  if (!filterFields || filterFields.length === 0) return null;
+  const idxIdent = quoteIdent(`idx_${tableName}_${kind}_${indexName}_filter`);
+  const colsSql = filterFields.map((f) => quoteIdent(f)).join(", ");
+  return `CREATE INDEX IF NOT EXISTS ${idxIdent} ON ${quoteIdent(tableName)} (${colsSql})`;
+}
+
+export function ftsTableName(tableName: string, indexName: string): string {
+  const safeTable = validateTableName(tableName);
+  const safeIndex = validateIndexName(indexName);
+  return `_live_fts_${safeTable}_${safeIndex}`;
+}
+
+export function buildFtsStatementsForTable(table: SchemaTableSpec): string[] {
+  const safeTable = validateTableName(table.name);
+  const searchIndexes = table.searchIndexes ?? [];
+  if (searchIndexes.length === 0) return [];
+  const statements: string[] = [];
+  const tableIdent = quoteIdent(safeTable);
+
+  for (const si of searchIndexes) {
+    const ftsName = ftsTableName(safeTable, si.name);
+    const ftsIdent = quoteIdent(ftsName);
+    const fieldIdent = quoteIdent(si.searchField);
+    const aiTrigger = quoteIdent(`${ftsName}_ai`);
+    const adTrigger = quoteIdent(`${ftsName}_ad`);
+    const auTrigger = quoteIdent(`${ftsName}_au`);
+
+    statements.push(
+      `CREATE VIRTUAL TABLE IF NOT EXISTS ${ftsIdent} USING fts5(${fieldIdent}, content=${tableIdent}, content_rowid="rowid")`,
+    );
+    statements.push(
+      `CREATE TRIGGER IF NOT EXISTS ${aiTrigger} AFTER INSERT ON ${tableIdent} BEGIN INSERT INTO ${ftsIdent}(rowid, ${fieldIdent}) VALUES (new.rowid, COALESCE(new.${fieldIdent}, '')); END`,
+    );
+    statements.push(
+      `CREATE TRIGGER IF NOT EXISTS ${adTrigger} AFTER DELETE ON ${tableIdent} BEGIN INSERT INTO ${ftsIdent}(${ftsIdent}, rowid, ${fieldIdent}) VALUES('delete', old.rowid, COALESCE(old.${fieldIdent}, '')); END`,
+    );
+    statements.push(
+      `CREATE TRIGGER IF NOT EXISTS ${auTrigger} AFTER UPDATE ON ${tableIdent} BEGIN INSERT INTO ${ftsIdent}(${ftsIdent}, rowid, ${fieldIdent}) VALUES('delete', old.rowid, COALESCE(old.${fieldIdent}, '')); INSERT INTO ${ftsIdent}(rowid, ${fieldIdent}) VALUES (new.rowid, COALESCE(new.${fieldIdent}, '')); END`,
+    );
+    statements.push(`INSERT INTO ${ftsIdent}(${ftsIdent}) VALUES('rebuild')`);
+  }
+
+  return statements;
+}
+
 function compileCreateTableDdl(table: SchemaTableSpec): string {
   const colDefs: string[] = [
     `"_id" TEXT PRIMARY KEY NOT NULL`,
@@ -484,6 +569,243 @@ function indexesMatch(a: SchemaIndexSpec, b: SchemaIndexSpec): boolean {
     if (a.fields[i]!.toLowerCase() !== b.fields[i]!.toLowerCase()) return false;
   }
   return true;
+}
+
+function stringListsMatch(a: readonly string[] | undefined, b: readonly string[] | undefined): boolean {
+  const aList = a ?? [];
+  const bList = b ?? [];
+  if (aList.length !== bList.length) return false;
+  for (let i = 0; i < aList.length; i++) {
+    if (aList[i]!.toLowerCase() !== bList[i]!.toLowerCase()) return false;
+  }
+  return true;
+}
+
+export function validateSchemaCompatibility(
+  previous: SchemaSnapshot | SchemaSnapshotInput | null,
+  nextInput: SchemaSnapshot | SchemaSnapshotInput,
+): SchemaCompatibilityReport {
+  const prev = previous ? normalizeSchemaSnapshot(previous) : null;
+  const next = normalizeSchemaSnapshot(nextInput);
+
+  if (!prev) {
+    return {
+      level: "safe",
+      safe: true,
+      requiresBackfill: false,
+      breaking: false,
+      issues: [],
+    };
+  }
+
+  const issues: SchemaCompatibilityIssue[] = [];
+  const prevTables = new Map<string, SchemaTableSpec>();
+  for (const t of prev.tables) {
+    prevTables.set(t.name.toLowerCase(), t);
+  }
+  const nextTableKeys = new Set<string>(next.tables.map((t) => t.name.toLowerCase()));
+
+  // Dropped tables -> breaking
+  for (const prevTable of prev.tables) {
+    if (!nextTableKeys.has(prevTable.name.toLowerCase())) {
+      issues.push({
+        level: "breaking",
+        code: "table_dropped",
+        table: prevTable.name,
+        message: `Table "${prevTable.name}" was removed from the schema.`,
+      });
+    }
+  }
+
+  for (const table of next.tables) {
+    const prevTable = prevTables.get(table.name.toLowerCase());
+    if (!prevTable) {
+      // Brand-new table is always additive / safe
+      continue;
+    }
+
+    const prevCols = new Map<string, SchemaColumnSpec>();
+    for (const col of prevTable.columns) prevCols.set(col.name.toLowerCase(), col);
+    const nextCols = new Map<string, SchemaColumnSpec>();
+    for (const col of table.columns) nextCols.set(col.name.toLowerCase(), col);
+
+    // Dropped columns -> breaking
+    for (const prevCol of prevTable.columns) {
+      if (!nextCols.has(prevCol.name.toLowerCase())) {
+        issues.push({
+          level: "breaking",
+          code: "column_dropped",
+          table: table.name,
+          field: prevCol.name,
+          message: `Column "${table.name}.${prevCol.name}" was removed.`,
+        });
+      }
+    }
+
+    // Added or modified columns
+    for (const nextCol of table.columns) {
+      const prevCol = prevCols.get(nextCol.name.toLowerCase());
+      if (!prevCol) {
+        if (!nextCol.optional && !nextCol.nullable) {
+          issues.push({
+            level: "requires_backfill",
+            code: "column_added_requires_backfill",
+            table: table.name,
+            field: nextCol.name,
+            message: `Required column "${table.name}.${nextCol.name}" added to existing table; existing rows will be backfilled with a safe default.`,
+          });
+        }
+        continue;
+      }
+
+      if (prevCol.sqlType !== nextCol.sqlType) {
+        issues.push({
+          level: "breaking",
+          code: "column_type_changed",
+          table: table.name,
+          field: nextCol.name,
+          message: `Column "${table.name}.${nextCol.name}" changed type from ${prevCol.sqlType} to ${nextCol.sqlType}.`,
+        });
+        continue;
+      }
+
+      const prevNullable = prevCol.optional || prevCol.nullable;
+      const nextNullable = nextCol.optional || nextCol.nullable;
+      if (prevNullable && !nextNullable) {
+        issues.push({
+          level: "breaking",
+          code: "column_tightened_not_null",
+          table: table.name,
+          field: nextCol.name,
+          message: `Column "${table.name}.${nextCol.name}" tightened from optional/nullable to required non-nullable.`,
+        });
+      }
+    }
+
+    // Indexes
+    const prevIndexes = new Map<string, SchemaIndexSpec>();
+    for (const idx of prevTable.indexes) prevIndexes.set(idx.name.toLowerCase(), idx);
+    const nextIndexes = new Map<string, SchemaIndexSpec>();
+    for (const idx of table.indexes) nextIndexes.set(idx.name.toLowerCase(), idx);
+
+    for (const prevIdx of prevTable.indexes) {
+      if (!nextIndexes.has(prevIdx.name.toLowerCase())) {
+        issues.push({
+          level: "breaking",
+          code: "index_dropped",
+          table: table.name,
+          index: prevIdx.name,
+          message: `Index "${table.name}.${prevIdx.name}" was removed.`,
+        });
+      }
+    }
+
+    for (const nextIdx of table.indexes) {
+      const prevIdx = prevIndexes.get(nextIdx.name.toLowerCase());
+      if (!prevIdx) {
+        if (nextIdx.unique) {
+          issues.push({
+            level: "breaking",
+            code: "unique_index_added",
+            table: table.name,
+            index: nextIdx.name,
+            message: `New unique index "${table.name}.${nextIdx.name}" added to existing table may fail if duplicate values exist.`,
+          });
+        }
+      } else if (!indexesMatch(prevIdx, nextIdx)) {
+        issues.push({
+          level: "breaking",
+          code: "index_changed",
+          table: table.name,
+          index: nextIdx.name,
+          message: `Index "${table.name}.${nextIdx.name}" definition changed.`,
+        });
+      }
+    }
+
+    // Search indexes (additive is safe; changing searchField or removing is breaking)
+    const prevSearch = new Map<string, SchemaSearchIndexSpec>();
+    for (const si of prevTable.searchIndexes ?? []) prevSearch.set(si.name.toLowerCase(), si);
+    const nextSearch = new Map<string, SchemaSearchIndexSpec>();
+    for (const si of table.searchIndexes ?? []) nextSearch.set(si.name.toLowerCase(), si);
+
+    for (const prevSi of prevTable.searchIndexes ?? []) {
+      if (!nextSearch.has(prevSi.name.toLowerCase())) {
+        issues.push({
+          level: "breaking",
+          code: "search_index_dropped",
+          table: table.name,
+          index: prevSi.name,
+          message: `Search index "${table.name}.${prevSi.name}" was removed.`,
+        });
+      }
+    }
+
+    for (const nextSi of table.searchIndexes ?? []) {
+      const prevSi = prevSearch.get(nextSi.name.toLowerCase());
+      if (prevSi && prevSi.searchField.toLowerCase() !== nextSi.searchField.toLowerCase()) {
+        issues.push({
+          level: "breaking",
+          code: "search_index_changed",
+          table: table.name,
+          index: nextSi.name,
+          message: `Search index "${table.name}.${nextSi.name}" changed searchField from "${prevSi.searchField}" to "${nextSi.searchField}".`,
+        });
+      }
+    }
+
+    // Vector indexes (additive is safe; changing dimensions or vectorField or removing is breaking)
+    const prevVector = new Map<string, SchemaVectorIndexSpec>();
+    for (const vi of prevTable.vectorIndexes ?? []) prevVector.set(vi.name.toLowerCase(), vi);
+    const nextVector = new Map<string, SchemaVectorIndexSpec>();
+    for (const vi of table.vectorIndexes ?? []) nextVector.set(vi.name.toLowerCase(), vi);
+
+    for (const prevVi of prevTable.vectorIndexes ?? []) {
+      if (!nextVector.has(prevVi.name.toLowerCase())) {
+        issues.push({
+          level: "breaking",
+          code: "vector_index_dropped",
+          table: table.name,
+          index: prevVi.name,
+          message: `Vector index "${table.name}.${prevVi.name}" was removed.`,
+        });
+      }
+    }
+
+    for (const nextVi of table.vectorIndexes ?? []) {
+      const prevVi = prevVector.get(nextVi.name.toLowerCase());
+      if (!prevVi) continue;
+      if (prevVi.dimensions !== nextVi.dimensions) {
+        issues.push({
+          level: "breaking",
+          code: "vector_dimensions_changed",
+          table: table.name,
+          index: nextVi.name,
+          message: `Vector index "${table.name}.${nextVi.name}" changed dimensions from ${prevVi.dimensions} to ${nextVi.dimensions}.`,
+        });
+      } else if (prevVi.vectorField.toLowerCase() !== nextVi.vectorField.toLowerCase()) {
+        issues.push({
+          level: "breaking",
+          code: "vector_index_changed",
+          table: table.name,
+          index: nextVi.name,
+          message: `Vector index "${table.name}.${nextVi.name}" changed vectorField from "${prevVi.vectorField}" to "${nextVi.vectorField}".`,
+        });
+      }
+    }
+  }
+
+  const breaking = issues.some((i) => i.level === "breaking");
+  const requiresBackfill = issues.some((i) => i.level === "requires_backfill");
+  const level: SchemaCompatibilityLevel = breaking ? "breaking" : requiresBackfill ? "requires_backfill" : "safe";
+
+  return {
+    level,
+    safe: !breaking,
+    requiresBackfill,
+    breaking,
+    issues,
+  };
 }
 
 export function diffAndCompileSqliteSchema(
@@ -523,6 +845,14 @@ export function diffAndCompileSqliteSchema(
       statements.push(compileCreateTableDdl(table));
       for (const idx of table.indexes) {
         statements.push(compileIndexDdl(table.name, idx));
+      }
+      for (const si of table.searchIndexes ?? []) {
+        const filterDdl = compileFilterIndexDdl(table.name, "search", si.name, si.filterFields);
+        if (filterDdl) statements.push(filterDdl);
+      }
+      for (const vi of table.vectorIndexes ?? []) {
+        const filterDdl = compileFilterIndexDdl(table.name, "vector", vi.name, vi.filterFields);
+        if (filterDdl) statements.push(filterDdl);
       }
       continue;
     }
@@ -604,6 +934,28 @@ export function diffAndCompileSqliteSchema(
         );
       }
     }
+
+    // Search index filter indexes
+    const prevSearch = new Map<string, SchemaSearchIndexSpec>();
+    for (const si of prevTable.searchIndexes ?? []) prevSearch.set(si.name.toLowerCase(), si);
+    for (const nextSi of table.searchIndexes ?? []) {
+      const prevSi = prevSearch.get(nextSi.name.toLowerCase());
+      if (!prevSi || !stringListsMatch(prevSi.filterFields, nextSi.filterFields)) {
+        const filterDdl = compileFilterIndexDdl(table.name, "search", nextSi.name, nextSi.filterFields);
+        if (filterDdl) statements.push(filterDdl);
+      }
+    }
+
+    // Vector index filter indexes
+    const prevVector = new Map<string, SchemaVectorIndexSpec>();
+    for (const vi of prevTable.vectorIndexes ?? []) prevVector.set(vi.name.toLowerCase(), vi);
+    for (const nextVi of table.vectorIndexes ?? []) {
+      const prevVi = prevVector.get(nextVi.name.toLowerCase());
+      if (!prevVi || !stringListsMatch(prevVi.filterFields, nextVi.filterFields)) {
+        const filterDdl = compileFilterIndexDdl(table.name, "vector", nextVi.name, nextVi.filterFields);
+        if (filterDdl) statements.push(filterDdl);
+      }
+    }
   }
 
   return {
@@ -612,6 +964,159 @@ export function diffAndCompileSqliteSchema(
     destructiveChanges,
     tables: next.tables.map((t) => t.name),
   };
+}
+
+// ---------------------------------------------------------------------------
+// Vector Similarity & Full-Text Fallback Scoring
+// ---------------------------------------------------------------------------
+
+export function computeVectorSimilarity(
+  a: readonly number[],
+  b: readonly number[],
+  metric: VectorMetric = "cosine",
+): number {
+  if (a.length !== b.length) {
+    throw new LiveError("invalid", `Vector length mismatch (${a.length} vs ${b.length}).`);
+  }
+  if (a.length === 0) return 0;
+
+  if (metric === "dot") {
+    let dot = 0;
+    for (let i = 0; i < a.length; i++) {
+      dot += a[i]! * b[i]!;
+    }
+    return dot;
+  }
+
+  if (metric === "euclidean") {
+    let sumSq = 0;
+    for (let i = 0; i < a.length; i++) {
+      const d = a[i]! - b[i]!;
+      sumSq += d * d;
+    }
+    return 1 / (1 + Math.sqrt(sumSq));
+  }
+
+  // Default: cosine similarity
+  let dot = 0;
+  let normA = 0;
+  let normB = 0;
+  for (let i = 0; i < a.length; i++) {
+    const ai = a[i]!;
+    const bi = b[i]!;
+    dot += ai * bi;
+    normA += ai * ai;
+    normB += bi * bi;
+  }
+  if (normA === 0 || normB === 0) return 0;
+  return dot / (Math.sqrt(normA) * Math.sqrt(normB));
+}
+
+function tokenizeSearchText(input: string): string[] {
+  return input
+    .toLowerCase()
+    .split(/[^a-z0-9_]+/)
+    .filter((tok) => tok.length > 0);
+}
+
+export function rankFullTextRows<T extends Record<string, unknown>>(
+  rows: readonly T[],
+  searchField: string,
+  query: string,
+  limit = 20,
+): Array<T & { _score: number }> {
+  const queryTokens = Array.from(new Set(tokenizeSearchText(query)));
+  if (queryTokens.length === 0 || rows.length === 0) return [];
+  const normalizedQuery = query.trim().toLowerCase();
+  const cappedLimit = Math.max(1, Math.floor(limit));
+
+  // Pre-tokenize docs and compute document frequencies for IDF weighting
+  const docFreq = new Map<string, number>();
+  const tokenizedDocs: Array<{ row: T; rawLower: string; tokens: string[]; tokenCounts: Map<string, number> }> = [];
+
+  for (const row of rows) {
+    const rawVal = row[searchField];
+    const rawLower = typeof rawVal === "string" ? rawVal.toLowerCase() : rawVal == null ? "" : String(rawVal).toLowerCase();
+    const tokens = tokenizeSearchText(rawLower);
+    const tokenCounts = new Map<string, number>();
+    for (const tok of tokens) {
+      tokenCounts.set(tok, (tokenCounts.get(tok) ?? 0) + 1);
+    }
+    for (const qt of queryTokens) {
+      let matched = tokenCounts.has(qt);
+      if (!matched) {
+        for (const dt of tokenCounts.keys()) {
+          if (dt.startsWith(qt)) {
+            matched = true;
+            break;
+          }
+        }
+      }
+      if (matched) {
+        docFreq.set(qt, (docFreq.get(qt) ?? 0) + 1);
+      }
+    }
+    tokenizedDocs.push({ row, rawLower, tokens, tokenCounts });
+  }
+
+  const totalDocs = rows.length;
+  const scored: Array<T & { _score: number }> = [];
+
+  for (const doc of tokenizedDocs) {
+    let score = 0;
+    let matchedTerms = 0;
+
+    for (const qt of queryTokens) {
+      const df = docFreq.get(qt) ?? 0;
+      const idf = Math.log(1 + (totalDocs + 1) / (df + 1));
+      const exactCount = doc.tokenCounts.get(qt) ?? 0;
+      if (exactCount > 0) {
+        matchedTerms += 1;
+        // Diminishing-returns TF * IDF
+        score += (1 + Math.log(exactCount)) * idf;
+      } else {
+        // Prefix / substring fallback match with lower weight
+        let prefixCount = 0;
+        for (const [dt, c] of doc.tokenCounts.entries()) {
+          if (dt.startsWith(qt)) {
+            prefixCount += c;
+          }
+        }
+        if (prefixCount > 0) {
+          matchedTerms += 1;
+          score += 0.6 * (1 + Math.log(prefixCount)) * idf;
+        } else if (doc.rawLower.includes(qt)) {
+          matchedTerms += 1;
+          score += 0.35 * idf;
+        }
+      }
+    }
+
+    if (score <= 0) continue;
+
+    // Bonus for matching all query terms and exact phrase occurrence
+    if (queryTokens.length > 1) {
+      score *= 1 + 0.5 * (matchedTerms / queryTokens.length);
+      if (normalizedQuery.length > 0 && doc.rawLower.includes(normalizedQuery)) {
+        score *= 1.35;
+      }
+    }
+
+    // Mild length normalization so concise relevant matches rank higher
+    const lengthNorm = 1 + Math.log(1 + doc.tokens.length / 25);
+    const finalScore = Number((score / lengthNorm).toFixed(6));
+    scored.push({ ...doc.row, _score: finalScore });
+  }
+
+  scored.sort((a, b) => {
+    if (b._score !== a._score) return b._score - a._score;
+    const aTime = typeof a._creationTime === "number" ? a._creationTime : 0;
+    const bTime = typeof b._creationTime === "number" ? b._creationTime : 0;
+    if (bTime !== aTime) return bTime - aTime;
+    return String(a._id ?? "").localeCompare(String(b._id ?? ""));
+  });
+
+  return scored.slice(0, cappedLimit);
 }
 
 // ---------------------------------------------------------------------------

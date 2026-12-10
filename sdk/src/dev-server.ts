@@ -5,7 +5,7 @@ import { createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypt
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server as HttpServer, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
-import { basename, isAbsolute, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import type { Duplex } from "node:stream";
 import { resolveFunctionsDir, runCodegen } from "./codegen.js";
 import {
@@ -70,6 +70,12 @@ import {
   type ScheduledJob,
   type ServerLiveMessage,
   type StateLogEntry,
+  type StorageAccess,
+  type StorageFileMetadata,
+  type StorageUploadUrlResult,
+  type VectorMetric,
+  type WorkflowExternalDispatchResult,
+  type WorkflowExternalStepOptions,
   type WorkflowInstanceDetail,
   type WorkflowInstanceStatus,
   type WorkflowStepTrace,
@@ -89,6 +95,7 @@ const DEFAULT_QUEUE_RETRY_DELAY_SECONDS = 5;
 const DEFAULT_QUEUE_VISIBILITY_TIMEOUT_MS = 30_000;
 const RETAINED_FINISHED_JOBS = 200;
 const STALE_RUNNING_MS = 2 * 60_000;
+const DEFAULT_MAX_STORAGE_BYTES = 1024 * 1024 * 1024; // 1 GiB
 
 const IDENT_RE = /^[A-Za-z0-9_][A-Za-z0-9:_./-]{0,127}$/;
 const HUB_RE = /^[A-Za-z0-9][A-Za-z0-9:_.-]{0,95}$/;
@@ -140,6 +147,8 @@ export interface LocalDevServerOptions {
   maxTopicsPerSocket?: number;
   /** Max shards for `shardKey` hashing (default 16). */
   maxShards?: number;
+  /** Max total file storage quota in bytes (default 1 GiB). */
+  maxStorageBytes?: number;
   /** Background tick interval in ms for due jobs & webhook queues (default 250; `0` disables). */
   tickIntervalMs?: number;
   /** Custom `fetch` implementation for outgoing signed webhooks. */
@@ -789,7 +798,7 @@ function buildCorsHeaders(origin: string | null): Record<string, string> {
     "access-control-allow-origin": origin ?? "*",
     "access-control-allow-methods": "GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS",
     "access-control-allow-headers":
-      "Authorization, Content-Type, X-Andromedus-Key, X-Andromedus-Publishable-Key, X-Durango-Live-Key, X-Durango-Publishable-Key",
+      "Authorization, Content-Type, X-Andromedus-Key, X-Andromedus-Publishable-Key, X-Andromedus-Callback-Token, X-Durango-Live-Key, X-Durango-Publishable-Key",
     "access-control-max-age": "86400",
     "cache-control": "no-store",
   };
@@ -797,6 +806,69 @@ function buildCorsHeaders(origin: string | null): Record<string, string> {
     headers["vary"] = "Origin";
   }
   return headers;
+}
+
+function signDevToken(payload: Record<string, unknown>, secret: string): string {
+  const payloadB64 = Buffer.from(JSON.stringify(payload), "utf8").toString("base64url");
+  const sigB64 = createHmac("sha256", secret).update(payloadB64).digest("base64url");
+  return `${payloadB64}.${sigB64}`;
+}
+
+function verifyDevToken<T extends Record<string, unknown>>(
+  token: string,
+  secret: string,
+  nowMs = Date.now(),
+): T {
+  const parts = token.trim().split(".");
+  if (parts.length !== 2 || !parts[0] || !parts[1]) {
+    throw new DurangoLiveError("unauthorized", "Malformed signed token.", { status: 401 });
+  }
+  const [payloadB64, sigB64] = parts as [string, string];
+  const expectedSig = createHmac("sha256", secret).update(payloadB64).digest();
+  let providedSig: Buffer;
+  try {
+    providedSig = Buffer.from(sigB64, "base64url");
+  } catch {
+    throw new DurangoLiveError("unauthorized", "Invalid signed token signature encoding.", { status: 401 });
+  }
+  if (expectedSig.byteLength !== providedSig.byteLength || !timingSafeEqual(expectedSig, providedSig)) {
+    throw new DurangoLiveError("unauthorized", "Invalid signed token signature.", { status: 401 });
+  }
+  let payload: Record<string, unknown>;
+  try {
+    const parsed = JSON.parse(Buffer.from(payloadB64, "base64url").toString("utf8"));
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new Error("not object");
+    }
+    payload = parsed as Record<string, unknown>;
+  } catch {
+    throw new DurangoLiveError("unauthorized", "Invalid signed token payload.", { status: 401 });
+  }
+  if (typeof payload.exp === "number" && Number.isFinite(payload.exp) && nowMs >= payload.exp) {
+    throw new DurangoLiveError("unauthorized", "Signed token has expired.", { status: 401 });
+  }
+  return payload as T;
+}
+
+function normalizeMediaType(contentType: string): string {
+  return contentType.split(";")[0]!.trim().toLowerCase();
+}
+
+function validateStepName(stepName: unknown): string {
+  if (typeof stepName !== "string" || stepName.trim().length === 0 || stepName.trim().length > 128) {
+    throw new DurangoLiveError("invalid", `Invalid workflow step name ${JSON.stringify(stepName)}.`);
+  }
+  return stepName.trim();
+}
+
+async function dataToUint8Array(data: Uint8Array | ArrayBuffer | string | Blob): Promise<Uint8Array> {
+  if (data instanceof Uint8Array) return data;
+  if (data instanceof ArrayBuffer) return new Uint8Array(data);
+  if (typeof data === "string") return textEncoder.encode(data);
+  if (typeof Blob !== "undefined" && data instanceof Blob) {
+    return new Uint8Array(await data.arrayBuffer());
+  }
+  throw new DurangoLiveError("invalid", "Unsupported storage data input.");
 }
 
 interface HttpResponseSink {
@@ -968,6 +1040,11 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
         // Ignore missing files
       }
     }
+    try {
+      rmSync(join(dirname(rawDbPath), "blobs"), { recursive: true, force: true });
+    } catch {
+      // Ignore missing blobs dir
+    }
   }
 
   if (rawDbPath !== ":memory:") {
@@ -985,6 +1062,13 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
     backend: options.storageBackend ?? "auto",
   });
 
+  const maxStorageBytes =
+    typeof options.maxStorageBytes === "number" &&
+    Number.isFinite(options.maxStorageBytes) &&
+    options.maxStorageBytes > 0
+      ? Math.floor(options.maxStorageBytes)
+      : DEFAULT_MAX_STORAGE_BYTES;
+
   const limits: LiveProjectLimits = {
     maxConnectionsPerProject: 1_000,
     monthlyEvents: 100_000_000,
@@ -993,7 +1077,10 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
     maxRingEventsPerTopic: options.maxRingEventsPerTopic ?? 250,
     maxPendingJobs: 2_500,
     maxShards: options.maxShards ?? 16,
+    maxStorageBytes,
   };
+
+  let projectApiBaseUrl = "";
 
   const connections = new Set<ConnectedSocket>();
 
@@ -1088,6 +1175,460 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
       });
     }
     return { seqs, delivered };
+  };
+
+  // -------------------------------------------------------------------------
+  // Phase 4: Storage & External Workflow Bridge helpers
+  // -------------------------------------------------------------------------
+
+  const generateSignedUploadUrl = (
+    opts: {
+      contentType?: string;
+      maxBytes?: number;
+      access?: StorageAccess;
+      metadata?: Record<string, unknown>;
+      ownerId?: string;
+      expiresInSeconds?: number;
+    },
+    baseUrl: string,
+  ): StorageUploadUrlResult => {
+    const used = storage.storageTotalBytes();
+    if (used >= maxStorageBytes) {
+      throw new DurangoLiveError(
+        "limit_exceeded",
+        `Project storage quota exceeded (${used} bytes >= max ${maxStorageBytes} bytes).`,
+        { status: 429 },
+      );
+    }
+    const access: StorageAccess =
+      opts.access === "public" || opts.access === "signed" || opts.access === "private"
+        ? opts.access
+        : "private";
+    const contentType =
+      typeof opts.contentType === "string" && opts.contentType.trim().length > 0
+        ? opts.contentType.trim()
+        : undefined;
+    const defaultMaxBytes = Math.min(50 * 1024 * 1024, maxStorageBytes);
+    const maxBytes =
+      typeof opts.maxBytes === "number" && Number.isFinite(opts.maxBytes) && opts.maxBytes > 0
+        ? Math.floor(opts.maxBytes)
+        : defaultMaxBytes;
+    const expiresInSeconds = Math.max(
+      10,
+      Math.min(86_400, Math.floor(opts.expiresInSeconds ?? 900)),
+    );
+    const expiresAt = Date.now() + expiresInSeconds * 1000;
+    const metadata =
+      opts.metadata && typeof opts.metadata === "object" && !Array.isArray(opts.metadata)
+        ? opts.metadata
+        : undefined;
+    const ownerId =
+      typeof opts.ownerId === "string" && opts.ownerId.trim().length > 0 ? opts.ownerId.trim() : undefined;
+
+    const token = signDevToken(
+      {
+        kind: "upload",
+        projectId: credentials.projectId,
+        ...(contentType ? { contentType } : {}),
+        maxBytes,
+        access,
+        ...(metadata ? { metadata } : {}),
+        ...(ownerId ? { ownerId } : {}),
+        exp: expiresAt,
+      },
+      credentials.signingSecret,
+    );
+    const cleanBase = baseUrl.replace(/\/+$/, "");
+    return {
+      uploadUrl: `${cleanBase}/storage/upload?token=${encodeURIComponent(token)}`,
+      token,
+      expiresAt,
+      maxBytes,
+    };
+  };
+
+  const generateSignedDownloadUrl = (
+    storageId: string,
+    expiresInSeconds: number | undefined,
+    baseUrl: string,
+  ): { url: string; token: string; storageId: string; expiresAt: number } => {
+    const meta = storage.storageGetMetadata(storageId);
+    if (!meta) {
+      throw new DurangoLiveError("not_found", `Storage file ${JSON.stringify(storageId)} not found.`, {
+        status: 404,
+      });
+    }
+    const ttl = Math.max(10, Math.min(7 * 86_400, Math.floor(expiresInSeconds ?? 3600)));
+    const expiresAt = Date.now() + ttl * 1000;
+    const token = signDevToken(
+      {
+        kind: "download",
+        projectId: credentials.projectId,
+        storageId: meta.storageId,
+        exp: expiresAt,
+      },
+      credentials.signingSecret,
+    );
+    const cleanBase = baseUrl.replace(/\/+$/, "");
+    return {
+      url: `${cleanBase}/storage/files/${encodeURIComponent(meta.storageId)}?token=${encodeURIComponent(token)}`,
+      token,
+      storageId: meta.storageId,
+      expiresAt,
+    };
+  };
+
+  const getWorkflowDetail = (id: string): WorkflowInstanceDetail | null => {
+    const hub = `wf:${id}`;
+    const row = storage.workflowGet(hub, id);
+    if (!row) return null;
+    const steps: WorkflowStepTrace[] = storage.workflowGetSteps(hub, id).map((s) => {
+      const trace: WorkflowStepTrace = {
+        name: s.stepName,
+        kind: s.kind,
+        status: s.status,
+        attempts: s.attempts,
+        error: s.error,
+        startedAt: s.startedAt,
+        completedAt: s.completedAt,
+        durationMs: s.durationMs,
+      };
+      if (s.output !== null) trace.output = safeParseJson(s.output, null);
+      return trace;
+    });
+    return {
+      ...rowToWorkflowStatus(row),
+      params: safeParseJson(row.params, null),
+      steps,
+    };
+  };
+
+  const dispatchExternalWorkflowStep = async (
+    workflowId: string,
+    input: {
+      stepName: string;
+      url: string;
+      payload?: unknown;
+      headers?: Record<string, string>;
+      timeoutMs?: number;
+      maxRetries?: number;
+    },
+    baseUrl: string,
+  ): Promise<WorkflowExternalDispatchResult> => {
+    const id = validateWorkflowId(workflowId);
+    const stepName = validateStepName(input.stepName);
+    const targetUrl = validateWebhookUrl(input.url);
+    if (!targetUrl) {
+      throw new DurangoLiveError("invalid", "dispatch-external requires a valid http(s) url.");
+    }
+
+    const hub = `wf:${id}`;
+    const wf = storage.workflowGet(hub, id);
+    if (!wf) {
+      throw new DurangoLiveError("not_found", `Workflow instance ${JSON.stringify(id)} not found.`, {
+        status: 404,
+      });
+    }
+    if (
+      wf.status === "complete" ||
+      wf.status === "errored" ||
+      wf.status === "terminated" ||
+      wf.status === "paused"
+    ) {
+      throw new DurangoLiveError(
+        "conflict",
+        `Cannot dispatch external step on workflow instance in ${JSON.stringify(wf.status)} state.`,
+        { status: 409 },
+      );
+    }
+
+    const now = Date.now();
+    const timeoutMs =
+      typeof input.timeoutMs === "number" && Number.isFinite(input.timeoutMs)
+        ? Math.max(1_000, Math.floor(input.timeoutMs))
+        : 30 * 60_000;
+    const timeoutAt = now + timeoutMs;
+
+    const existingStep = storage.workflowGetStep(hub, id, stepName);
+    const attempt = (existingStep?.attempts ?? 0) + 1;
+
+    const callbackToken = signDevToken(
+      {
+        kind: "workflow_callback",
+        projectId: credentials.projectId,
+        workflowId: id,
+        stepName,
+        attempt,
+        exp: timeoutAt,
+      },
+      credentials.signingSecret,
+    );
+
+    const cleanBase = baseUrl.replace(/\/+$/, "");
+    const callbackUrl = `${cleanBase}/workflows/${encodeURIComponent(id)}/callback/${encodeURIComponent(stepName)}`;
+
+    const dispatchBodyObj = {
+      workflowId: id,
+      workflowName: wf.name,
+      stepName,
+      payload: input.payload ?? null,
+      callbackUrl,
+      callbackToken,
+      attempt,
+      ...(input.maxRetries !== undefined ? { maxRetries: input.maxRetries } : {}),
+    };
+    const bodyText = serializePayload(dispatchBodyObj, "external workflow payload", limits.maxPayloadBytes);
+
+    const timestampSec = String(Math.floor(now / 1000));
+    const sigHeader = await signWebhookPayload({
+      secret: credentials.signingSecret,
+      timestamp: timestampSec,
+      rawBody: bodyText,
+    });
+
+    const headers: Record<string, string> = {
+      "content-type": "application/json",
+      "x-andromedus-event": "workflow.external",
+      "x-andromedus-project": credentials.project,
+      "x-durango-live-event": "workflow.external",
+      "x-durango-live-project": credentials.project,
+      [WEBHOOK_SIGNATURE_HEADER]: sigHeader,
+      [WEBHOOK_TIMESTAMP_HEADER]: timestampSec,
+      [LEGACY_WEBHOOK_SIGNATURE_HEADER]: sigHeader,
+      [LEGACY_WEBHOOK_TIMESTAMP_HEADER]: timestampSec,
+    };
+    if (input.headers && typeof input.headers === "object" && !Array.isArray(input.headers)) {
+      for (const [k, v] of Object.entries(input.headers)) {
+        if (typeof v !== "string") continue;
+        const lower = k.toLowerCase();
+        if (
+          lower === "x-andromedus-signature" ||
+          lower === "x-andromedus-timestamp" ||
+          lower === "x-durango-live-signature" ||
+          lower === "x-durango-live-timestamp" ||
+          lower === "content-type"
+        ) {
+          continue;
+        }
+        headers[k] = v;
+      }
+    }
+
+    storage.workflowUpsertStep({
+      hub,
+      instanceId: id,
+      stepName,
+      kind: "external",
+      status: "waiting_callback",
+      attempts: attempt,
+      output: null,
+      error: null,
+      startedAt: now,
+      completedAt: null,
+      durationMs: null,
+    });
+    storage.workflowUpdate(hub, id, {
+      status: "waiting",
+      wakeAt: timeoutAt,
+      waitingEventType: `external:${stepName}`,
+      waitingStepName: stepName,
+      waitingTimeoutAt: timeoutAt,
+      updatedAt: now,
+    });
+
+    let res: Response;
+    try {
+      res = await fetchImpl(targetUrl, {
+        method: "POST",
+        headers,
+        body: bodyText,
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      const failTs = Date.now();
+      storage.workflowUpsertStep({
+        hub,
+        instanceId: id,
+        stepName,
+        kind: "external",
+        status: "failed",
+        attempts: attempt,
+        output: null,
+        error: `External dispatch failed: ${message}`,
+        startedAt: now,
+        completedAt: failTs,
+        durationMs: Math.max(0, failTs - now),
+      });
+      throw new DurangoLiveError("unavailable", `Failed to dispatch external compute step: ${message}`, {
+        status: 503,
+      });
+    }
+
+    if (!res.ok) {
+      const errMsg = `External compute target returned HTTP ${res.status}.`;
+      const failTs = Date.now();
+      storage.workflowUpsertStep({
+        hub,
+        instanceId: id,
+        stepName,
+        kind: "external",
+        status: "failed",
+        attempts: attempt,
+        output: null,
+        error: errMsg,
+        startedAt: now,
+        completedAt: failTs,
+        durationMs: Math.max(0, failTs - now),
+      });
+      throw new DurangoLiveError("unavailable", errMsg, { status: 503 });
+    }
+
+    const updated = storage.workflowGet(hub, id);
+    if (updated) {
+      try {
+        publishToHub(hub, `workflow:${id}`, "workflow.updated", rowToWorkflowStatus(updated));
+      } catch {
+        // Best-effort
+      }
+    }
+
+    return {
+      workflowId: id,
+      stepName,
+      callbackUrl,
+      callbackToken,
+      status: "waiting_callback",
+      timeoutAt,
+    };
+  };
+
+  const completeWorkflowCallback = (
+    workflowId: string,
+    rawStepName: string,
+    input: {
+      token?: string | null;
+      isSecretAuthed: boolean;
+      ok: boolean;
+      output?: unknown;
+      error?: string;
+      nonRetryable?: boolean;
+    },
+  ): WorkflowInstanceDetail => {
+    const id = validateWorkflowId(workflowId);
+    const stepName = validateStepName(rawStepName);
+
+    if (!input.isSecretAuthed) {
+      if (!input.token || typeof input.token !== "string") {
+        throw new DurangoLiveError("unauthorized", "Valid callback token or server API key required.", {
+          status: 401,
+        });
+      }
+      const claims = verifyDevToken<{
+        kind?: string;
+        projectId?: string;
+        workflowId?: string;
+        stepName?: string;
+      }>(input.token, credentials.signingSecret);
+      if (
+        claims.kind !== "workflow_callback" ||
+        claims.projectId !== credentials.projectId ||
+        claims.workflowId !== id ||
+        claims.stepName !== stepName
+      ) {
+        throw new DurangoLiveError("unauthorized", "Callback token does not match workflow step.", {
+          status: 401,
+        });
+      }
+    }
+
+    const hub = `wf:${id}`;
+    const wf = storage.workflowGet(hub, id);
+    if (!wf) {
+      throw new DurangoLiveError("not_found", `Workflow instance ${JSON.stringify(id)} not found.`, {
+        status: 404,
+      });
+    }
+    const stepRow = storage.workflowGetStep(hub, id, stepName);
+    if (!stepRow) {
+      throw new DurangoLiveError("not_found", `Workflow step ${JSON.stringify(stepName)} not found.`, {
+        status: 404,
+      });
+    }
+
+    const now = Date.now();
+    const durationMs = Math.max(0, now - stepRow.startedAt);
+
+    if (input.ok) {
+      const serializedOutput =
+        input.output === undefined
+          ? null
+          : serializePayload(input.output, `step "${stepName}" output`, limits.maxPayloadBytes);
+      storage.workflowUpsertStep({
+        ...stepRow,
+        status: "completed",
+        output: serializedOutput,
+        error: null,
+        completedAt: now,
+        durationMs,
+      });
+      storage.workflowUpdate(hub, id, {
+        status: "running",
+        error: null,
+        wakeAt: null,
+        waitingEventType: null,
+        waitingStepName: null,
+        waitingTimeoutAt: null,
+        updatedAt: now,
+      });
+      storage.workflowInsertEvent(
+        hub,
+        id,
+        `external:${stepName}:completed`,
+        serializePayload({ ok: true, stepName, output: input.output ?? null }, "workflow callback event", limits.maxPayloadBytes),
+        now,
+      );
+    } else {
+      const errMsg =
+        typeof input.error === "string" && input.error.trim().length > 0
+          ? input.error.trim()
+          : `External workflow step ${JSON.stringify(stepName)} failed.`;
+      storage.workflowUpsertStep({
+        ...stepRow,
+        status: "failed",
+        error: errMsg,
+        completedAt: now,
+        durationMs,
+      });
+      storage.workflowUpdate(hub, id, {
+        status: input.nonRetryable ? "errored" : "running",
+        error: errMsg,
+        wakeAt: null,
+        waitingEventType: null,
+        waitingStepName: null,
+        waitingTimeoutAt: null,
+        ...(input.nonRetryable ? { completedAt: now } : {}),
+        updatedAt: now,
+      });
+      storage.workflowInsertEvent(
+        hub,
+        id,
+        `external:${stepName}:failed`,
+        serializePayload(
+          { ok: false, stepName, error: errMsg, nonRetryable: Boolean(input.nonRetryable) },
+          "workflow callback event",
+          limits.maxPayloadBytes,
+        ),
+        now,
+      );
+    }
+
+    const detail = getWorkflowDetail(id)!;
+    try {
+      publishToHub(hub, `workflow:${id}`, "workflow.updated", detail);
+    } catch {
+      // Best-effort
+    }
+    return detail;
   };
 
   // -------------------------------------------------------------------------
@@ -1395,6 +1936,89 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
         );
         return { accepted: true };
       },
+    },
+    storage: {
+      async getUrl(storageId, opts) {
+        const meta = storage.storageGetMetadata(storageId);
+        if (!meta) return null;
+        if (meta.access === "public") {
+          const cleanBase = projectApiBaseUrl.replace(/\/+$/, "");
+          return `${cleanBase}/storage/files/${encodeURIComponent(meta.storageId)}`;
+        }
+        return generateSignedDownloadUrl(meta.storageId, opts?.expiresInSeconds, projectApiBaseUrl).url;
+      },
+      async getMetadata(storageId): Promise<StorageFileMetadata | null> {
+        return storage.storageGetMetadata(storageId);
+      },
+      async list(opts) {
+        return storage.storageListFiles(opts);
+      },
+      async generateUploadUrl(opts) {
+        return generateSignedUploadUrl(opts ?? {}, projectApiBaseUrl);
+      },
+      async delete(storageId) {
+        return storage.storageDeleteFile(storageId);
+      },
+      async store(data, opts) {
+        const bytes = await dataToUint8Array(data);
+        const inferredContentType =
+          opts?.contentType ??
+          (typeof Blob !== "undefined" && data instanceof Blob && data.type
+            ? data.type
+            : typeof data === "string"
+              ? "text/plain; charset=utf-8"
+              : "application/octet-stream");
+        return storage.storagePutFile({
+          bytes,
+          contentType: inferredContentType,
+          access: opts?.access,
+          metadata: opts?.metadata,
+          maxStorageBytes,
+        });
+      },
+      async get(storageId) {
+        return storage.storageGetFile(storageId);
+      },
+      async createMultipartUpload(opts) {
+        const used = storage.storageTotalBytes();
+        if (used >= maxStorageBytes) {
+          throw new DurangoLiveError(
+            "limit_exceeded",
+            `Project storage quota exceeded (${used} bytes >= max ${maxStorageBytes} bytes).`,
+            { status: 429 },
+          );
+        }
+        return storage.storageCreateMultipart({
+          contentType: opts.contentType,
+          access: opts.access,
+          metadata: opts.metadata,
+          expiresAt: Date.now() + 24 * 60 * 60 * 1000,
+        });
+      },
+      async uploadPart(uploadId, partNumber, data) {
+        const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
+        return storage.storageUploadPart(uploadId, partNumber, bytes, maxStorageBytes);
+      },
+      async completeMultipartUpload(uploadId, parts) {
+        return storage.storageCompleteMultipart(uploadId, parts, maxStorageBytes);
+      },
+      async abortMultipartUpload(uploadId) {
+        return storage.storageAbortMultipart(uploadId);
+      },
+    },
+    async dispatchExternal(workflowId: string, stepName: string, opts: WorkflowExternalStepOptions) {
+      return dispatchExternalWorkflowStep(
+        workflowId,
+        {
+          stepName,
+          url: opts.url,
+          payload: opts.payload,
+          headers: opts.headers,
+          timeoutMs: opts.timeoutMs,
+          maxRetries: opts.maxRetries,
+        },
+        projectApiBaseUrl,
+      );
     },
   };
 
@@ -2182,12 +2806,187 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
       }
     }
 
-    // Server HTTP API authentication
+    // -----------------------------------------------------------------------
+    // Phase 4: Token-or-Secret routes (signed upload, signed/public download, workflow callbacks)
+    // -----------------------------------------------------------------------
     const providedKey =
       extractBearer(getHdr("authorization") ?? undefined) ??
       getHdr("x-andromedus-key") ??
       getHdr("x-durango-live-key");
-    if (!providedKey || !constantTimeStringEqual(providedKey, credentials.secretKey)) {
+    const isSecretAuthed = Boolean(providedKey && constantTimeStringEqual(providedKey, credentials.secretKey));
+    const reqProjectBaseUrl = `${url.origin}/v1/projects/${encodeURIComponent(credentials.project)}`;
+
+    try {
+      // POST /storage/upload (?token=... OR secret key + raw binary body)
+      if (route.subpath === "/storage/upload" && method === "POST") {
+        const uploadToken = url.searchParams.get("token")?.trim() || null;
+        const headerContentType = getHdr("content-type");
+        const bytes = await readBytes();
+
+        let resolvedContentType = headerContentType?.trim() || "application/octet-stream";
+        let resolvedAccess: StorageAccess =
+          url.searchParams.get("access") === "public"
+            ? "public"
+            : url.searchParams.get("access") === "signed"
+              ? "signed"
+              : "private";
+        let resolvedMetadata: Record<string, unknown> | undefined;
+        let resolvedOwnerId: string | null = url.searchParams.get("ownerId")?.trim() || null;
+
+        if (uploadToken) {
+          const claims = verifyDevToken<{
+            kind?: string;
+            projectId?: string;
+            contentType?: string;
+            maxBytes?: number;
+            access?: StorageAccess;
+            metadata?: Record<string, unknown>;
+            ownerId?: string;
+          }>(uploadToken, credentials.signingSecret);
+          if (claims.kind !== "upload" || claims.projectId !== credentials.projectId) {
+            throw new DurangoLiveError("unauthorized", "Invalid upload token scope.", { status: 401 });
+          }
+          if (typeof claims.maxBytes === "number" && bytes.byteLength > claims.maxBytes) {
+            throw new DurangoLiveError(
+              "payload_too_large",
+              `Upload size (${bytes.byteLength} bytes) exceeds signed upload limit (${claims.maxBytes} bytes).`,
+              { status: 413 },
+            );
+          }
+          if (claims.contentType) {
+            if (
+              headerContentType &&
+              headerContentType.trim().length > 0 &&
+              normalizeMediaType(headerContentType) !== normalizeMediaType(claims.contentType)
+            ) {
+              throw new DurangoLiveError(
+                "invalid",
+                `Upload Content-Type ${JSON.stringify(headerContentType)} does not match signed Content-Type ${JSON.stringify(claims.contentType)}.`,
+              );
+            }
+            resolvedContentType = claims.contentType;
+          }
+          if (claims.access) resolvedAccess = claims.access;
+          if (claims.metadata) resolvedMetadata = claims.metadata;
+          if (claims.ownerId) resolvedOwnerId = claims.ownerId;
+        } else if (!isSecretAuthed) {
+          throw new DurangoLiveError("unauthorized", "Signed upload token or server API key required.", {
+            status: 401,
+          });
+        }
+
+        const stored = storage.storagePutFile({
+          bytes,
+          contentType: resolvedContentType,
+          access: resolvedAccess,
+          metadata: resolvedMetadata,
+          ownerId: resolvedOwnerId,
+          maxStorageBytes,
+        });
+        sendJson(res, 200, stored, cors);
+        return;
+      }
+
+      // GET /storage/files/:id (?token=... OR secret key OR public access)
+      const publicStorageFileMatch = /^\/storage\/files\/([^/]+)$/.exec(route.subpath);
+      if (publicStorageFileMatch && method === "GET") {
+        const storageId = decodeURIComponent(publicStorageFileMatch[1]!);
+        const downloadToken = url.searchParams.get("token")?.trim() || null;
+
+        let tokenVerified = false;
+        if (downloadToken) {
+          const claims = verifyDevToken<{
+            kind?: string;
+            projectId?: string;
+            storageId?: string;
+          }>(downloadToken, credentials.signingSecret);
+          if (
+            claims.kind !== "download" ||
+            claims.projectId !== credentials.projectId ||
+            claims.storageId !== storageId
+          ) {
+            throw new DurangoLiveError("unauthorized", "Download token does not match requested file.", {
+              status: 401,
+            });
+          }
+          tokenVerified = true;
+        }
+
+        const found = storage.storageGetFile(storageId);
+        if (!found) {
+          throw new DurangoLiveError("not_found", `Storage file ${JSON.stringify(storageId)} not found.`, {
+            status: 404,
+          });
+        }
+
+        if (!isSecretAuthed && !tokenVerified && found.metadata.access !== "public") {
+          throw new DurangoLiveError("unauthorized", "Signed download token or server API key required.", {
+            status: 401,
+          });
+        }
+
+        res.send(
+          200,
+          {
+            ...cors,
+            "content-type": found.metadata.contentType,
+            "content-length": String(found.metadata.sizeBytes),
+            etag: `"${found.metadata.sha256}"`,
+            "x-andromedus-storage-id": found.metadata.storageId,
+            "x-andromedus-sha256": found.metadata.sha256,
+            "cache-control":
+              found.metadata.access === "public" ? "public, max-age=3600" : "private, no-store",
+          },
+          found.bytes,
+        );
+        return;
+      }
+
+      // POST /workflows/:id/callback/:stepName (?token=... / X-Andromedus-Callback-Token / Bearer OR secret key)
+      const wfCallbackMatch = /^\/workflows\/([^/]+)\/callback\/([^/]+)$/.exec(route.subpath);
+      if (wfCallbackMatch && method === "POST") {
+        const workflowId = decodeURIComponent(wfCallbackMatch[1]!);
+        const stepName = decodeURIComponent(wfCallbackMatch[2]!);
+        const maxBodyBytes = Math.max(limits.maxPayloadBytes * 2, 1024 * 1024);
+        const cbBody = parseJsonBodyText(await readText(), maxBodyBytes);
+        const callbackToken =
+          url.searchParams.get("token")?.trim() ||
+          getHdr("x-andromedus-callback-token") ||
+          (typeof cbBody.token === "string" && cbBody.token.trim() ? cbBody.token.trim() : null) ||
+          (!isSecretAuthed ? extractBearer(getHdr("authorization") ?? undefined) : null);
+
+        const detail = completeWorkflowCallback(workflowId, stepName, {
+          token: callbackToken,
+          isSecretAuthed,
+          ok: cbBody.ok !== false,
+          output: cbBody.output,
+          error: typeof cbBody.error === "string" ? cbBody.error : undefined,
+          nonRetryable: Boolean(cbBody.nonRetryable),
+        });
+        sendJson(res, 200, detail, cors);
+        return;
+      }
+    } catch (err) {
+      if (err instanceof DurangoLiveError) {
+        sendJson(
+          res,
+          err.status || 400,
+          {
+            error: err.code,
+            message: err.message,
+            ...(err.details !== undefined ? { details: err.details } : {}),
+          },
+          cors,
+        );
+        return;
+      }
+      const message = err instanceof Error ? err.message : "Request failed.";
+      sendJson(res, 400, { error: "invalid", message }, cors);
+      return;
+    }
+
+    // Server HTTP API authentication
+    if (!isSecretAuthed) {
       sendJson(res, 401, { error: "unauthorized", message: "Valid server or admin API key required." }, cors);
       return;
     }
@@ -2331,6 +3130,79 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
         return;
       }
 
+      // Phase 4 secret-key GET routes: schema/history, snapshots, storage/files, storage/files/:id/metadata
+      if (route.subpath === "/schema/history" && method === "GET") {
+        const limitRaw = url.searchParams.get("limit");
+        const limit = limitRaw && Number.isFinite(Number(limitRaw)) ? Number(limitRaw) : undefined;
+        sendJson(res, 200, { history: storage.appGetSchemaHistory(limit) }, cors);
+        return;
+      }
+
+      if (route.subpath === "/snapshots" && method === "GET") {
+        const limitRaw = url.searchParams.get("limit");
+        const limit = limitRaw && Number.isFinite(Number(limitRaw)) ? Number(limitRaw) : undefined;
+        sendJson(res, 200, { snapshots: storage.appListSnapshots(limit) }, cors);
+        return;
+      }
+
+      if (route.subpath === "/storage/files" && method === "GET") {
+        const limitRaw = url.searchParams.get("limit");
+        const limit = limitRaw && Number.isFinite(Number(limitRaw)) ? Number(limitRaw) : undefined;
+        const prefix = url.searchParams.get("prefix") ?? undefined;
+        sendJson(
+          res,
+          200,
+          {
+            files: storage.storageListFiles({ limit, prefix }),
+            usedBytes: storage.storageTotalBytes(),
+            maxStorageBytes,
+          },
+          cors,
+        );
+        return;
+      }
+
+      const storageMetaMatch = /^\/storage\/files\/([^/]+)\/metadata$/.exec(route.subpath);
+      if (storageMetaMatch && method === "GET") {
+        const storageId = decodeURIComponent(storageMetaMatch[1]!);
+        const meta = storage.storageGetMetadata(storageId);
+        if (!meta) {
+          throw new DurangoLiveError("not_found", `Storage file ${JSON.stringify(storageId)} not found.`, {
+            status: 404,
+          });
+        }
+        sendJson(res, 200, meta, cors);
+        return;
+      }
+
+      // Phase 4 secret-key PUT route: multipart part upload
+      const mpPartMatch = /^\/storage\/multipart\/([^/]+)\/part\/(\d+)$/.exec(route.subpath);
+      if (mpPartMatch && method === "PUT") {
+        const uploadId = decodeURIComponent(mpPartMatch[1]!);
+        const partNumber = Number(mpPartMatch[2]);
+        const bytes = await readBytes();
+        const partResult = storage.storageUploadPart(uploadId, partNumber, bytes, maxStorageBytes);
+        sendJson(res, 200, { uploadId, ...partResult }, cors);
+        return;
+      }
+
+      // Phase 4 secret-key DELETE routes: storage file & multipart abort
+      const storageDeleteMatch = /^\/storage\/files\/([^/]+)$/.exec(route.subpath);
+      if (storageDeleteMatch && method === "DELETE") {
+        const storageId = decodeURIComponent(storageDeleteMatch[1]!);
+        const deleted = storage.storageDeleteFile(storageId);
+        sendJson(res, 200, { deleted, storageId }, cors);
+        return;
+      }
+
+      const mpAbortMatch = /^\/storage\/multipart\/([^/]+)$/.exec(route.subpath);
+      if (mpAbortMatch && method === "DELETE") {
+        const uploadId = decodeURIComponent(mpAbortMatch[1]!);
+        const aborted = storage.storageAbortMultipart(uploadId);
+        sendJson(res, 200, { aborted, uploadId }, cors);
+        return;
+      }
+
       if (method !== "POST") {
         sendJson(res, 404, { error: "not_found", message: "Unknown Andromedus API route." }, cors);
         return;
@@ -2378,11 +3250,210 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
         } else {
           tablesMap = rawSnapshot.tables as SchemaSnapshot["tables"];
         }
-        const applied = storage.appApplySchema({
-          version: 1,
-          tables: tablesMap,
-        });
+        const expectedVersion =
+          body.expectedVersion !== undefined ? (body.expectedVersion as number) : undefined;
+        const allowBreaking = Boolean(body.allowBreaking);
+        const applied = storage.appApplySchema(
+          {
+            version: 1,
+            tables: tablesMap,
+          },
+          {
+            ...(expectedVersion !== undefined ? { expectedVersion } : {}),
+            ...(allowBreaking ? { allowBreaking: true } : {}),
+          },
+        );
         sendJson(res, 200, applied, cors);
+        return;
+      }
+
+      // Phase 4: Snapshots create & restore
+      if (route.subpath === "/snapshots/create") {
+        const label = typeof body.label === "string" ? body.label : undefined;
+        sendJson(res, 200, storage.appCreateSnapshot(label), cors);
+        return;
+      }
+
+      const snapshotRestoreMatch = /^\/snapshots\/([^/]+)\/restore$/.exec(route.subpath);
+      if (snapshotRestoreMatch || route.subpath === "/snapshots/restore") {
+        const snapshotId = snapshotRestoreMatch
+          ? decodeURIComponent(snapshotRestoreMatch[1]!)
+          : typeof body.snapshotId === "string"
+            ? body.snapshotId
+            : "";
+        const restored = storage.appRestoreSnapshot(snapshotId);
+
+        reactivity.pruneExpired();
+        const invalidatedTopics = new Set<string>();
+        for (const table of restored.restoredTables) {
+          for (const sub of reactivity.getSubscriptionsForTable(table)) {
+            if (!invalidatedTopics.has(sub.subscriptionTopic)) {
+              invalidatedTopics.add(sub.subscriptionTopic);
+              invalidateInHub(DEFAULT_HUB, [sub.subscriptionTopic]);
+            }
+          }
+        }
+        if (restored.restoredTables.length > 0) {
+          invalidateInHub(
+            DEFAULT_HUB,
+            restored.restoredTables.map((t) => `${TABLE_TOPIC_PREFIX}${t}`),
+          );
+        }
+
+        sendJson(
+          res,
+          200,
+          {
+            ok: restored.ok,
+            snapshotId: restored.snapshotId,
+            restoredTables: restored.restoredTables,
+            restoredRows: restored.restoredRows,
+            schemaVersion: restored.schemaVersion,
+          },
+          cors,
+        );
+        return;
+      }
+
+      // Phase 4: Unified Full-Text & Vector Search
+      if (route.subpath === "/db/search") {
+        if (typeof body.table !== "string" || !body.table.trim()) {
+          throw new DurangoLiveError("invalid", "db/search requires a non-empty `table` string.");
+        }
+        if (typeof body.indexName !== "string" || !body.indexName.trim()) {
+          throw new DurangoLiveError("invalid", "db/search requires a non-empty `indexName` string.");
+        }
+        if (typeof body.query !== "string") {
+          throw new DurangoLiveError("invalid", "db/search requires a `query` string.");
+        }
+        const searchRes = storage.appSearch(body.table.trim(), {
+          indexName: body.indexName.trim(),
+          ...(typeof body.searchField === "string" ? { searchField: body.searchField } : {}),
+          query: body.query,
+          ...(body.filter && typeof body.filter === "object" && !Array.isArray(body.filter)
+            ? { filter: body.filter as Record<string, unknown> }
+            : {}),
+          ...(typeof body.limit === "number" ? { limit: body.limit } : {}),
+        });
+        sendJson(res, 200, searchRes, cors);
+        return;
+      }
+
+      if (route.subpath === "/db/vector-search") {
+        if (typeof body.table !== "string" || !body.table.trim()) {
+          throw new DurangoLiveError("invalid", "db/vector-search requires a non-empty `table` string.");
+        }
+        if (typeof body.indexName !== "string" || !body.indexName.trim()) {
+          throw new DurangoLiveError("invalid", "db/vector-search requires a non-empty `indexName` string.");
+        }
+        if (!Array.isArray(body.vector)) {
+          throw new DurangoLiveError("invalid", "db/vector-search requires a numeric `vector` array.");
+        }
+        const hits = storage.appVectorSearch(body.table.trim(), {
+          indexName: body.indexName.trim(),
+          vector: body.vector as number[],
+          ...(typeof body.limit === "number" ? { limit: body.limit } : {}),
+          ...(body.filter && typeof body.filter === "object" && !Array.isArray(body.filter)
+            ? { filter: body.filter as Record<string, unknown> }
+            : {}),
+          ...(typeof body.metric === "string" ? { metric: body.metric as VectorMetric } : {}),
+          ...(typeof body.minScore === "number" ? { minScore: body.minScore } : {}),
+        });
+        sendJson(res, 200, { hits }, cors);
+        return;
+      }
+
+      // Phase 4: Secret-key Storage POST routes
+      if (route.subpath === "/storage/upload-url") {
+        const result = generateSignedUploadUrl(
+          {
+            contentType: typeof body.contentType === "string" ? body.contentType : undefined,
+            maxBytes: typeof body.maxBytes === "number" ? body.maxBytes : undefined,
+            access: typeof body.access === "string" ? (body.access as StorageAccess) : undefined,
+            metadata:
+              body.metadata && typeof body.metadata === "object" && !Array.isArray(body.metadata)
+                ? (body.metadata as Record<string, unknown>)
+                : undefined,
+            ownerId: typeof body.ownerId === "string" ? body.ownerId : undefined,
+            expiresInSeconds:
+              typeof body.expiresInSeconds === "number" ? body.expiresInSeconds : undefined,
+          },
+          reqProjectBaseUrl,
+        );
+        sendJson(res, 200, result, cors);
+        return;
+      }
+
+      const storageUrlMatch = /^\/storage\/files\/([^/]+)\/url$/.exec(route.subpath);
+      if (storageUrlMatch) {
+        const storageId = decodeURIComponent(storageUrlMatch[1]!);
+        const result = generateSignedDownloadUrl(
+          storageId,
+          typeof body.expiresInSeconds === "number" ? body.expiresInSeconds : undefined,
+          reqProjectBaseUrl,
+        );
+        sendJson(res, 200, result, cors);
+        return;
+      }
+
+      if (route.subpath === "/storage/multipart/create") {
+        const used = storage.storageTotalBytes();
+        if (used >= maxStorageBytes) {
+          throw new DurangoLiveError(
+            "limit_exceeded",
+            `Project storage quota exceeded (${used} bytes >= max ${maxStorageBytes} bytes).`,
+            { status: 429 },
+          );
+        }
+        const access: StorageAccess =
+          body.access === "public" || body.access === "signed" || body.access === "private"
+            ? body.access
+            : "private";
+        const created = storage.storageCreateMultipart({
+          contentType: typeof body.contentType === "string" ? body.contentType : "application/octet-stream",
+          access,
+          metadata:
+            body.metadata && typeof body.metadata === "object" && !Array.isArray(body.metadata)
+              ? (body.metadata as Record<string, unknown>)
+              : undefined,
+          ownerId: typeof body.ownerId === "string" ? body.ownerId : null,
+          expiresAt: Date.now() + 24 * 60 * 60 * 1000,
+        });
+        sendJson(res, 200, { ...created, access }, cors);
+        return;
+      }
+
+      const mpCompleteMatch = /^\/storage\/multipart\/([^/]+)\/complete$/.exec(route.subpath);
+      if (mpCompleteMatch) {
+        const uploadId = decodeURIComponent(mpCompleteMatch[1]!);
+        const parts = Array.isArray(body.parts)
+          ? (body.parts as Array<{ partNumber: number; etag: string }>)
+          : [];
+        const stored = storage.storageCompleteMultipart(uploadId, parts, maxStorageBytes);
+        sendJson(res, 200, stored, cors);
+        return;
+      }
+
+      // Phase 4: Heavy-compute workflow external dispatch
+      const wfDispatchMatch = /^\/workflows\/([^/]+)\/dispatch-external$/.exec(route.subpath);
+      if (wfDispatchMatch) {
+        const workflowId = decodeURIComponent(wfDispatchMatch[1]!);
+        const dispatched = await dispatchExternalWorkflowStep(
+          workflowId,
+          {
+            stepName: typeof body.stepName === "string" ? body.stepName : "",
+            url: typeof body.url === "string" ? body.url : "",
+            payload: body.payload,
+            headers:
+              body.headers && typeof body.headers === "object" && !Array.isArray(body.headers)
+                ? (body.headers as Record<string, string>)
+                : undefined,
+            timeoutMs: typeof body.timeoutMs === "number" ? body.timeoutMs : undefined,
+            maxRetries: typeof body.maxRetries === "number" ? body.maxRetries : undefined,
+          },
+          reqProjectBaseUrl,
+        );
+        sendJson(res, 200, dispatched, cors);
         return;
       }
 
@@ -3337,7 +4408,16 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
       sendJson(res, 404, { error: "not_found", message: "Unknown Andromedus API route." }, cors);
     } catch (err) {
       if (err instanceof DurangoLiveError) {
-        sendJson(res, err.status || 400, { error: err.code, message: err.message }, cors);
+        sendJson(
+          res,
+          err.status || 400,
+          {
+            error: err.code,
+            message: err.message,
+            ...(err.details !== undefined ? { details: err.details } : {}),
+          },
+          cors,
+        );
         return;
       }
       const message = err instanceof Error ? err.message : "Internal Andromedus dev server error.";
@@ -3623,6 +4703,7 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
       };
       const url = new URL(req.url ?? "/", `http://${req.headers.host ?? `${host}:${requestedPort}`}`);
       const maxBodyBytes = Math.max(limits.maxPayloadBytes * 2, 1024 * 1024);
+      const maxBinaryBodyBytes = Math.min(Math.max(maxStorageBytes, 50 * 1024 * 1024), 100 * 1024 * 1024);
       const buildNodeHeaders = (): Headers => {
         const hdrs = new Headers();
         for (const [k, v] of Object.entries(req.headers)) {
@@ -3641,7 +4722,7 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
         (name) => getHeader(req, name),
         buildNodeHeaders,
         () => readNodeRequestText(req, maxBodyBytes),
-        () => readNodeRequestBytes(req, maxBodyBytes),
+        () => readNodeRequestBytes(req, maxBinaryBodyBytes),
         sink,
       ).catch((err) => {
         if (!res.headersSent) {
@@ -3715,6 +4796,7 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
 
   const displayHost = host === "0.0.0.0" ? "127.0.0.1" : host;
   const baseUrl = `http://${displayHost}:${boundPort}`;
+  projectApiBaseUrl = `${baseUrl}/v1/projects/${encodeURIComponent(credentials.project)}`;
   const wsUrl = `ws://${displayHost}:${boundPort}/v1/projects/${encodeURIComponent(credentials.project)}/ws`;
 
   return {

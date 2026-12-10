@@ -53,19 +53,23 @@ describe("andromedus CLI", () => {
       const h = createTestIo(dir);
       expect(await runCli(["--help"], h.io)).toBe(0);
       const helpText = h.out.join("\n");
-      expect(helpText).toContain("andromedus v0.4.0");
+      expect(helpText).toContain("andromedus v0.5.0");
       expect(helpText).toContain("dev --cloud");
       expect(helpText).toContain("claim [token]");
       expect(helpText).toContain("codegen [--dir <dir>] [--check]");
       expect(helpText).toContain("deploy [--dir <dir>] [--preview <branch>] [--dry-run]");
       expect(helpText).toContain("cdc sql [--outbox|--wal|--full]");
       expect(helpText).toContain("cdc status [--shard <key>]");
+      expect(helpText).toContain("schema history [--limit <n>]");
+      expect(helpText).toContain("schema check [--dir <dir>]");
+      expect(helpText).toContain("snapshot create [label]");
+      expect(helpText).toContain("storage upload <filePath>");
       expect(helpText).toContain("state incr <key> [delta] [--by <n>] [--shard <key>]");
       expect(helpText).toContain("Console & API keys: https://andromedus.dev");
 
       const v = createTestIo(dir);
       expect(await runCli(["-v"], v.io)).toBe(0);
-      expect(v.out).toEqual(["0.4.0"]);
+      expect(v.out).toEqual(["0.5.0"]);
 
       const c = createTestIo(dir);
       expect(await runCli(["console"], c.io)).toBe(0);
@@ -1231,6 +1235,313 @@ export const greeting = query({
       expect(parsed.latestSeq).toBe(128);
       expect(parsed.reactivity.totalDeltasPushed).toBe(210);
       expect(requestedUrls[1]).toBe("https://api.andromedus.dev/v1/projects/acme/cdc/status?shardKey=org_1");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("Phase 4 schema history, schema check (exits 1 on breaking), and deploy --expected-version / --allow-breaking", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "andromedus-p4-schema-"));
+    try {
+      expect(await runCli(["init", "--backend", "--project", "p4-app"], createTestIo(dir).io)).toBe(0);
+
+      let remoteSnapshot: Record<string, unknown> = {
+        version: 2,
+        tables: [
+          {
+            name: "tasks",
+            columns: [
+              { name: "title", kind: "string", sqlType: "TEXT", optional: false, nullable: false, jsonSchema: { type: "string" } },
+              { name: "done", kind: "boolean", sqlType: "BOOLEAN", optional: false, nullable: false, jsonSchema: { type: "boolean" } },
+              { name: "createdBy", kind: "string", sqlType: "TEXT", optional: true, nullable: false, jsonSchema: { type: "string" } },
+              { name: "roomId", kind: "string", sqlType: "TEXT", optional: false, nullable: false, jsonSchema: { type: "string" } },
+            ],
+            indexes: [{ name: "by_room", fields: ["roomId"], unique: false }],
+            searchIndexes: [],
+            vectorIndexes: [],
+          },
+        ],
+      };
+
+      const applyBodies: Array<Record<string, unknown>> = [];
+      const mockFetch = async (input: string | URL | Request, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method ?? "GET";
+        if (url.includes("/schema/history") && method === "GET") {
+          return new Response(
+            JSON.stringify({
+              history: [
+                {
+                  version: 2,
+                  appliedAt: 1700000002000,
+                  level: "safe",
+                  statements: ['ALTER TABLE "tasks" ADD COLUMN "notes" TEXT'],
+                  warnings: [],
+                  snapshot: {},
+                },
+                {
+                  version: 1,
+                  appliedAt: 1700000001000,
+                  level: "safe",
+                  statements: ['CREATE TABLE IF NOT EXISTS "tasks" (...)'],
+                  warnings: [],
+                  snapshot: {},
+                },
+              ],
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (url.endsWith("/schema") && method === "GET") {
+          return new Response(
+            JSON.stringify({
+              version: 2,
+              snapshot: remoteSnapshot,
+              updatedAt: 1700000002000,
+              tables: [{ name: "tasks", rowCount: 3, columns: 4, indexes: 1 }],
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (url.endsWith("/schema/apply") && method === "POST") {
+          const parsed = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+          applyBodies.push(parsed);
+          return new Response(
+            JSON.stringify({
+              version: 3,
+              appliedStatements: ['ALTER TABLE "tasks" ADD COLUMN "notes" TEXT'],
+              warnings: [],
+              destructiveChanges: [],
+              tables: ["tasks"],
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (url.endsWith("/manifest") && method === "POST") {
+          return new Response(
+            JSON.stringify({ version: "v3", updatedAt: Date.now(), manifest: {} }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response("not found", { status: 404 });
+      };
+
+      const env = {
+        ANDROMEDUS_URL: "https://api.andromedus.dev",
+        ANDROMEDUS_PROJECT: "p4-app",
+        ANDROMEDUS_SECRET_KEY: "and_sec_p4",
+      };
+
+      // 1. `schema history` (human + json)
+      const histHuman = createTestIo(dir, env);
+      expect(await runCli(["schema", "history", "--limit", "5"], { ...histHuman.io, fetch: mockFetch })).toBe(0);
+      expect(histHuman.out.join("\n")).toContain("v2 [safe]");
+      expect(histHuman.out.join("\n")).toContain("1 statement(s)");
+
+      const histJson = createTestIo(dir, env);
+      expect(await runCli(["schema", "history", "--json"], { ...histJson.io, fetch: mockFetch })).toBe(0);
+      expect(JSON.parse(histJson.out.join("\n")).history).toHaveLength(2);
+
+      // 2. `schema check` when local matches remote (safe -> exit 0)
+      const checkSafe = createTestIo(dir, env);
+      expect(await runCli(["schema", "check", "--json"], { ...checkSafe.io, fetch: mockFetch })).toBe(0);
+      const safeReport = JSON.parse(checkSafe.out.join("\n"));
+      expect(safeReport.ok).toBe(true);
+      expect(safeReport.level).toBe("safe");
+
+      // 3. `schema check` when remote has a column removed locally -> breaking -> exit 1!
+      remoteSnapshot = {
+        version: 2,
+        tables: [
+          {
+            name: "tasks",
+            columns: [
+              { name: "title", kind: "string", sqlType: "TEXT", optional: false, nullable: false, jsonSchema: { type: "string" } },
+              { name: "done", kind: "boolean", sqlType: "BOOLEAN", optional: false, nullable: false, jsonSchema: { type: "boolean" } },
+              { name: "legacyCol", kind: "string", sqlType: "TEXT", optional: true, nullable: false, jsonSchema: { type: "string" } },
+            ],
+            indexes: [],
+            searchIndexes: [],
+            vectorIndexes: [],
+          },
+        ],
+      };
+      const checkBreaking = createTestIo(dir, env);
+      expect(await runCli(["schema", "check", "--json"], { ...checkBreaking.io, fetch: mockFetch })).toBe(1);
+      const breakingReport = JSON.parse(checkBreaking.out.join("\n"));
+      expect(breakingReport.ok).toBe(false);
+      expect(breakingReport.level).toBe("breaking");
+      expect(breakingReport.breakingChanges.some((i: { kind: string }) => i.kind === "drop_column")).toBe(true);
+
+      // 4. `deploy --expected-version 2 --allow-breaking` forwards fencing & override flags!
+      const deployIo = createTestIo(dir, env);
+      expect(
+        await runCli(
+          ["deploy", "--expected-version", "2", "--allow-breaking", "--json"],
+          { ...deployIo.io, fetch: mockFetch },
+        ),
+      ).toBe(0);
+      expect(applyBodies).toHaveLength(1);
+      expect(applyBodies[0]!.expectedVersion).toBe(2);
+      expect(applyBodies[0]!.allowBreaking).toBe(true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("Phase 4 snapshot create/list/restore and storage list/upload/url/delete commands", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "andromedus-p4-ops-"));
+    try {
+      const sampleFile = join(dir, "hello.txt");
+      writeFileSync(sampleFile, "Hello Andromedus Storage!", "utf8");
+
+      const seenRequests: Array<{ method: string; url: string; contentType?: string; bodyLen?: number }> = [];
+      const mockFetch = async (input: string | URL | Request, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method ?? "GET";
+        const headers = new Headers(init?.headers);
+        seenRequests.push({
+          method,
+          url,
+          contentType: headers.get("content-type") ?? undefined,
+          bodyLen: init?.body instanceof Uint8Array ? init.body.byteLength : undefined,
+        });
+
+        if (url.endsWith("/snapshots/create") && method === "POST") {
+          return new Response(
+            JSON.stringify({
+              id: "snap_01",
+              label: "before-v2",
+              schemaVersion: 2,
+              tableCount: 3,
+              rowCount: 150,
+              sizeBytes: 4096,
+              createdAt: 1700000010000,
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (url.includes("/snapshots?") || (url.endsWith("/snapshots") && method === "GET")) {
+          return new Response(
+            JSON.stringify({
+              snapshots: [
+                {
+                  id: "snap_01",
+                  label: "before-v2",
+                  schemaVersion: 2,
+                  tableCount: 3,
+                  rowCount: 150,
+                  sizeBytes: 4096,
+                  createdAt: 1700000010000,
+                },
+              ],
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (url.endsWith("/snapshots/snap_01/restore") && method === "POST") {
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              snapshotId: "snap_01",
+              restoredTables: ["tasks", "users"],
+              restoredRows: 150,
+              schemaVersion: 2,
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (url.includes("/storage/upload") && method === "POST") {
+          return new Response(
+            JSON.stringify({
+              storageId: "st_hello",
+              contentType: headers.get("content-type") ?? "text/plain",
+              sizeBytes: 25,
+              sha256: "deadbeef",
+              access: "public",
+              createdAt: 1700000020000,
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (url.includes("/storage/files/st_hello/url") && method === "POST") {
+          return new Response(
+            JSON.stringify({
+              url: "https://api.andromedus.dev/v1/projects/ops/storage/files/st_hello?token=sig",
+              expiresAt: 1700003620000,
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (url.includes("/storage/files/st_hello") && method === "DELETE") {
+          return new Response(
+            JSON.stringify({ deleted: true, storageId: "st_hello" }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (url.includes("/storage/files") && method === "GET") {
+          return new Response(
+            JSON.stringify({
+              files: [
+                {
+                  storageId: "st_hello",
+                  contentType: "text/plain; charset=utf-8",
+                  sizeBytes: 25,
+                  sha256: "deadbeef",
+                  access: "public",
+                  createdAt: 1700000020000,
+                },
+              ],
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response("not found", { status: 404 });
+      };
+
+      const env = {
+        ANDROMEDUS_URL: "https://api.andromedus.dev",
+        ANDROMEDUS_PROJECT: "ops",
+        ANDROMEDUS_SECRET_KEY: "and_sec_ops",
+      };
+
+      // Snapshots: create, list, restore
+      const snapCreate = createTestIo(dir, env);
+      expect(await runCli(["snapshot", "create", "before-v2", "--json"], { ...snapCreate.io, fetch: mockFetch })).toBe(0);
+      expect(JSON.parse(snapCreate.out.join("\n")).snapshot.id).toBe("snap_01");
+
+      const snapList = createTestIo(dir, env);
+      expect(await runCli(["snapshot", "list", "--limit", "5"], { ...snapList.io, fetch: mockFetch })).toBe(0);
+      expect(snapList.out.join("\n")).toContain('snap_01 "before-v2"');
+
+      const snapRestore = createTestIo(dir, env);
+      expect(await runCli(["snapshot", "restore", "snap_01", "--json"], { ...snapRestore.io, fetch: mockFetch })).toBe(0);
+      expect(JSON.parse(snapRestore.out.join("\n")).restoredRows).toBe(150);
+
+      // Storage: upload, list, url, delete
+      const stUpload = createTestIo(dir, env);
+      expect(
+        await runCli(
+          ["storage", "upload", sampleFile, "--content-type", "text/plain", "--access", "public", "--json"],
+          { ...stUpload.io, fetch: mockFetch },
+        ),
+      ).toBe(0);
+      expect(JSON.parse(stUpload.out.join("\n")).file.storageId).toBe("st_hello");
+      const uploadReq = seenRequests.find((r) => r.url.includes("/storage/upload"));
+      expect(uploadReq?.contentType).toBe("text/plain");
+      expect(uploadReq?.bodyLen).toBe(25);
+
+      const stList = createTestIo(dir, env);
+      expect(await runCli(["storage", "list", "--limit", "10", "--prefix", "st_"], { ...stList.io, fetch: mockFetch })).toBe(0);
+      expect(stList.out.join("\n")).toContain("st_hello");
+
+      const stUrl = createTestIo(dir, env);
+      expect(await runCli(["storage", "url", "st_hello", "--expires", "300"], { ...stUrl.io, fetch: mockFetch })).toBe(0);
+      expect(stUrl.out[0]).toContain("storage/files/st_hello?token=sig");
+
+      const stDelete = createTestIo(dir, env);
+      expect(await runCli(["storage", "delete", "st_hello", "--json"], { ...stDelete.io, fetch: mockFetch })).toBe(0);
+      expect(JSON.parse(stDelete.out.join("\n")).deleted).toBe(true);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
