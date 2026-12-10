@@ -53,7 +53,7 @@ describe("andromedus CLI", () => {
       const h = createTestIo(dir);
       expect(await runCli(["--help"], h.io)).toBe(0);
       const helpText = h.out.join("\n");
-      expect(helpText).toContain("andromedus v0.5.0");
+      expect(helpText).toContain("andromedus v0.5.1");
       expect(helpText).toContain("dev --cloud");
       expect(helpText).toContain("claim [token]");
       expect(helpText).toContain("codegen [--dir <dir>] [--check]");
@@ -69,7 +69,7 @@ describe("andromedus CLI", () => {
 
       const v = createTestIo(dir);
       expect(await runCli(["-v"], v.io)).toBe(0);
-      expect(v.out).toEqual(["0.5.0"]);
+      expect(v.out).toEqual(["0.5.1"]);
 
       const c = createTestIo(dir);
       expect(await runCli(["console"], c.io)).toBe(0);

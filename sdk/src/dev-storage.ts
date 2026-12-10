@@ -588,6 +588,9 @@ export function compareSortValues(a: unknown, b: unknown): number {
   if (aNil) return -1;
   if (bNil) return 1;
   if (typeof a === "number" && typeof b === "number") {
+    if (Number.isNaN(a) && Number.isNaN(b)) return 0;
+    if (Number.isNaN(a)) return -1;
+    if (Number.isNaN(b)) return 1;
     return a < b ? -1 : a > b ? 1 : 0;
   }
   if (typeof a === "boolean" && typeof b === "boolean") {
@@ -596,13 +599,13 @@ export function compareSortValues(a: unknown, b: unknown): number {
   if (typeof a === "string" && typeof b === "string") {
     return a < b ? -1 : a > b ? 1 : 0;
   }
-  const aStr = typeof a === "string" ? a : JSON.stringify(a);
-  const bStr = typeof b === "string" ? b : JSON.stringify(b);
+  const aStr = typeof a === "string" ? a : (JSON.stringify(a) ?? String(a));
+  const bStr = typeof b === "string" ? b : (JSON.stringify(b) ?? String(b));
   return aStr < bStr ? -1 : aStr > bStr ? 1 : 0;
 }
 
 export function getFieldPath(doc: Record<string, unknown>, path: string): unknown {
-  if (!path.includes(".")) {
+  if (!path.includes(".") || Object.prototype.hasOwnProperty.call(doc, path)) {
     return doc[path];
   }
   const parts = path.split(".");
@@ -1017,18 +1020,63 @@ class LocalBlobStore {
   }
 }
 
-function encodeQueryCursor(offset: number): string {
-  return Buffer.from(JSON.stringify({ offset }), "utf8").toString("base64url");
+type DecodedQueryCursor =
+  | { kind: "none" }
+  | { kind: "offset"; offset: number }
+  | {
+      kind: "keyset";
+      dir: "asc" | "desc";
+      fields: string[];
+      values: unknown[];
+      id: string;
+    };
+
+function encodeKeysetQueryCursor(
+  dir: "asc" | "desc",
+  fields: readonly string[],
+  row: Record<string, unknown>,
+): string {
+  const values = fields.map((field) => {
+    const v = getFieldPath(row, field);
+    return v === undefined ? null : v;
+  });
+  const id = typeof row._id === "string" ? row._id : String(row._id ?? "");
+  return Buffer.from(
+    JSON.stringify({ v: 2, dir, fields, values, id }),
+    "utf8",
+  ).toString("base64url");
 }
 
-function decodeQueryCursor(cursor: string | null | undefined): number {
-  if (!cursor) return 0;
+function decodeQueryCursor(cursor: string | null | undefined): DecodedQueryCursor {
+  if (!cursor) return { kind: "none" };
   try {
     const parsed = JSON.parse(Buffer.from(cursor, "base64url").toString("utf8")) as {
+      v?: unknown;
+      dir?: unknown;
+      fields?: unknown;
+      values?: unknown;
+      id?: unknown;
       offset?: unknown;
     };
+    if (
+      parsed?.v === 2 &&
+      (parsed.dir === "asc" || parsed.dir === "desc") &&
+      Array.isArray(parsed.fields) &&
+      parsed.fields.every((f) => typeof f === "string") &&
+      Array.isArray(parsed.values) &&
+      parsed.values.length === parsed.fields.length &&
+      typeof parsed.id === "string"
+    ) {
+      return {
+        kind: "keyset",
+        dir: parsed.dir,
+        fields: parsed.fields,
+        values: parsed.values,
+        id: parsed.id,
+      };
+    }
     if (typeof parsed?.offset === "number" && Number.isInteger(parsed.offset) && parsed.offset >= 0) {
-      return parsed.offset;
+      return { kind: "offset", offset: parsed.offset };
     }
   } catch {
     // Fall through to error
@@ -1054,6 +1102,38 @@ function validateQueryIndex(
   return spec.fields;
 }
 
+function buildPrimarySortFields(
+  explicitField: string | undefined,
+  indexFields: readonly string[] | null,
+): { primaryFields: string[]; tieBreakByIdAsc: boolean } {
+  if (explicitField) {
+    return {
+      primaryFields: [explicitField],
+      tieBreakByIdAsc: explicitField !== "_id",
+    };
+  }
+  if (indexFields && indexFields.length > 0) {
+    if (indexFields.length === 1 && indexFields[0] === "_id") {
+      return { primaryFields: ["_id"], tieBreakByIdAsc: false };
+    }
+    const deduped: string[] = [];
+    for (const field of indexFields) {
+      if (!deduped.includes(field)) deduped.push(field);
+    }
+    if (!deduped.includes("_creationTime")) {
+      deduped.push("_creationTime");
+    }
+    return {
+      primaryFields: deduped,
+      tieBreakByIdAsc: !deduped.includes("_id"),
+    };
+  }
+  return {
+    primaryFields: ["_creationTime"],
+    tieBreakByIdAsc: true,
+  };
+}
+
 function applyOrderAndPagination(
   docs: Record<string, unknown>[],
   plan: AppQueryPlan | undefined,
@@ -1061,43 +1141,91 @@ function applyOrderAndPagination(
 ): AppQueryResult {
   const direction = plan?.order?.direction ?? "asc";
   const mult = direction === "desc" ? -1 : 1;
-  const explicitField = plan?.order?.field;
+  const { primaryFields, tieBreakByIdAsc } = buildPrimarySortFields(
+    plan?.order?.field,
+    indexFields,
+  );
 
-  const sortFields: string[] = explicitField
-    ? [explicitField, "_creationTime", "_id"]
-    : indexFields && indexFields.length > 0
-      ? [...indexFields, "_creationTime", "_id"]
-      : ["_creationTime", "_id"];
-
+  // Align strictly with client-side reactivity (`compareRowsByOrder`):
+  // primary sort fields follow `direction`, while the deterministic `_id`
+  // secondary tie-breaker is always ascending.
   const sorted = [...docs].sort((a, b) => {
-    for (const field of sortFields) {
+    for (const field of primaryFields) {
       const cmp = compareSortValues(getFieldPath(a, field), getFieldPath(b, field));
       if (cmp !== 0) return cmp * mult;
+    }
+    if (tieBreakByIdAsc) {
+      const idCmp = compareSortValues(a._id, b._id);
+      if (idCmp !== 0) return idCmp;
     }
     return 0;
   });
 
   const totalCount = sorted.length;
-  const offset = decodeQueryCursor(plan?.cursor);
+  const decodedCursor = decodeQueryCursor(plan?.cursor);
+
+  let remaining: Record<string, unknown>[];
+  if (decodedCursor.kind === "none") {
+    remaining = sorted;
+  } else if (decodedCursor.kind === "offset") {
+    remaining = sorted.slice(decodedCursor.offset);
+  } else {
+    if (
+      decodedCursor.dir !== direction ||
+      decodedCursor.fields.length !== primaryFields.length ||
+      !decodedCursor.fields.every((field, idx) => field === primaryFields[idx])
+    ) {
+      throw new AndromedusError(
+        "invalid",
+        "Pagination cursor does not match the query's sort order.",
+      );
+    }
+    remaining = sorted.filter((doc) => {
+      for (let i = 0; i < primaryFields.length; i += 1) {
+        const cmp = compareSortValues(
+          getFieldPath(doc, primaryFields[i]!),
+          decodedCursor.values[i],
+        );
+        if (cmp !== 0) return cmp * mult > 0;
+      }
+      if (tieBreakByIdAsc) {
+        const idCmp = compareSortValues(doc._id, decodedCursor.id);
+        if (idCmp !== 0) return idCmp > 0;
+      }
+      return false;
+    });
+  }
 
   if (plan?.limit !== undefined) {
     const limit = Math.floor(plan.limit);
     if (!Number.isFinite(limit) || limit < 0) {
       throw new AndromedusError("invalid", "Query limit must be a non-negative integer.");
     }
-    const items = sorted.slice(offset, offset + limit);
-    const nextOffset = offset + items.length;
-    const isDone = nextOffset >= totalCount || limit === 0;
+    if (limit === 0) {
+      return {
+        items: [],
+        nextCursor: null,
+        isDone: true,
+        totalCount,
+      };
+    }
+    const items = remaining.slice(0, limit);
+    const hasMore = remaining.length > items.length;
+    const isDone = !hasMore;
+    const lastItem = items[items.length - 1];
     return {
       items,
-      nextCursor: isDone ? null : encodeQueryCursor(nextOffset),
+      nextCursor:
+        isDone || !lastItem
+          ? null
+          : encodeKeysetQueryCursor(direction, primaryFields, lastItem),
       isDone,
       totalCount,
     };
   }
 
   return {
-    items: sorted.slice(offset),
+    items: remaining,
     nextCursor: null,
     isDone: true,
     totalCount,
@@ -5819,8 +5947,61 @@ async function tryOpenBunSqlite(dbPath: string): Promise<SqlDatabaseLike | null>
   }
 }
 
+const SQLITE_WARNING_FILTER_SYMBOL = Symbol.for("andromedus.sqliteWarningFilterInstalled");
+
+function isNodeSqliteExperimentalWarning(warning: unknown, typeOrOptions?: unknown): boolean {
+  const message =
+    typeof warning === "string"
+      ? warning
+      : warning instanceof Error
+        ? warning.message
+        : "";
+  if (!message.includes("SQLite")) return false;
+
+  let warningType = "";
+  if (typeof typeOrOptions === "string") {
+    warningType = typeOrOptions;
+  } else if (
+    typeOrOptions &&
+    typeof typeOrOptions === "object" &&
+    "type" in typeOrOptions &&
+    typeof (typeOrOptions as { type?: unknown }).type === "string"
+  ) {
+    warningType = (typeOrOptions as { type: string }).type;
+  } else if (warning instanceof Error) {
+    warningType = warning.name;
+  }
+
+  return warningType === "ExperimentalWarning";
+}
+
+/**
+ * Suppresses Node 22's `ExperimentalWarning: SQLite is an experimental feature`
+ * banner without silencing any other Node warnings. Idempotent across calls.
+ */
+export function suppressNodeSqliteExperimentalWarning(): void {
+  if (typeof process === "undefined" || typeof process.emitWarning !== "function") {
+    return;
+  }
+  const proc = process as unknown as Record<symbol, unknown> & {
+    emitWarning: (...args: unknown[]) => void;
+  };
+  if (proc[SQLITE_WARNING_FILTER_SYMBOL]) {
+    return;
+  }
+  const originalEmitWarning = proc.emitWarning.bind(process);
+  proc.emitWarning = (...args: unknown[]) => {
+    if (isNodeSqliteExperimentalWarning(args[0], args[1])) {
+      return;
+    }
+    return originalEmitWarning(...args);
+  };
+  proc[SQLITE_WARNING_FILTER_SYMBOL] = true;
+}
+
 async function tryOpenNodeSqlite(dbPath: string): Promise<SqlDatabaseLike | null> {
   try {
+    suppressNodeSqliteExperimentalWarning();
     const specifier = "node:sqlite";
     const mod = (await import(specifier)) as {
       DatabaseSync?: new (path: string) => SqlDatabaseLike;

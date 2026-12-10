@@ -9,8 +9,18 @@ import {
   type BackendLiveBridge,
   type BackendReloadInfo,
 } from "./dev-functions.js";
-import { createDevStorage, type DevStorage } from "./dev-storage.js";
-import { applyRowDiffToCache, ROW_DIFF_EVENT, type RowDiffPayload } from "./reactivity.js";
+import {
+  createDevStorage,
+  suppressNodeSqliteExperimentalWarning,
+  type DevStorage,
+} from "./dev-storage.js";
+import {
+  applyRowDiffToCache,
+  applyRowDiffToPaginatedPages,
+  flattenPaginatedPages,
+  ROW_DIFF_EVENT,
+  type RowDiffPayload,
+} from "./reactivity.js";
 import {
   createFilterBuilder,
   createIndexRangeBuilder,
@@ -1555,6 +1565,180 @@ describe("Phase 4: Search, Vector Search, Storage, Schema History, Snapshots & E
       runtime.close();
       storage.close();
       rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
+  test("keyset pagination stays stable under head inserts, cursor-row deletes, and same-ms ties on SQLite and JSON", async () => {
+    const schema = defineSchema({
+      feed: defineTable({
+        roomId: v.string(),
+        body: v.string(),
+        rank: v.int(),
+      }).index("by_room", ["roomId"]),
+    });
+
+    for (const backend of ["sqlite", "json"] as const) {
+      const dir = mkdtempSync(join(tmpdir(), `andromedus-keyset-${backend}-`));
+      const storage = await createDevStorage({
+        dbPath: join(dir, "dev.db"),
+        backend,
+      });
+      try {
+        storage.appApplySchema(schema.toSnapshot());
+
+        // Seed 6 items with distinct descending ranks (10..60)
+        for (let i = 1; i <= 6; i += 1) {
+          storage.appInsert("feed", { roomId: "r1", body: `m${i}`, rank: i * 10 });
+        }
+
+        // Page 1 (desc by rank, limit 3) -> [m6, m5, m4]
+        const p1 = storage.appQuery("feed", {
+          order: { direction: "desc", field: "rank" },
+          limit: 3,
+        });
+        expect(p1.items.map((r) => r.body)).toEqual(["m6", "m5", "m4"]);
+        expect(p1.isDone).toBe(false);
+        expect(p1.nextCursor).not.toBeNull();
+
+        // Insert 2 brand-new items ahead of Page 1 BEFORE loading Page 2
+        storage.appInsert("feed", { roomId: "r1", body: "m7", rank: 70 });
+        storage.appInsert("feed", { roomId: "r1", body: "m8", rank: 80 });
+
+        // Page 2 using p1.nextCursor MUST return exact next 3 unseen items [m3, m2, m1]
+        // with zero overlap and zero under-fetch!
+        const p2 = storage.appQuery("feed", {
+          order: { direction: "desc", field: "rank" },
+          limit: 3,
+          cursor: p1.nextCursor,
+        });
+        expect(p2.items.map((r) => r.body)).toEqual(["m3", "m2", "m1"]);
+        expect(p2.isDone).toBe(true);
+        expect(p2.nextCursor).toBeNull();
+
+        // Delete the Page 1 boundary row (m4) and re-fetch Page 2 using the same cursor ->
+        // keyset cursor still starts cleanly at [m3, m2, m1] without skipping or crashing
+        storage.appDelete("feed", String(p1.items[2]!._id));
+        const p2AfterDelete = storage.appQuery("feed", {
+          order: { direction: "desc", field: "rank" },
+          limit: 3,
+          cursor: p1.nextCursor,
+        });
+        expect(p2AfterDelete.items.map((r) => r.body)).toEqual(["m3", "m2", "m1"]);
+        expect(p2AfterDelete.isDone).toBe(true);
+
+        // Same-millisecond / same-sort-key tie-breaker parity between storage and client row.diff
+        for (let i = 1; i <= 5; i += 1) {
+          storage.appInsert("feed", { roomId: "tie-room", body: `tie-${i}`, rank: 500 });
+        }
+
+        for (const direction of ["desc", "asc"] as const) {
+          const order = { direction, field: "rank" as const };
+          const allServer = storage.appQuery("feed", {
+            where: { roomId: "tie-room" },
+            order,
+          });
+          const ids = allServer.items.map((r) => String(r._id));
+          // With equal rank=500, _id tie-breaker is ALWAYS ascending for both asc & desc
+          expect(ids).toEqual([...ids].sort());
+
+          // Paginating 2 at a time across tied rows yields every row once in exact order
+          const collected: string[] = [];
+          let cursor: string | null = null;
+          for (let guard = 0; guard < 5; guard += 1) {
+            const page = storage.appQuery("feed", {
+              where: { roomId: "tie-room" },
+              order,
+              limit: 2,
+              cursor,
+            });
+            collected.push(...page.items.map((r) => String(r._id)));
+            cursor = page.nextCursor;
+            if (page.isDone) break;
+          }
+          expect(collected).toEqual(ids);
+
+          // Client-side applyRowDiffToCache and applyRowDiffToPaginatedPages match storage order 100%
+          const initial = allServer.items.slice(0, 3);
+          const remaining = allServer.items.slice(3);
+          const diff: RowDiffPayload = {
+            table: "feed",
+            mode: "row_list",
+            commitSeq: 1,
+            ops: remaining.map((row) => ({ op: "upsert" as const, id: String(row._id), row })),
+          };
+          const patched = applyRowDiffToCache(initial, diff, {
+            mode: "row_list",
+            table: "feed",
+            order,
+          });
+          expect(patched.handled).toBe(true);
+          if (patched.handled) {
+            expect((patched.next as Array<{ _id: string }>).map((r) => r._id)).toEqual(ids);
+          }
+
+          const paginatedDiff: RowDiffPayload = {
+            table: "feed",
+            mode: "row_paginated",
+            commitSeq: 2,
+            ops: remaining.map((row) => ({ op: "upsert" as const, id: String(row._id), row })),
+          };
+          const patchedPages = applyRowDiffToPaginatedPages(
+            [{ items: initial, nextCursor: null, isDone: true }],
+            paginatedDiff,
+            { order },
+          );
+          expect(patchedPages.handled).toBe(true);
+          if (patchedPages.handled) {
+            expect(
+              flattenPaginatedPages(patchedPages.pages).map((r) => String(r._id)),
+            ).toEqual(ids);
+          }
+        }
+      } finally {
+        storage.close();
+        rmSync(dir, { recursive: true, force: true });
+      }
+    }
+  });
+
+  test("suppressNodeSqliteExperimentalWarning filters only SQLite ExperimentalWarning", () => {
+    const sym = Symbol.for("andromedus.sqliteWarningFilterInstalled");
+    const proc = process as unknown as Record<symbol, unknown> & {
+      emitWarning: (...args: unknown[]) => void;
+    };
+    const prevEmit = proc.emitWarning;
+    const prevFlag = proc[sym];
+    const forwarded: unknown[][] = [];
+    try {
+      delete proc[sym];
+      proc.emitWarning = (...args: unknown[]) => {
+        forwarded.push(args);
+      };
+      suppressNodeSqliteExperimentalWarning();
+      // Calling twice must remain idempotent
+      suppressNodeSqliteExperimentalWarning();
+
+      process.emitWarning(
+        "SQLite is an experimental feature and might change at any time",
+        "ExperimentalWarning",
+      );
+      process.emitWarning(
+        "SQLite is an experimental feature",
+        { type: "ExperimentalWarning" },
+      );
+      process.emitWarning("Custom experimental feature", "ExperimentalWarning");
+      process.emitWarning("Deprecated API", "DeprecationWarning");
+
+      expect(forwarded).toHaveLength(2);
+      expect(forwarded[0]![0]).toBe("Custom experimental feature");
+      expect(forwarded[1]![0]).toBe("Deprecated API");
+    } finally {
+      proc.emitWarning = prevEmit;
+      if (prevFlag === undefined) {
+        delete proc[sym];
+      } else {
+        proc[sym] = prevFlag;
+      }
     }
   });
 });

@@ -45,6 +45,7 @@ import {
 import {
   createDevStorage,
   resolveJsonFallbackPath,
+  suppressNodeSqliteExperimentalWarning,
   type DevExportSnapshot,
 } from "./dev-storage.js";
 import {
@@ -93,7 +94,8 @@ export {
 const DEFAULT_EDGE_URL = "https://api.andromedus.dev";
 const DEFAULT_CONTROL_URL = "https://andromedus.dev";
 const CONSOLE_URL = "https://andromedus.dev";
-const CLI_VERSION = "0.5.0";
+const CLI_VERSION = "0.5.1";
+suppressNodeSqliteExperimentalWarning();
 
 const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 

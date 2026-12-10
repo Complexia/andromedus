@@ -1179,13 +1179,16 @@ function createTableQueryBuilder<TDoc extends Record<string, unknown>>(
     }
     if (initialPlan.order) {
       const mult = initialPlan.order.direction === "desc" ? -1 : 1;
-      const sortFields = initialPlan.order.field
-        ? [initialPlan.order.field, "_creationTime", "_id"]
-        : ["_creationTime", "_id"];
+      const primaryField = initialPlan.order.field ?? "_creationTime";
       docs = [...docs].sort((a, b) => {
-        for (const field of sortFields) {
-          const cmp = compareSortValues(getFieldPath(a, field), getFieldPath(b, field));
-          if (cmp !== 0) return cmp * mult;
+        const primary = compareSortValues(
+          getFieldPath(a, primaryField),
+          getFieldPath(b, primaryField),
+        );
+        if (primary !== 0) return primary * mult;
+        if (primaryField !== "_id") {
+          const tie = compareSortValues(a._id, b._id);
+          if (tie !== 0) return tie;
         }
         return 0;
       });
