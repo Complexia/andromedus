@@ -306,4 +306,46 @@ describe("API key verification, CORS origins, and HMAC webhooks", () => {
     expect(allowHeaders).toContain("X-Durango-Live-Key");
     expect(allowHeaders).toContain("X-Durango-Publishable-Key");
   });
+
+  test("JWKS force-refresh cooldown stops unknown-kid fetch amplification and blocks redirects", async () => {
+    clearJwksCache();
+    let fetchCount = 0;
+    let sawRedirectMode: string | undefined;
+    const jwksUrl = "https://idp.cooldown.test/.well-known/jwks.json";
+    const fakeFetch = (async (_url: string | URL | Request, init?: RequestInit) => {
+      fetchCount += 1;
+      sawRedirectMode = init?.redirect;
+      return new Response(JSON.stringify({ keys: [] }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }) as unknown as typeof fetch;
+
+    const authConfig: LiveProjectAuthConfig = {
+      mode: "jwks",
+      jwksUrl,
+      allowAnonymous: false,
+    };
+
+    const makeFakeRs256 = (kid: string) => {
+      const b64 = (obj: unknown) =>
+        Buffer.from(JSON.stringify(obj)).toString("base64url");
+      return `${b64({ alg: "RS256", typ: "JWT", kid })}.${b64({ sub: "u1", exp: 2_000_000_000 })}.AAAA`;
+    };
+
+    // 1st unknown kid: initial fetch + 1 rotation refresh (2 fetches total)
+    await expect(
+      verifyJwt(makeFakeRs256("missing-1"), { authConfig, signingSecret: "" }, { nowSec: 1_750_000_000, fetchImpl: fakeFetch }),
+    ).rejects.toThrow();
+    expect(fetchCount).toBe(2);
+    expect(sawRedirectMode).toBe("error");
+
+    // 10 more unknown-kid spam attempts within cooldown window trigger ZERO extra HTTP fetches
+    for (let i = 0; i < 10; i++) {
+      await expect(
+        verifyJwt(makeFakeRs256(`spam-${i}`), { authConfig, signingSecret: "" }, { nowSec: 1_750_000_005, fetchImpl: fakeFetch }),
+      ).rejects.toThrow();
+    }
+    expect(fetchCount).toBe(2);
+  });
 });

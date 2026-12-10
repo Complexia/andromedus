@@ -655,4 +655,21 @@ describe("Phase 4: Schema compatibility validation, search/vector DDL, vector si
     expect(ranked[0]!._id).toBe("2");
     expect(ranked[0]!._score).toBeGreaterThan(ranked[1]!._score);
   });
+
+  test("blocks WITH RECURSIVE CPU bombs and randomblob/zeroblob memory bombs", () => {
+    expectLiveError(
+      () =>
+        validateUserSqlQuery(
+          "WITH RECURSIVE c(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM c WHERE x < 1000000) SELECT COUNT(*) FROM c",
+          "read",
+        ),
+      "invalid",
+    );
+    expectLiveError(() => validateUserSqlQuery("SELECT hex(zeroblob(100000000))", "read"), "forbidden");
+    expectLiveError(() => validateUserSqlQuery("SELECT randomblob(100000000)", "read"), "forbidden");
+    expectLiveError(
+      () => validateUserSqlQuery("INSERT INTO todos (_id, title) VALUES ('1', hex(randomblob(50000000)))", "write"),
+      "forbidden",
+    );
+  });
 });

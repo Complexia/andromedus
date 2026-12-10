@@ -11,13 +11,33 @@ import {
 } from "./types";
 
 export const DEFAULT_CONFIG_CACHE_TTL_MS = 30_000;
+export const DEFAULT_NEGATIVE_CACHE_TTL_MS = 30_000;
+const MAX_CONFIG_CACHE_ENTRIES = 5_000;
 
 interface CacheEntry {
-  config: LiveProjectConfig;
+  config: LiveProjectConfig | null;
   fetchedAt: number;
+  ttlMs: number;
 }
 
 const projectConfigCache = new Map<string, CacheEntry>();
+
+function setConfigCacheEntry(slug: string, entry: CacheEntry, nowMs: number): void {
+  if (projectConfigCache.size >= MAX_CONFIG_CACHE_ENTRIES && !projectConfigCache.has(slug)) {
+    for (const [k, v] of projectConfigCache) {
+      if (nowMs - v.fetchedAt >= v.ttlMs) {
+        projectConfigCache.delete(k);
+      }
+    }
+    if (projectConfigCache.size >= MAX_CONFIG_CACHE_ENTRIES) {
+      const oldestKey = projectConfigCache.keys().next().value;
+      if (oldestKey !== undefined) {
+        projectConfigCache.delete(oldestKey);
+      }
+    }
+  }
+  projectConfigCache.set(slug, entry);
+}
 
 export function invalidateProjectConfig(slug?: string): void {
   if (slug && slug.trim().length > 0) {
@@ -175,14 +195,14 @@ export async function getProjectConfig(
 
   if (!opts?.bypassCache) {
     const cached = projectConfigCache.get(normalizedSlug);
-    if (cached && nowMs - cached.fetchedAt < ttlMs) {
+    if (cached && nowMs - cached.fetchedAt < cached.ttlMs) {
       return cached.config;
     }
   }
 
   const staticProject = lookupStaticProject(normalizedSlug, env.DURANGO_LIVE_STATIC_PROJECTS_JSON);
   if (staticProject) {
-    projectConfigCache.set(normalizedSlug, { config: staticProject, fetchedAt: nowMs });
+    setConfigCacheEntry(normalizedSlug, { config: staticProject, fetchedAt: nowMs, ttlMs }, nowMs);
     return staticProject;
   }
 
@@ -212,6 +232,11 @@ export async function getProjectConfig(
   }
 
   if (res.status === 404) {
+    setConfigCacheEntry(
+      normalizedSlug,
+      { config: null, fetchedAt: nowMs, ttlMs: Math.min(ttlMs, DEFAULT_NEGATIVE_CACHE_TTL_MS) },
+      nowMs,
+    );
     return null;
   }
   if (!res.ok) {
@@ -231,6 +256,6 @@ export async function getProjectConfig(
       : (data as Record<string, unknown>);
 
   const config = normalizeProjectConfig(rawProject);
-  projectConfigCache.set(normalizedSlug, { config, fetchedAt: nowMs });
+  setConfigCacheEntry(normalizedSlug, { config, fetchedAt: nowMs, ttlMs }, nowMs);
   return config;
 }

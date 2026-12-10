@@ -765,4 +765,51 @@ describe("Abuse protection, quotas, SSRF blocking, and expiry self-destruct", ()
     expect(res).toEqual({ ran: 0, succeeded: 0, failed: 0 });
     expect(h.getAlarmAt()).toBeNull();
   });
+
+  test("counts pending multipart bytes across concurrent uploads, caps open multiparts, and enforces WS frame rate limit", async () => {
+    const h = createHarness({
+      isAnonymous: true,
+      limits: { maxStorageBytes: 100 },
+    });
+
+    // Anonymous sandbox allows at most 2 concurrent open multipart uploads
+    const mp1 = await h.core.storageCreateMultipart({ contentType: "application/octet-stream" });
+    const mp2 = await h.core.storageCreateMultipart({ contentType: "application/octet-stream" });
+    await expect(
+      h.core.storageCreateMultipart({ contentType: "application/octet-stream" }),
+    ).rejects.toThrow(/Too many concurrent open multipart uploads/i);
+
+    // Upload 60 bytes to mp1, then 50 bytes to mp2 -> combined 110 > 100 rejected with 429
+    await h.core.storageUploadMultipartPart({
+      uploadId: mp1.uploadId,
+      partNumber: 1,
+      bytes: new Uint8Array(60),
+    });
+    await expect(
+      h.core.storageUploadMultipartPart({
+        uploadId: mp2.uploadId,
+        partNumber: 1,
+        bytes: new Uint8Array(50),
+      }),
+    ).rejects.toThrow(/storage quota exceeded/i);
+
+    // Expired multiparts are cleaned up automatically on alarm
+    h.advance(25 * 60 * 60 * 1000);
+    await h.core.runAlarm();
+    // Can now open a fresh multipart upload
+    const mp3 = await h.core.storageCreateMultipart({ contentType: "application/octet-stream" });
+    expect(mp3.uploadId).toBeTruthy();
+
+    // Per-socket WebSocket message rate limit (60 frames / 10s, disconnect > 180)
+    const ws = h.connect({ id: "flooder" });
+    ws.clear();
+    for (let i = 0; i < 65; i++) {
+      await h.core.onMessage(ws, JSON.stringify({ type: "ping" }));
+    }
+    expect(ws.messages().some((m) => m.type === "error" && m.code === "limit_exceeded")).toBe(true);
+    for (let i = 0; i < 125; i++) {
+      await h.core.onMessage(ws, JSON.stringify({ type: "ping" }));
+    }
+    expect(ws.closed).toBe(true);
+  });
 });

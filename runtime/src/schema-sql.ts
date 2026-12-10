@@ -1297,6 +1297,14 @@ const FORBIDDEN_KEYWORDS = new Set([
   "TRIGGER",
   "ANALYZE",
   "LOAD_EXTENSION",
+  "RECURSIVE",
+]);
+
+const FORBIDDEN_SQL_FUNCTIONS = new Set([
+  "randomblob",
+  "zeroblob",
+  "load_extension",
+  "fts3_tokenizer",
 ]);
 
 const FORBIDDEN_LEADING_KEYWORDS = new Set([
@@ -1637,7 +1645,8 @@ export function validateUserSqlQuery(sql: string, mode: SqlValidationMode): Vali
   }
 
   // Check forbidden DDL/admin keywords and unambiguous internal table prefixes anywhere
-  for (const tok of tokens) {
+  for (let i = 0; i < tokens.length; i++) {
+    const tok = tokens[i]!;
     if (tok.type === "word") {
       const upper = tok.value.toUpperCase();
       if (FORBIDDEN_KEYWORDS.has(upper)) {
@@ -1646,6 +1655,14 @@ export function validateUserSqlQuery(sql: string, mode: SqlValidationMode): Vali
     }
     if (tok.type === "word" || tok.type === "ident") {
       const lower = tok.value.toLowerCase();
+      const nextTok = tokens[i + 1];
+      if (nextTok?.type === "punct" && nextTok.value === "(" && FORBIDDEN_SQL_FUNCTIONS.has(lower)) {
+        throw new LiveError(
+          "forbidden",
+          `SQL function ${JSON.stringify(tok.value)} is not allowed in user queries.`,
+          403,
+        );
+      }
       for (const prefix of INTERNAL_TABLE_PREFIXES_ANYWHERE) {
         if (lower.startsWith(prefix)) {
           throw new LiveError(

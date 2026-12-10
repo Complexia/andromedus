@@ -118,10 +118,65 @@ export function parseProjectRoute(url: URL, liveDomain?: string): ParsedProjectR
 }
 
 const RATE_LIMIT_WINDOW_MS = 60_000;
+const UNKNOWN_SLUG_LIMIT_PER_MIN = 60;
+const DEFAULT_MAX_JSON_BODY_BYTES = 1024 * 1024;
+const MAX_JSON_BODY_CEILING_BYTES = 4 * 1024 * 1024;
+const MAX_SINGLE_UPLOAD_BYTES = 50 * 1024 * 1024;
 const projectRateWindows = new Map<string, { windowStart: number; count: number }>();
+const unknownSlugRateWindows = new Map<string, { windowStart: number; count: number }>();
 
 export function resetProjectRateLimits(): void {
   projectRateWindows.clear();
+  unknownSlugRateWindows.clear();
+}
+
+function maxJsonBytesForProject(project?: LiveProjectConfig): number {
+  if (!project) return DEFAULT_MAX_JSON_BODY_BYTES;
+  return Math.min(MAX_JSON_BODY_CEILING_BYTES, Math.max(256 * 1024, project.limits.maxPayloadBytes * 4));
+}
+
+function extractEdgeClientIp(request: Request): string {
+  const cf = request.headers.get("cf-connecting-ip")?.trim();
+  if (cf) return cf.toLowerCase();
+  const real = request.headers.get("x-real-ip")?.trim();
+  if (real) return real.toLowerCase();
+  const xff = request.headers.get("x-forwarded-for");
+  if (xff) {
+    const first = xff.split(",")[0]?.trim();
+    if (first) return first.toLowerCase();
+  }
+  return "unknown";
+}
+
+function checkUnknownSlugRateLimit(
+  clientIp: string,
+  nowMs: number,
+): { allowed: true } | { allowed: false; retryAfterSeconds: number } {
+  const existing = unknownSlugRateWindows.get(clientIp);
+  if (!existing || nowMs - existing.windowStart >= RATE_LIMIT_WINDOW_MS) {
+    if (unknownSlugRateWindows.size > 10_000) {
+      for (const [k, v] of unknownSlugRateWindows) {
+        if (nowMs - v.windowStart >= RATE_LIMIT_WINDOW_MS) {
+          unknownSlugRateWindows.delete(k);
+        }
+      }
+    }
+    return { allowed: true };
+  }
+  if (existing.count >= UNKNOWN_SLUG_LIMIT_PER_MIN) {
+    const retryAfterSeconds = Math.max(1, Math.ceil((existing.windowStart + RATE_LIMIT_WINDOW_MS - nowMs) / 1000));
+    return { allowed: false, retryAfterSeconds };
+  }
+  return { allowed: true };
+}
+
+function recordUnknownSlugMiss(clientIp: string, nowMs: number): void {
+  const existing = unknownSlugRateWindows.get(clientIp);
+  if (!existing || nowMs - existing.windowStart >= RATE_LIMIT_WINDOW_MS) {
+    unknownSlugRateWindows.set(clientIp, { windowStart: nowMs, count: 1 });
+  } else {
+    existing.count += 1;
+  }
 }
 
 function checkProjectRateLimit(
@@ -201,8 +256,58 @@ function extractWsCredentials(request: Request, url: URL): {
   return { publishableKey, token, offeredV1Subprotocol };
 }
 
-async function readOptionalJsonObject(request: Request): Promise<Record<string, unknown>> {
-  const text = await request.text();
+async function readBoundedText(request: Request, maxBytes: number): Promise<string> {
+  const contentLength = request.headers.get("content-length");
+  if (contentLength) {
+    const parsed = Number(contentLength);
+    if (Number.isFinite(parsed) && parsed > maxBytes) {
+      throw new LiveError(
+        "payload_too_large",
+        `Request body (${parsed} bytes) exceeds maximum allowed size (${maxBytes} bytes).`,
+        413,
+      );
+    }
+  }
+  if (!request.body) {
+    return "";
+  }
+  const reader = request.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        throw new LiveError(
+          "payload_too_large",
+          `Request body exceeds maximum allowed size (${maxBytes} bytes).`,
+          413,
+        );
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  if (total === 0) return "";
+  const combined = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    combined.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new TextDecoder().decode(combined);
+}
+
+async function readOptionalJsonObject(
+  request: Request,
+  maxBytes = DEFAULT_MAX_JSON_BODY_BYTES,
+): Promise<Record<string, unknown>> {
+  const text = await readBoundedText(request, maxBytes);
   if (!text.trim()) return {};
   let parsed: unknown;
   try {
@@ -606,6 +711,20 @@ export async function handleWorkerFetch(
     return jsonWithCors({ error: "not_found", message: "Route not found." }, 404);
   }
 
+  const clientIp = extractEdgeClientIp(request);
+  const unknownCheck = checkUnknownSlugRateLimit(clientIp, now());
+  if (!unknownCheck.allowed) {
+    return jsonWithCors(
+      {
+        error: "limit_exceeded",
+        message: "Too many requests for unknown projects. Retry shortly.",
+      },
+      429,
+      undefined,
+      { "retry-after": String(unknownCheck.retryAfterSeconds) },
+    );
+  }
+
   let project: LiveProjectConfig | null;
   try {
     project = await getProjectConfig(route.slug, env, { fetchImpl, now });
@@ -617,6 +736,7 @@ export async function handleWorkerFetch(
   }
 
   if (!project) {
+    recordUnknownSlugMiss(clientIp, now());
     return jsonWithCors({ error: "not_found", message: `Project ${JSON.stringify(route.slug)} not found.` }, 404);
   }
 
@@ -775,6 +895,15 @@ export async function handleWorkerFetch(
   try {
     // POST /storage/upload (?token=... OR server API key; streams raw binary body to DO)
     if (route.subpath === "/storage/upload" && request.method === "POST") {
+      const contentLen = Number(request.headers.get("content-length"));
+      const maxUploadBytes = Math.min(MAX_SINGLE_UPLOAD_BYTES, project.limits.maxStorageBytes);
+      if (Number.isFinite(contentLen) && contentLen > maxUploadBytes) {
+        throw new LiveError(
+          "payload_too_large",
+          `Upload size (${contentLen} bytes) exceeds maximum allowed upload size (${maxUploadBytes} bytes).`,
+          413,
+        );
+      }
       const hub = resolveHubName({
         hub: url.searchParams.get("hub"),
         shardKey: url.searchParams.get("shardKey"),
@@ -1131,6 +1260,15 @@ export async function handleWorkerFetch(
 
     const mpPartMatch = /^\/storage\/multipart\/([^/]+)\/part\/(\d+)$/.exec(route.subpath);
     if (mpPartMatch && request.method === "PUT") {
+      const contentLen = Number(request.headers.get("content-length"));
+      const maxPartBytes = Math.min(MAX_SINGLE_UPLOAD_BYTES, project.limits.maxStorageBytes);
+      if (Number.isFinite(contentLen) && contentLen > maxPartBytes) {
+        throw new LiveError(
+          "payload_too_large",
+          `Multipart part size (${contentLen} bytes) exceeds maximum allowed size (${maxPartBytes} bytes).`,
+          413,
+        );
+      }
       const uploadId = decodeURIComponent(mpPartMatch[1]!);
       const partNumber = mpPartMatch[2]!;
       const hub = resolveHubName({

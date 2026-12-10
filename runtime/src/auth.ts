@@ -122,9 +122,12 @@ interface CachedJwks {
   keys: JwkEntry[];
   imported: Map<string, CryptoKey>;
   fetchedAt: number;
+  lastForceRefreshAt: number;
 }
 
 const JWKS_CACHE_TTL_MS = 5 * 60_000;
+const JWKS_FORCE_REFRESH_COOLDOWN_MS = 30_000;
+const MAX_JWKS_CACHE_ENTRIES = 1_000;
 const jwksCache = new Map<string, CachedJwks>();
 
 export function clearJwksCache(url?: string): void {
@@ -143,12 +146,21 @@ async function fetchJwks(
   if (!opts.forceRefresh && existing && opts.nowMs - existing.fetchedAt < JWKS_CACHE_TTL_MS) {
     return existing;
   }
+  if (
+    opts.forceRefresh &&
+    existing &&
+    existing.lastForceRefreshAt > 0 &&
+    opts.nowMs - existing.lastForceRefreshAt < JWKS_FORCE_REFRESH_COOLDOWN_MS
+  ) {
+    return existing;
+  }
 
   let res: Response;
   try {
     res = await opts.fetchImpl(jwksUrl, {
       method: "GET",
       headers: { accept: "application/json" },
+      redirect: "error",
     });
   } catch (err) {
     throw new LiveError(
@@ -173,10 +185,18 @@ async function fetchJwks(
     throw new LiveError("unavailable", "JWKS response is missing a valid keys array.", 503);
   }
 
+  if (jwksCache.size >= MAX_JWKS_CACHE_ENTRIES && !jwksCache.has(jwksUrl)) {
+    const oldestKey = jwksCache.keys().next().value;
+    if (oldestKey !== undefined) {
+      jwksCache.delete(oldestKey);
+    }
+  }
+
   const entry: CachedJwks = {
     keys: body.keys as JwkEntry[],
     imported: new Map(),
     fetchedAt: opts.nowMs,
+    lastForceRefreshAt: opts.forceRefresh ? opts.nowMs : (existing?.lastForceRefreshAt ?? 0),
   };
   jwksCache.set(jwksUrl, entry);
   return entry;

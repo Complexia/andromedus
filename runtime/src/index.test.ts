@@ -3361,4 +3361,79 @@ describe("Edge abuse hardening: bounded sharding, rate limits, sandbox storage c
     const inst = mockNs.getInstance("proj:proj_purge_me:hub:global");
     expect(inst.core.stateGet("secret")).toBeNull();
   });
+
+  test("negative-caches 404 unknown slugs, rate-limits unknown-slug floods per IP, and rejects oversized JSON bodies", async () => {
+    resetProjectRateLimits();
+    invalidateProjectConfig();
+    const nowMs = 1_750_000_000_000;
+    let controlPlaneCalls = 0;
+    const fakeFetch = (async () => {
+      controlPlaneCalls += 1;
+      return new Response(JSON.stringify({ error: "not_found" }), { status: 404 });
+    }) as unknown as typeof fetch;
+
+    const mockNs = createMockLiveHubNamespace({ now: () => nowMs });
+    const env: LiveEnv = {
+      LIVE_HUB: mockNs.namespace,
+      DURANGO_CONTROL_PLANE_URL: "https://control.test",
+      DURANGO_CONTROL_PLANE_SECRET: "cp_sec",
+      LIVE_DOMAIN: "api.andromedus.dev",
+    };
+
+    // Repeated hits for the same nonexistent slug only call the control plane ONCE (404 negative cache)
+    for (let i = 0; i < 5; i++) {
+      const r = await handleWorkerFetch(
+        new Request("https://api.andromedus.dev/v1/projects/no-such-slug/stats", {
+          headers: { "cf-connecting-ip": "198.51.100.10" },
+        }),
+        env,
+        { fetchImpl: fakeFetch, now: () => nowMs },
+      );
+      expect(r.status).toBe(404);
+    }
+    expect(controlPlaneCalls).toBe(1);
+
+    // Flooding 65 distinct unknown slugs from one IP trips the unknown-slug IP rate limit (429)
+    let got429 = false;
+    for (let i = 0; i < 65; i++) {
+      const r = await handleWorkerFetch(
+        new Request(`https://api.andromedus.dev/v1/projects/missing-${i}/stats`, {
+          headers: { "cf-connecting-ip": "198.51.100.20" },
+        }),
+        env,
+        { fetchImpl: fakeFetch, now: () => nowMs },
+      );
+      if (r.status === 429) {
+        got429 = true;
+        expect(r.headers.get("retry-after")).toBeTruthy();
+        break;
+      }
+    }
+    expect(got429).toBe(true);
+
+    // Oversized JSON body rejected with 413 payload_too_large before hitting DO
+    const { config, serverKey } = await makeProjectConfig({
+      id: "proj_big_body",
+      slug: "big-body",
+      limits: resolveProjectLimits("free", { maxPayloadBytes: 64 * 1024 }),
+    });
+    const envWithProj: LiveEnv = {
+      LIVE_HUB: mockNs.namespace,
+      DURANGO_LIVE_STATIC_PROJECTS_JSON: JSON.stringify([config]),
+      LIVE_DOMAIN: "api.andromedus.dev",
+    };
+    const oversized = await handleWorkerFetch(
+      new Request("https://api.andromedus.dev/v1/projects/big-body/publish", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${serverKey}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ topic: "t", event: "e", payload: "x".repeat(1_200_000) }),
+      }),
+      envWithProj,
+      { now: () => nowMs },
+    );
+    expect(oversized.status).toBe(413);
+  });
 });

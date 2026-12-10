@@ -1182,6 +1182,7 @@ export class StandaloneLiveHubCore {
   private context: LiveHubRuntimeContext;
   private schemaInitialized = false;
   private activeLogMeta: { userId?: string | null; impersonated?: boolean } | null = null;
+  private readonly wsMsgWindows = new Map<string, { windowStart: number; count: number }>();
 
   constructor(deps: StandaloneHubCoreDeps) {
     this.sql = deps.sql;
@@ -2058,6 +2059,35 @@ export class StandaloneLiveHubCore {
     const att = ws.getAttachment();
     if (!att) return;
 
+    // Per-socket WebSocket message rate limit (60 frames / 10s; disconnect at 3x burst)
+    const wsNow = this.now();
+    const WS_MSG_WINDOW_MS = 10_000;
+    const WS_MSG_LIMIT = 60;
+    let wsWindow = this.wsMsgWindows.get(att.connId);
+    if (!wsWindow || wsNow - wsWindow.windowStart >= WS_MSG_WINDOW_MS) {
+      wsWindow = { windowStart: wsNow, count: 1 };
+      this.wsMsgWindows.set(att.connId, wsWindow);
+    } else {
+      wsWindow.count += 1;
+      if (wsWindow.count > WS_MSG_LIMIT * 3) {
+        this.wsMsgWindows.delete(att.connId);
+        try {
+          ws.close(1008, "WebSocket message rate limit exceeded");
+        } catch {
+          // Ignore closed socket
+        }
+        return;
+      }
+      if (wsWindow.count > WS_MSG_LIMIT) {
+        this.send(ws, {
+          type: "error",
+          code: "limit_exceeded",
+          message: `WebSocket message rate limit exceeded (max ${WS_MSG_LIMIT} frames per 10s).`,
+        });
+        return;
+      }
+    }
+
     if (msg.type === "ping") {
       this.send(ws, { type: "pong", ts: this.now() });
       return;
@@ -2307,6 +2337,7 @@ export class StandaloneLiveHubCore {
   onDisconnect(ws: LiveSocketHandle): void {
     const att = ws.getAttachment();
     if (!att) return;
+    this.wsMsgWindows.delete(att.connId);
     let attachmentDirty = false;
     if (typeof att.connectedAt === "number" && Number.isFinite(att.connectedAt)) {
       const elapsedSec = Math.max(0, (this.now() - att.connectedAt) / 1000);
@@ -2657,6 +2688,11 @@ export class StandaloneLiveHubCore {
     )[0];
     if (typeof wfWaitRow?.next_run === "number") candidates.push(wfWaitRow.next_run);
 
+    const mpExpireRow = this.sql.exec<{ next_run: number | null }>(
+      `SELECT MIN(expires_at) AS next_run FROM _live_storage_multiparts`,
+    )[0];
+    if (typeof mpExpireRow?.next_run === "number") candidates.push(mpExpireRow.next_run);
+
     if (this.context.isAnonymous && this.context.expiresAt) {
       const expiresAtMs = Date.parse(this.context.expiresAt);
       if (Number.isFinite(expiresAtMs)) {
@@ -2698,10 +2734,11 @@ export class StandaloneLiveHubCore {
     headers.set(LEGACY_WEBHOOK_SIGNATURE_HEADER, signed.header);
     headers.set(LEGACY_WEBHOOK_TIMESTAMP_HEADER, signed.timestamp);
 
-    return this.fetchImpl(webhookUrl, {
+    return this.fetchImpl(validatedUrl, {
       method: "POST",
       headers,
       body,
+      redirect: "error",
     });
   }
 
@@ -3010,6 +3047,8 @@ export class StandaloneLiveHubCore {
     ran += workflowStats.ran;
     succeeded += workflowStats.succeeded;
     failed += workflowStats.failed;
+
+    await this.pruneExpiredMultiparts();
 
     await this.syncAlarm();
     return { ran, succeeded, failed };
@@ -4437,6 +4476,7 @@ export class StandaloneLiveHubCore {
         method: "POST",
         headers,
         body: bodyText,
+        redirect: "error",
       });
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
@@ -5409,8 +5449,62 @@ export class StandaloneLiveHubCore {
     return Number(row?.total ?? 0) || 0;
   }
 
-  private assertStorageQuota(incomingBytes: number): void {
-    const used = this.getUsedStorageBytes();
+  private getPendingMultipartBytes(exclude?: { uploadId: string; partNumber: number }): number {
+    const rows = this.sql.exec<{ upload_id: string; parts_json: string }>(
+      `SELECT upload_id, parts_json FROM _live_storage_multiparts WHERE expires_at > ?`,
+      this.now(),
+    );
+    let total = 0;
+    for (const row of rows) {
+      const parts = safeParseJson<Array<{ partNumber: number; sizeBytes: number }>>(row.parts_json, []);
+      for (const p of parts) {
+        if (exclude && row.upload_id === exclude.uploadId && p.partNumber === exclude.partNumber) {
+          continue;
+        }
+        if (typeof p.sizeBytes === "number" && Number.isFinite(p.sizeBytes) && p.sizeBytes > 0) {
+          total += p.sizeBytes;
+        }
+      }
+    }
+    return total;
+  }
+
+  private async pruneExpiredMultiparts(): Promise<number> {
+    const now = this.now();
+    const expired = this.sql.exec<{
+      upload_id: string;
+      storage_backend: string;
+      r2_key: string | null;
+      r2_upload_id: string | null;
+    }>(
+      `SELECT upload_id, storage_backend, r2_key, r2_upload_id FROM _live_storage_multiparts WHERE expires_at <= ?`,
+      now,
+    );
+    for (const mp of expired) {
+      if (mp.storage_backend === "r2" && this.storageBucket && mp.r2_key && mp.r2_upload_id) {
+        try {
+          const r2Mpu = this.storageBucket.resumeMultipartUpload(mp.r2_key, mp.r2_upload_id);
+          await r2Mpu.abort();
+        } catch {
+          // Best-effort abort of expired R2 multipart upload
+        }
+      }
+      this.sql.exec(`DELETE FROM _live_storage_multipart_parts WHERE upload_id = ?`, mp.upload_id);
+      this.sql.exec(`DELETE FROM _live_storage_multiparts WHERE upload_id = ?`, mp.upload_id);
+    }
+    return expired.length;
+  }
+
+  private assertStorageQuota(
+    incomingBytes: number,
+    options?: { excludeMultipartPart?: { uploadId: string; partNumber: number }; includePendingMultiparts?: boolean },
+  ): void {
+    const completedUsed = this.getUsedStorageBytes();
+    const pendingUsed =
+      options?.includePendingMultiparts === false
+        ? 0
+        : this.getPendingMultipartBytes(options?.excludeMultipartPart);
+    const used = completedUsed + pendingUsed;
     const limit = this.context.limits.maxStorageBytes;
     if (used + incomingBytes > limit) {
       throw new LiveError(
@@ -5597,6 +5691,7 @@ export class StandaloneLiveHubCore {
       throw new LiveError("unauthorized", "Signed upload token or server API key required.", 401);
     }
 
+    this.consumeMonthlyEvents(1);
     this.assertStorageQuota(input.bytes.byteLength);
 
     const sha256 = await sha256HexBytes(input.bytes);
@@ -5846,7 +5941,18 @@ export class StandaloneLiveHubCore {
     metadata?: Record<string, unknown>;
     ownerId?: string;
   }): Promise<StorageMultipartCreateResult> {
-    const used = this.getUsedStorageBytes();
+    await this.pruneExpiredMultiparts();
+    const maxOpenMultiparts = this.context.isAnonymous ? 2 : 10;
+    const openCount =
+      this.sql.exec<{ c: number }>(`SELECT COUNT(*) AS c FROM _live_storage_multiparts`)[0]?.c ?? 0;
+    if (openCount >= maxOpenMultiparts) {
+      throw new LiveError(
+        "limit_exceeded",
+        `Too many concurrent open multipart uploads in this hub (max ${maxOpenMultiparts}). Complete or abort existing uploads first.`,
+        429,
+      );
+    }
+    const used = this.getUsedStorageBytes() + this.getPendingMultipartBytes();
     if (used >= this.context.limits.maxStorageBytes) {
       throw new LiveError(
         "limit_exceeded",
@@ -5854,6 +5960,7 @@ export class StandaloneLiveHubCore {
         429,
       );
     }
+    this.consumeMonthlyEvents(1);
 
     const contentType =
       typeof input.contentType === "string" && input.contentType.trim().length > 0
@@ -5900,6 +6007,7 @@ export class StandaloneLiveHubCore {
       expiresAt,
       now,
     );
+    await this.syncAlarm();
 
     return { uploadId, contentType, access, expiresAt };
   }
@@ -5936,10 +6044,9 @@ export class StandaloneLiveHubCore {
       mp.parts_json,
       [],
     );
-    const otherPartsBytes = existingParts
-      .filter((p) => p.partNumber !== input.partNumber)
-      .reduce((acc, p) => acc + p.sizeBytes, 0);
-    this.assertStorageQuota(otherPartsBytes + input.bytes.byteLength);
+    this.assertStorageQuota(input.bytes.byteLength, {
+      excludeMultipartPart: { uploadId: mp.upload_id, partNumber: input.partNumber },
+    });
 
     let etag: string;
     if (mp.storage_backend === "r2" && this.storageBucket && mp.r2_key && mp.r2_upload_id) {
@@ -6022,7 +6129,7 @@ export class StandaloneLiveHubCore {
         throw new LiveError("invalid", "Cannot complete multipart upload with zero parts.");
       }
       const totalSize = storedParts.reduce((acc, p) => acc + p.sizeBytes, 0);
-      this.assertStorageQuota(totalSize);
+      this.assertStorageQuota(totalSize, { includePendingMultiparts: false });
 
       const r2Mpu = this.storageBucket.resumeMultipartUpload(mp.r2_key, mp.r2_upload_id);
       const completed = await r2Mpu.complete(selectedParts);
@@ -6305,8 +6412,16 @@ export class StandaloneLiveHubCore {
         const normalizedParams = this.normalizeSqlParams(params);
         try {
           const rows = this.sql.exec<Record<string, unknown>>(validated.sql, ...normalizedParams);
+          if (rows.length > 5_000) {
+            throw new LiveError(
+              "payload_too_large",
+              `SQL query returned ${rows.length} rows, exceeding the maximum allowed per query (5000). Add a LIMIT clause.`,
+              413,
+            );
+          }
           return { rows, tables: validated.tables };
         } catch (err) {
+          if (err instanceof LiveError) throw err;
           const message = err instanceof Error ? err.message : String(err);
           throw new LiveError("invalid", `SQL query error: ${message}`);
         }
@@ -6768,8 +6883,7 @@ export class StandaloneLiveHubCore {
       throw new LiveError("invalid", `db/mutate exceeds max statements per call (${MAX_DB_MUTATE_STATEMENTS}).`);
     }
     this.consumeMonthlyEvents(1);
-    this.assertDatabaseStorageBudget();
-
+    let estimatedIncomingBytes = 0;
     const prepared: Array<{ sql: string; params: unknown[]; tables: string[]; mutatedTables: string[] }> = [];
     for (let i = 0; i < statements.length; i++) {
       const entry = statements[i];
@@ -6778,6 +6892,12 @@ export class StandaloneLiveHubCore {
       }
       const validated = validateUserSqlQuery(entry.sql, "write");
       const params = this.normalizeSqlParams(entry.params);
+      estimatedIncomingBytes += validated.sql.length;
+      for (const p of params) {
+        if (typeof p === "string") estimatedIncomingBytes += p.length;
+        else if (p instanceof Uint8Array) estimatedIncomingBytes += p.byteLength;
+        else if (p !== null && p !== undefined) estimatedIncomingBytes += 16;
+      }
       prepared.push({
         sql: validated.sql,
         params,
@@ -6785,6 +6905,7 @@ export class StandaloneLiveHubCore {
         mutatedTables: validated.mutatedTables,
       });
     }
+    this.assertDatabaseStorageBudget(estimatedIncomingBytes);
 
     const extraTables: string[] = [];
     if (invalidateTables !== undefined) {
@@ -7587,8 +7708,57 @@ export class StandaloneLiveHubCore {
     }
   }
 
+  private async readBoundedBytes(request: Request, maxBytes: number): Promise<Uint8Array> {
+    const contentLength = request.headers.get("content-length");
+    if (contentLength) {
+      const parsed = Number(contentLength);
+      if (Number.isFinite(parsed) && parsed > maxBytes) {
+        throw new LiveError(
+          "payload_too_large",
+          `Request body (${parsed} bytes) exceeds maximum allowed size (${maxBytes} bytes).`,
+          413,
+        );
+      }
+    }
+    if (!request.body) {
+      return new Uint8Array(0);
+    }
+    const reader = request.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value) continue;
+        total += value.byteLength;
+        if (total > maxBytes) {
+          await reader.cancel().catch(() => {});
+          throw new LiveError(
+            "payload_too_large",
+            `Request body exceeds maximum allowed size (${maxBytes} bytes).`,
+            413,
+          );
+        }
+        chunks.push(value);
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    if (total === 0) return new Uint8Array(0);
+    const combined = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) {
+      combined.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    return combined;
+  }
+
   private async readJsonBody<T>(request: Request, fallback?: T): Promise<T> {
-    const text = await request.text();
+    const maxJsonBytes = Math.min(4 * 1024 * 1024, Math.max(256 * 1024, this.context.limits.maxPayloadBytes * 4));
+    const bytes = await this.readBoundedBytes(request, maxJsonBytes);
+    const text = bytes.byteLength > 0 ? textDecoder.decode(bytes) : "";
     if (!text.trim()) {
       if (fallback !== undefined) return fallback;
       throw new LiveError("invalid", "Expected JSON request body.");
@@ -7882,7 +8052,8 @@ export class StandaloneLiveHubCore {
         const token = url.searchParams.get("token");
         const accessParam = url.searchParams.get("access");
         const ownerIdParam = url.searchParams.get("ownerId") ?? undefined;
-        const bytes = new Uint8Array(await request.arrayBuffer());
+        const maxUploadBytes = Math.min(50 * 1024 * 1024, this.context.limits.maxStorageBytes);
+        const bytes = await this.readBoundedBytes(request, maxUploadBytes);
         const file = await this.storageHandleSignedUpload({
           token,
           isSecretAuthed,
@@ -7918,7 +8089,8 @@ export class StandaloneLiveHubCore {
       if (multipartPartMatch && request.method === "PUT") {
         const uploadId = decodeURIComponent(multipartPartMatch[1]!);
         const partNumber = Number(multipartPartMatch[2]);
-        const bytes = new Uint8Array(await request.arrayBuffer());
+        const maxPartBytes = Math.min(50 * 1024 * 1024, this.context.limits.maxStorageBytes);
+        const bytes = await this.readBoundedBytes(request, maxPartBytes);
         return jsonResponse(await this.storageUploadMultipartPart({ uploadId, partNumber, bytes }));
       }
 
