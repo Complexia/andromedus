@@ -1,6 +1,11 @@
 import { describe, expect, test } from "bun:test";
-import { resolveProjectLimits, TIER_LIMIT_PRESETS } from "./limits";
-import { projectHubObjectName, resolveHubName } from "./sharding";
+import { resolveProjectLimits, SANDBOX_MAX_STORAGE_BYTES, TIER_LIMIT_PRESETS } from "./limits";
+import {
+  listPossibleProjectHubs,
+  projectHubObjectName,
+  resolveBoundedHubForKey,
+  resolveHubName,
+} from "./sharding";
 
 describe("Multi-tenant DO isolation & deterministic sharding", () => {
   test("strictly isolates project Durable Object names", () => {
@@ -60,14 +65,25 @@ describe("Multi-tenant DO isolation & deterministic sharding", () => {
     });
     expect(manual).toBe("global");
 
-    // Explicit hub validated & shard index checked against maxShards
-    expect(resolveHubName({ hub: "room:vip", maxShards: 4 })).toBe("room:vip");
+    // Explicit hub validated, custom hub names deterministically bounded to maxShards,
+    // and explicit shard-<N> index checked against maxShards
+    expect(resolveHubName({ hub: "room:vip", maxShards: 4 })).toMatch(/^shard-[0-3]$/);
+    expect(resolveHubName({ hub: "room:vip", maxShards: 1 })).toBe("global");
+    expect(resolveHubName({ hub: "global", maxShards: 4 })).toBe("global");
     expect(resolveHubName({ hub: "shard-3", maxShards: 4 })).toBe("shard-3");
     expect(() => resolveHubName({ hub: "shard-4", maxShards: 4 })).toThrow(/maxShards/);
+
+    // Bounded key helper & enumerable shard list for full storage purge
+    expect(resolveBoundedHubForKey("wf:abc", 1)).toBe("global");
+    expect(resolveBoundedHubForKey("wf:abc", 4)).toMatch(/^shard-[0-3]$/);
+    expect(listPossibleProjectHubs(1)).toEqual(["global"]);
+    expect(listPossibleProjectHubs(3)).toEqual(["global", "shard-0", "shard-1", "shard-2"]);
   });
 
   test("tier presets match Free, Pro, and Scale specifications", () => {
-    const GIB = 1024 * 1024 * 1024;
+    const MIB = 1024 * 1024;
+    const GIB = 1024 * MIB;
+    expect(SANDBOX_MAX_STORAGE_BYTES).toBe(25 * MIB);
     expect(TIER_LIMIT_PRESETS.free).toEqual({
       maxConnectionsPerProject: 50,
       monthlyEvents: 100_000,
@@ -76,7 +92,7 @@ describe("Multi-tenant DO isolation & deterministic sharding", () => {
       maxRingEventsPerTopic: 100,
       maxPendingJobs: 250,
       maxShards: 4,
-      maxStorageBytes: 1 * GIB,
+      maxStorageBytes: 256 * MIB,
     });
     expect(TIER_LIMIT_PRESETS.pro).toEqual({
       maxConnectionsPerProject: 2_500,

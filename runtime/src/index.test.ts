@@ -17,7 +17,7 @@ import {
   type LocalQueueDefinition,
   type StandaloneSocketAttachment,
 } from "./hub-core";
-import { handleWorkerFetch } from "./router";
+import { handleWorkerFetch, resetProjectRateLimits } from "./router";
 import { resolveProjectLimits } from "./limits";
 import {
   INTERNAL_SUBPROTOCOL_HEADER,
@@ -3215,5 +3215,150 @@ describe("Phase 5: Edge Observability, Telemetry, Control-Plane Proxy, and Imper
     expect(verified.user.name).toBe("Ops Lead");
     expect(verified.payload.roles).toEqual(["admin", "support"]);
     expect(verified.payload.impersonated).toBe(true);
+  });
+});
+
+describe("Edge abuse hardening: bounded sharding, rate limits, sandbox storage cap, and purge", () => {
+  test("bounds arbitrary custom hub names, queues, and workflows to project maxShards", async () => {
+    resetProjectRateLimits();
+    const mockNs = createMockLiveHubNamespace();
+    const { config, serverKey } = await makeProjectConfig({
+      id: "proj_sandbox_bounded",
+      slug: "dev-bounded-1",
+      isAnonymous: true,
+      expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
+      limits: resolveProjectLimits("free", { maxShards: 1, maxStorageBytes: 25 * 1024 * 1024 }),
+    });
+    config.webhookUrl = null;
+    const env: LiveEnv = {
+      LIVE_HUB: mockNs.namespace,
+      DURANGO_LIVE_STATIC_PROJECTS_JSON: JSON.stringify([config]),
+      LIVE_DOMAIN: "api.andromedus.dev",
+    };
+
+    // Rotating arbitrary custom hub names on a 1-shard sandbox always lands on "global"
+    for (const customHub of ["evil-1", "evil-2", "room:abc"]) {
+      const res = await handleWorkerFetch(
+        new Request("https://api.andromedus.dev/v1/projects/dev-bounded-1/state/set", {
+          method: "POST",
+          headers: { Authorization: `Bearer ${serverKey}`, "content-type": "application/json" },
+          body: JSON.stringify({ hub: customHub, key: `k:${customHub}`, value: 1 }),
+        }),
+        env,
+      );
+      expect(res.status).toBe(200);
+    }
+
+    // Rotating queue names & workflow IDs also stay strictly inside "global" (1 DO total!)
+    const q1 = await handleWorkerFetch(
+      new Request("https://api.andromedus.dev/v1/projects/dev-bounded-1/queues/send", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${serverKey}`, "content-type": "application/json" },
+        body: JSON.stringify({ queue: "q-alpha", body: { x: 1 } }),
+      }),
+      env,
+    );
+    expect(q1.status).toBe(200);
+
+    const wf1 = await handleWorkerFetch(
+      new Request("https://api.andromedus.dev/v1/projects/dev-bounded-1/workflows/create", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${serverKey}`, "content-type": "application/json" },
+        body: JSON.stringify({ id: "wf-bounded-1", name: "demo" }),
+      }),
+      env,
+    );
+    expect(wf1.status).toBe(200);
+
+    expect(mockNs.instances.size).toBe(1);
+    expect([...mockNs.instances.keys()]).toEqual(["proj:proj_sandbox_bounded:hub:global"]);
+  });
+
+  test("enforces per-project edge rate limit and purges all bounded shards via /v1/internal/projects/purge", async () => {
+    resetProjectRateLimits();
+    const nowMs = 1_750_000_000_000;
+    const mockNs = createMockLiveHubNamespace({ now: () => nowMs });
+    const { config, serverKey } = await makeProjectConfig({
+      id: "proj_purge_me",
+      slug: "purge-me",
+      isAnonymous: true,
+      expiresAt: new Date(nowMs + 3_600_000).toISOString(),
+      limits: resolveProjectLimits("free", { maxShards: 1, maxStorageBytes: 25 * 1024 * 1024 }),
+    });
+    const env: LiveEnv = {
+      LIVE_HUB: mockNs.namespace,
+      DURANGO_LIVE_STATIC_PROJECTS_JSON: JSON.stringify([config]),
+      DURANGO_CONTROL_PLANE_SECRET: "cp_purge_secret",
+      LIVE_DOMAIN: "api.andromedus.dev",
+    };
+
+    // Write state so the DO has data
+    const setRes = await handleWorkerFetch(
+      new Request("https://api.andromedus.dev/v1/projects/purge-me/state/set", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${serverKey}`, "content-type": "application/json" },
+        body: JSON.stringify({ key: "secret", value: { hello: "world" } }),
+      }),
+      env,
+      { now: () => nowMs },
+    );
+    expect(setRes.status).toBe(200);
+
+    // Exhaust sandbox 300 req/min rate limit (1 already used)
+    let limitedRes: Response | null = null;
+    for (let i = 0; i < 305; i++) {
+      const r = await handleWorkerFetch(
+        new Request("https://api.andromedus.dev/v1/projects/purge-me/stats", {
+          method: "GET",
+          headers: { Authorization: `Bearer ${serverKey}` },
+        }),
+        env,
+        { now: () => nowMs },
+      );
+      if (r.status === 429) {
+        limitedRes = r;
+        break;
+      }
+    }
+    expect(limitedRes).not.toBeNull();
+    expect(limitedRes!.status).toBe(429);
+    expect(limitedRes!.headers.get("retry-after")).toBeTruthy();
+
+    // Unauthorized purge rejected
+    const badPurge = await handleWorkerFetch(
+      new Request("https://api.andromedus.dev/v1/internal/projects/purge", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ projectId: "proj_purge_me", slug: "purge-me", maxShards: 1 }),
+      }),
+      env,
+      { now: () => nowMs },
+    );
+    expect(badPurge.status).toBe(401);
+
+    // Authorized internal purge wipes DO state cleanly
+    const okPurge = await handleWorkerFetch(
+      new Request("https://api.andromedus.dev/v1/internal/projects/purge", {
+        method: "POST",
+        headers: {
+          "x-control-plane-secret": "cp_purge_secret",
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ projectId: "proj_purge_me", slug: "purge-me", maxShards: 1 }),
+      }),
+      env,
+      { now: () => nowMs },
+    );
+    expect(okPurge.status).toBe(200);
+    expect(await okPurge.json()).toMatchObject({
+      ok: true,
+      projectId: "proj_purge_me",
+      purgedHubs: 1,
+      totalHubs: 1,
+    });
+
+    // State was wiped from the DO
+    const inst = mockNs.getInstance("proj:proj_purge_me:hub:global");
+    expect(inst.core.stateGet("secret")).toBeNull();
   });
 });

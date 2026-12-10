@@ -7,7 +7,14 @@ import {
 } from "./auth";
 import { getProjectConfig, invalidateProjectConfig } from "./config-store";
 import { validateQueueName, validateWorkflowId } from "./hub-core";
-import { projectHubObjectName, resolveHubName, validateHub } from "./sharding";
+import { TIER_REQUESTS_PER_MINUTE } from "./limits";
+import {
+  listPossibleProjectHubs,
+  projectHubObjectName,
+  resolveBoundedHubForKey,
+  resolveHubName,
+  validateProjectId,
+} from "./sharding";
 import {
   INTERNAL_CONTEXT_HEADER,
   INTERNAL_SECRET_AUTHED_HEADER,
@@ -110,6 +117,40 @@ export function parseProjectRoute(url: URL, liveDomain?: string): ParsedProjectR
   return null;
 }
 
+const RATE_LIMIT_WINDOW_MS = 60_000;
+const projectRateWindows = new Map<string, { windowStart: number; count: number }>();
+
+export function resetProjectRateLimits(): void {
+  projectRateWindows.clear();
+}
+
+function checkProjectRateLimit(
+  project: LiveProjectConfig,
+  nowMs: number,
+): { allowed: true } | { allowed: false; limit: number; retryAfterSeconds: number } {
+  const bucketKey = project.isAnonymous ? "sandbox" : project.tier;
+  const limit = TIER_REQUESTS_PER_MINUTE[bucketKey] ?? TIER_REQUESTS_PER_MINUTE.free;
+  const existing = projectRateWindows.get(project.id);
+  if (!existing || nowMs - existing.windowStart >= RATE_LIMIT_WINDOW_MS) {
+    // Bound in-memory map size on multi-tenant isolates
+    if (projectRateWindows.size > 10_000) {
+      for (const [k, v] of projectRateWindows) {
+        if (nowMs - v.windowStart >= RATE_LIMIT_WINDOW_MS) {
+          projectRateWindows.delete(k);
+        }
+      }
+    }
+    projectRateWindows.set(project.id, { windowStart: nowMs, count: 1 });
+    return { allowed: true };
+  }
+  if (existing.count >= limit) {
+    const retryAfterSeconds = Math.max(1, Math.ceil((existing.windowStart + RATE_LIMIT_WINDOW_MS - nowMs) / 1000));
+    return { allowed: false, limit, retryAfterSeconds };
+  }
+  existing.count += 1;
+  return { allowed: true };
+}
+
 function buildRuntimeContext(project: LiveProjectConfig, hub: string): LiveHubRuntimeContext {
   return {
     projectId: project.id,
@@ -119,6 +160,9 @@ function buildRuntimeContext(project: LiveProjectConfig, hub: string): LiveHubRu
     authConfig: project.authConfig,
     signingSecret: project.signingSecret,
     webhookUrl: project.webhookUrl ?? null,
+    status: project.status,
+    isAnonymous: project.isAnonymous ?? false,
+    expiresAt: project.expiresAt ?? null,
   };
 }
 
@@ -486,6 +530,68 @@ export async function handleWorkerFetch(
     return jsonWithCors({ ok: true, invalidated: slug ?? "*" }, 200);
   }
 
+  // 2a. Internal project storage purge (works even after Postgres soft-delete)
+  if (url.pathname === "/v1/internal/projects/purge" && request.method === "POST") {
+    const secret = getControlPlaneSecret(env);
+    if (!secret) {
+      return jsonWithCors(
+        { error: "unavailable", message: "Control plane secret is not configured." },
+        503,
+      );
+    }
+    const provided = request.headers.get("x-control-plane-secret")?.trim() || extractBearerToken(request);
+    if (!provided || !timingSafeEqualStrings(provided, secret)) {
+      return jsonWithCors({ error: "unauthorized", message: "Invalid control plane secret." }, 401);
+    }
+    try {
+      const body = await readOptionalJsonObject(request);
+      const projectId = validateProjectId(typeof body.projectId === "string" ? body.projectId.trim() : "");
+      const slug = typeof body.slug === "string" && body.slug.trim() ? body.slug.trim().toLowerCase() : undefined;
+      const maxShards =
+        typeof body.maxShards === "number" && Number.isFinite(body.maxShards) && body.maxShards >= 1
+          ? Math.min(512, Math.floor(body.maxShards))
+          : 1;
+      if (slug) {
+        invalidateProjectConfig(slug);
+      }
+      const hubs = listPossibleProjectHubs(maxShards);
+      let purgedHubs = 0;
+      let closedSockets = 0;
+      let deletedR2Objects = 0;
+      for (const hub of hubs) {
+        if (!env.LIVE_HUB) {
+          throw new LiveError("unavailable", "LIVE_HUB Durable Object binding is not configured.", 503);
+        }
+        const objectName = projectHubObjectName(projectId, hub);
+        const stub = env.LIVE_HUB.get(env.LIVE_HUB.idFromName(objectName));
+        const res = await stub.fetch(
+          new Request("https://durango-live.internal/__live/purge", {
+            method: "POST",
+          }),
+        );
+        if (res.ok) {
+          purgedHubs += 1;
+          const payload = (await res.json().catch(() => ({}))) as {
+            closedSockets?: number;
+            deletedR2Objects?: number;
+          };
+          closedSockets += Number(payload.closedSockets ?? 0) || 0;
+          deletedR2Objects += Number(payload.deletedR2Objects ?? 0) || 0;
+        }
+      }
+      return jsonWithCors(
+        { ok: true, projectId, slug: slug ?? null, purgedHubs, totalHubs: hubs.length, closedSockets, deletedR2Objects },
+        200,
+      );
+    } catch (err) {
+      if (err instanceof LiveError) {
+        return jsonWithCors({ error: err.code, message: err.message }, err.status);
+      }
+      const message = err instanceof Error ? err.message : "Failed to purge project storage.";
+      return jsonWithCors({ error: "invalid", message }, 400);
+    }
+  }
+
   // 2b. Control-Plane Internal Project Proxy (/v1/internal/projects/:slug/<subpath>)
   const internalProjectMatch = /^\/v1\/internal\/projects\/([^/]+)(\/.*)?$/.exec(url.pathname);
   if (internalProjectMatch) {
@@ -550,6 +656,20 @@ export async function handleWorkerFetch(
   // Enforce Origin allowlist for browser requests (native clients without Origin pass)
   if (origin && !isOriginAllowed(origin, project.allowedOrigins)) {
     return jsonWithCors({ error: "forbidden", message: "Origin not allowed." }, 403);
+  }
+
+  // Per-project sliding-window rate limit before forwarding to any Durable Object
+  const rateCheck = checkProjectRateLimit(project, now());
+  if (!rateCheck.allowed) {
+    return jsonWithCors(
+      {
+        error: "limit_exceeded",
+        message: `Project request rate limit exceeded (${rateCheck.limit} requests/min). Retry shortly or upgrade your plan at https://andromedus.dev.`,
+      },
+      429,
+      corsHeaders,
+      { "retry-after": String(rateCheck.retryAfterSeconds) },
+    );
   }
 
   // 4. WebSocket connection endpoint
@@ -706,7 +826,7 @@ export async function handleWorkerFetch(
         request.headers.get("x-andromedus-callback-token")?.trim() ||
         (typeof body.token === "string" && body.token.trim() ? body.token.trim() : null) ||
         (!matchedServerKey ? extractBearerToken(request) : null);
-      const hub = `wf:${workflowId}`;
+      const hub = resolveBoundedHubForKey(`wf:${workflowId}`, project.limits.maxShards);
       const extraHeaders: Record<string, string> = {};
       if (matchedServerKey) {
         extraHeaders[INTERNAL_SECRET_AUTHED_HEADER] = "1";
@@ -886,7 +1006,11 @@ export async function handleWorkerFetch(
       }
       let hub: string;
       if (typeof body.hub === "string" && body.hub.trim()) {
-        hub = validateHub(body.hub.trim());
+        hub = resolveHubName({
+          hub: body.hub,
+          shardConfig: project.shardConfig,
+          maxShards: project.limits.maxShards,
+        });
       } else if (typeof body.shardKey === "string" && body.shardKey.trim()) {
         hub = resolveHubName({
           shardKey: body.shardKey,
@@ -894,7 +1018,7 @@ export async function handleWorkerFetch(
           maxShards: project.limits.maxShards,
         });
       } else {
-        hub = `queue:${queueName}`;
+        hub = resolveBoundedHubForKey(`queue:${queueName}`, project.limits.maxShards);
       }
       const res = await forwardRpc(env, project, hub, "POST", `/__live${route.subpath}`, body);
       return attachCorsToResponse(res, corsHeaders);
@@ -916,7 +1040,7 @@ export async function handleWorkerFetch(
         }
         workflowId = validateWorkflowId(body.id.trim());
       }
-      const hub = `wf:${workflowId}`;
+      const hub = resolveBoundedHubForKey(`wf:${workflowId}`, project.limits.maxShards);
       const res = await forwardRpc(env, project, hub, "POST", `/__live${route.subpath}`, body);
       return attachCorsToResponse(res, corsHeaders);
     }
@@ -1130,7 +1254,7 @@ export async function handleWorkerFetch(
     if (wfDispatchMatch && request.method === "POST") {
       const workflowId = validateWorkflowId(decodeURIComponent(wfDispatchMatch[1]!));
       const body = await readOptionalJsonObject(request);
-      const hub = `wf:${workflowId}`;
+      const hub = resolveBoundedHubForKey(`wf:${workflowId}`, project.limits.maxShards);
       const res = await forwardRpc(
         env,
         project,

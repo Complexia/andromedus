@@ -59,6 +59,11 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
         set: (ts) => this.ctx.storage.setAlarm(ts),
         delete: () => this.ctx.storage.deleteAlarm(),
       },
+      getDatabaseSize: () => this.ctx.storage.sql.databaseSize,
+      deleteAll: async () => {
+        await this.ctx.storage.deleteAlarm();
+        await this.ctx.storage.deleteAll();
+      },
       storageBucket: env.STORAGE_BUCKET,
     });
     this.ctx.blockConcurrencyWhile(async () => {

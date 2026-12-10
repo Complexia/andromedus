@@ -76,6 +76,11 @@ function createHarness(opts?: {
   signingSecret?: string;
   webhookUrl?: string | null;
   authMode?: LiveHubRuntimeContext["authConfig"]["mode"];
+  status?: LiveHubRuntimeContext["status"];
+  isAnonymous?: boolean;
+  expiresAt?: string | null;
+  getDatabaseSize?: () => number;
+  deleteAll?: () => Promise<void>;
   nowStart?: number;
   fetchImpl?: typeof fetch;
   workflowHandlers?: Map<string, WorkflowHandler>;
@@ -97,6 +102,9 @@ function createHarness(opts?: {
     },
     signingSecret: opts?.signingSecret ?? "test-hs256-secret",
     webhookUrl: opts?.webhookUrl ?? null,
+    status: opts?.status ?? "active",
+    isAnonymous: opts?.isAnonymous ?? false,
+    expiresAt: opts?.expiresAt ?? null,
   };
 
   const core = new StandaloneLiveHubCore({
@@ -110,6 +118,8 @@ function createHarness(opts?: {
         alarmAt = null;
       },
     },
+    getDatabaseSize: opts?.getDatabaseSize,
+    deleteAll: opts?.deleteAll,
     context,
     now: () => currentNow,
     fetchImpl: opts?.fetchImpl,
@@ -616,5 +626,143 @@ describe("Hot SQLite state optimistic concurrency (expectedVersion CAS)", () => 
         expect((err as { code?: string; status?: number }).status).toBe(400);
       }
     }
+  });
+});
+
+describe("Abuse protection, quotas, SSRF blocking, and expiry self-destruct", () => {
+  test("enforces monthlyEvents quota across publish, state, and WS presence", async () => {
+    const h = createHarness({ limits: { monthlyEvents: 3 } });
+    const ws = h.connect({ id: "u1" });
+    await h.core.onMessage(ws, JSON.stringify({ type: "subscribe", topic: "room:1" }));
+    ws.clear();
+
+    h.core.publish("room:1", "ping", { n: 1 });
+    h.core.stateSet("k1", { ok: true });
+    h.core.publish("room:1", "ping", { n: 2 });
+    expect(h.core.getMonthlyEventsUsed()).toBe(3);
+
+    // 4th event rejected with 429 limit_exceeded
+    try {
+      h.core.publish("room:1", "ping", { n: 3 });
+      expect.unreachable("should enforce monthlyEvents");
+    } catch (err) {
+      expect((err as { code?: string; status?: number }).code).toBe("limit_exceeded");
+      expect((err as { code?: string; status?: number }).status).toBe(429);
+    }
+
+    // WS presence also respects monthlyEvents and replies with limit_exceeded error frame
+    ws.clear();
+    await h.core.onMessage(ws, JSON.stringify({ type: "presence", topic: "room:1", data: { typing: true } }));
+    expect(ws.messages().at(-1)).toMatchObject({ type: "error", code: "limit_exceeded", topic: "room:1" });
+
+    // Next UTC month resets counter cleanly
+    h.advance(32 * 24 * 60 * 60 * 1000);
+    expect(h.core.getMonthlyEventsUsed()).toBe(0);
+    expect(h.core.publish("room:1", "ping", { n: 4 }).seq).toBeGreaterThan(0);
+  });
+
+  test("enforces SQLite database size cap across all write paths", async () => {
+    let fakeDbSize = 1000;
+    const h = createHarness({
+      limits: { maxStorageBytes: 2000 },
+      getDatabaseSize: () => fakeDbSize,
+    });
+
+    // Under budget -> writes succeed
+    h.core.stateSet("small", { ok: true });
+
+    // Exceed budget -> all write paths reject with 429 limit_exceeded
+    fakeDbSize = 2500;
+    expect(() => h.core.stateSet("blocked", { ok: false })).toThrow(/database storage quota exceeded/i);
+    expect(() => h.core.publish("room:1", "evt", { a: 1 })).toThrow(/database storage quota exceeded/i);
+    await expect(h.core.scheduleJob({ name: "j1", payload: {} })).rejects.toThrow(/database storage quota exceeded/i);
+    await expect(h.core.queueSend({ queue: "q1", body: {} })).rejects.toThrow(/database storage quota exceeded/i);
+    await expect(h.core.workflowCreate({ name: "wf1" })).rejects.toThrow(/database storage quota exceeded/i);
+  });
+
+  test("blocks SSRF webhook targets and disables outbound webhooks & recurring jobs on anonymous sandboxes", async () => {
+    const h = createHarness();
+    const blockedUrls = [
+      "http://localhost:3000/hook",
+      "http://127.0.0.1/hook",
+      "http://169.254.169.254/latest/meta-data/",
+      "http://10.0.0.5/internal",
+      "http://192.168.1.1/admin",
+      "http://172.16.0.1/internal",
+      "http://[::1]/hook",
+      "http://[::ffff:127.0.0.1]/hook",
+      "http://0x7f000001/hook",
+      "https://user:pass@hooks.example.com/hook",
+    ];
+    for (const bad of blockedUrls) {
+      await expect(h.core.scheduleJob({ name: "ssrf", webhookUrl: bad })).rejects.toThrow();
+    }
+
+    // Anonymous sandbox: blocks outbound webhooks and recurring schedules
+    const anon = createHarness({ isAnonymous: true });
+    await expect(
+      anon.core.scheduleJob({ name: "j1", webhookUrl: "https://hooks.example.com/ok" }),
+    ).rejects.toThrow(/disabled on unclaimed anonymous sandboxes/i);
+    await expect(
+      anon.core.scheduleJob({ name: "j-cron", cron: "* * * * *" }),
+    ).rejects.toThrow(/Recurring jobs and crons are disabled/i);
+    await expect(
+      anon.core.scheduleJob({ name: "j-every", intervalMs: 60_000 }),
+    ).rejects.toThrow(/Recurring jobs and crons are disabled/i);
+    await expect(
+      anon.core.queueSend({ queue: "q", body: {}, webhookUrl: "https://hooks.example.com/q" }),
+    ).rejects.toThrow(/disabled on unclaimed anonymous sandboxes/i);
+    const wf = await anon.core.workflowCreate({ id: "wf-anon-1", name: "test" });
+    await expect(
+      anon.core.workflowDispatchExternal({ id: wf.id, stepName: "ext", url: "https://compute.example.com/run" }),
+    ).rejects.toThrow(/disabled on unclaimed anonymous sandboxes/i);
+  });
+
+  test("expired anonymous sandbox alarm self-destructs instead of running zombie jobs", async () => {
+    const nowStart = 1_750_000_000_000;
+    const expiresAt = new Date(nowStart + 60_000).toISOString();
+    let deleteAllCalled = 0;
+    let webhookCalls = 0;
+
+    const h = createHarness({
+      nowStart,
+      isAnonymous: true,
+      expiresAt,
+      deleteAll: async () => {
+        deleteAllCalled += 1;
+      },
+      fetchImpl: (async () => {
+        webhookCalls += 1;
+        return new Response("ok", { status: 200 });
+      }) as unknown as typeof fetch,
+    });
+
+    const ws = h.connect({ id: "anon-u1" });
+    h.core.stateSet("temp", { v: 1 });
+    await h.core.scheduleJob({ name: "delayed", delayMs: 120_000 });
+    // Alarm is scheduled at expiresAt (60s), earlier than the 120s job
+    expect(h.getAlarmAt()).toBe(nowStart + 60_000);
+
+    // Advance past expiry and run alarm -> self-destructs cleanly
+    h.advance(61_000);
+    const res = await h.core.runAlarm();
+    expect(res).toEqual({ ran: 0, succeeded: 0, failed: 0 });
+    expect(deleteAllCalled).toBe(1);
+    expect(webhookCalls).toBe(0);
+    expect(ws.closed).toBe(true);
+    expect(h.getAlarmAt()).toBeNull();
+  });
+
+  test("suspended project cancels alarm without executing jobs", async () => {
+    const h = createHarness({ status: "active" });
+    await h.core.scheduleJob({ name: "j1", delayMs: 1_000 });
+    expect(h.getAlarmAt()).not.toBeNull();
+
+    // Suspend project context and fire alarm
+    h.core.setRuntimeContext({ ...h.core.getRuntimeContext(), status: "suspended" }, true);
+    h.advance(2_000);
+    const res = await h.core.runAlarm();
+    expect(res).toEqual({ ran: 0, succeeded: 0, failed: 0 });
+    expect(h.getAlarmAt()).toBeNull();
   });
 });

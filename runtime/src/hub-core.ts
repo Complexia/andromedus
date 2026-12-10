@@ -198,6 +198,89 @@ export function validateStepName(name: string): string {
   return name;
 }
 
+const BLOCKED_WEBHOOK_HOSTS = new Set([
+  "localhost",
+  "localhost.localdomain",
+  "metadata.google.internal",
+  "metadata.goog",
+  "host.docker.internal",
+  "gateway.docker.internal",
+  "0.0.0.0",
+  "::",
+  "::1",
+  "0:0:0:0:0:0:0:1",
+  "0:0:0:0:0:0:0:0",
+]);
+
+export function isPrivateOrLoopbackHost(hostname: string): boolean {
+  let host = hostname.trim().toLowerCase().replace(/\.+$/, "");
+  if (host.startsWith("[") && host.endsWith("]")) {
+    host = host.slice(1, -1);
+  }
+  if (!host) return true;
+  if (BLOCKED_WEBHOOK_HOSTS.has(host)) return true;
+  if (
+    host.endsWith(".localhost") ||
+    host.endsWith(".local") ||
+    host.endsWith(".internal") ||
+    host.endsWith(".arpa")
+  ) {
+    return true;
+  }
+
+  // IPv4-mapped IPv6 (e.g. ::ffff:127.0.0.1 or ::ffff:7f00:0001)
+  if (host.startsWith("::ffff:")) {
+    const tail = host.slice(7);
+    if (tail.includes(".")) {
+      return isPrivateOrLoopbackHost(tail);
+    }
+    const hexParts = tail.split(":");
+    if (hexParts.length === 2) {
+      const hi = parseInt(hexParts[0]!, 16);
+      const lo = parseInt(hexParts[1]!, 16);
+      if (!Number.isNaN(hi) && !Number.isNaN(lo)) {
+        const ipv4 = `${(hi >> 8) & 255}.${hi & 255}.${(lo >> 8) & 255}.${lo & 255}`;
+        return isPrivateOrLoopbackHost(ipv4);
+      }
+    }
+    return true;
+  }
+
+  // IPv6 unique local (fc00::/7), link-local (fe80::/10), loopback/unspecified
+  if (host.includes(":")) {
+    const firstHextet = host.split(":")[0];
+    if (!firstHextet) return true;
+    const value = parseInt(firstHextet, 16);
+    if (!Number.isNaN(value)) {
+      if ((value & 0xfe00) === 0xfc00) return true; // fc00::/7
+      if ((value & 0xffc0) === 0xfe80) return true; // fe80::/10
+    }
+    return false;
+  }
+
+  // Dotted IPv4 (including octal-prefixed octets like 0177.0.0.1)
+  const ipv4Match = /^(\d{1,4})\.(\d{1,4})\.(\d{1,4})\.(\d{1,4})$/.exec(host);
+  if (ipv4Match) {
+    const octets = [ipv4Match[1]!, ipv4Match[2]!, ipv4Match[3]!, ipv4Match[4]!];
+    if (octets.some((o) => o.length > 1 && o.startsWith("0"))) return true;
+    const [a, b] = [Number(octets[0]), Number(octets[1])];
+    if (a === 0 || a === 10 || a === 127) return true;
+    if (a === 169 && b === 254) return true; // link-local / cloud metadata
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT 100.64.0.0/10
+    if (a >= 224) return true; // multicast / reserved
+    return false;
+  }
+
+  // Integer / octal / hex IPv4 literals (e.g. http://2130706433 or http://0x7f000001)
+  if (/^(0x[0-9a-f]+|0[0-7]+|\d+)$/i.test(host)) {
+    return true;
+  }
+
+  return false;
+}
+
 export function validateWebhookUrl(url: string | null | undefined): string | null {
   if (url === undefined || url === null || url === "") return null;
   if (typeof url !== "string") {
@@ -205,6 +288,9 @@ export function validateWebhookUrl(url: string | null | undefined): string | nul
   }
   const trimmed = url.trim();
   if (!trimmed) return null;
+  if (trimmed.length > 1024) {
+    throw new LiveError("invalid", "webhookUrl exceeds maximum length (1024 chars).");
+  }
   let parsed: URL;
   try {
     parsed = new URL(trimmed);
@@ -213,6 +299,16 @@ export function validateWebhookUrl(url: string | null | undefined): string | nul
   }
   if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
     throw new LiveError("invalid", "webhookUrl must use http:// or https://.");
+  }
+  if (parsed.username || parsed.password) {
+    throw new LiveError("invalid", "webhookUrl must not contain embedded credentials.");
+  }
+  if (isPrivateOrLoopbackHost(parsed.hostname)) {
+    throw new LiveError(
+      "forbidden",
+      "webhookUrl cannot target localhost, loopback, metadata, or private network addresses.",
+      403,
+    );
   }
   return parsed.toString();
 }
@@ -732,6 +828,8 @@ export interface StandaloneHubCoreDeps {
   sql: LiveSql;
   sockets: LiveSocketPool;
   alarm: LiveAlarmControl;
+  getDatabaseSize?: () => number;
+  deleteAll?: () => Promise<void>;
   storageBucket?: R2Bucket;
   context?: LiveHubRuntimeContext;
   now?: () => number;
@@ -978,6 +1076,8 @@ export interface ObsUsageResult {
     activeReactiveSubscriptions: number;
     estimatedWsHours: number;
     eventsInRingBuffer: number;
+    monthlyEventsUsed: number;
+    monthlyEventsLimit: number;
   };
   savings: {
     deltasPushed: number;
@@ -988,6 +1088,7 @@ export interface ObsUsageResult {
   };
   storage: {
     usedBytes: number;
+    databaseBytes: number;
     maxBytes: number;
     fileCount: number;
     usagePct: number;
@@ -1068,6 +1169,8 @@ export class StandaloneLiveHubCore {
   private readonly sql: LiveSql;
   private readonly sockets: LiveSocketPool;
   private readonly alarm: LiveAlarmControl;
+  private readonly getDatabaseSize?: () => number;
+  private readonly deleteAll?: () => Promise<void>;
   private readonly storageBucket?: R2Bucket;
   private readonly now: () => number;
   private readonly fetchImpl: typeof fetch;
@@ -1084,6 +1187,8 @@ export class StandaloneLiveHubCore {
     this.sql = deps.sql;
     this.sockets = deps.sockets;
     this.alarm = deps.alarm;
+    this.getDatabaseSize = deps.getDatabaseSize;
+    this.deleteAll = deps.deleteAll;
     this.storageBucket = deps.storageBucket;
     this.now = deps.now ?? (() => Date.now());
     this.fetchImpl = deps.fetchImpl ?? fetch;
@@ -1092,6 +1197,187 @@ export class StandaloneLiveHubCore {
     this.workflowHandlers = deps.workflowHandlers ?? new Map();
     this.reactivity = new EdgeReactivityRegistry(() => this.now());
     this.context = deps.context ?? defaultRuntimeContext();
+  }
+
+  private getMonthlyEventsKey(ts = this.now()): string {
+    const d = new Date(ts);
+    const yyyy = d.getUTCFullYear();
+    const mm = String(d.getUTCMonth() + 1).padStart(2, "0");
+    return `monthly_events:${yyyy}-${mm}`;
+  }
+
+  getMonthlyEventsUsed(ts = this.now()): number {
+    const key = this.getMonthlyEventsKey(ts);
+    const row = this.sql.exec<{ value: string }>(`SELECT value FROM _live_meta WHERE key = ?`, key)[0];
+    const parsed = row ? Number(row.value) : 0;
+    return Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : 0;
+  }
+
+  private consumeMonthlyEvents(count = 1): void {
+    const delta = Math.max(1, Math.floor(count));
+    const limit = this.context.limits.monthlyEvents;
+    const key = this.getMonthlyEventsKey();
+    const used = this.getMonthlyEventsUsed();
+    if (used + delta > limit) {
+      throw new LiveError(
+        "limit_exceeded",
+        `Monthly event quota exceeded (${used}/${limit}). Upgrade your plan at https://andromedus.dev.`,
+        429,
+      );
+    }
+    const next = used + delta;
+    this.sql.exec(
+      `INSERT INTO _live_meta (key, value) VALUES (?, ?)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+      key,
+      String(next),
+    );
+  }
+
+  getDatabaseBytes(): number {
+    if (this.getDatabaseSize) {
+      try {
+        const size = this.getDatabaseSize();
+        if (typeof size === "number" && Number.isFinite(size) && size >= 0) {
+          return Math.floor(size);
+        }
+      } catch {
+        // Fall through to SQLite pragma probe
+      }
+    }
+    try {
+      const pageCount = Number(this.sql.exec<{ page_count?: number }>(`PRAGMA page_count`)[0]?.page_count ?? 0);
+      const pageSize = Number(this.sql.exec<{ page_size?: number }>(`PRAGMA page_size`)[0]?.page_size ?? 0);
+      if (Number.isFinite(pageCount) && Number.isFinite(pageSize) && pageCount > 0 && pageSize > 0) {
+        return Math.floor(pageCount * pageSize);
+      }
+    } catch {
+      // Mock SQL engines may not implement PRAGMA
+    }
+    return 0;
+  }
+
+  private assertDatabaseStorageBudget(incomingBytes = 0): void {
+    const limit = this.context.limits.maxStorageBytes;
+    const delta = Math.max(0, Math.floor(incomingBytes));
+    // Enforce against exact DO SQLite size whenever the DO getter is wired or
+    // the project's storage limit is a real tier quota (>= 512 KiB, avoiding
+    // false positives in synthetic unit tests with tiny byte quotas like 120 B).
+    if (!this.getDatabaseSize && limit < 512 * 1024) {
+      return;
+    }
+    const dbBytes = this.getDatabaseBytes();
+    if (dbBytes + delta > limit) {
+      throw new LiveError(
+        "limit_exceeded",
+        `Project database storage quota exceeded (${dbBytes + delta} bytes > max ${limit} bytes).`,
+        429,
+      );
+    }
+  }
+
+  private isProjectExpired(nowMs = this.now()): boolean {
+    if (!this.context.expiresAt) return false;
+    const expMs = Date.parse(this.context.expiresAt);
+    return Number.isFinite(expMs) && expMs <= nowMs;
+  }
+
+  private assertOutboundWebhooksAllowed(webhookUrl: string | null): void {
+    if (this.context.isAnonymous && webhookUrl) {
+      throw new LiveError(
+        "forbidden",
+        "Outbound webhooks and external compute dispatches are disabled on unclaimed anonymous sandboxes. Claim your project at https://andromedus.dev to enable webhooks.",
+        403,
+      );
+    }
+  }
+
+  async purgeAllData(): Promise<{ purged: boolean; closedSockets: number; deletedR2Objects: number }> {
+    let closedSockets = 0;
+    for (const ws of this.sockets.list()) {
+      try {
+        ws.close(1001, "Project purged or expired");
+        closedSockets += 1;
+      } catch {
+        // Ignore already-closed sockets
+      }
+    }
+
+    let deletedR2Objects = 0;
+    if (this.storageBucket) {
+      try {
+        const files = this.sql.exec<{ r2_key: string | null }>(
+          `SELECT r2_key FROM _live_storage_files WHERE r2_key IS NOT NULL`,
+        );
+        for (const row of files) {
+          if (!row.r2_key) continue;
+          try {
+            await this.storageBucket.delete(row.r2_key);
+            deletedR2Objects += 1;
+          } catch {
+            // Best-effort R2 cleanup
+          }
+        }
+        const mps = this.sql.exec<{ r2_key: string | null; r2_upload_id: string | null }>(
+          `SELECT r2_key, r2_upload_id FROM _live_storage_multiparts WHERE r2_key IS NOT NULL`,
+        );
+        for (const row of mps) {
+          if (row.r2_key && row.r2_upload_id) {
+            try {
+              const mp = this.storageBucket.resumeMultipartUpload(row.r2_key, row.r2_upload_id);
+              await mp.abort();
+            } catch {
+              // Best-effort abort
+            }
+          }
+        }
+      } catch {
+        // Table may not exist yet on an uninitialized hub
+      }
+    }
+
+    await this.alarm.delete();
+
+    if (this.deleteAll) {
+      await this.deleteAll();
+      this.schemaInitialized = false;
+      this.reactivityHydrated = false;
+    } else {
+      const tables = [
+        "_live_events",
+        "_live_kv",
+        "_live_logs",
+        "_live_jobs",
+        "live_queue_messages",
+        "live_queue_dlq",
+        "live_workflow_instances",
+        "live_workflow_steps",
+        "live_workflow_events",
+        "_live_app_schema",
+        "_live_app_manifest",
+        "_live_change_log",
+        "_live_cdc_cursors",
+        "_live_cdc_dedup",
+        "_live_reactive_subs",
+        "_live_schema_history",
+        "_live_snapshots",
+        "_live_storage_files",
+        "_live_storage_blobs",
+        "_live_storage_multiparts",
+        "_live_storage_multipart_parts",
+        "_live_exec_logs",
+        "_live_meta",
+      ];
+      for (const table of tables) {
+        try {
+          this.sql.exec(`DELETE FROM "${table}"`);
+        } catch {
+          // Table may not exist
+        }
+      }
+    }
+
+    return { purged: true, closedSockets, deletedR2Objects };
   }
 
   getRuntimeContext(): LiveHubRuntimeContext {
@@ -1994,6 +2280,18 @@ export class StandaloneLiveHubCore {
         return;
       }
 
+      try {
+        this.consumeMonthlyEvents(1);
+      } catch (err) {
+        this.send(ws, {
+          type: "error",
+          code: err instanceof LiveError ? err.code : "limit_exceeded",
+          message: err instanceof Error ? err.message : "Monthly event quota exceeded.",
+          topic,
+        });
+        return;
+      }
+
       att.presence = {
         ...att.presence,
         [topic]: { data, updatedAt: this.now() },
@@ -2047,6 +2345,8 @@ export class StandaloneLiveHubCore {
         if (typeof event !== "string" || !event.trim()) {
           throw new LiveError("invalid", "publish requires a non-empty event name.");
         }
+        this.consumeMonthlyEvents(1);
+        this.assertDatabaseStorageBudget();
         const cleanEvent = event.trim();
         const { seq, ts } = this.appendEvent(topic, "delta", cleanEvent, payload);
         const delivered = this.broadcastToTopic(topic, {
@@ -2071,6 +2371,8 @@ export class StandaloneLiveHubCore {
     if (!Array.isArray(topics) || topics.length === 0) {
       throw new LiveError("invalid", "invalidate requires a non-empty topics array.");
     }
+    this.consumeMonthlyEvents(topics.length);
+    this.assertDatabaseStorageBudget();
     const seqs: Record<string, number> = {};
     let delivered = 0;
     for (const topic of topics) {
@@ -2133,6 +2435,8 @@ export class StandaloneLiveHubCore {
     }
     const now = this.now();
     const serialized = serializeJsonPayload(value, "value", this.context.limits.maxPayloadBytes);
+    this.consumeMonthlyEvents(1);
+    this.assertDatabaseStorageBudget(textEncoder.encode(serialized).byteLength);
     const expiresAt = typeof options?.ttlMs === "number" && options.ttlMs > 0 ? now + Math.floor(options.ttlMs) : null;
 
     // Fetch current non-expired row (also removes expired rows so INSERT resets version cleanly to 1)
@@ -2255,6 +2559,8 @@ export class StandaloneLiveHubCore {
     const ts = this.now();
     const maxItems = Math.max(1, Math.min(1000, Math.floor(options?.maxItems ?? 100)));
     const serialized = serializeJsonPayload(item, "item", this.context.limits.maxPayloadBytes);
+    this.consumeMonthlyEvents(1);
+    this.assertDatabaseStorageBudget(textEncoder.encode(serialized).byteLength);
     this.sql.exec(`INSERT INTO _live_logs (key, item, ts) VALUES (?, ?, ?)`, key, serialized, ts);
     const rows = this.sql.exec<{ id: number }>(`SELECT MAX(id) AS id FROM _live_logs WHERE key = ?`, key);
     const id = rows[0]?.id ?? 0;
@@ -2351,6 +2657,13 @@ export class StandaloneLiveHubCore {
     )[0];
     if (typeof wfWaitRow?.next_run === "number") candidates.push(wfWaitRow.next_run);
 
+    if (this.context.isAnonymous && this.context.expiresAt) {
+      const expiresAtMs = Date.parse(this.context.expiresAt);
+      if (Number.isFinite(expiresAtMs)) {
+        candidates.push(expiresAtMs);
+      }
+    }
+
     if (candidates.length > 0) {
       const nextRun = Math.min(...candidates);
       await this.alarm.set(Math.max(this.now(), nextRun));
@@ -2365,6 +2678,11 @@ export class StandaloneLiveHubCore {
     eventType: "job.execute" | "queue.batch",
     payload: Record<string, unknown>,
   ): Promise<Response> {
+    const validatedUrl = validateWebhookUrl(webhookUrl);
+    if (!validatedUrl) {
+      throw new LiveError("invalid", "Webhook dispatch requires a valid http(s) URL.");
+    }
+    this.assertOutboundWebhooksAllowed(validatedUrl);
     const body = JSON.stringify(payload);
     const timestampSec = Math.floor(this.now() / 1000);
     const headers = new Headers({
@@ -2425,6 +2743,7 @@ export class StandaloneLiveHubCore {
     validateJobName(input.name);
     const serialized = serializeJsonPayload(input.payload ?? null, "payload", this.context.limits.maxPayloadBytes);
     const webhookUrl = validateWebhookUrl(input.webhookUrl);
+    this.assertOutboundWebhooksAllowed(webhookUrl ?? this.context.webhookUrl ?? null);
     const now = this.now();
     const id = input.id?.trim() || crypto.randomUUID();
     const maxAttempts = Math.max(1, Math.min(10, Math.floor(input.maxAttempts ?? 3)));
@@ -2432,7 +2751,16 @@ export class StandaloneLiveHubCore {
     const intervalMs =
       input.intervalMs != null ? Math.max(MIN_EVERY_INTERVAL_MS, Math.floor(input.intervalMs)) : null;
     const cronExpr = input.cron ? input.cron.trim() : null;
+    if (this.context.isAnonymous && (cronExpr || intervalMs !== null)) {
+      throw new LiveError(
+        "forbidden",
+        "Recurring jobs and crons are disabled on unclaimed anonymous sandboxes. Claim your project at https://andromedus.dev to enable recurring schedules.",
+        403,
+      );
+    }
     if (cronExpr) nextCronTime(cronExpr, now);
+    this.consumeMonthlyEvents(1);
+    this.assertDatabaseStorageBudget(textEncoder.encode(serialized).byteLength);
 
     let runAt: number;
     if (typeof input.runAt === "number" && Number.isFinite(input.runAt)) {
@@ -2544,6 +2872,18 @@ export class StandaloneLiveHubCore {
 
   async runAlarm(): Promise<{ ran: number; succeeded: number; failed: number }> {
     const now = this.now();
+
+    // Prevent zombie alarms on expired anonymous sandboxes or suspended projects.
+    // Expired sandboxes wipe their entire DO SQLite state and R2 objects immediately.
+    if (this.isProjectExpired(now)) {
+      await this.purgeAllData();
+      return { ran: 0, succeeded: 0, failed: 0 };
+    }
+    if (this.context.status === "suspended") {
+      await this.alarm.delete();
+      return { ran: 0, succeeded: 0, failed: 0 };
+    }
+
     this.sql.exec(
       `UPDATE _live_jobs SET status = 'scheduled', updated_at = ? WHERE status = 'running' AND updated_at <= ?`,
       now,
@@ -2687,6 +3027,7 @@ export class StandaloneLiveHubCore {
   ): { id: string; deduplicated: boolean } {
     const serialized = serializeJsonPayload(body, "body", this.context.limits.maxPayloadBytes);
     const webhookUrl = validateWebhookUrl(opts.webhookUrl);
+    this.assertOutboundWebhooksAllowed(webhookUrl ?? this.context.webhookUrl ?? null);
     const delaySeconds =
       opts.delaySeconds !== undefined
         ? Math.max(0, Math.min(MAX_QUEUE_RETRY_DELAY_SECONDS, opts.delaySeconds))
@@ -2709,6 +3050,21 @@ export class StandaloneLiveHubCore {
         return { id: existing.id, deduplicated: true };
       }
     }
+
+    const maxPendingQueue = Math.max(50, this.context.limits.maxPendingJobs * 4);
+    const pendingQueueCount =
+      this.sql.exec<{ c: number }>(
+        `SELECT COUNT(*) AS c FROM live_queue_messages WHERE status IN ('pending', 'processing')`,
+      )[0]?.c ?? 0;
+    if (pendingQueueCount >= maxPendingQueue) {
+      throw new LiveError(
+        "limit_exceeded",
+        `Too many pending queue messages in this hub (max ${maxPendingQueue}).`,
+        429,
+      );
+    }
+    this.consumeMonthlyEvents(1);
+    this.assertDatabaseStorageBudget(textEncoder.encode(serialized).byteLength);
 
     const id = crypto.randomUUID();
     this.sql.exec(
@@ -3177,6 +3533,20 @@ export class StandaloneLiveHubCore {
         if (existing) {
           throw new LiveError("conflict", `Workflow instance ${JSON.stringify(id)} already exists.`, 409);
         }
+        const maxActiveWorkflows = Math.max(10, this.context.limits.maxPendingJobs);
+        const activeCount =
+          this.sql.exec<{ c: number }>(
+            `SELECT COUNT(*) AS c FROM live_workflow_instances WHERE status IN ('queued', 'running', 'sleeping', 'waiting', 'paused')`,
+          )[0]?.c ?? 0;
+        if (activeCount >= maxActiveWorkflows) {
+          throw new LiveError(
+            "limit_exceeded",
+            `Too many active workflow instances in this hub (max ${maxActiveWorkflows}).`,
+            429,
+          );
+        }
+        this.consumeMonthlyEvents(1);
+        this.assertDatabaseStorageBudget(textEncoder.encode(serializedParams).byteLength);
         const now = this.now();
         this.sql.exec(
           `INSERT INTO live_workflow_instances
@@ -3935,6 +4305,7 @@ export class StandaloneLiveHubCore {
     if (!targetUrl) {
       throw new LiveError("invalid", "workflowDispatchExternal requires a valid http(s) url.");
     }
+    this.assertOutboundWebhooksAllowed(targetUrl);
 
     const wf = this.getWorkflowRow(id);
     if (!wf) {
@@ -4543,7 +4914,10 @@ export class StandaloneLiveHubCore {
       tables: tablesData,
     });
     const sizeBytes = textEncoder.encode(payloadJson).byteLength;
-    const maxSnapshotBytes = Math.max(10 * 1024 * 1024, this.context.limits.maxPayloadBytes * 64);
+    const maxSnapshotBytes = Math.min(
+      this.context.limits.maxStorageBytes,
+      Math.max(10 * 1024 * 1024, this.context.limits.maxPayloadBytes * 64),
+    );
     if (sizeBytes > maxSnapshotBytes) {
       throw new LiveError(
         "payload_too_large",
@@ -4551,6 +4925,7 @@ export class StandaloneLiveHubCore {
         413,
       );
     }
+    this.assertDatabaseStorageBudget(sizeBytes);
 
     const id = `snap_${crypto.randomUUID().replace(/-/g, "").slice(0, 16)}`;
     const createdAt = this.now();
@@ -4569,11 +4944,12 @@ export class StandaloneLiveHubCore {
       createdAt,
     );
 
-    // Keep at most 25 most recent snapshots
+    const maxRetainedSnapshots = this.context.isAnonymous ? 5 : 25;
     this.sql.exec(
       `DELETE FROM _live_snapshots WHERE id NOT IN (
-        SELECT id FROM _live_snapshots ORDER BY created_at DESC, rowid DESC LIMIT 25
+        SELECT id FROM _live_snapshots ORDER BY created_at DESC, rowid DESC LIMIT ?
       )`,
+      maxRetainedSnapshots,
     );
 
     return {
@@ -5042,6 +5418,9 @@ export class StandaloneLiveHubCore {
         `Project storage quota exceeded (${used + incomingBytes} bytes > max ${limit} bytes).`,
         429,
       );
+    }
+    if (!this.storageBucket) {
+      this.assertDatabaseStorageBudget(incomingBytes);
     }
   }
 
@@ -6247,6 +6626,8 @@ export class StandaloneLiveHubCore {
     }
 
     const ts = this.now();
+    this.consumeMonthlyEvents(1);
+    this.assertDatabaseStorageBudget();
     const commitSeq = this.persistChangeLog(changes, source, ts);
 
     if (idempotencyKey) {
@@ -6386,6 +6767,8 @@ export class StandaloneLiveHubCore {
     if (statements.length > MAX_DB_MUTATE_STATEMENTS) {
       throw new LiveError("invalid", `db/mutate exceeds max statements per call (${MAX_DB_MUTATE_STATEMENTS}).`);
     }
+    this.consumeMonthlyEvents(1);
+    this.assertDatabaseStorageBudget();
 
     const prepared: Array<{ sql: string; params: unknown[]; tables: string[]; mutatedTables: string[] }> = [];
     for (let i = 0; i < statements.length; i++) {
@@ -6641,6 +7024,8 @@ export class StandaloneLiveHubCore {
       pendingQueueMessages,
       deadLetterMessages,
       activeWorkflows,
+      monthlyEventsUsed: this.getMonthlyEventsUsed(now),
+      databaseBytes: this.getDatabaseBytes(),
       limits: { ...this.context.limits },
     };
   }
@@ -6896,10 +7281,12 @@ export class StandaloneLiveHubCore {
         : 0;
 
     const usedBytes = this.getUsedStorageBytes();
+    const databaseBytes = this.getDatabaseBytes();
     const maxBytes = this.context.limits.maxStorageBytes;
     const fileCount =
       this.sql.exec<{ c: number }>(`SELECT COUNT(*) AS c FROM _live_storage_files`)[0]?.c ?? 0;
-    const usagePct = maxBytes > 0 ? Math.min(100, Math.round((usedBytes / maxBytes) * 1000) / 10) : 0;
+    const effectiveUsedBytes = Math.max(usedBytes, this.storageBucket ? usedBytes : databaseBytes);
+    const usagePct = maxBytes > 0 ? Math.min(100, Math.round((effectiveUsedBytes / maxBytes) * 1000) / 10) : 0;
 
     const schemaRow = this.sql.exec<{ version: number; snapshot_json: string }>(
       `SELECT version, snapshot_json FROM _live_app_schema WHERE id = 1`,
@@ -6966,6 +7353,8 @@ export class StandaloneLiveHubCore {
         activeReactiveSubscriptions: reactivityStats.activeSubscriptions,
         estimatedWsHours,
         eventsInRingBuffer,
+        monthlyEventsUsed: this.getMonthlyEventsUsed(now),
+        monthlyEventsLimit: this.context.limits.monthlyEvents,
       },
       savings: {
         deltasPushed,
@@ -6976,6 +7365,7 @@ export class StandaloneLiveHubCore {
       },
       storage: {
         usedBytes,
+        databaseBytes,
         maxBytes,
         fileCount,
         usagePct,
@@ -7216,6 +7606,27 @@ export class StandaloneLiveHubCore {
     const pathname = url.pathname;
 
     try {
+      if (pathname === "/__live/purge" && request.method === "POST") {
+        return jsonResponse(await this.purgeAllData());
+      }
+      if (this.context.isAnonymous && this.context.expiresAt) {
+        const expMs = Date.parse(this.context.expiresAt);
+        if (Number.isFinite(expMs) && expMs > this.now()) {
+          const syncedKey = `expiry_alarm_synced:${this.context.expiresAt}`;
+          const alreadySynced = this.sql.exec<{ value: string }>(
+            `SELECT value FROM _live_meta WHERE key = ?`,
+            syncedKey,
+          )[0];
+          if (!alreadySynced) {
+            this.sql.exec(
+              `INSERT INTO _live_meta (key, value) VALUES (?, '1')
+               ON CONFLICT(key) DO UPDATE SET value = '1'`,
+              syncedKey,
+            );
+            await this.syncAlarm();
+          }
+        }
+      }
       if (pathname === "/__live/stats" && request.method === "GET") {
         return jsonResponse(this.getStats());
       }

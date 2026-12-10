@@ -54,8 +54,43 @@ export interface ResolveHubNameInput {
 }
 
 /**
+ * Deterministically maps an arbitrary key (custom hub, queue name, workflow id)
+ * into a project's bounded shard space so callers can never mint unbounded
+ * Durable Objects beyond `maxShards`.
+ */
+export function resolveBoundedHubForKey(key: string, maxShards?: number): string {
+  const safeMax =
+    typeof maxShards === "number" && Number.isFinite(maxShards) && maxShards >= 1
+      ? Math.floor(maxShards)
+      : 1;
+  if (safeMax <= 1) return DEFAULT_HUB;
+  return `shard-${fnv1a32(key) % safeMax}`;
+}
+
+/**
+ * Lists every possible Durable Object hub name a project with `maxShards` can
+ * occupy (`["global"]` when `maxShards <= 1`, otherwise `"global"` plus
+ * `shard-0`..`shard-(maxShards-1)`). Used for complete storage purge on project
+ * deletion or anonymous sandbox expiration.
+ */
+export function listPossibleProjectHubs(maxShards?: number): string[] {
+  const safeMax =
+    typeof maxShards === "number" && Number.isFinite(maxShards) && maxShards >= 1
+      ? Math.min(1024, Math.floor(maxShards))
+      : 1;
+  if (safeMax <= 1) return [DEFAULT_HUB];
+  const hubs: string[] = [DEFAULT_HUB];
+  for (let i = 0; i < safeMax; i += 1) {
+    hubs.push(`shard-${i}`);
+  }
+  return hubs;
+}
+
+/**
  * Resolves the target hub shard name for a WebSocket or server RPC call:
- * 1. Explicit `hub`: validated and checked against `maxShards` if of form `shard-<N>`.
+ * 1. Explicit `hub`: `"global"` stays `"global"`, `shard-<N>` is checked against `maxShards`,
+ *    and any other custom hub name is deterministically bounded into `maxShards`
+ *    (`"global"` when `maxShards <= 1`, else `shard-<hash % maxShards>`).
  * 2. Explicit `shardKey` OR (`shardConfig.strategy === "auto"` with `shardCount > 1` and a `topic`):
  *    deterministically hashed via FNV-1a into `shard-${hash % effectiveShardCount}` (capped at `maxShards`).
  * 3. Otherwise `"global"`.
@@ -68,6 +103,9 @@ export function resolveHubName(input: ResolveHubNameInput): string {
 
   if (typeof input.hub === "string" && input.hub.trim().length > 0) {
     const validated = validateHub(input.hub.trim());
+    if (validated === DEFAULT_HUB) {
+      return DEFAULT_HUB;
+    }
     const shardMatch = SHARD_HUB_RE.exec(validated);
     if (shardMatch) {
       const idx = Number(shardMatch[1]);
@@ -78,8 +116,11 @@ export function resolveHubName(input: ResolveHubNameInput): string {
           429,
         );
       }
+      return validated;
     }
-    return validated;
+    // Bound arbitrary custom hub names into the project's shard pool so callers
+    // cannot bypass maxShards / maxConnections / maxStorageBytes by rotating hub names.
+    return resolveBoundedHubForKey(validated, maxShards);
   }
 
   const configuredCount =
@@ -92,6 +133,7 @@ export function resolveHubName(input: ResolveHubNameInput): string {
 
   const trimmedShardKey = typeof input.shardKey === "string" ? input.shardKey.trim() : "";
   if (trimmedShardKey.length > 0) {
+    if (maxShards <= 1) return DEFAULT_HUB;
     const requested = configuredCount !== undefined && configuredCount > 1 ? configuredCount : maxShards;
     const effectiveShardCount = Math.max(1, Math.min(requested, maxShards));
     const idx = fnv1a32(trimmedShardKey) % effectiveShardCount;

@@ -1,7 +1,16 @@
 import type { LiveProjectLimits, LiveTier } from "./types";
 
-const GIB = 1024 * 1024 * 1024;
-export const DEFAULT_MAX_STORAGE_BYTES = 1 * GIB;
+const MIB = 1024 * 1024;
+const GIB = 1024 * MIB;
+export const DEFAULT_MAX_STORAGE_BYTES = 256 * MIB;
+export const SANDBOX_MAX_STORAGE_BYTES = 25 * MIB;
+
+export const TIER_REQUESTS_PER_MINUTE: Record<LiveTier | "sandbox", number> = {
+  sandbox: 300,
+  free: 1_200,
+  pro: 12_000,
+  scale: 60_000,
+};
 
 export const TIER_LIMIT_PRESETS: Record<LiveTier, LiveProjectLimits> = {
   free: {
@@ -12,7 +21,7 @@ export const TIER_LIMIT_PRESETS: Record<LiveTier, LiveProjectLimits> = {
     maxRingEventsPerTopic: 100,
     maxPendingJobs: 250,
     maxShards: 4,
-    maxStorageBytes: 1 * GIB,
+    maxStorageBytes: 256 * MIB,
   },
   pro: {
     maxConnectionsPerProject: 2_500,

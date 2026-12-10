@@ -1,4 +1,4 @@
-import { isValidTier, resolveProjectLimits } from "./limits";
+import { isValidTier, resolveProjectLimits, SANDBOX_MAX_STORAGE_BYTES } from "./limits";
 import {
   LiveError,
   type LiveApiKeyRole,
@@ -36,6 +36,7 @@ function normalizeProjectConfig(raw: Record<string, unknown>): LiveProjectConfig
 
   const tier: LiveTier = isValidTier(raw.tier) ? raw.tier : "free";
   const status = raw.status === "suspended" ? "suspended" : "active";
+  const isAnonymous = typeof raw.isAnonymous === "boolean" ? raw.isAnonymous : false;
   const rawLimits =
     raw.limits && typeof raw.limits === "object" ? (raw.limits as Record<string, unknown>) : undefined;
   const limits = resolveProjectLimits(
@@ -55,9 +56,13 @@ function normalizeProjectConfig(raw: Record<string, unknown>): LiveProjectConfig
             (rawLimits.maxPendingJobs as number | undefined) ??
             (rawLimits.maxPendingJobsPerHub as number | undefined),
           maxShards: rawLimits.maxShards as number | undefined,
-          maxStorageBytes: rawLimits.maxStorageBytes as number | undefined,
+          maxStorageBytes:
+            (rawLimits.maxStorageBytes as number | undefined) ??
+            (isAnonymous ? SANDBOX_MAX_STORAGE_BYTES : undefined),
         }
-      : undefined,
+      : isAnonymous
+        ? { maxStorageBytes: SANDBOX_MAX_STORAGE_BYTES }
+        : undefined,
   );
 
   const allowedOrigins = Array.isArray(raw.allowedOrigins)

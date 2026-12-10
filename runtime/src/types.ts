@@ -66,6 +66,9 @@ export interface LiveHubRuntimeContext {
   authConfig: LiveProjectAuthConfig;
   signingSecret: string;
   webhookUrl?: string | null;
+  status?: LiveProjectStatus;
+  isAnonymous?: boolean;
+  expiresAt?: string | null;
 }
 
 export interface LiveEnv {
@@ -389,6 +392,8 @@ export interface HubStats {
   pendingQueueMessages: number;
   deadLetterMessages: number;
   activeWorkflows: number;
+  monthlyEventsUsed?: number;
+  databaseBytes?: number;
   limits: LiveProjectLimits;
 }
 
