@@ -812,4 +812,44 @@ describe("Abuse protection, quotas, SSRF blocking, and expiry self-destruct", ()
     }
     expect(ws.closed).toBe(true);
   });
+
+  test("enforces single-use signed upload tokens, clamps maxBytes, and closes open WS on suspension", async () => {
+    const h = createHarness({
+      limits: { maxStorageBytes: 1024 },
+    });
+
+    // Requested maxBytes above tier quota is clamped to maxStorageBytes
+    const signed = await h.core.storageGenerateUploadUrl({
+      contentType: "text/plain",
+      maxBytes: 999_999,
+      baseUrl: "https://api.andromedus.dev/v1/projects/acme",
+    });
+    expect(signed.maxBytes).toBe(1024);
+
+    // 1st upload with signed token succeeds
+    const uploaded = await h.core.storageHandleSignedUpload({
+      token: signed.token,
+      isSecretAuthed: false,
+      bytes: new TextEncoder().encode("hello"),
+      contentType: "text/plain",
+    });
+    expect(uploaded.storageId).toMatch(/^st_/);
+
+    // Replaying the same signed upload token fails with 401 unauthorized
+    await expect(
+      h.core.storageHandleSignedUpload({
+        token: signed.token,
+        isSecretAuthed: false,
+        bytes: new TextEncoder().encode("replay"),
+        contentType: "text/plain",
+      }),
+    ).rejects.toThrow(/already been used/i);
+
+    // Suspending project immediately closes open sockets on next frame or disconnectAllSockets
+    const ws = h.connect({ id: "active-user" });
+    expect(ws.closed).toBe(false);
+    h.core.setRuntimeContext({ ...h.core.getRuntimeContext(), status: "suspended" }, true);
+    await h.core.onMessage(ws, JSON.stringify({ type: "ping" }));
+    expect(ws.closed).toBe(true);
+  });
 });

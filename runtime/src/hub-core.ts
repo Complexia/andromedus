@@ -824,6 +824,36 @@ export function defaultRuntimeContext(): LiveHubRuntimeContext {
 // Standalone Multi-Tenant LiveHubCore
 // ---------------------------------------------------------------------------
 
+const ACTIVE_DOWNLOAD_MEDIA_TYPES = new Set([
+  "text/html",
+  "application/xhtml+xml",
+  "image/svg+xml",
+  "application/javascript",
+  "text/javascript",
+  "application/ecmascript",
+  "text/xml",
+  "application/xml",
+  "application/x-shockwave-flash",
+]);
+
+function buildSafeStorageDownloadHeaders(metadata: StorageFileMetadata): Headers {
+  const normalizedMediaType = normalizeMediaType(metadata.contentType);
+  const headers = new Headers({
+    "content-type": metadata.contentType,
+    "content-length": String(metadata.sizeBytes),
+    etag: `"${metadata.sha256}"`,
+    "x-andromedus-storage-id": metadata.storageId,
+    "x-andromedus-sha256": metadata.sha256,
+    "x-content-type-options": "nosniff",
+    "content-security-policy": "default-src 'none'; sandbox",
+    "cache-control": metadata.access === "public" ? "public, max-age=3600" : "private, no-store",
+  });
+  if (ACTIVE_DOWNLOAD_MEDIA_TYPES.has(normalizedMediaType)) {
+    headers.set("content-disposition", `attachment; filename="${metadata.storageId.replace(/[^a-zA-Z0-9._-]/g, "_")}"`);
+  }
+  return headers;
+}
+
 export interface StandaloneHubCoreDeps {
   sql: LiveSql;
   sockets: LiveSocketPool;
@@ -1291,6 +1321,26 @@ export class StandaloneLiveHubCore {
         403,
       );
     }
+  }
+
+  disconnectAllSockets(reason = "Project suspended", markSuspended = false): { closedSockets: number } {
+    if (markSuspended && this.context.status !== "suspended") {
+      this.setRuntimeContext({ ...this.context, status: "suspended" }, true);
+    }
+    let closedSockets = 0;
+    for (const ws of this.sockets.list()) {
+      const att = ws.getAttachment();
+      if (att) {
+        this.wsMsgWindows.delete(att.connId);
+      }
+      try {
+        ws.close(1008, reason);
+        closedSockets += 1;
+      } catch {
+        // Ignore already-closed sockets
+      }
+    }
+    return { closedSockets };
   }
 
   async purgeAllData(): Promise<{ purged: boolean; closedSockets: number; deletedR2Objects: number }> {
@@ -2028,6 +2078,17 @@ export class StandaloneLiveHubCore {
   }
 
   async onMessage(ws: LiveSocketHandle, raw: string | ArrayBuffer): Promise<void> {
+    if (this.context.status === "suspended" || this.isProjectExpired()) {
+      const att = ws.getAttachment();
+      if (att) this.wsMsgWindows.delete(att.connId);
+      try {
+        ws.close(1008, this.context.status === "suspended" ? "Project suspended" : "Project expired");
+      } catch {
+        // Ignore closed socket
+      }
+      return;
+    }
+
     const byteLength = typeof raw === "string" ? textEncoder.encode(raw).byteLength : raw.byteLength;
     if (byteLength > this.context.limits.maxPayloadBytes) {
       this.send(ws, {
@@ -5397,9 +5458,11 @@ export class StandaloneLiveHubCore {
 
     const filter = this.buildEqualityFilterClauses(tableSpec, input.filter, vectorIndex.filterFields);
     const whereParts = [`"${vectorIndex.vectorField}" IS NOT NULL`, ...filter.clauses];
+    const MAX_VECTOR_SCAN_CANDIDATES = 5_000;
     const candidates = this.sql.exec<Record<string, unknown>>(
-      `SELECT * FROM "${tableSpec.name}" WHERE ${whereParts.join(" AND ")}`,
+      `SELECT * FROM "${tableSpec.name}" WHERE ${whereParts.join(" AND ")} LIMIT ?`,
       ...this.normalizeSqlParams(filter.params),
+      MAX_VECTOR_SCAN_CANDIDATES,
     );
 
     const hits: DbVectorSearchHit[] = [];
@@ -5560,11 +5623,11 @@ export class StandaloneLiveHubCore {
     const defaultMaxBytes = Math.min(50 * 1024 * 1024, this.context.limits.maxStorageBytes);
     const maxBytes =
       typeof input.maxBytes === "number" && Number.isFinite(input.maxBytes) && input.maxBytes > 0
-        ? Math.floor(input.maxBytes)
+        ? Math.min(defaultMaxBytes, Math.floor(input.maxBytes))
         : defaultMaxBytes;
 
-    // Reject early if project is already at or over quota
-    const used = this.getUsedStorageBytes();
+    // Reject early if project is already at or over quota (including pending multipart parts)
+    const used = this.getUsedStorageBytes() + this.getPendingMultipartBytes();
     if (used >= this.context.limits.maxStorageBytes) {
       throw new LiveError(
         "limit_exceeded",
@@ -5590,9 +5653,11 @@ export class StandaloneLiveHubCore {
     );
     const expiresAt = this.now() + expiresInSeconds * 1000;
 
+    const jti = crypto.randomUUID();
     const token = await signHmacToken(
       {
         kind: "upload",
+        jti,
         projectId: this.context.projectId,
         ...(contentType ? { contentType } : {}),
         maxBytes,
@@ -5650,9 +5715,14 @@ export class StandaloneLiveHubCore {
     let resolvedMetadata: Record<string, unknown> | null = input.metadata ?? null;
     let resolvedOwnerId: string | null = input.ownerId ?? null;
 
+    let uploadTokenJti: string | null = null;
+    let uploadTokenExp = 0;
+
     if (input.token) {
       const claims = await verifyHmacToken<{
         kind?: string;
+        jti?: string;
+        exp?: number;
         projectId?: string;
         contentType?: string;
         maxBytes?: number;
@@ -5663,6 +5733,18 @@ export class StandaloneLiveHubCore {
 
       if (claims.kind !== "upload" || claims.projectId !== this.context.projectId) {
         throw new LiveError("unauthorized", "Invalid upload token scope.", 401);
+      }
+      if (typeof claims.jti === "string" && claims.jti.length > 0) {
+        const usedKey = `used_upload_jti:${claims.jti}`;
+        const alreadyUsed = this.sql.exec<{ value: string }>(
+          `SELECT value FROM _live_meta WHERE key = ?`,
+          usedKey,
+        )[0];
+        if (alreadyUsed) {
+          throw new LiveError("unauthorized", "Upload token has already been used.", 401);
+        }
+        uploadTokenJti = claims.jti;
+        uploadTokenExp = typeof claims.exp === "number" ? claims.exp : this.now() + 86_400_000;
       }
       if (typeof claims.maxBytes === "number" && input.bytes.byteLength > claims.maxBytes) {
         throw new LiveError(
@@ -5693,6 +5775,21 @@ export class StandaloneLiveHubCore {
 
     this.consumeMonthlyEvents(1);
     this.assertStorageQuota(input.bytes.byteLength);
+
+    if (uploadTokenJti) {
+      const now = this.now();
+      // Prune expired single-use upload token markers opportunistically
+      this.sql.exec(
+        `DELETE FROM _live_meta WHERE key LIKE 'used_upload_jti:%' AND CAST(value AS INTEGER) <= ?`,
+        now,
+      );
+      this.sql.exec(
+        `INSERT INTO _live_meta (key, value) VALUES (?, ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+        `used_upload_jti:${uploadTokenJti}`,
+        String(uploadTokenExp),
+      );
+    }
 
     const sha256 = await sha256HexBytes(input.bytes);
     const storageId = `st_${crypto.randomUUID().replace(/-/g, "")}`;
@@ -5843,6 +5940,76 @@ export class StandaloneLiveHubCore {
     const cleanBase = input.baseUrl ? input.baseUrl.replace(/\/+$/, "") : "";
     const url = `${cleanBase}/storage/files/${encodeURIComponent(meta.storageId)}?token=${encodeURIComponent(token)}`;
     return { url, token, storageId: meta.storageId, expiresAt };
+  }
+
+  async storageGetFileStream(input: {
+    storageId: string;
+    token?: string | null;
+    isSecretAuthed: boolean;
+  }): Promise<{ metadata: StorageFileMetadata; body: ReadableStream<Uint8Array> | Uint8Array }> {
+    const cleanId = typeof input.storageId === "string" ? input.storageId.trim() : "";
+    if (!cleanId) {
+      throw new LiveError("invalid", "storageId must be a non-empty string.");
+    }
+
+    let tokenVerified = false;
+    if (input.token) {
+      const claims = await verifyHmacToken<{
+        kind?: string;
+        projectId?: string;
+        storageId?: string;
+      }>(input.token, this.context.signingSecret, this.now());
+      if (
+        claims.kind !== "download" ||
+        claims.projectId !== this.context.projectId ||
+        claims.storageId !== cleanId
+      ) {
+        throw new LiveError("unauthorized", "Download token does not match requested file.", 401);
+      }
+      tokenVerified = true;
+    }
+
+    const row = this.sql.exec<{
+      id: string;
+      content_type: string;
+      size_bytes: number;
+      sha256: string;
+      access: string;
+      metadata_json: string | null;
+      owner_id: string | null;
+      storage_backend: string;
+      r2_key: string | null;
+      created_at: number;
+    }>(`SELECT * FROM _live_storage_files WHERE id = ?`, cleanId)[0];
+
+    if (!row) {
+      throw new LiveError("not_found", `Storage file ${JSON.stringify(cleanId)} not found.`, 404);
+    }
+
+    const metadata = this.rowToStorageFileMetadata(row);
+    if (!input.isSecretAuthed && !tokenVerified && metadata.access !== "public") {
+      throw new LiveError("unauthorized", "Signed download token or server API key required.", 401);
+    }
+
+    if (row.storage_backend === "r2" && this.storageBucket && row.r2_key) {
+      const obj = await this.storageBucket.get(row.r2_key);
+      if (!obj) {
+        throw new LiveError("not_found", `Storage object ${JSON.stringify(cleanId)} missing from R2.`, 404);
+      }
+      if (obj.body) {
+        return { metadata, body: obj.body };
+      }
+      return { metadata, body: new Uint8Array(await obj.arrayBuffer()) };
+    }
+
+    const blob = this.sql.exec<{ data_base64: string }>(
+      `SELECT data_base64 FROM _live_storage_blobs WHERE id = ?`,
+      cleanId,
+    )[0];
+    if (!blob) {
+      throw new LiveError("not_found", `Storage blob ${JSON.stringify(cleanId)} not found.`, 404);
+    }
+    return { metadata, body: base64ToBytes(blob.data_base64) };
   }
 
   async storageGetFile(input: {
@@ -6926,6 +7093,9 @@ export class StandaloneLiveHubCore {
     const ts = this.now();
 
     for (let i = 0; i < prepared.length; i++) {
+      if (i > 0) {
+        this.assertDatabaseStorageBudget();
+      }
       const stmt = prepared[i]!;
       const singleTable = stmt.mutatedTables.length === 1 ? stmt.mutatedTables[0]! : null;
       const singleRowTarget =
@@ -7779,6 +7949,14 @@ export class StandaloneLiveHubCore {
       if (pathname === "/__live/purge" && request.method === "POST") {
         return jsonResponse(await this.purgeAllData());
       }
+      if (pathname === "/__live/disconnect" && request.method === "POST") {
+        const body = await this.readJsonBody<{ reason?: string; suspend?: boolean }>(request, {});
+        const res = this.disconnectAllSockets(body.reason ?? "Project suspended", body.suspend === true);
+        if (body.suspend === true) {
+          await this.alarm.delete();
+        }
+        return jsonResponse({ ok: true, ...res });
+      }
       if (this.context.isAnonymous && this.context.expiresAt) {
         const expMs = Date.parse(this.context.expiresAt);
         if (Number.isFinite(expMs) && expMs > this.now()) {
@@ -8138,23 +8316,22 @@ export class StandaloneLiveHubCore {
         const storageId = decodeURIComponent(storageFileMatch[1]!);
         const isSecretAuthed = request.headers.get(INTERNAL_SECRET_AUTHED_HEADER) === "1";
         const token = url.searchParams.get("token");
-        const { metadata, bytes } = await this.storageGetFile({
+        const { metadata, body } = await this.storageGetFileStream({
           storageId,
           token,
           isSecretAuthed,
         });
-        const copy = new Uint8Array(bytes.byteLength);
-        copy.set(bytes);
-        return new Response(copy, {
+        const responseBody: BodyInit =
+          body instanceof Uint8Array
+            ? (() => {
+                const copy = new Uint8Array(body.byteLength);
+                copy.set(body);
+                return copy;
+              })()
+            : body;
+        return new Response(responseBody, {
           status: 200,
-          headers: {
-            "content-type": metadata.contentType,
-            "content-length": String(metadata.sizeBytes),
-            etag: `"${metadata.sha256}"`,
-            "x-andromedus-storage-id": metadata.storageId,
-            "x-andromedus-sha256": metadata.sha256,
-            "cache-control": metadata.access === "public" ? "public, max-age=3600" : "private, no-store",
-          },
+          headers: buildSafeStorageDownloadHeaders(metadata),
         });
       }
       if (storageFileMatch && request.method === "DELETE") {

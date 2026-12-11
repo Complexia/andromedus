@@ -3436,4 +3436,79 @@ describe("Edge abuse hardening: bounded sharding, rate limits, sandbox storage c
     );
     expect(oversized.status).toBe(413);
   });
+
+  test("serves safe anti-XSS headers on public HTML/SVG storage downloads, disconnects sockets on suspension, and enforces tier JSON caps", async () => {
+    resetProjectRateLimits();
+    const nowMs = 1_750_000_000_000;
+    const mockNs = createMockLiveHubNamespace({ now: () => nowMs });
+    const { config, serverKey } = await makeProjectConfig({
+      id: "proj_wave3",
+      slug: "wave3-test",
+      isAnonymous: true,
+      expiresAt: new Date(nowMs + 3_600_000).toISOString(),
+      limits: resolveProjectLimits("free", { maxShards: 1, maxPayloadBytes: 32 * 1024, maxStorageBytes: 25 * 1024 * 1024 }),
+    });
+    const env: LiveEnv = {
+      LIVE_HUB: mockNs.namespace,
+      DURANGO_LIVE_STATIC_PROJECTS_JSON: JSON.stringify([config]),
+      DURANGO_CONTROL_PLANE_SECRET: "cp_wave3_sec",
+      LIVE_DOMAIN: "api.andromedus.dev",
+    };
+
+    // Upload a public HTML file and verify anti-XSS headers + attachment disposition on download
+    const upRes = await handleWorkerFetch(
+      new Request("https://api.andromedus.dev/v1/projects/wave3-test/storage/upload?access=public", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${serverKey}`,
+          "content-type": "text/html; charset=utf-8",
+        },
+        body: "<script>alert(1)</script>",
+      }),
+      env,
+      { now: () => nowMs },
+    );
+    expect(upRes.status).toBe(200);
+    const upJson = (await upRes.json()) as { storageId: string };
+
+    const dlRes = await handleWorkerFetch(
+      new Request(`https://api.andromedus.dev/v1/projects/wave3-test/storage/files/${upJson.storageId}`),
+      env,
+      { now: () => nowMs },
+    );
+    expect(dlRes.status).toBe(200);
+    expect(dlRes.headers.get("x-content-type-options")).toBe("nosniff");
+    expect(dlRes.headers.get("content-security-policy")).toContain("sandbox");
+    expect(dlRes.headers.get("content-disposition")).toContain("attachment");
+
+    // Tier-accurate JSON body cap: 32 KiB sandbox -> maxJsonBytes = 256 KiB -> 300 KiB rejected with 413
+    const tooBigSandbox = await handleWorkerFetch(
+      new Request("https://api.andromedus.dev/v1/projects/wave3-test/publish", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${serverKey}`, "content-type": "application/json" },
+        body: JSON.stringify({ topic: "t", event: "e", payload: "a".repeat(300_000) }),
+      }),
+      env,
+      { now: () => nowMs },
+    );
+    expect(tooBigSandbox.status).toBe(413);
+
+    // Internal disconnect endpoint marks hub suspended and reports success
+    const discRes = await handleWorkerFetch(
+      new Request("https://api.andromedus.dev/v1/internal/projects/disconnect", {
+        method: "POST",
+        headers: {
+          "x-control-plane-secret": "cp_wave3_sec",
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ projectId: "proj_wave3", slug: "wave3-test", maxShards: 1, suspend: true }),
+      }),
+      env,
+      { now: () => nowMs },
+    );
+    expect(discRes.status).toBe(200);
+    expect(await discRes.json()).toMatchObject({ ok: true, projectId: "proj_wave3", totalHubs: 1 });
+    const inst = mockNs.getInstance("proj:proj_wave3:hub:global");
+    expect(inst.core.getRuntimeContext().status).toBe("suspended");
+  });
 });

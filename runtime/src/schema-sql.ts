@@ -362,6 +362,9 @@ export function normalizeSchemaSnapshot(input: unknown): SchemaSnapshot {
       if (!Array.isArray(t.searchIndexes)) {
         throw new LiveError("invalid", `Table ${JSON.stringify(tableName)} searchIndexes must be an array.`);
       }
+      if (t.searchIndexes.length > 4) {
+        throw new LiveError("invalid", `Table ${JSON.stringify(tableName)} exceeds max search index limit (4).`);
+      }
       searchIndexes = t.searchIndexes.map((rawSi) => {
         if (!rawSi || typeof rawSi !== "object" || Array.isArray(rawSi)) {
           throw new LiveError("invalid", `Each searchIndex in table ${JSON.stringify(tableName)} must be an object.`);
@@ -391,6 +394,9 @@ export function normalizeSchemaSnapshot(input: unknown): SchemaSnapshot {
       if (!Array.isArray(t.vectorIndexes)) {
         throw new LiveError("invalid", `Table ${JSON.stringify(tableName)} vectorIndexes must be an array.`);
       }
+      if (t.vectorIndexes.length > 4) {
+        throw new LiveError("invalid", `Table ${JSON.stringify(tableName)} exceeds max vector index limit (4).`);
+      }
       vectorIndexes = t.vectorIndexes.map((rawVi) => {
         if (!rawVi || typeof rawVi !== "object" || Array.isArray(rawVi)) {
           throw new LiveError("invalid", `Each vectorIndex in table ${JSON.stringify(tableName)} must be an object.`);
@@ -398,10 +404,15 @@ export function normalizeSchemaSnapshot(input: unknown): SchemaSnapshot {
         const vi = rawVi as Record<string, unknown>;
         const viName = validateIndexName(vi.name as string);
         const vectorField = resolveValidField(vi.vectorField, `Vector index "${tableName}.${viName}"`);
-        if (typeof vi.dimensions !== "number" || !Number.isInteger(vi.dimensions) || vi.dimensions <= 0) {
+        if (
+          typeof vi.dimensions !== "number" ||
+          !Number.isInteger(vi.dimensions) ||
+          vi.dimensions <= 0 ||
+          vi.dimensions > 4096
+        ) {
           throw new LiveError(
             "invalid",
-            `Vector index "${tableName}.${viName}" requires a positive integer dimensions value.`,
+            `Vector index "${tableName}.${viName}" requires an integer dimensions value between 1 and 4096.`,
           );
         }
         let filterFields: string[] | undefined;
@@ -1305,6 +1316,8 @@ const FORBIDDEN_SQL_FUNCTIONS = new Set([
   "zeroblob",
   "load_extension",
   "fts3_tokenizer",
+  "printf",
+  "format",
 ]);
 
 const FORBIDDEN_LEADING_KEYWORDS = new Set([
@@ -1749,6 +1762,30 @@ export function validateUserSqlQuery(sql: string, mode: SqlValidationMode): Vali
         `Access to internal or reserved table ${JSON.stringify(table)} is not allowed.`,
         403,
       );
+    }
+  }
+
+  // Prevent exponential self-doubling bombs (`INSERT INTO t SELECT ... FROM t`)
+  if (mode === "write" && (firstWord === "INSERT" || firstWord === "REPLACE" || mainKeyword === "INSERT" || mainKeyword === "REPLACE")) {
+    const hasSelect = tokens.some((t) => t.type === "word" && t.value.toUpperCase() === "SELECT");
+    if (hasSelect && analysis.mutated.length > 0) {
+      const mutatedLower = new Set(analysis.mutated.map((t) => t.toLowerCase()));
+      for (let i = 0; i < tokens.length; i++) {
+        const tok = tokens[i]!;
+        if (tok.type === "word") {
+          const upper = tok.value.toUpperCase();
+          if (upper === "FROM" || upper === "JOIN") {
+            const next = tokens[i + 1];
+            if (next && (next.type === "word" || next.type === "ident") && mutatedLower.has(next.value.toLowerCase())) {
+              throw new LiveError(
+                "forbidden",
+                `Self-referential INSERT/REPLACE ... SELECT on table ${JSON.stringify(next.value)} is not allowed.`,
+                403,
+              );
+            }
+          }
+        }
+      }
     }
   }
 

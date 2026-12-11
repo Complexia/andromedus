@@ -671,5 +671,53 @@ describe("Phase 4: Schema compatibility validation, search/vector DDL, vector si
       () => validateUserSqlQuery("INSERT INTO todos (_id, title) VALUES ('1', hex(randomblob(50000000)))", "write"),
       "forbidden",
     );
+    expectLiveError(() => validateUserSqlQuery("SELECT printf('%100000000s', '')", "read"), "forbidden");
+    expectLiveError(() => validateUserSqlQuery("SELECT format('%100000000s', '')", "read"), "forbidden");
+    expectLiveError(
+      () => validateUserSqlQuery("INSERT INTO todos (_id, title) SELECT _id || '_dup', title FROM todos", "write"),
+      "forbidden",
+    );
+    // Cross-table INSERT ... SELECT remains allowed
+    expect(validateUserSqlQuery("INSERT INTO archive (_id, title) SELECT _id, title FROM todos", "write").mutatedTables).toEqual([
+      "archive",
+    ]);
+
+    // Caps searchIndexes, vectorIndexes, and vector dimensions
+    expectLiveError(
+      () =>
+        validateSchemaSnapshot({
+          version: 1,
+          tables: [
+            {
+              name: "docs",
+              columns: [{ name: "body", sqlType: "TEXT", optional: false, nullable: false }],
+              indexes: [],
+              searchIndexes: [
+                { name: "s1", searchField: "body" },
+                { name: "s2", searchField: "body" },
+                { name: "s3", searchField: "body" },
+                { name: "s4", searchField: "body" },
+                { name: "s5", searchField: "body" },
+              ],
+            },
+          ],
+        }),
+      "invalid",
+    );
+    expectLiveError(
+      () =>
+        validateSchemaSnapshot({
+          version: 1,
+          tables: [
+            {
+              name: "docs",
+              columns: [{ name: "vec", sqlType: "JSON", optional: false, nullable: false }],
+              indexes: [],
+              vectorIndexes: [{ name: "v1", vectorField: "vec", dimensions: 8192 }],
+            },
+          ],
+        }),
+      "invalid",
+    );
   });
 });

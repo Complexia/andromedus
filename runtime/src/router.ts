@@ -697,6 +697,62 @@ export async function handleWorkerFetch(
     }
   }
 
+  // 2a-bis. Internal project WebSocket disconnect (used on project suspension)
+  if (url.pathname === "/v1/internal/projects/disconnect" && request.method === "POST") {
+    const secret = getControlPlaneSecret(env);
+    if (!secret) {
+      return jsonWithCors(
+        { error: "unavailable", message: "Control plane secret is not configured." },
+        503,
+      );
+    }
+    const provided = request.headers.get("x-control-plane-secret")?.trim() || extractBearerToken(request);
+    if (!provided || !timingSafeEqualStrings(provided, secret)) {
+      return jsonWithCors({ error: "unauthorized", message: "Invalid control plane secret." }, 401);
+    }
+    try {
+      const body = await readOptionalJsonObject(request);
+      const projectId = validateProjectId(typeof body.projectId === "string" ? body.projectId.trim() : "");
+      const slug = typeof body.slug === "string" && body.slug.trim() ? body.slug.trim().toLowerCase() : undefined;
+      const maxShards =
+        typeof body.maxShards === "number" && Number.isFinite(body.maxShards) && body.maxShards >= 1
+          ? Math.min(512, Math.floor(body.maxShards))
+          : 1;
+      const reason = typeof body.reason === "string" && body.reason.trim() ? body.reason.trim() : "Project suspended";
+      const suspend = body.suspend === true;
+      if (slug) {
+        invalidateProjectConfig(slug);
+      }
+      const hubs = listPossibleProjectHubs(maxShards);
+      let closedSockets = 0;
+      for (const hub of hubs) {
+        if (!env.LIVE_HUB) {
+          throw new LiveError("unavailable", "LIVE_HUB Durable Object binding is not configured.", 503);
+        }
+        const objectName = projectHubObjectName(projectId, hub);
+        const stub = env.LIVE_HUB.get(env.LIVE_HUB.idFromName(objectName));
+        const res = await stub.fetch(
+          new Request("https://durango-live.internal/__live/disconnect", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ reason, suspend }),
+          }),
+        );
+        if (res.ok) {
+          const payload = (await res.json().catch(() => ({}))) as { closedSockets?: number };
+          closedSockets += Number(payload.closedSockets ?? 0) || 0;
+        }
+      }
+      return jsonWithCors({ ok: true, projectId, slug: slug ?? null, closedSockets, totalHubs: hubs.length }, 200);
+    } catch (err) {
+      if (err instanceof LiveError) {
+        return jsonWithCors({ error: err.code, message: err.message }, err.status);
+      }
+      const message = err instanceof Error ? err.message : "Failed to disconnect project sockets.";
+      return jsonWithCors({ error: "invalid", message }, 400);
+    }
+  }
+
   // 2b. Control-Plane Internal Project Proxy (/v1/internal/projects/:slug/<subpath>)
   const internalProjectMatch = /^\/v1\/internal\/projects\/([^/]+)(\/.*)?$/.exec(url.pathname);
   if (internalProjectMatch) {
@@ -949,7 +1005,7 @@ export async function handleWorkerFetch(
     if (wfCallbackMatch && request.method === "POST") {
       const workflowId = validateWorkflowId(decodeURIComponent(wfCallbackMatch[1]!));
       const stepName = decodeURIComponent(wfCallbackMatch[2]!);
-      const body = await readOptionalJsonObject(request);
+      const body = await readOptionalJsonObject(request, maxJsonBytesForProject(project));
       const callbackToken =
         url.searchParams.get("token")?.trim() ||
         request.headers.get("x-andromedus-callback-token")?.trim() ||
@@ -991,6 +1047,8 @@ export async function handleWorkerFetch(
     );
   }
 
+  const maxJsonBytes = maxJsonBytesForProject(project);
+
   try {
     // GET /stats
     if (route.subpath === "/stats" && request.method === "GET") {
@@ -1027,7 +1085,7 @@ export async function handleWorkerFetch(
 
     // POST /publish
     if (route.subpath === "/publish" && request.method === "POST") {
-      const body = await readOptionalJsonObject(request);
+      const body = await readOptionalJsonObject(request, maxJsonBytes);
       const hub = resolveHubName({
         hub: typeof body.hub === "string" ? body.hub : undefined,
         shardKey: typeof body.shardKey === "string" ? body.shardKey : undefined,
@@ -1045,7 +1103,7 @@ export async function handleWorkerFetch(
 
     // POST /invalidate
     if (route.subpath === "/invalidate" && request.method === "POST") {
-      const body = await readOptionalJsonObject(request);
+      const body = await readOptionalJsonObject(request, maxJsonBytes);
       const rawTopics = body.topics ?? (typeof body.topic === "string" ? [body.topic] : undefined);
       if (!Array.isArray(rawTopics) || rawTopics.length === 0) {
         throw new LiveError("invalid", "invalidate requires a non-empty topics array (or topic string).");
@@ -1102,7 +1160,7 @@ export async function handleWorkerFetch(
 
     // POST /state/*
     if (POST_STATE_ROUTES.has(route.subpath) && request.method === "POST") {
-      const body = await readOptionalJsonObject(request);
+      const body = await readOptionalJsonObject(request, maxJsonBytes);
       const hub = resolveHubName({
         hub: typeof body.hub === "string" ? body.hub : undefined,
         shardKey: typeof body.shardKey === "string" ? body.shardKey : undefined,
@@ -1115,7 +1173,7 @@ export async function handleWorkerFetch(
 
     // POST /jobs/*
     if (POST_JOB_ROUTES.has(route.subpath) && request.method === "POST") {
-      const body = await readOptionalJsonObject(request);
+      const body = await readOptionalJsonObject(request, maxJsonBytes);
       const hub = resolveHubName({
         hub: typeof body.hub === "string" ? body.hub : undefined,
         shardKey: typeof body.shardKey === "string" ? body.shardKey : undefined,
@@ -1128,7 +1186,7 @@ export async function handleWorkerFetch(
 
     // POST /queues/*
     if (POST_QUEUE_ROUTES.has(route.subpath) && request.method === "POST") {
-      const body = await readOptionalJsonObject(request);
+      const body = await readOptionalJsonObject(request, maxJsonBytes);
       const queueName = typeof body.queue === "string" ? validateQueueName(body.queue) : "";
       if (!queueName) {
         throw new LiveError("invalid", "Queue endpoint requires a valid queue name.");
@@ -1155,7 +1213,7 @@ export async function handleWorkerFetch(
 
     // POST /workflows/*
     if (POST_WORKFLOW_ROUTES.has(route.subpath) && request.method === "POST") {
-      const body = await readOptionalJsonObject(request);
+      const body = await readOptionalJsonObject(request, maxJsonBytes);
       let workflowId: string;
       if (route.subpath === "/workflows/create") {
         workflowId =
@@ -1188,7 +1246,7 @@ export async function handleWorkerFetch(
 
     // POST /schema/apply, /manifest, /db/query, /db/mutate, /db/search, /db/vector-search, /snapshots/create, /snapshots/restore, /obs/run
     if (POST_DB_SCHEMA_MANIFEST_ROUTES.has(route.subpath) && request.method === "POST") {
-      const body = await readOptionalJsonObject(request);
+      const body = await readOptionalJsonObject(request, maxJsonBytes);
       const hub = resolveHubName({
         hub: typeof body.hub === "string" ? body.hub : url.searchParams.get("hub"),
         shardKey: typeof body.shardKey === "string" ? body.shardKey : url.searchParams.get("shardKey"),
@@ -1205,7 +1263,7 @@ export async function handleWorkerFetch(
     const snapshotRestoreMatch = /^\/snapshots\/([^/]+)\/restore$/.exec(route.subpath);
     if (snapshotRestoreMatch && request.method === "POST") {
       const snapshotId = decodeURIComponent(snapshotRestoreMatch[1]!);
-      const body = await readOptionalJsonObject(request);
+      const body = await readOptionalJsonObject(request, maxJsonBytes);
       const hub = resolveHubName({
         hub: typeof body.hub === "string" ? body.hub : url.searchParams.get("hub"),
         shardKey: typeof body.shardKey === "string" ? body.shardKey : url.searchParams.get("shardKey"),
@@ -1221,7 +1279,7 @@ export async function handleWorkerFetch(
 
     // Phase 4: Secret-key Storage routes
     if (route.subpath === "/storage/upload-url" && request.method === "POST") {
-      const body = await readOptionalJsonObject(request);
+      const body = await readOptionalJsonObject(request, maxJsonBytes);
       const hub = resolveHubName({
         hub: typeof body.hub === "string" ? body.hub : undefined,
         shardKey: typeof body.shardKey === "string" ? body.shardKey : undefined,
@@ -1247,7 +1305,7 @@ export async function handleWorkerFetch(
     }
 
     if (route.subpath === "/storage/multipart/create" && request.method === "POST") {
-      const body = await readOptionalJsonObject(request);
+      const body = await readOptionalJsonObject(request, maxJsonBytes);
       const hub = resolveHubName({
         hub: typeof body.hub === "string" ? body.hub : undefined,
         shardKey: typeof body.shardKey === "string" ? body.shardKey : undefined,
@@ -1291,7 +1349,7 @@ export async function handleWorkerFetch(
     const mpCompleteMatch = /^\/storage\/multipart\/([^/]+)\/complete$/.exec(route.subpath);
     if (mpCompleteMatch && request.method === "POST") {
       const uploadId = decodeURIComponent(mpCompleteMatch[1]!);
-      const body = await readOptionalJsonObject(request);
+      const body = await readOptionalJsonObject(request, maxJsonBytes);
       const hub = resolveHubName({
         hub: typeof body.hub === "string" ? body.hub : url.searchParams.get("hub"),
         shardKey: typeof body.shardKey === "string" ? body.shardKey : url.searchParams.get("shardKey"),
@@ -1350,7 +1408,7 @@ export async function handleWorkerFetch(
     const storageUrlMatch = /^\/storage\/files\/([^/]+)\/url$/.exec(route.subpath);
     if (storageUrlMatch && request.method === "POST") {
       const storageId = decodeURIComponent(storageUrlMatch[1]!);
-      const body = await readOptionalJsonObject(request);
+      const body = await readOptionalJsonObject(request, maxJsonBytes);
       const hub = resolveHubName({
         hub: typeof body.hub === "string" ? body.hub : url.searchParams.get("hub"),
         shardKey: typeof body.shardKey === "string" ? body.shardKey : url.searchParams.get("shardKey"),
@@ -1391,7 +1449,7 @@ export async function handleWorkerFetch(
     const wfDispatchMatch = /^\/workflows\/([^/]+)\/dispatch-external$/.exec(route.subpath);
     if (wfDispatchMatch && request.method === "POST") {
       const workflowId = validateWorkflowId(decodeURIComponent(wfDispatchMatch[1]!));
-      const body = await readOptionalJsonObject(request);
+      const body = await readOptionalJsonObject(request, maxJsonBytes);
       const hub = resolveBoundedHubForKey(`wf:${workflowId}`, project.limits.maxShards);
       const res = await forwardRpc(
         env,
