@@ -9,28 +9,65 @@ import {
   WEBHOOK_TIMESTAMP_HEADER,
 } from "./auth";
 import {
+  estimateSqlRowBytes,
+  MAX_DB_QUERY_RESULT_BYTES,
   NonRetryableError,
+  parseCron,
   StandaloneLiveHubCore,
   type LiveSocketHandle,
   type LiveSql,
+  type LocalJobHandler,
+  type LocalQueueDefinition,
   type StandaloneSocketAttachment,
 } from "./hub-core";
 import { resolveProjectLimits } from "./limits";
-import type { LiveHubRuntimeContext, LiveUser, ServerLiveMessage, WorkflowHandler } from "./types";
+import { LiveError, type LiveHubRuntimeContext, type LiveUser, type ServerLiveMessage, type WorkflowHandler } from "./types";
 
-function createSqliteBackend(): LiveSql {
+function createSqliteBackend(opts?: { omitExecBounded?: boolean }): LiveSql {
   const db = new Database(":memory:");
-  return {
+  const backend: LiveSql = {
     exec<T extends Record<string, unknown>>(query: string, ...params: unknown[]): T[] {
       const stmt = db.query(query);
-      const trimmed = query.trimStart().toUpperCase();
-      if (trimmed.startsWith("SELECT")) {
+      if (stmt.columnNames.length > 0) {
         return stmt.all(...(params as never[])) as T[];
       }
       stmt.run(...(params as never[]));
       return [];
     },
+    transactionSync<T>(fn: () => T): T {
+      return db.transaction(fn)();
+    },
   };
+  if (!opts?.omitExecBounded) {
+    backend.execBounded = <T extends Record<string, unknown>>(maxRows: number, query: string, ...params: unknown[]) => {
+      const stmt = db.query(query);
+      if (stmt.columnNames.length === 0) {
+        stmt.run(...(params as never[]));
+        return { rows: [], truncated: false };
+      }
+      const rows: T[] = [];
+      let totalBytes = 0;
+      let truncated = false;
+      for (const row of stmt.iterate(...(params as never[]))) {
+        if (rows.length >= maxRows) {
+          truncated = true;
+          break;
+        }
+        const record = row as unknown as T;
+        totalBytes += estimateSqlRowBytes(record);
+        if (totalBytes > MAX_DB_QUERY_RESULT_BYTES) {
+          throw new LiveError(
+            "payload_too_large",
+            `SQL query result exceeded maximum allowed size (${MAX_DB_QUERY_RESULT_BYTES} bytes).`,
+            413,
+          );
+        }
+        rows.push(record);
+      }
+      return { rows, truncated };
+    };
+  }
+  return backend;
 }
 
 class MockSocket implements LiveSocketHandle {
@@ -76,6 +113,8 @@ function createHarness(opts?: {
   signingSecret?: string;
   webhookUrl?: string | null;
   authMode?: LiveHubRuntimeContext["authConfig"]["mode"];
+  allowAnonymous?: boolean;
+  hub?: string;
   status?: LiveHubRuntimeContext["status"];
   isAnonymous?: boolean;
   expiresAt?: string | null;
@@ -85,6 +124,8 @@ function createHarness(opts?: {
   sql?: LiveSql;
   nowStart?: number;
   fetchImpl?: typeof fetch;
+  jobHandlers?: Map<string, LocalJobHandler>;
+  queueHandlers?: Map<string, LocalQueueDefinition>;
   workflowHandlers?: Map<string, WorkflowHandler>;
 }) {
   let currentNow = opts?.nowStart ?? 1_750_000_000_000;
@@ -93,14 +134,14 @@ function createHarness(opts?: {
   const context: LiveHubRuntimeContext = {
     projectId: "proj_1",
     projectSlug: "acme",
-    hub: "global",
+    hub: opts?.hub ?? "global",
     limits: resolveProjectLimits("free", opts?.limits),
     authConfig: {
       mode: opts?.authMode ?? "hs256",
       jwksUrl: null,
       issuer: null,
       audience: null,
-      allowAnonymous: true,
+      allowAnonymous: opts?.allowAnonymous ?? true,
     },
     signingSecret: opts?.signingSecret ?? "test-hs256-secret",
     webhookUrl: opts?.webhookUrl ?? null,
@@ -126,6 +167,8 @@ function createHarness(opts?: {
     context,
     now: () => currentNow,
     fetchImpl: opts?.fetchImpl,
+    jobHandlers: opts?.jobHandlers,
+    queueHandlers: opts?.queueHandlers,
     workflowHandlers: opts?.workflowHandlers,
   });
   core.initSchema();
@@ -1168,5 +1211,373 @@ describe("Abuse protection, quotas, SSRF blocking, and expiry self-destruct", ()
       }),
     );
     expect(anonH.getAlarmAt()).toBe(expTime);
+  });
+
+  test("Wave 5: eliminates alarm spin loop on over-quota waiting workflows, scheduled jobs, and queue retries", async () => {
+    // 1. Timed-out waiting workflows + queued workflows over quota bulk-defer to now + MAX_BACKOFF_MS (1h)
+    const wfHandlers = new Map<string, WorkflowHandler>([
+      [
+        "wait-wf",
+        async (_ev, step) => {
+          await step.waitForEvent("wait-sig", { type: "go", timeout: "5s" });
+          return { ok: true };
+        },
+      ],
+    ]);
+    const wfH = createHarness({
+      nowStart: 1_750_000_000_000,
+      limits: { monthlyEvents: 10 },
+      workflowHandlers: wfHandlers,
+    });
+    // Create 2 workflows and run them into 'waiting' with 5s timeout
+    await wfH.core.workflowCreate({ id: "wf-w1", name: "wait-wf" });
+    await wfH.core.workflowCreate({ id: "wf-w2", name: "wait-wf" });
+    await wfH.core.runAlarm();
+    expect(wfH.core.workflowGet("wf-w1")?.status).toBe("waiting");
+    expect(wfH.core.workflowGet("wf-w2")?.status).toBe("waiting");
+    // Exhaust remaining quota completely
+    while (wfH.core.getMonthlyEventsUsed() < 10) {
+      wfH.core.publish("t", "e", {});
+    }
+    expect(wfH.core.getMonthlyEventsUsed()).toBe(10);
+
+    // Advance past waiting_timeout_at and trigger alarm -> must bulk-defer BOTH waiting workflows by 1h (NO spin at now!)
+    wfH.advance(10_000);
+    const alarmNow = wfH.getNow();
+    const wfRes = await wfH.core.runAlarm();
+    expect(wfRes.failed).toBeGreaterThanOrEqual(1);
+    const w1After = wfH.core.workflowGet("wf-w1")!;
+    const w2After = wfH.core.workflowGet("wf-w2")!;
+    expect(w1After.waitingTimeoutAt).toBe(alarmNow + 60 * 60_000);
+    expect(w2After.waitingTimeoutAt).toBe(alarmNow + 60 * 60_000);
+    expect(wfH.getAlarmAt()).toBe(alarmNow + 60 * 60_000);
+
+    // 2. Multiple due recurring scheduled jobs over quota bulk-defer ALL due jobs to now + 1h
+    const jobH = createHarness({
+      nowStart: 1_750_000_000_000,
+      limits: { monthlyEvents: 2 },
+      jobHandlers: new Map([["tick", () => {}]]),
+    });
+    await jobH.core.scheduleJob({ id: "j-a", name: "tick", intervalMs: 10_000 });
+    await jobH.core.scheduleJob({ id: "j-b", name: "tick", intervalMs: 10_000 });
+    expect(jobH.core.getMonthlyEventsUsed()).toBe(2);
+    jobH.advance(15_000);
+    const jobAlarmNow = jobH.getNow();
+    await jobH.core.runAlarm();
+    expect(jobH.getAlarmAt()).toBe(jobAlarmNow + 60 * 60_000);
+    expect(jobH.core.getJob("j-a")?.runAt).toBe(jobAlarmNow + 60 * 60_000);
+    expect(jobH.core.getJob("j-b")?.runAt).toBe(jobAlarmNow + 60 * 60_000);
+
+    // 3. Queue retries (nextAttempts > 1) are metered and bulk-deferred on quota error without spinning
+    let queueHandlerRuns = 0;
+    const queueHandlers = new Map<string, LocalQueueDefinition>([
+      [
+        "emails",
+        {
+          retryDelaySeconds: 1,
+          backoff: "constant",
+          handler: async (batch) => {
+            queueHandlerRuns += 1;
+            batch.retryAll({ delaySeconds: 1 });
+          },
+        },
+      ],
+    ]);
+    const qH = createHarness({
+      nowStart: 1_750_000_000_000,
+      limits: { monthlyEvents: 2 },
+      queueHandlers,
+    });
+    await qH.core.queueSend({ queue: "emails", body: { n: 1 } });
+    await qH.core.queueSend({ queue: "emails", body: { n: 2 } });
+    expect(qH.core.getMonthlyEventsUsed()).toBe(2);
+    // First attempt runs (metered on enqueue) and retries with 1s delay
+    await qH.core.runAlarm();
+    expect(queueHandlerRuns).toBe(1);
+    // Advance 2s -> retry attempt (nextAttempts = 2) hits monthlyEvents=2 cap & bulk-defers BOTH messages by 1h
+    qH.advance(2_000);
+    const qAlarmNow = qH.getNow();
+    await qH.core.runAlarm();
+    expect(queueHandlerRuns).toBe(1); // retry did NOT run over quota
+    expect(qH.getAlarmAt()).toBe(qAlarmNow + 60 * 60_000);
+  });
+
+  test("Wave 5: enforces REPLACE() 4 KiB param cap, atomic dbMutate rollback on storage overshoot, execBounded 4 MiB byte cap, and bounded createSnapshot", () => {
+    let fakeDbBytes = 64 * 1024;
+    const h = createHarness({
+      limits: { maxStorageBytes: 128 * 1024, maxPayloadBytes: 64 * 1024 },
+      getDatabaseSize: () => fakeDbBytes,
+    });
+    h.core.applySchema({
+      version: 1,
+      tables: [
+        {
+          name: "docs",
+          columns: [{ name: "body", sqlType: "TEXT", optional: false, nullable: false }],
+          indexes: [],
+        },
+      ],
+    });
+
+    // 1. REPLACE() rejects bound string param > 4 KiB on both dbQuery and dbMutate
+    expect(() =>
+      h.core.dbQuery("SELECT REPLACE(?, 'a', ?)", ["a".repeat(5_000), "b"]),
+    ).toThrow(/4096 bytes/i);
+    expect(() =>
+      h.core.dbMutate([
+        { sql: "INSERT INTO docs (_id, _creationTime, body) VALUES ('d1', 1, REPLACE(?, 'a', 'b'))", params: ["a".repeat(5_000)] },
+      ]),
+    ).toThrow(/4096 bytes/i);
+
+    // 2. dbMutate rolls back atomically via transactionSync when post-statement storage budget is exceeded
+    const realSql = createSqliteBackend();
+    let dynamicDbBytes = 64 * 1024;
+    const txH = createHarness({
+      sql: {
+        exec: <T extends Record<string, unknown>>(q: string, ...p: unknown[]) => {
+          const res = realSql.exec<T>(q, ...p);
+          if (/INSERT INTO docs/i.test(q)) {
+            dynamicDbBytes = 256 * 1024; // simulate SQLite page growth overshooting 128 KiB limit
+          }
+          return res;
+        },
+        execBounded: <T extends Record<string, unknown>>(maxRows: number, q: string, ...p: unknown[]) => {
+          const res = realSql.execBounded!<T>(maxRows, q, ...p);
+          if (/INSERT INTO docs/i.test(q)) {
+            dynamicDbBytes = 256 * 1024;
+          }
+          return res;
+        },
+        transactionSync: <T>(fn: () => T) => realSql.transactionSync!(fn),
+      },
+      limits: { maxStorageBytes: 128 * 1024 },
+      getDatabaseSize: () => dynamicDbBytes,
+    });
+    txH.core.applySchema({
+      version: 1,
+      tables: [{ name: "docs", columns: [{ name: "body", sqlType: "TEXT", optional: false, nullable: false }], indexes: [] }],
+    });
+    expect(() =>
+      txH.core.dbMutate([
+        { sql: "INSERT INTO docs (_id, _creationTime, body) VALUES ('d_roll', 1, ?)", params: ["hello"] },
+      ]),
+    ).toThrow(/storage quota exceeded/i);
+    // Reset dynamicDbBytes to query and verify the oversized row was rolled back!
+    dynamicDbBytes = 64 * 1024;
+    expect(txH.core.dbQuery("SELECT * FROM docs").rows).toEqual([]);
+
+    // 3. execBounded cumulative 4 MiB result byte cap (tested on BOTH streaming execBounded AND fallback loop)
+    for (const omitExecBounded of [false, true]) {
+      const capH = createHarness({
+        sql: createSqliteBackend({ omitExecBounded }),
+        limits: { maxStorageBytes: 64 * 1024 * 1024, maxPayloadBytes: 512 * 1024 },
+      });
+      capH.core.applySchema({
+        version: 1,
+        tables: [{ name: "blobs", columns: [{ name: "data", sqlType: "TEXT", optional: false, nullable: false }], indexes: [] }],
+      });
+      const chunk30k = "z".repeat(30_000);
+      // 15 rows -> 15 * 15 = 225 joined rows * 60 KB ~= 13.5 MiB > 4 MiB cap (yet < 5,000 rows!)
+      const inserts = Array.from({ length: 15 }, (_, i) => ({
+        sql: "INSERT INTO blobs (_id, _creationTime, data) VALUES (?, ?, ?)",
+        params: [`b_${i}`, i + 1, chunk30k],
+      }));
+      capH.core.dbMutate(inserts);
+      expect(() =>
+        capH.core.dbQuery("SELECT a.data AS d1, b.data AS d2 FROM blobs a, blobs b"),
+      ).toThrow(/exceeded maximum allowed size/i);
+    }
+
+    // 4. createSnapshot aborts early via bounded row iteration when estimated bytes exceed maxSnapshotBytes
+    const snapH = createHarness({
+      limits: { maxStorageBytes: 20_000, maxPayloadBytes: 64 * 1024 },
+    });
+    snapH.core.applySchema({
+      version: 1,
+      tables: [{ name: "notes", columns: [{ name: "body", sqlType: "TEXT", optional: false, nullable: false }], indexes: [] }],
+    });
+    for (let i = 0; i < 6; i++) {
+      snapH.core.dbMutate([
+        { sql: "INSERT INTO notes (_id, _creationTime, body) VALUES (?, ?, ?)", params: [`n_${i}`, i + 1, "m".repeat(5_000)] },
+      ]);
+    }
+    expect(() => snapH.core.createSnapshot("too-big")).toThrow(/exceeds maximum allowed snapshot payload/i);
+  });
+
+  test("Wave 5: revokes expired WS JWTs on public topics when allowAnonymous=false and strips expired presence metadata", async () => {
+    const h = createHarness({
+      authMode: "hs256",
+      allowAnonymous: false,
+      nowStart: 1_750_000_000_000,
+    });
+    const alice: LiveUser = { id: "alice", name: "Alice" };
+    const bob: LiveUser = { id: "bob", name: "Bob" };
+
+    // Alice connects with JWT expiring in 5s; Bob has non-expiring JWT
+    const wsAlice = h.connect(alice, h.getNow() + 5_000);
+    const wsBob = h.connect(bob, null);
+    await h.core.onMessage(wsAlice, JSON.stringify({ type: "subscribe", topic: "room:general" }));
+    await h.core.onMessage(wsAlice, JSON.stringify({ type: "presence", topic: "room:general", data: { status: "here" } }));
+    await h.core.onMessage(wsBob, JSON.stringify({ type: "subscribe", topic: "room:general" }));
+    expect(h.core.peersForTopic("room:general").map((p) => p.userId)).toEqual(["alice"]);
+
+    // Advance past Alice's JWT expiration
+    h.advance(10_000);
+    wsAlice.clear();
+    wsBob.clear();
+
+    // peersForTopic immediately excludes expired Alice when allowAnonymous=false
+    expect(h.core.peersForTopic("room:general")).toEqual([]);
+
+    // Publishing to public topic "room:general" revokes Alice's subscription and does NOT deliver
+    const res = h.core.publish("room:general", "msg", { text: "secret-to-authed" });
+    expect(res.delivered).toBe(1);
+    expect(wsAlice.messages().some((m) => m.type === "event")).toBe(false);
+    expect(wsAlice.messages().some((m) => m.type === "unsubscribed" && m.topic === "room:general")).toBe(true);
+    expect(wsBob.messages().some((m) => m.type === "event")).toBe(true);
+
+    // Expired Alice cannot re-subscribe or send presence on public topic when allowAnonymous=false
+    wsAlice.clear();
+    await h.core.onMessage(wsAlice, JSON.stringify({ type: "subscribe", topic: "room:general" }));
+    expect(wsAlice.messages()[0]).toMatchObject({ type: "error", code: "unauthorized", topic: "room:general" });
+    wsAlice.clear();
+    await h.core.onMessage(wsAlice, JSON.stringify({ type: "presence", topic: "room:general", data: { status: "back" } }));
+    expect(wsAlice.messages()[0]).toMatchObject({ type: "error", code: "unauthorized", topic: "room:general" });
+
+    // Even when allowAnonymous=true, peersForTopic strips expired user metadata so att.user never leaks
+    const openAnonH = createHarness({
+      authMode: "hs256",
+      allowAnonymous: true,
+      nowStart: 1_750_000_000_000,
+    });
+    const wsExp = openAnonH.connect(alice, openAnonH.getNow() + 5_000);
+    await openAnonH.core.onMessage(wsExp, JSON.stringify({ type: "presence", topic: "room:public", data: { x: 1 } }));
+    expect(openAnonH.core.peersForTopic("room:public")[0]?.userId).toBe("alice");
+    openAnonH.advance(10_000);
+    const peersAfterExp = openAnonH.core.peersForTopic("room:public");
+    expect(peersAfterExp).toHaveLength(1);
+    expect(peersAfterExp[0]?.userId).toBeUndefined();
+    expect(peersAfterExp[0]?.name).toBeUndefined();
+  });
+
+  test("Wave 5: meters workflowDispatchExternal, enforces 200-step cap & waiting_step_name check, hardens SQLite multipart & cron caps", async () => {
+    // 1. workflowDispatchExternal metering + quota enforcement + waiting_step_name callback guard + 200-step cap
+    let quotaFetchCount = 0;
+    const quotaWfH = createHarness({
+      limits: { monthlyEvents: 2 },
+      fetchImpl: (async () => {
+        quotaFetchCount += 1;
+        return new Response("ok", { status: 200 });
+      }) as unknown as typeof fetch,
+    });
+    await quotaWfH.core.workflowCreate({ id: "wf-quota", name: "ext" }); // consumes 2 events (create + status publish)
+    await expect(
+      quotaWfH.core.workflowDispatchExternal({
+        id: "wf-quota",
+        stepName: "blockedStep",
+        url: "https://compute.example.com/a",
+      }),
+    ).rejects.toThrow(/Monthly event quota exceeded/i);
+    expect(quotaFetchCount).toBe(0);
+
+    const wfH = createHarness({
+      limits: { monthlyEvents: 1000 },
+      fetchImpl: (async () => new Response("ok", { status: 200 })) as unknown as typeof fetch,
+    });
+    await wfH.core.workflowCreate({ id: "wf-ext", name: "ext" });
+    const usedBefore = wfH.core.getMonthlyEventsUsed();
+    const stepA = await wfH.core.workflowDispatchExternal({
+      id: "wf-ext",
+      stepName: "stepA",
+      url: "https://compute.example.com/a",
+    });
+    expect(wfH.core.getMonthlyEventsUsed()).toBeGreaterThanOrEqual(usedBefore + 1);
+
+    // Dispatch stepB -> wf.waiting_step_name is now "stepB"; callback for stale stepA must fail with 409 conflict
+    await wfH.core.workflowDispatchExternal({
+      id: "wf-ext",
+      stepName: "stepB",
+      url: "https://compute.example.com/b",
+    });
+    await expect(
+      wfH.core.workflowCompleteCallback({
+        id: "wf-ext",
+        stepName: "stepA",
+        token: stepA.callbackToken,
+        isSecretAuthed: false,
+        ok: true,
+        output: { stale: true },
+      }),
+    ).rejects.toThrow(/not awaiting an external callback/i);
+
+    // Per-instance 200-step cap enforced (2 already created: stepA, stepB -> 198 more allowed, 201st rejected)
+    for (let i = 0; i < 198; i++) {
+      await wfH.core.workflowDispatchExternal({
+        id: "wf-ext",
+        stepName: `s_${i}`,
+        url: "https://compute.example.com/run",
+      });
+    }
+    await expect(
+      wfH.core.workflowDispatchExternal({
+        id: "wf-ext",
+        stepName: "s_overflow",
+        url: "https://compute.example.com/run",
+      }),
+    ).rejects.toThrow(/maximum step count \(200\)/i);
+
+    // 2. SQLite multipart fallback: duplicate partNumber rejected, expired multipart rejected, and concurrent create cap enforced
+    const mpH = createHarness({
+      nowStart: 1_750_000_000_000,
+      limits: { maxStorageBytes: 200 },
+    });
+    const mp1 = await mpH.core.storageCreateMultipart({ contentType: "application/octet-stream" });
+    const p1 = await mpH.core.storageUploadMultipartPart({
+      uploadId: mp1.uploadId,
+      partNumber: 1,
+      bytes: new Uint8Array(60),
+    });
+    await expect(
+      mpH.core.storageCompleteMultipart({
+        uploadId: mp1.uploadId,
+        parts: [
+          { partNumber: 1, etag: p1.etag },
+          { partNumber: 1, etag: p1.etag },
+        ],
+      }),
+    ).rejects.toThrow(/Duplicate multipart partNumber 1/i);
+
+    // Expire multipart -> storageCompleteMultipart rejects at top
+    mpH.advance(25 * 60 * 60 * 1000);
+    await expect(
+      mpH.core.storageCompleteMultipart({ uploadId: mp1.uploadId, parts: [{ partNumber: 1, etag: p1.etag }] }),
+    ).rejects.toThrow(/has expired/i);
+
+    // Concurrent storageCreateMultipart respects inFlightMultipartCreates cap (max 2 for anonymous)
+    let r2CreateCount = 0;
+    const slowR2 = {
+      createMultipartUpload: async () => {
+        r2CreateCount += 1;
+        await new Promise((r) => setTimeout(r, 10));
+        return { uploadId: `r2_mpu_${r2CreateCount}` };
+      },
+    } as unknown as R2Bucket;
+    const concH = createHarness({ isAnonymous: true, storageBucket: slowR2 });
+    const results = await Promise.allSettled([
+      concH.core.storageCreateMultipart({ contentType: "text/plain" }),
+      concH.core.storageCreateMultipart({ contentType: "text/plain" }),
+      concH.core.storageCreateMultipart({ contentType: "text/plain" }),
+      concH.core.storageCreateMultipart({ contentType: "text/plain" }),
+    ]);
+    const okCount = results.filter((r) => r.status === "fulfilled").length;
+    const errCount = results.filter((r) => r.status === "rejected").length;
+    expect(okCount).toBe(2);
+    expect(errCount).toBe(2);
+
+    // 3. Cron expression length (<= 128) and comma-parts (<= 32) caps
+    expect(() => parseCron(`${"1,".repeat(70)}1 * * * *`)).toThrow(/at most 128 characters/i);
+    const thirtyThreeParts = Array.from({ length: 33 }, (_, i) => String(i)).join(",");
+    expect(() => parseCron(`${thirtyThreeParts} * * * *`)).toThrow(/exceeds maximum comma-separated parts/i);
+    expect(parseCron("0,15,30,45 * * * *").minutes.size).toBe(4);
   });
 });

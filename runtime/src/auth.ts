@@ -36,9 +36,7 @@ export async function sha256Hex(input: string): Promise<string> {
 }
 
 export async function sha256HexBytes(bytes: Uint8Array): Promise<string> {
-  const copy = new Uint8Array(bytes.byteLength);
-  copy.set(bytes);
-  const digest = await crypto.subtle.digest("SHA-256", copy);
+  const digest = await crypto.subtle.digest("SHA-256", bytes as BufferSource);
   return bytesToHex(new Uint8Array(digest));
 }
 
@@ -458,11 +456,13 @@ async function fetchJwks(
   return entry;
 }
 
-function jwkMatchesAlgorithm(jwk: JwkEntry, alg: "RS256" | "ES256"): boolean {
-  if (jwk.use && jwk.use !== "sig") return false;
-  if (jwk.alg && jwk.alg !== alg) return false;
-  if (alg === "RS256") return jwk.kty === "RSA";
-  return jwk.kty === "EC" && jwk.crv === "P-256";
+function jwkMatchesAlgorithm(jwk: unknown, alg: "RS256" | "ES256"): jwk is JwkEntry {
+  if (!jwk || typeof jwk !== "object" || Array.isArray(jwk)) return false;
+  const candidate = jwk as JwkEntry;
+  if (candidate.use && candidate.use !== "sig") return false;
+  if (candidate.alg && candidate.alg !== alg) return false;
+  if (alg === "RS256") return candidate.kty === "RSA";
+  return candidate.kty === "EC" && candidate.crv === "P-256";
 }
 
 function findMatchingJwks(keys: JwkEntry[], alg: "RS256" | "ES256", kid?: string): JwkEntry[] {

@@ -1124,18 +1124,34 @@ export async function handleWorkerFetch(
         );
       }
       let tokenMaxBytes: number | null = null;
+      let tokenHub: string | null = null;
       if (!matchedServerKey && uploadToken) {
         const claims = await verifyHmacToken<{
           kind?: string;
           projectId?: string;
+          hub?: string;
           maxBytes?: number;
         }>(uploadToken, project.signingSecret, now());
-        if (claims.kind !== "upload" || claims.projectId !== project.id) {
+        if (
+          claims.kind !== "upload" ||
+          claims.projectId !== project.id ||
+          (claims.hub !== undefined && typeof claims.hub !== "string")
+        ) {
           return jsonWithCors({ error: "unauthorized", message: "Invalid upload token scope." }, 401, corsHeaders);
         }
+        tokenHub = claims.hub ?? "global";
         if (typeof claims.maxBytes === "number" && Number.isFinite(claims.maxBytes) && claims.maxBytes > 0) {
           tokenMaxBytes = Math.floor(claims.maxBytes);
         }
+      }
+      const hub = resolveHubName({
+        hub: url.searchParams.get("hub"),
+        shardKey: url.searchParams.get("shardKey"),
+        shardConfig: project.shardConfig,
+        maxShards: project.limits.maxShards,
+      });
+      if (tokenHub !== null && tokenHub !== hub) {
+        return jsonWithCors({ error: "unauthorized", message: "Upload token hub mismatch." }, 401, corsHeaders);
       }
       const uploadRateLimited = enforceProjectRateLimit(project, now(), corsHeaders);
       if (uploadRateLimited) return uploadRateLimited;
@@ -1152,12 +1168,6 @@ export async function handleWorkerFetch(
           413,
         );
       }
-      const hub = resolveHubName({
-        hub: url.searchParams.get("hub"),
-        shardKey: url.searchParams.get("shardKey"),
-        shardConfig: project.shardConfig,
-        maxShards: project.limits.maxShards,
-      });
       const res = await forwardRawToHub(
         env,
         project,
@@ -1541,8 +1551,8 @@ export async function handleWorkerFetch(
     if (route.subpath === "/storage/upload-url" && request.method === "POST") {
       const body = await readOptionalJsonObject(request, maxJsonBytes);
       const hub = resolveHubName({
-        hub: typeof body.hub === "string" ? body.hub : undefined,
-        shardKey: typeof body.shardKey === "string" ? body.shardKey : undefined,
+        hub: typeof body.hub === "string" ? body.hub : url.searchParams.get("hub"),
+        shardKey: typeof body.shardKey === "string" ? body.shardKey : url.searchParams.get("shardKey"),
         shardConfig: project.shardConfig,
         maxShards: project.limits.maxShards,
       });

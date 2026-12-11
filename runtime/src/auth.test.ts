@@ -455,4 +455,33 @@ describe("API key verification, CORS origins, and HMAC webhooks", () => {
       ),
     ).rejects.toThrow(/Invalid JWT signature/i);
   });
+
+  test("Wave 5: guards jwkMatchesAlgorithm against null/non-object JWKs and hashes subarray Uint8Arrays without copying", async () => {
+    clearJwksCache();
+    const ecPair = (await crypto.subtle.generateKey(
+      { name: "ECDSA", namedCurve: "P-256" },
+      true,
+      ["sign", "verify"],
+    )) as CryptoKeyPair;
+    const validJwk = { ...(await crypto.subtle.exportKey("jwk", ecPair.publicKey)), kid: "good-key", use: "sig", alg: "ES256" };
+    const malformedJwksFetch = (async () =>
+      Response.json({ keys: [null, 42, "not-an-object", [], validJwk] })) as unknown as typeof fetch;
+
+    const token = await signAsymmetricJwt(ecPair.privateKey, "ES256", "good-key", {
+      sub: "u_safe",
+      exp: 2_000_000_000,
+    });
+    const verified = await verifyJwt(
+      token,
+      { authConfig: { mode: "jwks", jwksUrl: "https://malformed-jwks.example.com/jwks.json", allowAnonymous: false }, signingSecret: "" },
+      { nowSec: 1_750_000_000, fetchImpl: malformedJwksFetch },
+    );
+    expect(verified.user.id).toBe("u_safe");
+
+    // Verify sha256HexBytes handles both full buffers and non-zero-offset subarray views accurately
+    const { sha256HexBytes } = await import("./auth");
+    const full = new TextEncoder().encode("prefix:hello-world:suffix");
+    const slice = full.subarray(7, 18); // "hello-world"
+    expect(await sha256HexBytes(slice)).toBe(await sha256Hex("hello-world"));
+  });
 });

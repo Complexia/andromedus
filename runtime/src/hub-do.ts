@@ -1,5 +1,7 @@
 import { DurableObject } from "cloudflare:workers";
 import {
+  estimateSqlRowBytes,
+  MAX_DB_QUERY_RESULT_BYTES,
   StandaloneLiveHubCore,
   type LiveSocketHandle,
   type StandaloneSocketAttachment,
@@ -7,6 +9,7 @@ import {
 import {
   INTERNAL_SUBPROTOCOL_HEADER,
   INTERNAL_USER_HEADER,
+  LiveError,
   type LiveEnv,
   type LiveUser,
 } from "./types";
@@ -54,16 +57,27 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
         execBounded: <T extends Record<string, unknown>>(maxRows: number, query: string, ...params: unknown[]) => {
           const cursor = this.ctx.storage.sql.exec(query, ...params);
           const rows: T[] = [];
+          let totalBytes = 0;
           let truncated = false;
           for (const row of cursor) {
             if (rows.length >= maxRows) {
               truncated = true;
               break;
             }
-            rows.push(row as unknown as T);
+            const record = row as unknown as T;
+            totalBytes += estimateSqlRowBytes(record);
+            if (totalBytes > MAX_DB_QUERY_RESULT_BYTES) {
+              throw new LiveError(
+                "payload_too_large",
+                `SQL query result exceeded maximum allowed size (${MAX_DB_QUERY_RESULT_BYTES} bytes). Add a LIMIT or select fewer columns.`,
+                413,
+              );
+            }
+            rows.push(record);
           }
           return { rows, truncated };
         },
+        transactionSync: <T>(fn: () => T): T => this.ctx.storage.transactionSync(fn),
       },
       sockets: {
         list: () => this.ctx.getWebSockets().map(wrapWebSocket),

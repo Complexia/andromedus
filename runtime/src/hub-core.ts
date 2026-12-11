@@ -125,6 +125,9 @@ const MAX_CDC_CURSOR_LENGTH = 512;
 const MAX_CDC_IDEMPOTENCY_KEY_LENGTH = 256;
 const VALID_ROW_CHANGE_OPS = new Set(["insert", "update", "delete"]);
 const MAX_WORKFLOW_EVENTS_PER_INSTANCE = 1_000;
+const MAX_WORKFLOW_STEPS_PER_INSTANCE = 200;
+const MAX_CRON_EXPRESSION_LENGTH = 128;
+const MAX_CRON_FIELD_PARTS = 32;
 const MAX_SCHEMA_HISTORY_ROWS = 100;
 const MAX_QUEUE_DLQ_ROWS = 1_000;
 const MAX_REACTIVE_SUBS_PER_HUB = 1_000;
@@ -136,7 +139,57 @@ const MAX_EXTERNAL_STEP_TIMEOUT_MS = 24 * 60 * 60 * 1000;
 const OUTBOUND_WEBHOOK_TIMEOUT_MS = 10_000;
 const MAX_QUEUE_WEBHOOK_RESPONSE_BYTES = 64 * 1024;
 const MAX_DB_QUERY_ROWS = 5_000;
+export const MAX_DB_QUERY_RESULT_BYTES = 4 * 1024 * 1024;
+const MAX_SQL_REPLACE_PARAM_BYTES = 4 * 1024;
+const SQL_REPLACE_CALL_RE = /\breplace["`\]]?\s*\(/i;
+const SNAPSHOT_PAGE_ROWS = 250;
 const MAX_WS_REPLAY_BATCH = 200;
+
+function utf8ByteLength(str: string): number {
+  let bytes = 0;
+  for (let i = 0; i < str.length; i++) {
+    const code = str.charCodeAt(i);
+    if (code < 0x80) bytes += 1;
+    else if (code < 0x800) bytes += 2;
+    else if (code >= 0xd800 && code <= 0xdbff && i + 1 < str.length) {
+      const next = str.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        bytes += 4;
+        i += 1;
+      } else {
+        bytes += 3;
+      }
+    } else {
+      bytes += 3;
+    }
+  }
+  return bytes;
+}
+
+export function estimateSqlRowBytes(row: Record<string, unknown>): number {
+  let bytes = 2; // {}
+  for (const [key, val] of Object.entries(row)) {
+    bytes += key.length + 4; // "key": ,
+    if (val === null || val === undefined) {
+      bytes += 4;
+    } else if (typeof val === "string") {
+      bytes += utf8ByteLength(val) + 2;
+    } else if (typeof val === "number") {
+      bytes += 16;
+    } else if (typeof val === "boolean") {
+      bytes += 5;
+    } else if (val instanceof Uint8Array || val instanceof ArrayBuffer) {
+      bytes += val.byteLength;
+    } else {
+      try {
+        bytes += JSON.stringify(val).length;
+      } catch {
+        bytes += 32;
+      }
+    }
+  }
+  return bytes;
+}
 
 const FORBIDDEN_TOPIC_NAMES = new Set([
   "__proto__",
@@ -404,8 +457,15 @@ interface CronSpec {
 }
 
 function parseCronField(field: string, min: number, max: number, normalize?: (v: number) => number): Set<number> {
+  const parts = field.split(",");
+  if (parts.length > MAX_CRON_FIELD_PARTS) {
+    throw new LiveError(
+      "invalid",
+      `Cron field ${JSON.stringify(field)} exceeds maximum comma-separated parts (${MAX_CRON_FIELD_PARTS}).`,
+    );
+  }
   const values = new Set<number>();
-  for (const part of field.split(",")) {
+  for (const part of parts) {
     const [rangePart, stepPart, extra] = part.split("/");
     if (!rangePart || extra !== undefined) {
       throw new LiveError("invalid", `Invalid cron field ${JSON.stringify(field)}.`);
@@ -443,6 +503,12 @@ function parseCronField(field: string, min: number, max: number, normalize?: (v:
 }
 
 export function parseCron(expression: string): CronSpec {
+  if (typeof expression !== "string" || expression.length > MAX_CRON_EXPRESSION_LENGTH) {
+    throw new LiveError(
+      "invalid",
+      `Cron expression must be a string of at most ${MAX_CRON_EXPRESSION_LENGTH} characters.`,
+    );
+  }
   const fields = expression.trim().split(/\s+/);
   if (fields.length !== 5) {
     throw new LiveError(
@@ -562,7 +628,11 @@ export function defaultTopicAllowed(
   topic: string,
   user: LiveUser | null,
   authMode: LiveAuthMode = "open",
+  allowAnonymous = true,
 ): boolean {
+  if (authMode !== "open" && !allowAnonymous && !user) {
+    return false;
+  }
   if (topic.startsWith("user:")) {
     const rest = topic.slice("user:".length);
     const colon = rest.indexOf(":");
@@ -659,6 +729,7 @@ export interface LiveSql {
     query: string,
     ...params: unknown[]
   ): { rows: T[]; truncated: boolean };
+  transactionSync?<T>(fn: () => T): T;
 }
 
 export interface StandaloneSocketAttachment {
@@ -1246,6 +1317,7 @@ export class StandaloneLiveHubCore {
   private activeLogMeta: { userId?: string | null; impersonated?: boolean } | null = null;
   private readonly wsMsgWindows = new Map<string, { windowStart: number; count: number }>();
   private readonly inFlightStorageBytes = new Map<string, number>();
+  private inFlightMultipartCreates = 0;
 
   constructor(deps: StandaloneHubCoreDeps) {
     this.sql = deps.sql;
@@ -2128,13 +2200,14 @@ export class StandaloneLiveHubCore {
   private broadcastToTopic(topic: string, msg: ServerLiveMessage): number {
     const encoded = JSON.stringify(msg);
     const authMode = this.context.authConfig.mode;
-    const nowMs = this.now();
+    const allowAnonymous = this.context.authConfig.allowAnonymous;
     let delivered = 0;
     const presenceChangedTopics = new Set<string>();
     for (const ws of this.sockets.list()) {
       const att = ws.getAttachment();
       if (!att || !att.topics.includes(topic)) continue;
-      if (att.expiresAt !== null && nowMs >= att.expiresAt && !defaultTopicAllowed(topic, null, authMode)) {
+      const { user } = this.effectiveSocketUser(att);
+      if (!defaultTopicAllowed(topic, user, authMode, allowAnonymous)) {
         att.topics = att.topics.filter((t) => t !== topic);
         if (Object.prototype.hasOwnProperty.call(att.presence, topic)) {
           const nextPresence = { ...att.presence };
@@ -2162,15 +2235,21 @@ export class StandaloneLiveHubCore {
   }
 
   peersForTopic(topic: string): PresencePeer[] {
+    const authMode = this.context.authConfig.mode;
+    const allowAnonymous = this.context.authConfig.allowAnonymous;
     const peers: PresencePeer[] = [];
     for (const ws of this.sockets.list()) {
       const att = ws.getAttachment();
       if (!att) continue;
       const entry = Object.prototype.hasOwnProperty.call(att.presence, topic) ? att.presence[topic] : undefined;
       if (!entry) continue;
+      const { user } = this.effectiveSocketUser(att);
+      if (!defaultTopicAllowed(topic, user, authMode, allowAnonymous)) {
+        continue;
+      }
       peers.push({
         id: att.connId,
-        ...(att.user ? { userId: att.user.id, name: att.user.name ?? null, image: att.user.image ?? null } : {}),
+        ...(user ? { userId: user.id, name: user.name ?? null, image: user.image ?? null } : {}),
         data: entry.data,
         updatedAt: entry.updatedAt,
       });
@@ -2271,6 +2350,7 @@ export class StandaloneLiveHubCore {
     }
     const msg = parsedMsg as ClientLiveMessage;
     const authMode = this.context.authConfig.mode;
+    const allowAnonymous = this.context.authConfig.allowAnonymous;
 
     if (msg.type === "ping") {
       this.send(ws, { type: "pong", ts: this.now() });
@@ -2309,7 +2389,7 @@ export class StandaloneLiveHubCore {
         const keptTopics: string[] = [];
 
         for (const topic of att.topics) {
-          if (defaultTopicAllowed(topic, att.user, authMode)) {
+          if (defaultTopicAllowed(topic, att.user, authMode, allowAnonymous)) {
             keptTopics.push(topic);
           } else {
             revokedTopics.push(topic);
@@ -2360,7 +2440,7 @@ export class StandaloneLiveHubCore {
       }
 
       const { user, expired } = this.effectiveSocketUser(att);
-      if (!defaultTopicAllowed(topic, user, authMode)) {
+      if (!defaultTopicAllowed(topic, user, authMode, allowAnonymous)) {
         this.send(ws, {
           type: "error",
           code: expired ? "unauthorized" : "forbidden",
@@ -2480,7 +2560,7 @@ export class StandaloneLiveHubCore {
       }
 
       const { user, expired } = this.effectiveSocketUser(att);
-      if (!defaultTopicAllowed(topic, user, authMode)) {
+      if (!defaultTopicAllowed(topic, user, authMode, allowAnonymous)) {
         if (att.topics.includes(topic) || Object.prototype.hasOwnProperty.call(att.presence, topic)) {
           const hadPresence = Object.prototype.hasOwnProperty.call(att.presence, topic);
           att.topics = att.topics.filter((t) => t !== topic);
@@ -3186,12 +3266,14 @@ export class StandaloneLiveHubCore {
           this.assertDatabaseStorageBudget();
         } catch (quotaErr) {
           const msg = quotaErr instanceof Error ? quotaErr.message : String(quotaErr);
+          const deferNow = Math.max(now, startTs);
           this.sql.exec(
-            `UPDATE _live_jobs SET status = 'scheduled', run_at = ?, last_error = ?, updated_at = ? WHERE id = ?`,
-            startTs + MAX_BACKOFF_MS,
+            `UPDATE _live_jobs SET status = 'scheduled', run_at = ?, last_error = ?, updated_at = ?
+             WHERE status = 'scheduled' AND run_at <= ?`,
+            deferNow + MAX_BACKOFF_MS,
             msg,
-            startTs,
-            row.id,
+            deferNow,
+            deferNow,
           );
           failed += 1;
           break;
@@ -3629,8 +3711,30 @@ export class StandaloneLiveHubCore {
       const lockTs = this.now();
       const lockedUntil = lockTs + visibilityTimeoutMs;
       const claimed: Array<QueueMessageRow & { nextAttempts: number }> = [];
+      let quotaExceeded = false;
       for (const row of rows) {
         const nextAttempts = row.attempts + 1;
+        if (nextAttempts > 1) {
+          try {
+            this.consumeMonthlyEvents(1);
+            this.assertDatabaseStorageBudget();
+          } catch (quotaErr) {
+            const msg = quotaErr instanceof Error ? quotaErr.message : String(quotaErr);
+            const deferNow = Math.max(now, lockTs);
+            this.sql.exec(
+              `UPDATE live_queue_messages
+               SET status = 'pending', available_at = ?, locked_until = NULL, last_error = ?, updated_at = ?
+               WHERE status = 'pending' AND available_at <= ?`,
+              deferNow + MAX_BACKOFF_MS,
+              msg,
+              deferNow,
+              deferNow,
+            );
+            failed += 1;
+            quotaExceeded = true;
+            break;
+          }
+        }
         this.sql.exec(
           `UPDATE live_queue_messages
            SET status = 'processing', attempts = ?, locked_until = ?, updated_at = ?
@@ -3642,7 +3746,10 @@ export class StandaloneLiveHubCore {
         );
         claimed.push({ ...row, nextAttempts });
       }
-      if (claimed.length === 0) continue;
+      if (claimed.length === 0) {
+        if (quotaExceeded) break;
+        continue;
+      }
 
       ran += claimed.length;
 
@@ -3793,6 +3900,7 @@ export class StandaloneLiveHubCore {
           }
         }
       }
+      if (quotaExceeded) break;
     }
 
     return { ran, succeeded, failed };
@@ -4114,14 +4222,30 @@ export class StandaloneLiveHubCore {
         this.assertDatabaseStorageBudget();
       } catch (quotaErr) {
         const msg = quotaErr instanceof Error ? quotaErr.message : String(quotaErr);
+        const deferNow = Math.max(now, this.now());
+        const deferUntil = deferNow + MAX_BACKOFF_MS;
         this.sql.exec(
           `UPDATE live_workflow_instances
            SET wake_at = ?, error = ?, updated_at = ?
-           WHERE id = ?`,
-          now + MAX_BACKOFF_MS,
+           WHERE status IN ('queued', 'sleeping') AND wake_at IS NOT NULL AND wake_at <= ?`,
+          deferUntil,
           msg,
-          now,
-          row.id,
+          deferNow,
+          deferNow,
+        );
+        this.sql.exec(
+          `UPDATE live_workflow_instances
+           SET wake_at = CASE WHEN wake_at IS NOT NULL AND wake_at <= ? THEN ? ELSE wake_at END,
+               waiting_timeout_at = ?,
+               error = ?,
+               updated_at = ?
+           WHERE status = 'waiting' AND waiting_timeout_at IS NOT NULL AND waiting_timeout_at <= ?`,
+          deferNow,
+          deferUntil,
+          deferUntil,
+          msg,
+          deferNow,
+          deferNow,
         );
         failed += 1;
         break;
@@ -4676,6 +4800,20 @@ export class StandaloneLiveHubCore {
     const timeoutAt = now + timeoutMs;
 
     const existingStep = this.getWorkflowStepRow(id, stepName);
+    if (!existingStep) {
+      const stepCount =
+        this.sql.exec<{ c: number }>(`SELECT COUNT(*) AS c FROM live_workflow_steps WHERE instance_id = ?`, id)[0]?.c ??
+        0;
+      if (stepCount >= MAX_WORKFLOW_STEPS_PER_INSTANCE) {
+        throw new LiveError(
+          "limit_exceeded",
+          `Workflow instance ${JSON.stringify(id)} exceeded maximum step count (${MAX_WORKFLOW_STEPS_PER_INSTANCE}).`,
+          429,
+        );
+      }
+    }
+    this.consumeMonthlyEvents(1);
+    this.assertDatabaseStorageBudget();
     const attempt = (existingStep?.attempts ?? 0) + 1;
 
     // Mint HMAC-SHA256 signed callback token bound to (projectId, workflowId, stepName)
@@ -4876,7 +5014,12 @@ export class StandaloneLiveHubCore {
     if (!stepRow) {
       throw new LiveError("not_found", `Workflow step ${JSON.stringify(stepName)} not found.`, 404);
     }
-    if (wf.status !== "waiting" || stepRow.kind !== "external" || stepRow.status !== "waiting_callback") {
+    if (
+      wf.status !== "waiting" ||
+      stepRow.kind !== "external" ||
+      stepRow.status !== "waiting_callback" ||
+      (wf.waiting_step_name !== null && wf.waiting_step_name !== stepName)
+    ) {
       throw new LiveError(
         "conflict",
         `Workflow step ${JSON.stringify(stepName)} is not awaiting an external callback (workflow=${wf.status}, step=${stepRow.status}).`,
@@ -5261,19 +5404,78 @@ export class StandaloneLiveHubCore {
     const schemaVersion = schemaRow?.version ?? 0;
     const schemaSnapshot = schemaRow ? safeParseJson<SchemaSnapshot | null>(schemaRow.snapshot_json, null) : null;
 
+    const maxSnapshotBytes = Math.min(
+      this.context.limits.maxStorageBytes,
+      Math.max(10 * 1024 * 1024, this.context.limits.maxPayloadBytes * 64),
+    );
+    let estimatedBytes = textEncoder.encode(
+      JSON.stringify({ schemaVersion, snapshot: schemaSnapshot, tables: {} }),
+    ).byteLength;
+    if (estimatedBytes > maxSnapshotBytes) {
+      throw new LiveError(
+        "payload_too_large",
+        `Snapshot metadata (${estimatedBytes} bytes) exceeds maximum allowed snapshot payload (${maxSnapshotBytes} bytes).`,
+        413,
+      );
+    }
+
     const tablesData: Record<string, Record<string, unknown>[]> = {};
     let tableCount = 0;
     let rowCount = 0;
 
     if (schemaSnapshot && Array.isArray(schemaSnapshot.tables)) {
+      const fetchSnapshotPage = (query: string, params: unknown[]): Record<string, unknown>[] => {
+        if (this.sql.execBounded) {
+          return this.sql.execBounded<Record<string, unknown>>(SNAPSHOT_PAGE_ROWS, query, ...params).rows;
+        }
+        return this.sql.exec<Record<string, unknown>>(query, ...params);
+      };
+
       for (const table of schemaSnapshot.tables) {
         const safeName = validateTableName(table.name);
+        estimatedBytes += safeName.length + 6;
+        const collected: Record<string, unknown>[] = [];
         try {
-          const rows = this.sql.exec<Record<string, unknown>>(`SELECT * FROM "${safeName}"`);
-          tablesData[safeName] = rows;
+          let hasCursor = false;
+          let lastRowId = 0;
+          while (true) {
+            const page = hasCursor
+              ? fetchSnapshotPage(
+                  `SELECT rowid AS __live_rowid, * FROM "${safeName}" WHERE rowid > ? ORDER BY rowid ASC LIMIT ?`,
+                  [lastRowId, SNAPSHOT_PAGE_ROWS],
+                )
+              : fetchSnapshotPage(
+                  `SELECT rowid AS __live_rowid, * FROM "${safeName}" ORDER BY rowid ASC LIMIT ?`,
+                  [SNAPSHOT_PAGE_ROWS],
+                );
+            if (page.length === 0) break;
+            for (const rawRow of page) {
+              const rowIdVal = Number(rawRow.__live_rowid);
+              if (Number.isFinite(rowIdVal)) {
+                lastRowId = rowIdVal;
+                hasCursor = true;
+              }
+              const cleanRow: Record<string, unknown> = {};
+              for (const [k, v] of Object.entries(rawRow)) {
+                if (k !== "__live_rowid") cleanRow[k] = v;
+              }
+              estimatedBytes += estimateSqlRowBytes(cleanRow) + 1;
+              if (estimatedBytes > maxSnapshotBytes) {
+                throw new LiveError(
+                  "payload_too_large",
+                  `Snapshot size (${estimatedBytes} bytes) exceeds maximum allowed snapshot payload (${maxSnapshotBytes} bytes).`,
+                  413,
+                );
+              }
+              collected.push(cleanRow);
+            }
+            if (page.length < SNAPSHOT_PAGE_ROWS || !hasCursor) break;
+          }
+          tablesData[safeName] = collected;
           tableCount += 1;
-          rowCount += rows.length;
-        } catch {
+          rowCount += collected.length;
+        } catch (err) {
+          if (err instanceof LiveError) throw err;
           tablesData[safeName] = [];
           tableCount += 1;
         }
@@ -5286,10 +5488,6 @@ export class StandaloneLiveHubCore {
       tables: tablesData,
     });
     const sizeBytes = textEncoder.encode(payloadJson).byteLength;
-    const maxSnapshotBytes = Math.min(
-      this.context.limits.maxStorageBytes,
-      Math.max(10 * 1024 * 1024, this.context.limits.maxPayloadBytes * 64),
-    );
     if (sizeBytes > maxSnapshotBytes) {
       throw new LiveError(
         "payload_too_large",
@@ -5930,6 +6128,7 @@ export class StandaloneLiveHubCore {
       jti?: string;
       exp?: number;
       projectId?: string;
+      hub?: string;
       contentType?: string;
       maxBytes?: number;
       access?: StorageAccess;
@@ -5937,7 +6136,11 @@ export class StandaloneLiveHubCore {
       ownerId?: string;
     }>(token, this.context.signingSecret, this.now());
 
-    if (claims.kind !== "upload" || claims.projectId !== this.context.projectId) {
+    if (claims.hub !== undefined && typeof claims.hub !== "string") {
+      throw new LiveError("unauthorized", "Invalid upload token scope.", 401);
+    }
+    const tokenHub = claims.hub ?? "global";
+    if (claims.kind !== "upload" || claims.projectId !== this.context.projectId || tokenHub !== this.context.hub) {
       throw new LiveError("unauthorized", "Invalid upload token scope.", 401);
     }
     let jti: string | null = null;
@@ -6040,6 +6243,7 @@ export class StandaloneLiveHubCore {
         kind: "upload",
         jti,
         projectId: this.context.projectId,
+        hub: this.context.hub,
         ...(contentType ? { contentType } : {}),
         maxBytes,
         access,
@@ -6051,7 +6255,8 @@ export class StandaloneLiveHubCore {
     );
 
     const cleanBase = input.baseUrl ? input.baseUrl.replace(/\/+$/, "") : "";
-    const uploadUrl = `${cleanBase}/storage/upload?token=${encodeURIComponent(token)}`;
+    const hubQuery = this.context.hub !== "global" ? `&hub=${encodeURIComponent(this.context.hub)}` : "";
+    const uploadUrl = `${cleanBase}/storage/upload?token=${encodeURIComponent(token)}${hubQuery}`;
     return { uploadUrl, token, expiresAt, maxBytes };
   }
 
@@ -6484,72 +6689,83 @@ export class StandaloneLiveHubCore {
     const maxOpenMultiparts = this.context.isAnonymous ? 2 : 10;
     const openCount =
       this.sql.exec<{ c: number }>(`SELECT COUNT(*) AS c FROM _live_storage_multiparts`)[0]?.c ?? 0;
-    if (openCount >= maxOpenMultiparts) {
+    if (openCount + this.inFlightMultipartCreates >= maxOpenMultiparts) {
       throw new LiveError(
         "limit_exceeded",
         `Too many concurrent open multipart uploads in this hub (max ${maxOpenMultiparts}). Complete or abort existing uploads first.`,
         429,
       );
     }
-    const used = this.getCombinedStorageUsage();
-    if (used >= this.context.limits.maxStorageBytes) {
-      throw new LiveError(
-        "limit_exceeded",
-        `Project storage quota exceeded (${used} bytes >= max ${this.context.limits.maxStorageBytes} bytes).`,
-        429,
+    this.inFlightMultipartCreates += 1;
+    let reservedInFlight = true;
+    try {
+      const used = this.getCombinedStorageUsage();
+      if (used >= this.context.limits.maxStorageBytes) {
+        throw new LiveError(
+          "limit_exceeded",
+          `Project storage quota exceeded (${used} bytes >= max ${this.context.limits.maxStorageBytes} bytes).`,
+          429,
+        );
+      }
+      this.consumeMonthlyEvents(1);
+      this.assertDatabaseStorageBudget();
+
+      const contentType =
+        typeof input.contentType === "string" && input.contentType.trim().length > 0
+          ? input.contentType.trim()
+          : "application/octet-stream";
+      const access: StorageAccess = input.access === "public" ? "public" : "private";
+      const metadataJson =
+        input.metadata && typeof input.metadata === "object" && !Array.isArray(input.metadata)
+          ? JSON.stringify(input.metadata)
+          : null;
+      const ownerId =
+        typeof input.ownerId === "string" && input.ownerId.trim().length > 0 ? input.ownerId.trim() : null;
+
+      const uploadId = `mpu_${crypto.randomUUID().replace(/-/g, "")}`;
+      const storageId = `st_${crypto.randomUUID().replace(/-/g, "")}`;
+      const now = this.now();
+      const expiresAt = now + 24 * 60 * 60 * 1000;
+
+      let storageBackend: "r2" | "sqlite" = "sqlite";
+      let r2Key = storageId;
+      let r2UploadId: string | null = null;
+
+      if (this.storageBucket) {
+        r2Key = `projects/${this.context.projectId}/${storageId}`;
+        const mpu = await this.storageBucket.createMultipartUpload(r2Key, {
+          httpMetadata: { contentType },
+        });
+        storageBackend = "r2";
+        r2UploadId = mpu.uploadId;
+      }
+
+      this.sql.exec(
+        `INSERT INTO _live_storage_multiparts
+          (upload_id, content_type, access, metadata_json, owner_id, storage_backend, r2_key, r2_upload_id, parts_json, expires_at, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, '[]', ?, ?)`,
+        uploadId,
+        contentType,
+        access,
+        metadataJson,
+        ownerId,
+        storageBackend,
+        r2Key,
+        r2UploadId,
+        expiresAt,
+        now,
       );
+      this.inFlightMultipartCreates = Math.max(0, this.inFlightMultipartCreates - 1);
+      reservedInFlight = false;
+
+      await this.syncAlarm();
+
+      return { uploadId, contentType, access, expiresAt };
+    } finally {
+      if (reservedInFlight) {
+        this.inFlightMultipartCreates = Math.max(0, this.inFlightMultipartCreates - 1);
+      }
     }
-    this.consumeMonthlyEvents(1);
-    this.assertDatabaseStorageBudget();
-
-    const contentType =
-      typeof input.contentType === "string" && input.contentType.trim().length > 0
-        ? input.contentType.trim()
-        : "application/octet-stream";
-    const access: StorageAccess = input.access === "public" ? "public" : "private";
-    const metadataJson =
-      input.metadata && typeof input.metadata === "object" && !Array.isArray(input.metadata)
-        ? JSON.stringify(input.metadata)
-        : null;
-    const ownerId =
-      typeof input.ownerId === "string" && input.ownerId.trim().length > 0 ? input.ownerId.trim() : null;
-
-    const uploadId = `mpu_${crypto.randomUUID().replace(/-/g, "")}`;
-    const storageId = `st_${crypto.randomUUID().replace(/-/g, "")}`;
-    const now = this.now();
-    const expiresAt = now + 24 * 60 * 60 * 1000;
-
-    let storageBackend: "r2" | "sqlite" = "sqlite";
-    let r2Key = storageId;
-    let r2UploadId: string | null = null;
-
-    if (this.storageBucket) {
-      r2Key = `projects/${this.context.projectId}/${storageId}`;
-      const mpu = await this.storageBucket.createMultipartUpload(r2Key, {
-        httpMetadata: { contentType },
-      });
-      storageBackend = "r2";
-      r2UploadId = mpu.uploadId;
-    }
-
-    this.sql.exec(
-      `INSERT INTO _live_storage_multiparts
-        (upload_id, content_type, access, metadata_json, owner_id, storage_backend, r2_key, r2_upload_id, parts_json, expires_at, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, '[]', ?, ?)`,
-      uploadId,
-      contentType,
-      access,
-      metadataJson,
-      ownerId,
-      storageBackend,
-      r2Key,
-      r2UploadId,
-      expiresAt,
-      now,
-    );
-    await this.syncAlarm();
-
-    return { uploadId, contentType, access, expiresAt };
   }
 
   async storageUploadMultipartPart(input: {
@@ -6681,6 +6897,9 @@ export class StandaloneLiveHubCore {
     }
 
     const createdAt = this.now();
+    if (mp.expires_at <= createdAt) {
+      throw new LiveError("invalid", `Multipart upload ${JSON.stringify(input.uploadId)} has expired.`);
+    }
     const access: StorageAccess = mp.access === "public" ? "public" : "private";
     const metadata = mp.metadata_json
       ? safeParseJson<Record<string, unknown> | null>(mp.metadata_json, null)
@@ -6798,8 +7017,16 @@ export class StandaloneLiveHubCore {
     let orderedRows = partRows;
     if (input.parts && input.parts.length > 0) {
       const byPart = new Map(partRows.map((p) => [p.part_number, p]));
+      const seenPartNums = new Set<number>();
       const requested = [...input.parts].sort((a, b) => a.partNumber - b.partNumber);
       orderedRows = requested.map((req) => {
+        if (!req || typeof req.partNumber !== "number" || !Number.isInteger(req.partNumber)) {
+          throw new LiveError("invalid", "Each multipart completion part requires an integer partNumber.", 400);
+        }
+        if (seenPartNums.has(req.partNumber)) {
+          throw new LiveError("invalid", `Duplicate multipart partNumber ${req.partNumber}.`, 400);
+        }
+        seenPartNums.add(req.partNumber);
         const found = byPart.get(req.partNumber);
         if (!found) {
           throw new LiveError("invalid", `Multipart part ${req.partNumber} has not been uploaded.`);
@@ -6815,9 +7042,14 @@ export class StandaloneLiveHubCore {
       throw new LiveError("invalid", "Cannot complete multipart upload with zero parts.");
     }
 
+    const declaredTotalSize = orderedRows.reduce((acc, p) => acc + p.size_bytes, 0);
+    this.assertStorageQuota(declaredTotalSize, { excludeUploadId: mp.upload_id });
+
     const decodedChunks = orderedRows.map((p) => base64ToBytes(p.data_base64));
     const totalSize = decodedChunks.reduce((acc, c) => acc + c.byteLength, 0);
-    this.assertStorageQuota(totalSize, { excludeUploadId: mp.upload_id });
+    if (totalSize !== declaredTotalSize) {
+      this.assertStorageQuota(totalSize, { excludeUploadId: mp.upload_id });
+    }
 
     const combined = new Uint8Array(totalSize);
     let offset = 0;
@@ -7017,7 +7249,33 @@ export class StandaloneLiveHubCore {
     };
   }
 
-  private execUserSqlBounded(sql: string, params: unknown[], maxRows = MAX_DB_QUERY_ROWS): Record<string, unknown>[] {
+  private assertSqlParamsSafeForQuery(sql: string, params: unknown[]): void {
+    if (!SQL_REPLACE_CALL_RE.test(sql)) return;
+    for (let i = 0; i < params.length; i++) {
+      const p = params[i];
+      if (typeof p === "string" && textEncoder.encode(p).byteLength > MAX_SQL_REPLACE_PARAM_BYTES) {
+        throw new LiveError(
+          "payload_too_large",
+          `SQL string parameter at index ${i} exceeds maximum allowed length (${MAX_SQL_REPLACE_PARAM_BYTES} bytes) for queries using REPLACE().`,
+          413,
+        );
+      }
+      if (p instanceof Uint8Array && p.byteLength > MAX_SQL_REPLACE_PARAM_BYTES) {
+        throw new LiveError(
+          "payload_too_large",
+          `SQL binary parameter at index ${i} exceeds maximum allowed length (${MAX_SQL_REPLACE_PARAM_BYTES} bytes) for queries using REPLACE().`,
+          413,
+        );
+      }
+    }
+  }
+
+  private execUserSqlBounded(
+    sql: string,
+    params: unknown[],
+    maxRows = MAX_DB_QUERY_ROWS,
+    maxBytes = MAX_DB_QUERY_RESULT_BYTES,
+  ): Record<string, unknown>[] {
     if (this.sql.execBounded) {
       const { rows, truncated } = this.sql.execBounded<Record<string, unknown>>(maxRows, sql, ...params);
       if (truncated) {
@@ -7026,6 +7284,17 @@ export class StandaloneLiveHubCore {
           `SQL query returned more than ${maxRows} rows, exceeding the maximum allowed per query (${maxRows}). Add a LIMIT clause.`,
           413,
         );
+      }
+      let totalBytes = 0;
+      for (const row of rows) {
+        totalBytes += estimateSqlRowBytes(row);
+        if (totalBytes > maxBytes) {
+          throw new LiveError(
+            "payload_too_large",
+            `SQL query result exceeded maximum allowed size (${maxBytes} bytes). Add a LIMIT or select fewer columns.`,
+            413,
+          );
+        }
       }
       return rows;
     }
@@ -7036,6 +7305,17 @@ export class StandaloneLiveHubCore {
         `SQL query returned ${rows.length} rows, exceeding the maximum allowed per query (${maxRows}). Add a LIMIT clause.`,
         413,
       );
+    }
+    let totalBytes = 0;
+    for (const row of rows) {
+      totalBytes += estimateSqlRowBytes(row);
+      if (totalBytes > maxBytes) {
+        throw new LiveError(
+          "payload_too_large",
+          `SQL query result exceeded maximum allowed size (${maxBytes} bytes). Add a LIMIT or select fewer columns.`,
+          413,
+        );
+      }
     }
     return rows;
   }
@@ -7048,6 +7328,7 @@ export class StandaloneLiveHubCore {
       () => {
         const validated = validateUserSqlQuery(sql, "read");
         const normalizedParams = this.normalizeSqlParams(params);
+        this.assertSqlParamsSafeForQuery(validated.sql, normalizedParams);
         try {
           const rows = this.execUserSqlBounded(validated.sql, normalizedParams, MAX_DB_QUERY_ROWS);
           return { rows, tables: validated.tables };
@@ -7553,6 +7834,7 @@ export class StandaloneLiveHubCore {
       }
       const validated = validateUserSqlQuery(entry.sql, "write");
       const params = this.normalizeSqlParams(entry.params);
+      this.assertSqlParamsSafeForQuery(validated.sql, params);
       estimatedIncomingBytes += validated.sql.length;
       for (const p of params) {
         if (typeof p === "string") estimatedIncomingBytes += p.length;
@@ -7586,113 +7868,121 @@ export class StandaloneLiveHubCore {
     const uncapturedMutatedTables = new Set<string>();
     const ts = this.now();
 
-    for (let i = 0; i < prepared.length; i++) {
-      if (i > 0) {
+    const runStatements = () => {
+      for (let i = 0; i < prepared.length; i++) {
+        if (i > 0) {
+          this.assertDatabaseStorageBudget();
+        }
+        const stmt = prepared[i]!;
+        const singleTable = stmt.mutatedTables.length === 1 ? stmt.mutatedTables[0]! : null;
+        const singleRowTarget =
+          !validatedExplicitChanges && singleTable ? this.extractSingleRowIdTarget(stmt.sql, stmt.params) : null;
+        const beforeRow =
+          singleTable && singleRowTarget ? this.fetchRowById(singleTable, singleRowTarget.id) : null;
+
+        let rows: Record<string, unknown>[];
+        try {
+          rows = this.execUserSqlBounded(stmt.sql, stmt.params, MAX_DB_QUERY_ROWS);
+          results.push({ rows, tables: stmt.tables });
+        } catch (err) {
+          if (err instanceof LiveError) throw err;
+          const message = err instanceof Error ? err.message : String(err);
+          throw new LiveError("invalid", `SQL mutation error at statement ${i}: ${message}`);
+        }
         this.assertDatabaseStorageBudget();
-      }
-      const stmt = prepared[i]!;
-      const singleTable = stmt.mutatedTables.length === 1 ? stmt.mutatedTables[0]! : null;
-      const singleRowTarget =
-        !validatedExplicitChanges && singleTable ? this.extractSingleRowIdTarget(stmt.sql, stmt.params) : null;
-      const beforeRow =
-        singleTable && singleRowTarget ? this.fetchRowById(singleTable, singleRowTarget.id) : null;
 
-      let rows: Record<string, unknown>[];
-      try {
-        rows = this.execUserSqlBounded(stmt.sql, stmt.params, MAX_DB_QUERY_ROWS);
-        results.push({ rows, tables: stmt.tables });
-      } catch (err) {
-        if (err instanceof LiveError) throw err;
-        const message = err instanceof Error ? err.message : String(err);
-        throw new LiveError("invalid", `SQL mutation error at statement ${i}: ${message}`);
-      }
-      this.assertDatabaseStorageBudget();
+        if (validatedExplicitChanges) continue;
 
-      if (validatedExplicitChanges) continue;
-
-      if (singleTable) {
-        if (singleRowTarget) {
-          if (singleRowTarget.op === "delete") {
-            if (beforeRow) {
-              capturedChanges.push({
-                table: singleTable,
-                op: "delete",
-                id: singleRowTarget.id,
-                before: beforeRow,
-                after: null,
-                ts,
-              });
-            }
-          } else {
-            const afterRow = this.fetchRowById(singleTable, singleRowTarget.id);
-            if (beforeRow || afterRow) {
-              capturedChanges.push({
-                table: singleTable,
-                op: beforeRow ? "update" : "insert",
-                id: singleRowTarget.id,
-                before: beforeRow,
-                after: afterRow,
-                ts,
-              });
-            }
-          }
-        } else if (/^\s*(?:INSERT|REPLACE)\b/i.test(stmt.sql)) {
-          let capturedInsert = false;
-          if (rows.length > 0) {
-            for (const row of rows) {
-              if (typeof row._id === "string" && row._id.length > 0) {
-                const fullRow = this.fetchRowById(singleTable, row._id) ?? row;
+        if (singleTable) {
+          if (singleRowTarget) {
+            if (singleRowTarget.op === "delete") {
+              if (beforeRow) {
                 capturedChanges.push({
                   table: singleTable,
-                  op: "insert",
-                  id: row._id,
-                  before: null,
-                  after: fullRow,
+                  op: "delete",
+                  id: singleRowTarget.id,
+                  before: beforeRow,
+                  after: null,
                   ts,
                 });
-                capturedInsert = true;
+              }
+            } else {
+              const afterRow = this.fetchRowById(singleTable, singleRowTarget.id);
+              if (beforeRow || afterRow) {
+                capturedChanges.push({
+                  table: singleTable,
+                  op: beforeRow ? "update" : "insert",
+                  id: singleRowTarget.id,
+                  before: beforeRow,
+                  after: afterRow,
+                  ts,
+                });
               }
             }
-          } else {
-            try {
-              const changedCount = this.sql.exec<{ c: number }>(`SELECT changes() AS c`)[0]?.c ?? 0;
-              if (changedCount === 1) {
-                const inserted = this.sql.exec<Record<string, unknown>>(
-                  `SELECT * FROM "${singleTable}" WHERE rowid = last_insert_rowid() LIMIT 1`,
-                )[0];
-                if (inserted && typeof inserted._id === "string" && inserted._id.length > 0) {
+          } else if (/^\s*(?:INSERT|REPLACE)\b/i.test(stmt.sql)) {
+            let capturedInsert = false;
+            if (rows.length > 0) {
+              for (const row of rows) {
+                if (typeof row._id === "string" && row._id.length > 0) {
+                  const fullRow = this.fetchRowById(singleTable, row._id) ?? row;
                   capturedChanges.push({
                     table: singleTable,
                     op: "insert",
-                    id: inserted._id,
+                    id: row._id,
                     before: null,
-                    after: inserted,
+                    after: fullRow,
                     ts,
                   });
                   capturedInsert = true;
                 }
-              } else if (changedCount === 0) {
-                capturedInsert = true;
               }
-            } catch {
-              capturedInsert = false;
+            } else {
+              try {
+                const changedCount = this.sql.exec<{ c: number }>(`SELECT changes() AS c`)[0]?.c ?? 0;
+                if (changedCount === 1) {
+                  const inserted = this.sql.exec<Record<string, unknown>>(
+                    `SELECT * FROM "${singleTable}" WHERE rowid = last_insert_rowid() LIMIT 1`,
+                  )[0];
+                  if (inserted && typeof inserted._id === "string" && inserted._id.length > 0) {
+                    capturedChanges.push({
+                      table: singleTable,
+                      op: "insert",
+                      id: inserted._id,
+                      before: null,
+                      after: inserted,
+                      ts,
+                    });
+                    capturedInsert = true;
+                  }
+                } else if (changedCount === 0) {
+                  capturedInsert = true;
+                }
+              } catch {
+                capturedInsert = false;
+              }
             }
-          }
-          if (!capturedInsert) {
+            if (!capturedInsert) {
+              uncapturedMutatedTables.add(singleTable);
+            }
+          } else if (stmt.mutatedTables.length > 0) {
             uncapturedMutatedTables.add(singleTable);
           }
-        } else if (stmt.mutatedTables.length > 0) {
-          uncapturedMutatedTables.add(singleTable);
-        }
-      } else {
-        for (const t of stmt.mutatedTables) {
-          uncapturedMutatedTables.add(t);
+        } else {
+          for (const t of stmt.mutatedTables) {
+            uncapturedMutatedTables.add(t);
+          }
         }
       }
-    }
 
-    const effectiveChanges = validatedExplicitChanges ?? capturedChanges;
-    const commitSeq = this.persistChangeLog(effectiveChanges, "edge_sqlite", ts);
+      const effectiveChanges = validatedExplicitChanges ?? capturedChanges;
+      const commitSeq = this.persistChangeLog(effectiveChanges, "edge_sqlite", ts);
+      this.assertDatabaseStorageBudget();
+      return { effectiveChanges, commitSeq };
+    };
+
+    const { effectiveChanges, commitSeq } = this.sql.transactionSync
+      ? this.sql.transactionSync(runStatements)
+      : runStatements();
 
     const invalidatedTables: string[] = [];
     const seen = new Set<string>();
@@ -8376,30 +8666,85 @@ export class StandaloneLiveHubCore {
 
   private async readBoundedBytes(request: Request, maxBytes: number): Promise<Uint8Array> {
     const contentLength = request.headers.get("content-length");
+    let expectedLength: number | null = null;
     if (contentLength) {
       const parsed = Number(contentLength);
-      if (Number.isFinite(parsed) && parsed > maxBytes) {
-        throw new LiveError(
-          "payload_too_large",
-          `Request body (${parsed} bytes) exceeds maximum allowed size (${maxBytes} bytes).`,
-          413,
-        );
+      if (Number.isFinite(parsed) && parsed >= 0) {
+        if (parsed > maxBytes) {
+          await request.body?.cancel().catch(() => {});
+          throw new LiveError(
+            "payload_too_large",
+            `Request body (${parsed} bytes) exceeds maximum allowed size (${maxBytes} bytes).`,
+            413,
+          );
+        }
+        if (Number.isInteger(parsed)) {
+          expectedLength = parsed;
+        }
       }
     }
     if (!request.body) {
       return new Uint8Array(0);
     }
     const reader = request.body.getReader();
+    if (expectedLength !== null && expectedLength > 0) {
+      const target = new Uint8Array(expectedLength);
+      let offset = 0;
+      let overflowChunks: Uint8Array[] | null = null;
+      let total = 0;
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (!value || value.byteLength === 0) continue;
+          total += value.byteLength;
+          if (total > maxBytes) {
+            await reader.cancel().catch(() => {});
+            if (overflowChunks) overflowChunks.length = 0;
+            throw new LiveError(
+              "payload_too_large",
+              `Request body exceeds maximum allowed size (${maxBytes} bytes).`,
+              413,
+            );
+          }
+          if (!overflowChunks && offset + value.byteLength <= target.byteLength) {
+            target.set(value, offset);
+            offset += value.byteLength;
+          } else {
+            if (!overflowChunks) {
+              overflowChunks = offset > 0 ? [target.subarray(0, offset)] : [];
+            }
+            overflowChunks.push(value);
+          }
+        }
+      } finally {
+        reader.releaseLock();
+      }
+      if (!overflowChunks) {
+        return offset === target.byteLength ? target : target.slice(0, offset);
+      }
+      const combined = new Uint8Array(total);
+      let outOffset = 0;
+      for (let i = 0; i < overflowChunks.length; i++) {
+        const chunk = overflowChunks[i]!;
+        combined.set(chunk, outOffset);
+        outOffset += chunk.byteLength;
+      }
+      overflowChunks.length = 0;
+      return combined;
+    }
+
     const chunks: Uint8Array[] = [];
     let total = 0;
     try {
       while (true) {
         const { done, value } = await reader.read();
         if (done) break;
-        if (!value) continue;
+        if (!value || value.byteLength === 0) continue;
         total += value.byteLength;
         if (total > maxBytes) {
           await reader.cancel().catch(() => {});
+          chunks.length = 0;
           throw new LiveError(
             "payload_too_large",
             `Request body exceeds maximum allowed size (${maxBytes} bytes).`,
@@ -8412,12 +8757,19 @@ export class StandaloneLiveHubCore {
       reader.releaseLock();
     }
     if (total === 0) return new Uint8Array(0);
+    if (chunks.length === 1) {
+      const single = chunks[0]!;
+      chunks.length = 0;
+      return single;
+    }
     const combined = new Uint8Array(total);
     let offset = 0;
-    for (const chunk of chunks) {
+    for (let i = 0; i < chunks.length; i++) {
+      const chunk = chunks[i]!;
       combined.set(chunk, offset);
       offset += chunk.byteLength;
     }
+    chunks.length = 0;
     return combined;
   }
 

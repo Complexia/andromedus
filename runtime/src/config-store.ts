@@ -12,38 +12,78 @@ import {
 
 export const DEFAULT_CONFIG_CACHE_TTL_MS = 30_000;
 export const DEFAULT_NEGATIVE_CACHE_TTL_MS = 30_000;
-const MAX_CONFIG_CACHE_ENTRIES = 5_000;
+const MAX_POSITIVE_CONFIG_CACHE_ENTRIES = 5_000;
+const MAX_NEGATIVE_CONFIG_CACHE_ENTRIES = 5_000;
 
-interface CacheEntry {
-  config: LiveProjectConfig | null;
+interface PositiveCacheEntry {
+  config: LiveProjectConfig;
   fetchedAt: number;
   ttlMs: number;
 }
 
-const projectConfigCache = new Map<string, CacheEntry>();
+interface NegativeCacheEntry {
+  fetchedAt: number;
+  ttlMs: number;
+}
 
-function setConfigCacheEntry(slug: string, entry: CacheEntry, nowMs: number): void {
-  if (projectConfigCache.size >= MAX_CONFIG_CACHE_ENTRIES && !projectConfigCache.has(slug)) {
-    for (const [k, v] of projectConfigCache) {
+const positiveConfigCache = new Map<string, PositiveCacheEntry>();
+const negativeConfigCache = new Map<string, NegativeCacheEntry>();
+
+function setBoundedCacheEntry<T extends { fetchedAt: number; ttlMs: number }>(
+  cache: Map<string, T>,
+  maxEntries: number,
+  slug: string,
+  entry: T,
+  nowMs: number,
+): void {
+  if (cache.size >= maxEntries && !cache.has(slug)) {
+    for (const [k, v] of cache) {
       if (nowMs - v.fetchedAt >= v.ttlMs) {
-        projectConfigCache.delete(k);
+        cache.delete(k);
       }
     }
-    if (projectConfigCache.size >= MAX_CONFIG_CACHE_ENTRIES) {
-      const oldestKey = projectConfigCache.keys().next().value;
+    if (cache.size >= maxEntries) {
+      const oldestKey = cache.keys().next().value;
       if (oldestKey !== undefined) {
-        projectConfigCache.delete(oldestKey);
+        cache.delete(oldestKey);
       }
     }
   }
-  projectConfigCache.set(slug, entry);
+  cache.set(slug, entry);
+}
+
+function setPositiveConfigCacheEntry(
+  slug: string,
+  config: LiveProjectConfig,
+  fetchedAt: number,
+  ttlMs: number,
+): void {
+  negativeConfigCache.delete(slug);
+  setBoundedCacheEntry(
+    positiveConfigCache,
+    MAX_POSITIVE_CONFIG_CACHE_ENTRIES,
+    slug,
+    { config, fetchedAt, ttlMs },
+    fetchedAt,
+  );
+}
+
+function setNegativeConfigCacheEntry(slug: string, fetchedAt: number, ttlMs: number): void {
+  positiveConfigCache.delete(slug);
+  setBoundedCacheEntry(
+    negativeConfigCache,
+    MAX_NEGATIVE_CONFIG_CACHE_ENTRIES,
+    slug,
+    { fetchedAt, ttlMs },
+    fetchedAt,
+  );
 }
 
 export function getCachedProjectConfig(slug: string, nowMs = Date.now()): LiveProjectConfig | null {
   const normalizedSlug = slug.trim().toLowerCase();
   if (!normalizedSlug) return null;
-  const cached = projectConfigCache.get(normalizedSlug);
-  if (cached && cached.config !== null && nowMs - cached.fetchedAt < cached.ttlMs) {
+  const cached = positiveConfigCache.get(normalizedSlug);
+  if (cached && nowMs - cached.fetchedAt < cached.ttlMs) {
     return cached.config;
   }
   return null;
@@ -51,9 +91,12 @@ export function getCachedProjectConfig(slug: string, nowMs = Date.now()): LivePr
 
 export function invalidateProjectConfig(slug?: string): void {
   if (slug && slug.trim().length > 0) {
-    projectConfigCache.delete(slug.trim().toLowerCase());
+    const key = slug.trim().toLowerCase();
+    positiveConfigCache.delete(key);
+    negativeConfigCache.delete(key);
   } else {
-    projectConfigCache.clear();
+    positiveConfigCache.clear();
+    negativeConfigCache.clear();
   }
 }
 
@@ -204,15 +247,19 @@ export async function getProjectConfig(
   const nowMs = now();
 
   if (!opts?.bypassCache) {
-    const cached = projectConfigCache.get(normalizedSlug);
-    if (cached && nowMs - cached.fetchedAt < cached.ttlMs) {
-      return cached.config;
+    const cachedPos = positiveConfigCache.get(normalizedSlug);
+    if (cachedPos && nowMs - cachedPos.fetchedAt < cachedPos.ttlMs) {
+      return cachedPos.config;
+    }
+    const cachedNeg = negativeConfigCache.get(normalizedSlug);
+    if (cachedNeg && nowMs - cachedNeg.fetchedAt < cachedNeg.ttlMs) {
+      return null;
     }
   }
 
   const staticProject = lookupStaticProject(normalizedSlug, env.DURANGO_LIVE_STATIC_PROJECTS_JSON);
   if (staticProject) {
-    setConfigCacheEntry(normalizedSlug, { config: staticProject, fetchedAt: nowMs, ttlMs }, nowMs);
+    setPositiveConfigCacheEntry(normalizedSlug, staticProject, nowMs, ttlMs);
     return staticProject;
   }
 
@@ -247,11 +294,7 @@ export async function getProjectConfig(
   }
 
   if (res.status === 404) {
-    setConfigCacheEntry(
-      normalizedSlug,
-      { config: null, fetchedAt: nowMs, ttlMs: Math.min(ttlMs, DEFAULT_NEGATIVE_CACHE_TTL_MS) },
-      nowMs,
-    );
+    setNegativeConfigCacheEntry(normalizedSlug, nowMs, Math.min(ttlMs, DEFAULT_NEGATIVE_CACHE_TTL_MS));
     return null;
   }
   if (!res.ok) {
@@ -271,6 +314,6 @@ export async function getProjectConfig(
       : (data as Record<string, unknown>);
 
   const config = normalizeProjectConfig(rawProject);
-  setConfigCacheEntry(normalizedSlug, { config, fetchedAt: nowMs, ttlMs }, nowMs);
+  setPositiveConfigCacheEntry(normalizedSlug, config, nowMs, ttlMs);
   return config;
 }

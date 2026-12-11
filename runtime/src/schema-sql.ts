@@ -1449,9 +1449,9 @@ function analyzeTableReferences(tokens: SqlToken[]): ExtractedTablesInfo {
   const forbiddenFunctionRefs: string[] = [];
   let tableSourceCount = 0;
 
-  const addRef = (name: string, isWrite: boolean) => {
+  const addRef = (name: string, isWrite: boolean, isSchemaQualified = false) => {
     const lower = name.toLowerCase();
-    if (cteNames.has(lower)) return;
+    if (!isWrite && !isSchemaQualified && cteNames.has(lower)) return;
     if (!referencedSeen.has(lower)) {
       referencedSeen.add(lower);
       referenced.push(name);
@@ -1539,11 +1539,11 @@ function analyzeTableReferences(tokens: SqlToken[]): ExtractedTablesInfo {
       if (schemaName.toLowerCase() !== "main") {
         forbiddenSchemaRefs.push(`${schemaName}.${tableName}`);
       }
-      addRef(tableName, isWrite);
+      addRef(tableName, isWrite, true);
       return idx + 3;
     }
 
-    addRef(tok.value, isWrite);
+    addRef(tok.value, isWrite, false);
     return idx + 1;
   };
 
@@ -1709,9 +1709,12 @@ export function validateUserSqlQuery(sql: string, mode: SqlValidationMode): Vali
   // Check forbidden DDL/admin keywords, string-expansion bombs, paren depth, concat chains, and internal table prefixes
   let parenDepth = 0;
   let replaceDepth = 0;
+  let totalReplaceCalls = 0;
   let hexQuoteDepth = 0;
+  let totalHexQuoteCalls = 0;
+  let subqueryDepth = 0;
   let concatOpCount = 0;
-  const parenKindStack: Array<"replace" | "hex_quote" | "other"> = [];
+  const parenKindStack: Array<"replace" | "hex_quote" | "concat" | "subquery" | "other"> = [];
 
   for (let i = 0; i < tokens.length; i++) {
     const tok = tokens[i]!;
@@ -1725,26 +1728,49 @@ export function validateUserSqlQuery(sql: string, mode: SqlValidationMode): Vali
       }
       const prev = tokens[i - 1];
       const prevLower = prev && (prev.type === "word" || prev.type === "ident") ? prev.value.toLowerCase() : "";
+      const nextWord = upperWord(tokens[i + 1]);
       if (prevLower === "replace") {
-        if (replaceDepth >= 1) {
+        if (firstWord === "WITH" || subqueryDepth > 0) {
           throw new LiveError(
             "forbidden",
-            "Nested REPLACE() calls are not allowed in user queries.",
+            "REPLACE() is not allowed inside CTEs (WITH) or subqueries in user queries.",
+            403,
+          );
+        }
+        if (replaceDepth >= 1 || totalReplaceCalls >= 1) {
+          throw new LiveError(
+            "forbidden",
+            "Multiple or nested REPLACE() calls are not allowed in user queries.",
             403,
           );
         }
         replaceDepth += 1;
+        totalReplaceCalls += 1;
         parenKindStack.push("replace");
       } else if (prevLower === "hex" || prevLower === "quote") {
-        if (hexQuoteDepth >= 2) {
+        if (hexQuoteDepth >= 2 || totalHexQuoteCalls >= 2) {
           throw new LiveError(
             "forbidden",
-            `Deeply nested ${prev!.value}() calls are not allowed in user queries.`,
+            `Too many or deeply nested ${prev!.value}() calls are not allowed in user queries.`,
             403,
           );
         }
         hexQuoteDepth += 1;
+        totalHexQuoteCalls += 1;
         parenKindStack.push("hex_quote");
+      } else if (prevLower === "concat" || prevLower === "concat_ws") {
+        concatOpCount += 1;
+        if (concatOpCount > MAX_SQL_CONCAT_OPS) {
+          throw new LiveError(
+            "forbidden",
+            `SQL query exceeds maximum string concatenation operations (${MAX_SQL_CONCAT_OPS}).`,
+            403,
+          );
+        }
+        parenKindStack.push("concat");
+      } else if (nextWord === "SELECT" || nextWord === "WITH" || nextWord === "VALUES") {
+        subqueryDepth += 1;
+        parenKindStack.push("subquery");
       } else {
         parenKindStack.push("other");
       }
@@ -1755,6 +1781,23 @@ export function validateUserSqlQuery(sql: string, mode: SqlValidationMode): Vali
       const popped = parenKindStack.pop();
       if (popped === "replace") replaceDepth = Math.max(0, replaceDepth - 1);
       else if (popped === "hex_quote") hexQuoteDepth = Math.max(0, hexQuoteDepth - 1);
+      else if (popped === "subquery") subqueryDepth = Math.max(0, subqueryDepth - 1);
+      continue;
+    }
+    if (
+      tok.type === "punct" &&
+      tok.value === "," &&
+      parenKindStack.length > 0 &&
+      parenKindStack[parenKindStack.length - 1] === "concat"
+    ) {
+      concatOpCount += 1;
+      if (concatOpCount > MAX_SQL_CONCAT_OPS) {
+        throw new LiveError(
+          "forbidden",
+          `SQL query exceeds maximum string concatenation operations (${MAX_SQL_CONCAT_OPS}).`,
+          403,
+        );
+      }
       continue;
     }
     if (
@@ -1774,6 +1817,13 @@ export function validateUserSqlQuery(sql: string, mode: SqlValidationMode): Vali
       }
       i += 1;
       continue;
+    }
+    if (replaceDepth > 0 && tok.type === "string" && tok.value.length > 4096) {
+      throw new LiveError(
+        "payload_too_large",
+        "String literal inside REPLACE() exceeds maximum allowed length (4096 characters).",
+        413,
+      );
     }
     if (tok.type === "word") {
       const upper = tok.value.toUpperCase();

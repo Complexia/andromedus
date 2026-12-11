@@ -3,14 +3,17 @@ import { afterEach, describe, expect, test } from "bun:test";
 import {
   sha256Hex,
   sha256HexBytes,
+  signHmacToken,
   signHs256Jwt,
   verifyJwt,
   verifyWebhookSignature,
   WEBHOOK_SIGNATURE_HEADER,
   WEBHOOK_TIMESTAMP_HEADER,
 } from "./auth";
-import { invalidateProjectConfig } from "./config-store";
+import { getCachedProjectConfig, getProjectConfig, invalidateProjectConfig } from "./config-store";
 import {
+  estimateSqlRowBytes,
+  MAX_DB_QUERY_RESULT_BYTES,
   StandaloneLiveHubCore,
   type LiveSocketHandle,
   type LiveSql,
@@ -22,6 +25,7 @@ import { resolveProjectLimits } from "./limits";
 import {
   INTERNAL_SUBPROTOCOL_HEADER,
   INTERNAL_USER_HEADER,
+  LiveError,
   WS_SUBPROTOCOL_AUTH_PREFIX,
   WS_SUBPROTOCOL_PK_PREFIX,
   WS_SUBPROTOCOL_V1,
@@ -42,6 +46,36 @@ function createSqliteBackend(): LiveSql {
       }
       stmt.run(...(params as never[]));
       return [];
+    },
+    execBounded<T extends Record<string, unknown>>(maxRows: number, query: string, ...params: unknown[]) {
+      const stmt = db.query(query);
+      if (stmt.columnNames.length === 0) {
+        stmt.run(...(params as never[]));
+        return { rows: [], truncated: false };
+      }
+      const rows: T[] = [];
+      let totalBytes = 0;
+      let truncated = false;
+      for (const row of stmt.iterate(...(params as never[]))) {
+        if (rows.length >= maxRows) {
+          truncated = true;
+          break;
+        }
+        const record = row as unknown as T;
+        totalBytes += estimateSqlRowBytes(record);
+        if (totalBytes > MAX_DB_QUERY_RESULT_BYTES) {
+          throw new LiveError(
+            "payload_too_large",
+            `SQL query result exceeded maximum allowed size (${MAX_DB_QUERY_RESULT_BYTES} bytes).`,
+            413,
+          );
+        }
+        rows.push(record);
+      }
+      return { rows, truncated };
+    },
+    transactionSync<T>(fn: () => T): T {
+      return db.transaction(fn)();
     },
   };
 }
@@ -3719,5 +3753,152 @@ describe("Edge abuse hardening: bounded sharding, rate limits, sandbox storage c
       { now: () => nowMs },
     );
     expect(overMaxUpload.status).toBe(413);
+  });
+
+  test("Wave 5: hub-scopes single-use signed upload tokens across shards and splits positive/negative project config caches", async () => {
+    invalidateProjectConfig();
+    resetProjectRateLimits();
+
+    const serverKey = "dl_sk_test_wave5";
+    const signingKey = "test-wave5-hmac";
+    const projectCfg: LiveProjectConfig = {
+      id: "proj_wave5",
+      slug: "wave5-sharded",
+      status: "active",
+      tier: "free",
+      limits: resolveProjectLimits("free", { maxShards: 4 }),
+      allowedOrigins: ["*"],
+      authConfig: { mode: "hs256", allowAnonymous: true },
+      signingSecret: signingKey,
+      shardConfig: { strategy: "manual", shardCount: 4 },
+      apiKeys: [{ id: "k_srv", role: "server", keyHash: await sha256Hex(serverKey) }],
+    };
+
+    const nowMs = 1_750_000_000_000;
+    const mockNs = createMockLiveHubNamespace({ now: () => nowMs });
+    const env: LiveEnv = {
+      LIVE_HUB: mockNs.namespace,
+      DURANGO_LIVE_STATIC_PROJECTS_JSON: JSON.stringify([projectCfg]),
+    };
+
+    // 1. Mint a signed upload URL on shard-1 -> includes &hub=shard-1
+    const signShard1 = await handleWorkerFetch(
+      new Request("https://api.andromedus.dev/v1/projects/wave5-sharded/storage/upload-url?hub=shard-1", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${serverKey}`, "content-type": "application/json" },
+        body: JSON.stringify({ contentType: "text/plain", maxBytes: 1024 }),
+      }),
+      env,
+      { now: () => nowMs },
+    );
+    expect(signShard1.status).toBe(200);
+    const { uploadUrl, token } = (await signShard1.json()) as { uploadUrl: string; token: string };
+    expect(uploadUrl).toContain("&hub=shard-1");
+
+    // Cross-shard replay to shard-0 and global MUST be rejected with 401 at edge before touching those shards
+    const replayShard0 = await handleWorkerFetch(
+      new Request(`https://api.andromedus.dev/v1/projects/wave5-sharded/storage/upload?token=${encodeURIComponent(token)}&hub=shard-0`, {
+        method: "POST",
+        headers: { "content-type": "text/plain" },
+        body: "hi",
+      }),
+      env,
+      { now: () => nowMs },
+    );
+    expect(replayShard0.status).toBe(401);
+    expect(mockNs.instances.has("proj:proj_wave5:hub:shard-0")).toBe(false);
+
+    const replayGlobal = await handleWorkerFetch(
+      new Request(`https://api.andromedus.dev/v1/projects/wave5-sharded/storage/upload?token=${encodeURIComponent(token)}`, {
+        method: "POST",
+        headers: { "content-type": "text/plain" },
+        body: "hi",
+      }),
+      env,
+      { now: () => nowMs },
+    );
+    expect(replayGlobal.status).toBe(401);
+    expect(mockNs.instances.has("proj:proj_wave5:hub:global")).toBe(false);
+
+    // Valid upload to shard-1 succeeds once, and second replay on shard-1 fails with 401 (single-use)
+    const okUpload = await handleWorkerFetch(
+      new Request(uploadUrl, {
+        method: "POST",
+        headers: { "content-type": "text/plain" },
+        body: "hello shard-1",
+      }),
+      env,
+      { now: () => nowMs },
+    );
+    expect(okUpload.status).toBe(200);
+    const replaySameShard = await handleWorkerFetch(
+      new Request(uploadUrl, {
+        method: "POST",
+        headers: { "content-type": "text/plain" },
+        body: "replay",
+      }),
+      env,
+      { now: () => nowMs },
+    );
+    expect(replaySameShard.status).toBe(401);
+
+    // Backward-compatible pre-rollout token (omitting `hub`) works on "global" and is rejected on "shard-2"
+    const legacyToken = await signHmacToken(
+      { kind: "upload", jti: "legacy-jti-1", projectId: "proj_wave5", maxBytes: 1024, exp: nowMs + 60_000 },
+      signingKey,
+    );
+    const legacyWrongShard = await handleWorkerFetch(
+      new Request(`https://api.andromedus.dev/v1/projects/wave5-sharded/storage/upload?token=${encodeURIComponent(legacyToken)}&hub=shard-2`, {
+        method: "POST",
+        headers: { "content-type": "text/plain" },
+        body: "no",
+      }),
+      env,
+      { now: () => nowMs },
+    );
+    expect(legacyWrongShard.status).toBe(401);
+    const legacyGlobal = await handleWorkerFetch(
+      new Request(`https://api.andromedus.dev/v1/projects/wave5-sharded/storage/upload?token=${encodeURIComponent(legacyToken)}`, {
+        method: "POST",
+        headers: { "content-type": "text/plain" },
+        body: "yes-global",
+      }),
+      env,
+      { now: () => nowMs },
+    );
+    expect(legacyGlobal.status).toBe(200);
+
+    // 2. Split positive/negative config cache: 5,100 distributed 404 lookups do NOT evict cached valid projects
+    invalidateProjectConfig();
+    let cpCalls = 0;
+    const cpFetch = (async (input: RequestInfo | URL) => {
+      cpCalls += 1;
+      const urlStr = String(input);
+      if (urlStr.endsWith("/good-proj")) {
+        return Response.json({ project: { ...projectCfg, slug: "good-proj" } });
+      }
+      return new Response("not found", { status: 404 });
+    }) as unknown as typeof fetch;
+    const cpEnv = {
+      DURANGO_CONTROL_PLANE_URL: "https://cp.example.com",
+      DURANGO_LIVE_CONTROL_SECRET: "sec",
+    };
+
+    const first = await getProjectConfig("good-proj", cpEnv, { fetchImpl: cpFetch, now: () => nowMs });
+    expect(first?.slug).toBe("good-proj");
+    expect(cpCalls).toBe(1);
+
+    // Flood 5,100 unique unknown slugs (exceeding 5,000 negative cache capacity)
+    for (let i = 0; i < 5_100; i++) {
+      const miss = await getProjectConfig(`missing-slug-${i}`, cpEnv, { fetchImpl: cpFetch, now: () => nowMs });
+      expect(miss).toBeNull();
+    }
+
+    // Valid project MUST still be served from positiveConfigCache with 0 extra control-plane calls!
+    const callsBeforeHit = cpCalls;
+    expect(getCachedProjectConfig("good-proj", nowMs)?.slug).toBe("good-proj");
+    const cachedAgain = await getProjectConfig("good-proj", cpEnv, { fetchImpl: cpFetch, now: () => nowMs });
+    expect(cachedAgain?.slug).toBe("good-proj");
+    expect(cpCalls).toBe(callsBeforeHit);
   });
 });

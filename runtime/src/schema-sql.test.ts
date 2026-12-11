@@ -779,4 +779,71 @@ describe("Phase 4: Schema compatibility validation, search/vector DDL, vector si
       "forbidden",
     );
   });
+
+  test("Wave 5: blocks CTE name-shadowing bypasses and sequential REPLACE/CONCAT/HEX/QUOTE bombs", () => {
+    // CTE name-shadowing: write targets & schema-qualified main.<table> are NEVER hidden by a CTE of the same name
+    expectLiveError(
+      () =>
+        validateUserSqlQuery(
+          "WITH items AS (SELECT 1) INSERT INTO main.items (_id, title) SELECT _id || '_2', title FROM main.items",
+          "write",
+        ),
+      "forbidden",
+    );
+    expectLiveError(
+      () =>
+        validateUserSqlQuery(
+          "WITH items AS (SELECT 1) INSERT INTO items (_id, title) SELECT _id || '_2', title FROM main.items",
+          "write",
+        ),
+      "forbidden",
+    );
+    expect(
+      extractMutatedTables("WITH items AS (SELECT 1) INSERT INTO main.items (_id, title) SELECT _id, title FROM main.items"),
+    ).toEqual(["items"]);
+    const shadowedInsert = validateUserSqlQuery(
+      "WITH items AS (SELECT 1 AS x) INSERT INTO items (_id, title) VALUES ('1', 'hello')",
+      "write",
+    );
+    expect(shadowedInsert.mutatedTables).toEqual(["items"]);
+
+    // Sequential REPLACE() (> 1 call) blocked
+    expectLiveError(
+      () => validateUserSqlQuery("SELECT REPLACE(a, 'x', 'y'), REPLACE(b, 'x', 'y') FROM todos", "read"),
+      "forbidden",
+    );
+
+    // REPLACE() inside CTE (WITH) or subquery blocked
+    expectLiveError(
+      () => validateUserSqlQuery("WITH a AS (SELECT REPLACE('x', 'x', 'xxxx') AS s) SELECT s FROM a", "read"),
+      "forbidden",
+    );
+    expectLiveError(
+      () => validateUserSqlQuery("WITH a AS (SELECT 'x' AS s) SELECT REPLACE(s, 'x', 'xxxx') FROM a", "read"),
+      "forbidden",
+    );
+    expectLiveError(
+      () => validateUserSqlQuery("SELECT * FROM (SELECT REPLACE(title, 'a', 'b') FROM todos)", "read"),
+      "forbidden",
+    );
+
+    // Oversized inline string literal inside REPLACE() blocked
+    expectLiveError(
+      () => validateUserSqlQuery(`SELECT REPLACE('${"a".repeat(5000)}', 'a', 'b')`, "read"),
+      "payload_too_large",
+    );
+
+    // HEX()/QUOTE() capped to 2 total calls across the query
+    expect(validateUserSqlQuery("SELECT HEX(title), QUOTE(title) FROM todos", "read").tables).toEqual(["todos"]);
+    expectLiveError(
+      () => validateUserSqlQuery("SELECT HEX(a), HEX(b), QUOTE(c) FROM todos", "read"),
+      "forbidden",
+    );
+
+    // CONCAT() and CONCAT_WS() counted toward concatOpCount (max 16)
+    expect(validateUserSqlQuery("SELECT CONCAT(title, '-', _id) FROM todos", "read").tables).toEqual(["todos"]);
+    const manyConcatArgs = Array.from({ length: 18 }, () => "'x'").join(", ");
+    expectLiveError(() => validateUserSqlQuery(`SELECT CONCAT(${manyConcatArgs})`, "read"), "forbidden");
+    expectLiveError(() => validateUserSqlQuery(`SELECT CONCAT_WS('-', ${manyConcatArgs})`, "read"), "forbidden");
+  });
 });

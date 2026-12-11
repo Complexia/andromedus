@@ -80,6 +80,43 @@ describe("Multi-tenant DO isolation & deterministic sharding", () => {
     expect(listPossibleProjectHubs(3)).toEqual(["global", "shard-0", "shard-1", "shard-2"]);
   });
 
+  test("Wave 5: canonicalizes shard hub names, maps maxShards<=1 to global, and blocks leading-zero bypasses", () => {
+    // When maxShards <= 1, explicit shard-* MUST map to "global" matching listPossibleProjectHubs(1)
+    expect(resolveHubName({ hub: "shard-0", maxShards: 1 })).toBe("global");
+    expect(resolveHubName({ hub: "shard-00", maxShards: 1 })).toBe("global");
+    expect(resolveHubName({ hub: "shard-3", maxShards: 1 })).toBe("global");
+    expect(resolveHubName({ shardKey: "k", maxShards: 1 })).toBe("global");
+
+    // Leading-zero shard names never escape canonical shard-0..(maxShards-1)
+    const allowed4 = new Set(listPossibleProjectHubs(4));
+    for (const candidate of ["shard-00", "shard-01", "shard-000", "shard-0002", "shard-000000"]) {
+      const resolved = resolveHubName({ hub: candidate, maxShards: 4 });
+      expect(allowed4.has(resolved)).toBe(true);
+      expect(resolved).toMatch(/^shard-[0-3]$/);
+      // Must NOT return the raw non-canonical leading-zero string
+      expect(resolved).not.toBe(candidate);
+    }
+
+    // Invariant: for every maxShards and input that resolves, result is in listPossibleProjectHubs(maxShards)
+    for (const maxShards of [1, 2, 4, 8, 2000]) {
+      const allowed = new Set(listPossibleProjectHubs(maxShards));
+      const inputs = [
+        { hub: "global" },
+        { hub: "shard-0" },
+        { hub: "shard-00" },
+        { hub: "shard-01" },
+        { hub: "custom:room" },
+        { shardKey: "user:42" },
+        { topic: "chat:lobby", shardConfig: { strategy: "auto" as const, shardCount: 32 } },
+        {},
+      ];
+      for (const inp of inputs) {
+        const resolved = resolveHubName({ ...inp, maxShards });
+        expect(allowed.has(resolved)).toBe(true);
+      }
+    }
+  });
+
   test("tier presets match Free, Pro, and Scale specifications", () => {
     const MIB = 1024 * 1024;
     const GIB = 1024 * MIB;
