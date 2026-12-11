@@ -3554,4 +3554,170 @@ describe("Edge abuse hardening: bounded sharding, rate limits, sandbox storage c
     );
     expect(otherSubnet.status).toBe(404);
   });
+
+  test("Wave 4: edge pre-DO upload/callback auth, post-auth rate limiting, malformed URI 404, positive-cache bypass, anonymous maxShards=1, and suspended internal proxy", async () => {
+    resetProjectRateLimits();
+    invalidateProjectConfig();
+    const nowMs = 1_750_000_000_000;
+    const mockNs = createMockLiveHubNamespace({ now: () => nowMs });
+    const { config: anonConfig, serverKey: anonKey } = await makeProjectConfig({
+      id: "proj_wave4_anon",
+      slug: "wave4-anon",
+      isAnonymous: true,
+      expiresAt: new Date(nowMs + 3_600_000).toISOString(),
+      limits: resolveProjectLimits("pro", { maxShards: 16 }),
+    });
+    const { config: suspConfig } = await makeProjectConfig({
+      id: "proj_wave4_susp",
+      slug: "wave4-susp",
+      status: "suspended",
+    });
+
+    const env: LiveEnv = {
+      LIVE_HUB: mockNs.namespace,
+      LIVE_DOMAIN: "api.andromedus.dev",
+      DURANGO_CONTROL_PLANE_SECRET: "cp_wave4_secret",
+      DURANGO_LIVE_STATIC_PROJECTS_JSON: JSON.stringify([anonConfig, suspConfig]),
+    };
+
+    // 1. Unauthenticated POST /storage/upload rejected with 401 BEFORE waking any DO
+    const unauthUpload = await handleWorkerFetch(
+      new Request("https://api.andromedus.dev/v1/projects/wave4-anon/storage/upload", {
+        method: "POST",
+        headers: { "content-type": "application/octet-stream" },
+        body: new Uint8Array(128),
+      }),
+      env,
+      { now: () => nowMs },
+    );
+    expect(unauthUpload.status).toBe(401);
+    expect(mockNs.instances.size).toBe(0);
+
+    // 2. Unauthenticated POST /workflows/:id/callback/:stepName rejected with 401 BEFORE waking DO
+    const unauthCallback = await handleWorkerFetch(
+      new Request("https://api.andromedus.dev/v1/projects/wave4-anon/workflows/wf1/callback/step1", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ ok: true }),
+      }),
+      env,
+      { now: () => nowMs },
+    );
+    expect(unauthCallback.status).toBe(401);
+    expect(mockNs.instances.size).toBe(0);
+
+    // 3. Per-project rate limit runs AFTER auth: 350 unauthenticated 401 floods do NOT lock out authenticated requests
+    for (let i = 0; i < 350; i++) {
+      const res = await handleWorkerFetch(
+        new Request("https://api.andromedus.dev/v1/projects/wave4-anon/stats"),
+        env,
+        { now: () => nowMs },
+      );
+      expect(res.status).toBe(401);
+    }
+    const authedStats = await handleWorkerFetch(
+      new Request("https://api.andromedus.dev/v1/projects/wave4-anon/stats", {
+        headers: { Authorization: `Bearer ${anonKey}` },
+      }),
+      env,
+      { now: () => nowMs },
+    );
+    expect(authedStats.status).toBe(200);
+    const statsJson = (await authedStats.json()) as { limits: { maxShards: number } };
+    // Anonymous sandbox clamps maxShards to 1 even when static/control-plane config had maxShards=16
+    expect(statsJson.limits.maxShards).toBe(1);
+
+    // 4. Positive-cached known project is NOT blocked by unknown-slug flood from the same IP
+    const sharedIp = "198.51.100.42";
+    for (let i = 0; i < 65; i++) {
+      await handleWorkerFetch(
+        new Request(`https://api.andromedus.dev/v1/projects/nonexistent-${i}/stats`, {
+          headers: { "cf-connecting-ip": sharedIp },
+        }),
+        env,
+        { now: () => nowMs },
+      );
+    }
+    const cachedKnown = await handleWorkerFetch(
+      new Request("https://api.andromedus.dev/v1/projects/wave4-anon/stats", {
+        headers: { Authorization: `Bearer ${anonKey}`, "cf-connecting-ip": sharedIp },
+      }),
+      env,
+      { now: () => nowMs },
+    );
+    expect(cachedKnown.status).toBe(200);
+
+    // 5. Malformed percent-encoding returns 404 (not 500 URIError)
+    const badUri1 = await handleWorkerFetch(
+      new Request("https://api.andromedus.dev/v1/projects/%E0%A4%A/stats"),
+      env,
+      { now: () => nowMs },
+    );
+    expect(badUri1.status).toBe(404);
+    const badUri2 = await handleWorkerFetch(
+      new Request("https://api.andromedus.dev/v1/projects/wave4-anon/storage/files/%E0%A4%A", {
+        headers: { Authorization: `Bearer ${anonKey}` },
+      }),
+      env,
+      { now: () => nowMs },
+    );
+    expect(badUri2.status).toBe(404);
+
+    // 6. POST /invalidate caps topics.length to 100
+    const tooManyTopics = await handleWorkerFetch(
+      new Request("https://api.andromedus.dev/v1/projects/wave4-anon/invalidate", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${anonKey}`, "content-type": "application/json" },
+        body: JSON.stringify({ topics: Array.from({ length: 101 }, (_, i) => `t:${i}`) }),
+      }),
+      env,
+      { now: () => nowMs },
+    );
+    expect(tooManyTopics.status).toBe(400);
+
+    // 7. Suspended internal proxy rejects mutating requests with 403 project_suspended, allows read-only GET/query
+    const suspGet = await handleWorkerFetch(
+      new Request("https://api.andromedus.dev/v1/internal/projects/wave4-susp/stats", {
+        headers: { "x-control-plane-secret": "cp_wave4_secret" },
+      }),
+      env,
+      { now: () => nowMs },
+    );
+    expect(suspGet.status).toBe(200);
+
+    const suspMutate = await handleWorkerFetch(
+      new Request("https://api.andromedus.dev/v1/internal/projects/wave4-susp/db/mutate", {
+        method: "POST",
+        headers: { "x-control-plane-secret": "cp_wave4_secret", "content-type": "application/json" },
+        body: JSON.stringify({ statements: [{ sql: "DELETE FROM todos" }] }),
+      }),
+      env,
+      { now: () => nowMs },
+    );
+    expect(suspMutate.status).toBe(403);
+    expect(await suspMutate.json()).toMatchObject({ error: "project_suspended" });
+
+    // 8. Signed upload URL caps DO body read at claims.maxBytes (413)
+    const signRes = await handleWorkerFetch(
+      new Request("https://api.andromedus.dev/v1/projects/wave4-anon/storage/upload-url", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${anonKey}`, "content-type": "application/json" },
+        body: JSON.stringify({ contentType: "text/plain", maxBytes: 16 }),
+      }),
+      env,
+      { now: () => nowMs },
+    );
+    expect(signRes.status).toBe(200);
+    const { uploadUrl } = (await signRes.json()) as { uploadUrl: string };
+    const overMaxUpload = await handleWorkerFetch(
+      new Request(uploadUrl, {
+        method: "POST",
+        headers: { "content-type": "text/plain" },
+        body: "x".repeat(64),
+      }),
+      env,
+      { now: () => nowMs },
+    );
+    expect(overMaxUpload.status).toBe(413);
+  });
 });

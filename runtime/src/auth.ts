@@ -125,23 +125,261 @@ interface CachedJwks {
   lastForceRefreshAt: number;
 }
 
+const BLOCKED_SSRF_HOSTS = new Set([
+  "localhost",
+  "localhost.localdomain",
+  "metadata.google.internal",
+  "metadata.goog",
+  "host.docker.internal",
+  "gateway.docker.internal",
+  "0.0.0.0",
+  "::",
+  "::1",
+  "0:0:0:0:0:0:0:1",
+  "0:0:0:0:0:0:0:0",
+]);
+
+function parseIpv6Hextets(raw: string): number[] | null {
+  let addr = raw;
+  const zoneIdx = addr.indexOf("%");
+  if (zoneIdx !== -1) {
+    addr = addr.slice(0, zoneIdx);
+  }
+  if (!addr) return null;
+
+  // Handle trailing embedded IPv4 dotted quad (e.g. ::ffff:127.0.0.1 or 64:ff9b::10.0.0.1)
+  const lastColon = addr.lastIndexOf(":");
+  if (lastColon !== -1 && addr.slice(lastColon + 1).includes(".")) {
+    const ipv4Part = addr.slice(lastColon + 1);
+    const ipv4Match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(ipv4Part);
+    if (!ipv4Match) return null;
+    const rawOctets = [ipv4Match[1]!, ipv4Match[2]!, ipv4Match[3]!, ipv4Match[4]!];
+    if (rawOctets.some((o) => o.length > 1 && o.startsWith("0"))) return null;
+    const octets = rawOctets.map(Number);
+    if (octets.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return null;
+    const hi = ((octets[0]! << 8) | octets[1]!).toString(16);
+    const lo = ((octets[2]! << 8) | octets[3]!).toString(16);
+    addr = `${addr.slice(0, lastColon + 1)}${hi}:${lo}`;
+  }
+
+  const halves = addr.split("::");
+  if (halves.length > 2) return null;
+  const left = halves[0] ? halves[0].split(":") : [];
+  const right = halves.length === 2 && halves[1] ? halves[1].split(":") : [];
+  const missing = halves.length === 2 ? 8 - (left.length + right.length) : 0;
+  if (halves.length === 2 ? missing < 1 : left.length !== 8) {
+    return null;
+  }
+
+  const groups = halves.length === 2 ? [...left, ...Array.from({ length: missing }, () => "0"), ...right] : left;
+  if (groups.length !== 8) return null;
+
+  const hextets: number[] = [];
+  for (const g of groups) {
+    if (!/^[0-9a-f]{1,4}$/.test(g)) return null;
+    hextets.push(parseInt(g, 16));
+  }
+  return hextets;
+}
+
+export function isPrivateOrLoopbackHost(hostname: string): boolean {
+  let host = hostname.trim().toLowerCase().replace(/\.+$/, "");
+  if (host.startsWith("[") && host.endsWith("]")) {
+    host = host.slice(1, -1);
+  }
+  if (!host) return true;
+  if (BLOCKED_SSRF_HOSTS.has(host)) return true;
+  if (
+    host.endsWith(".localhost") ||
+    host.endsWith(".local") ||
+    host.endsWith(".internal") ||
+    host.endsWith(".arpa")
+  ) {
+    return true;
+  }
+
+  // Full IPv6 SSRF range parsing (fail-closed on malformed IPv6)
+  if (host.includes(":")) {
+    const h = parseIpv6Hextets(host);
+    if (!h) return true;
+    const [h0, h1, h2, h3, h4, h5, h6, h7] = h as [
+      number,
+      number,
+      number,
+      number,
+      number,
+      number,
+      number,
+      number,
+    ];
+
+    // ::/128 (unspecified), ::1/128 (loopback), and deprecated ::/96 IPv4-compatible
+    if (h0 === 0 && h1 === 0 && h2 === 0 && h3 === 0 && h4 === 0 && h5 === 0) {
+      return true;
+    }
+    // ::ffff:0:0/96 (IPv4-mapped IPv6) -> recursively validate embedded IPv4
+    if (h0 === 0 && h1 === 0 && h2 === 0 && h3 === 0 && h4 === 0 && h5 === 0xffff) {
+      const ipv4 = `${(h6 >> 8) & 0xff}.${h6 & 0xff}.${(h7 >> 8) & 0xff}.${h7 & 0xff}`;
+      return isPrivateOrLoopbackHost(ipv4);
+    }
+    // ::ffff:0:0:0/96 (IPv4-translated)
+    if (h0 === 0 && h1 === 0 && h2 === 0 && h3 === 0 && h4 === 0xffff && h5 === 0) {
+      return true;
+    }
+    // 64:ff9b::/96 (NAT64 well-known) and 64:ff9b:1::/48 (NAT64 local-use)
+    if (h0 === 0x0064 && h1 === 0xff9b) {
+      if (h2 === 0 && h3 === 0 && h4 === 0 && h5 === 0) return true;
+      if (h2 === 0x0001) return true;
+    }
+    // 100::/64 (discard-only)
+    if (h0 === 0x0100 && h1 === 0 && h2 === 0 && h3 === 0) return true;
+    // 2001::/32 (Teredo tunneling)
+    if (h0 === 0x2001 && h1 === 0x0000) return true;
+    // 2002::/16 (6to4 tunneling)
+    if (h0 === 0x2002) return true;
+    // fc00::/7 (unique local)
+    if ((h0 & 0xfe00) === 0xfc00) return true;
+    // fe80::/10 (link-local)
+    if ((h0 & 0xffc0) === 0xfe80) return true;
+    // fec0::/10 (deprecated site-local)
+    if ((h0 & 0xffc0) === 0xfec0) return true;
+    // ff00::/8 (multicast)
+    if ((h0 & 0xff00) === 0xff00) return true;
+
+    return false;
+  }
+
+  // Dotted IPv4 (including octal-prefixed octets like 0177.0.0.1)
+  const ipv4Match = /^(\d{1,4})\.(\d{1,4})\.(\d{1,4})\.(\d{1,4})$/.exec(host);
+  if (ipv4Match) {
+    const octets = [ipv4Match[1]!, ipv4Match[2]!, ipv4Match[3]!, ipv4Match[4]!];
+    if (octets.some((o) => o.length > 1 && o.startsWith("0"))) return true;
+    const nums = octets.map(Number);
+    if (nums.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return true;
+    const [a, b] = [nums[0]!, nums[1]!];
+    if (a === 0 || a === 10 || a === 127) return true;
+    if (a === 169 && b === 254) return true; // link-local / cloud metadata
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT 100.64.0.0/10
+    if (a >= 224) return true; // multicast / reserved
+    return false;
+  }
+
+  // Integer / octal / hex IPv4 literals (e.g. http://2130706433 or http://0x7f000001)
+  if (/^(0x[0-9a-f]+|0[0-7]+|\d+)$/i.test(host)) {
+    return true;
+  }
+
+  return false;
+}
+
+function validateJwksUrl(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 1024) {
+    throw new LiveError("invalid", "JWKS URL is invalid or exceeds maximum length (1024 chars).");
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new LiveError("invalid", `Invalid JWKS URL ${JSON.stringify(raw)}.`);
+  }
+  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+    throw new LiveError("invalid", "JWKS URL must use http:// or https://.");
+  }
+  if (parsed.username || parsed.password) {
+    throw new LiveError("invalid", "JWKS URL must not contain embedded credentials.");
+  }
+  if (isPrivateOrLoopbackHost(parsed.hostname)) {
+    throw new LiveError(
+      "forbidden",
+      "JWKS URL cannot target localhost, loopback, metadata, or private network addresses.",
+      403,
+    );
+  }
+  return parsed.toString();
+}
+
+async function readBoundedResponseText(res: Response, maxBytes: number): Promise<string> {
+  const contentLength = res.headers.get("content-length");
+  if (contentLength) {
+    const parsed = Number(contentLength);
+    if (Number.isFinite(parsed) && parsed > maxBytes) {
+      await res.body?.cancel().catch(() => {});
+      throw new LiveError("unavailable", `JWKS response exceeds maximum allowed size (${maxBytes} bytes).`, 503);
+    }
+  }
+  if (!res.body) {
+    const text = await res.text();
+    if (encoder.encode(text).byteLength > maxBytes) {
+      throw new LiveError("unavailable", `JWKS response exceeds maximum allowed size (${maxBytes} bytes).`, 503);
+    }
+    return text;
+  }
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        throw new LiveError("unavailable", `JWKS response exceeds maximum allowed size (${maxBytes} bytes).`, 503);
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  if (total === 0) return "";
+  const combined = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    combined.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return decoder.decode(combined);
+}
+
 const JWKS_CACHE_TTL_MS = 5 * 60_000;
 const JWKS_FORCE_REFRESH_COOLDOWN_MS = 30_000;
+const JWKS_FAILURE_COOLDOWN_MS = 15_000;
+const JWKS_FETCH_TIMEOUT_MS = 5_000;
+const MAX_JWKS_BODY_BYTES = 128 * 1024;
+const MAX_JWKS_KEYS = 32;
 const MAX_JWKS_CACHE_ENTRIES = 1_000;
 const jwksCache = new Map<string, CachedJwks>();
+const jwksFailureTimestamps = new Map<string, number>();
+
+function recordJwksFailure(url: string, nowMs: number): void {
+  if (jwksFailureTimestamps.size >= MAX_JWKS_CACHE_ENTRIES && !jwksFailureTimestamps.has(url)) {
+    const oldestKey = jwksFailureTimestamps.keys().next().value;
+    if (oldestKey !== undefined) {
+      jwksFailureTimestamps.delete(oldestKey);
+    }
+  }
+  jwksFailureTimestamps.set(url, nowMs);
+}
 
 export function clearJwksCache(url?: string): void {
   if (url) {
     jwksCache.delete(url);
+    jwksFailureTimestamps.delete(url);
   } else {
     jwksCache.clear();
+    jwksFailureTimestamps.clear();
   }
 }
 
 async function fetchJwks(
-  jwksUrl: string,
+  rawJwksUrl: string,
   opts: { fetchImpl: typeof fetch; nowMs: number; forceRefresh?: boolean },
 ): Promise<CachedJwks> {
+  const jwksUrl = validateJwksUrl(rawJwksUrl);
   const existing = jwksCache.get(jwksUrl);
   if (!opts.forceRefresh && existing && opts.nowMs - existing.fetchedAt < JWKS_CACHE_TTL_MS) {
     return existing;
@@ -155,14 +393,24 @@ async function fetchJwks(
     return existing;
   }
 
+  const lastFailedAt = jwksFailureTimestamps.get(jwksUrl);
+  if (lastFailedAt !== undefined && opts.nowMs - lastFailedAt < JWKS_FAILURE_COOLDOWN_MS) {
+    if (existing) {
+      return existing;
+    }
+    throw new LiveError("unavailable", "JWKS endpoint recently failed; backing off.", 503);
+  }
+
   let res: Response;
   try {
     res = await opts.fetchImpl(jwksUrl, {
       method: "GET",
       headers: { accept: "application/json" },
       redirect: "error",
+      signal: AbortSignal.timeout(JWKS_FETCH_TIMEOUT_MS),
     });
   } catch (err) {
+    recordJwksFailure(jwksUrl, opts.nowMs);
     throw new LiveError(
       "unavailable",
       `Failed to fetch JWKS from ${jwksUrl}: ${err instanceof Error ? err.message : String(err)}`,
@@ -171,19 +419,27 @@ async function fetchJwks(
   }
 
   if (!res.ok) {
+    await res.body?.cancel().catch(() => {});
+    recordJwksFailure(jwksUrl, opts.nowMs);
     throw new LiveError("unavailable", `JWKS endpoint returned HTTP ${res.status}.`, 503);
   }
 
   let body: { keys?: unknown };
   try {
-    body = (await res.json()) as { keys?: unknown };
-  } catch {
+    const text = await readBoundedResponseText(res, MAX_JWKS_BODY_BYTES);
+    body = JSON.parse(text) as { keys?: unknown };
+  } catch (err) {
+    recordJwksFailure(jwksUrl, opts.nowMs);
+    if (err instanceof LiveError) throw err;
     throw new LiveError("unavailable", "JWKS endpoint returned invalid JSON.", 503);
   }
 
   if (!Array.isArray(body?.keys)) {
+    recordJwksFailure(jwksUrl, opts.nowMs);
     throw new LiveError("unavailable", "JWKS response is missing a valid keys array.", 503);
   }
+
+  jwksFailureTimestamps.delete(jwksUrl);
 
   if (jwksCache.size >= MAX_JWKS_CACHE_ENTRIES && !jwksCache.has(jwksUrl)) {
     const oldestKey = jwksCache.keys().next().value;
@@ -193,7 +449,7 @@ async function fetchJwks(
   }
 
   const entry: CachedJwks = {
-    keys: body.keys as JwkEntry[],
+    keys: (body.keys as JwkEntry[]).slice(0, MAX_JWKS_KEYS),
     imported: new Map(),
     fetchedAt: opts.nowMs,
     lastForceRefreshAt: opts.forceRefresh ? opts.nowMs : (existing?.lastForceRefreshAt ?? 0),
@@ -283,6 +539,7 @@ async function verifyJwksSignature(
 
   // If signature failed on a cached key (e.g., key rotated under same kid), refresh once and retry.
   const refreshed = await fetchJwks(jwksUrl, { ...opts, forceRefresh: true });
+  if (refreshed === cache) return false;
   const refreshedCandidates = findMatchingJwks(refreshed.keys, alg, kid);
   return tryVerify(refreshedCandidates, refreshed);
 }

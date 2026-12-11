@@ -396,4 +396,61 @@ describe("EdgeReactivityRegistry", () => {
     expect(pruned.length).toBe(3);
     expect(registry.getStats().activeSubscriptions).toBe(0);
   });
+
+  test("Wave 4: bounds filter AST depth/nodes, value recursion depth, and blocks prototype field lookups", () => {
+    const registry = new EdgeReactivityRegistry();
+
+    // Filter AST nesting depth > 16 rejected
+    let deepFilter: Record<string, unknown> = {
+      type: "eq",
+      left: { type: "field", path: "x" },
+      right: { type: "literal", value: 1 },
+    };
+    for (let i = 0; i < 18; i++) {
+      deepFilter = { type: "not", expr: deepFilter };
+    }
+    expect(() =>
+      registry.register({
+        dependencies: [{ kind: "scan", table: "tasks", filter: deepFilter as never }],
+      }),
+    ).toThrow(/maximum nesting depth/i);
+
+    // Filter AST node count > 128 rejected
+    const wideFilter = {
+      type: "or",
+      clauses: Array.from({ length: 130 }, (_, i) => ({
+        type: "eq",
+        left: { type: "field", path: "x" },
+        right: { type: "literal", value: i },
+      })),
+    };
+    expect(() =>
+      registry.register({
+        dependencies: [{ kind: "scan", table: "tasks", filter: wideFilter as never }],
+      }),
+    ).toThrow(/maximum node count/i);
+
+    // Deeply nested value in where rejected by canonicalizeValue recursion guard
+    let deepVal: Record<string, unknown> = { leaf: 1 };
+    for (let i = 0; i < 20; i++) {
+      deepVal = { nested: deepVal };
+    }
+    expect(() =>
+      registry.register({
+        dependencies: [{ kind: "scan", table: "tasks", where: { payload: deepVal } }],
+      }),
+    ).toThrow(/maximum nesting depth/i);
+
+    // Prototype property paths return undefined (do not leak Object.prototype.toString / constructor)
+    const protoMatch = matchesReadDependency(
+      {
+        kind: "scan",
+        table: "tasks",
+        filter: { type: "isNotNull", expr: { type: "field", path: "toString" } },
+      },
+      { _id: "1", title: "hi" },
+      "tasks",
+    );
+    expect(protoMatch).toBe(false);
+  });
 });

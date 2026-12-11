@@ -3,9 +3,10 @@ import {
   isOriginAllowed,
   timingSafeEqualStrings,
   verifyApiKey,
+  verifyHmacToken,
   verifyJwt,
 } from "./auth";
-import { getProjectConfig, invalidateProjectConfig } from "./config-store";
+import { getCachedProjectConfig, getProjectConfig, invalidateProjectConfig } from "./config-store";
 import { validateQueueName, validateWorkflowId } from "./hub-core";
 import { TIER_REQUESTS_PER_MINUTE } from "./limits";
 import {
@@ -91,11 +92,29 @@ export interface ParsedProjectRoute {
   via: "path" | "subdomain";
 }
 
+function safeDecodeUriComponent(raw: string): string | null {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return null;
+  }
+}
+
+function decodePathParamOrThrow(raw: string): string {
+  const decoded = safeDecodeUriComponent(raw);
+  if (decoded === null) {
+    throw new LiveError("not_found", "Malformed URI path segment.", 404);
+  }
+  return decoded;
+}
+
 export function parseProjectRoute(url: URL, liveDomain?: string): ParsedProjectRoute | null {
   // 1. Path-routed: /v1/projects/:slug/...
   const pathMatch = /^\/v1\/projects\/([^/]+)(\/.*)?$/.exec(url.pathname);
   if (pathMatch) {
-    const slug = decodeURIComponent(pathMatch[1]!).trim().toLowerCase();
+    const decodedSlug = safeDecodeUriComponent(pathMatch[1]!);
+    if (decodedSlug === null) return null;
+    const slug = decodedSlug.trim().toLowerCase();
     const subpath = pathMatch[2] && pathMatch[2].length > 0 ? pathMatch[2] : "/";
     if (!SLUG_RE.test(slug)) return null;
     return { slug, subpath, via: "path" };
@@ -119,15 +138,39 @@ export function parseProjectRoute(url: URL, liveDomain?: string): ParsedProjectR
 
 const RATE_LIMIT_WINDOW_MS = 60_000;
 const UNKNOWN_SLUG_LIMIT_PER_MIN = 60;
+const PUBLIC_DOWNLOAD_LIMIT_PER_MIN = 300;
+const MAX_RATE_WINDOW_ENTRIES = 10_000;
+const MAX_INVALIDATE_TOPICS = 100;
+const FANOUT_BATCH_SIZE = 16;
 const DEFAULT_MAX_JSON_BODY_BYTES = 1024 * 1024;
 const MAX_JSON_BODY_CEILING_BYTES = 4 * 1024 * 1024;
 const MAX_SINGLE_UPLOAD_BYTES = 50 * 1024 * 1024;
 const projectRateWindows = new Map<string, { windowStart: number; count: number }>();
 const unknownSlugRateWindows = new Map<string, { windowStart: number; count: number }>();
+const publicDownloadRateWindows = new Map<string, { windowStart: number; count: number }>();
 
 export function resetProjectRateLimits(): void {
   projectRateWindows.clear();
   unknownSlugRateWindows.clear();
+  publicDownloadRateWindows.clear();
+}
+
+function evictRateWindowMap(
+  map: Map<string, { windowStart: number; count: number }>,
+  keyToInsert: string,
+  nowMs: number,
+): void {
+  if (map.size < MAX_RATE_WINDOW_ENTRIES || map.has(keyToInsert)) return;
+  for (const [k, v] of map) {
+    if (nowMs - v.windowStart >= RATE_LIMIT_WINDOW_MS) {
+      map.delete(k);
+    }
+  }
+  while (map.size >= MAX_RATE_WINDOW_ENTRIES) {
+    const oldestKey = map.keys().next().value;
+    if (oldestKey === undefined) break;
+    map.delete(oldestKey);
+  }
 }
 
 function maxJsonBytesForProject(project?: LiveProjectConfig): number {
@@ -209,13 +252,6 @@ function checkUnknownSlugRateLimit(
 ): { allowed: true } | { allowed: false; retryAfterSeconds: number } {
   const existing = unknownSlugRateWindows.get(clientIp);
   if (!existing || nowMs - existing.windowStart >= RATE_LIMIT_WINDOW_MS) {
-    if (unknownSlugRateWindows.size > 10_000) {
-      for (const [k, v] of unknownSlugRateWindows) {
-        if (nowMs - v.windowStart >= RATE_LIMIT_WINDOW_MS) {
-          unknownSlugRateWindows.delete(k);
-        }
-      }
-    }
     return { allowed: true };
   }
   if (existing.count >= UNKNOWN_SLUG_LIMIT_PER_MIN) {
@@ -228,10 +264,31 @@ function checkUnknownSlugRateLimit(
 function recordUnknownSlugMiss(clientIp: string, nowMs: number): void {
   const existing = unknownSlugRateWindows.get(clientIp);
   if (!existing || nowMs - existing.windowStart >= RATE_LIMIT_WINDOW_MS) {
+    evictRateWindowMap(unknownSlugRateWindows, clientIp, nowMs);
     unknownSlugRateWindows.set(clientIp, { windowStart: nowMs, count: 1 });
   } else {
     existing.count += 1;
   }
+}
+
+function checkPublicDownloadRateLimit(
+  projectId: string,
+  clientIp: string,
+  nowMs: number,
+): { allowed: true } | { allowed: false; limit: number; retryAfterSeconds: number } {
+  const key = `${projectId}:${clientIp}`;
+  const existing = publicDownloadRateWindows.get(key);
+  if (!existing || nowMs - existing.windowStart >= RATE_LIMIT_WINDOW_MS) {
+    evictRateWindowMap(publicDownloadRateWindows, key, nowMs);
+    publicDownloadRateWindows.set(key, { windowStart: nowMs, count: 1 });
+    return { allowed: true };
+  }
+  if (existing.count >= PUBLIC_DOWNLOAD_LIMIT_PER_MIN) {
+    const retryAfterSeconds = Math.max(1, Math.ceil((existing.windowStart + RATE_LIMIT_WINDOW_MS - nowMs) / 1000));
+    return { allowed: false, limit: PUBLIC_DOWNLOAD_LIMIT_PER_MIN, retryAfterSeconds };
+  }
+  existing.count += 1;
+  return { allowed: true };
 }
 
 function checkProjectRateLimit(
@@ -242,14 +299,7 @@ function checkProjectRateLimit(
   const limit = TIER_REQUESTS_PER_MINUTE[bucketKey] ?? TIER_REQUESTS_PER_MINUTE.free;
   const existing = projectRateWindows.get(project.id);
   if (!existing || nowMs - existing.windowStart >= RATE_LIMIT_WINDOW_MS) {
-    // Bound in-memory map size on multi-tenant isolates
-    if (projectRateWindows.size > 10_000) {
-      for (const [k, v] of projectRateWindows) {
-        if (nowMs - v.windowStart >= RATE_LIMIT_WINDOW_MS) {
-          projectRateWindows.delete(k);
-        }
-      }
-    }
+    evictRateWindowMap(projectRateWindows, project.id, nowMs);
     projectRateWindows.set(project.id, { windowStart: nowMs, count: 1 });
     return { allowed: true };
   }
@@ -259,6 +309,26 @@ function checkProjectRateLimit(
   }
   existing.count += 1;
   return { allowed: true };
+}
+
+function enforceProjectRateLimit(
+  project: LiveProjectConfig,
+  nowMs: number,
+  corsHeaders: Headers,
+): Response | null {
+  const rateCheck = checkProjectRateLimit(project, nowMs);
+  if (!rateCheck.allowed) {
+    return jsonWithCors(
+      {
+        error: "limit_exceeded",
+        message: `Project request rate limit exceeded (${rateCheck.limit} requests/min). Retry shortly or upgrade your plan at https://andromedus.dev.`,
+      },
+      429,
+      corsHeaders,
+      { "retry-after": String(rateCheck.retryAfterSeconds) },
+    );
+  }
+  return null;
 }
 
 function buildRuntimeContext(project: LiveProjectConfig, hub: string): LiveHubRuntimeContext {
@@ -560,6 +630,21 @@ function isAllowedInternalDashboardRoute(method: string, subpath: string): boole
   return false;
 }
 
+const READ_ONLY_INTERNAL_POST_ROUTES = new Set([
+  "/db/query",
+  "/db/search",
+  "/db/vector-search",
+  "/obs/usage",
+  "/obs/queues",
+  "/obs/logs",
+]);
+
+function isMutatingInternalProxyRequest(method: string, subpath: string): boolean {
+  if (method === "GET" || method === "HEAD" || method === "OPTIONS") return false;
+  if (method === "POST" && READ_ONLY_INTERNAL_POST_ROUTES.has(subpath)) return false;
+  return true;
+}
+
 function getControlPlaneSecret(env: LiveEnv): string | undefined {
   return env.DURANGO_LIVE_CONTROL_SECRET?.trim() || env.DURANGO_CONTROL_PLANE_SECRET?.trim() || undefined;
 }
@@ -602,6 +687,12 @@ async function handleInternalProjectProxy(
   }
   if (!project) {
     return jsonWithCors({ error: "not_found", message: `Project ${JSON.stringify(slug)} not found.` }, 404);
+  }
+  if (project.status === "suspended" && isMutatingInternalProxyRequest(request.method, subpath)) {
+    return jsonWithCors(
+      { error: "project_suspended", message: `Project ${JSON.stringify(project.slug)} is suspended.` },
+      403,
+    );
   }
 
   const secretHeaders = { [INTERNAL_SECRET_AUTHED_HEADER]: "1" };
@@ -714,29 +805,41 @@ export async function handleWorkerFetch(
       if (slug) {
         invalidateProjectConfig(slug);
       }
+      if (!env.LIVE_HUB) {
+        throw new LiveError("unavailable", "LIVE_HUB Durable Object binding is not configured.", 503);
+      }
       const hubs = listPossibleProjectHubs(maxShards);
       let purgedHubs = 0;
       let closedSockets = 0;
       let deletedR2Objects = 0;
-      for (const hub of hubs) {
-        if (!env.LIVE_HUB) {
-          throw new LiveError("unavailable", "LIVE_HUB Durable Object binding is not configured.", 503);
-        }
-        const objectName = projectHubObjectName(projectId, hub);
-        const stub = env.LIVE_HUB.get(env.LIVE_HUB.idFromName(objectName));
-        const res = await stub.fetch(
-          new Request("https://durango-live.internal/__live/purge", {
-            method: "POST",
+      for (let i = 0; i < hubs.length; i += FANOUT_BATCH_SIZE) {
+        const batch = hubs.slice(i, i + FANOUT_BATCH_SIZE);
+        const settled = await Promise.allSettled(
+          batch.map(async (hub) => {
+            const objectName = projectHubObjectName(projectId, hub);
+            const stub = env.LIVE_HUB.get(env.LIVE_HUB.idFromName(objectName));
+            const res = await stub.fetch(
+              new Request("https://durango-live.internal/__live/purge", {
+                method: "POST",
+              }),
+            );
+            if (!res.ok) return null;
+            const payload = (await res.json().catch(() => ({}))) as {
+              closedSockets?: number;
+              deletedR2Objects?: number;
+            };
+            return {
+              closedSockets: Number(payload.closedSockets ?? 0) || 0,
+              deletedR2Objects: Number(payload.deletedR2Objects ?? 0) || 0,
+            };
           }),
         );
-        if (res.ok) {
-          purgedHubs += 1;
-          const payload = (await res.json().catch(() => ({}))) as {
-            closedSockets?: number;
-            deletedR2Objects?: number;
-          };
-          closedSockets += Number(payload.closedSockets ?? 0) || 0;
-          deletedR2Objects += Number(payload.deletedR2Objects ?? 0) || 0;
+        for (const outcome of settled) {
+          if (outcome.status === "fulfilled" && outcome.value) {
+            purgedHubs += 1;
+            closedSockets += outcome.value.closedSockets;
+            deletedR2Objects += outcome.value.deletedR2Objects;
+          }
         }
       }
       return jsonWithCors(
@@ -778,24 +881,33 @@ export async function handleWorkerFetch(
       if (slug) {
         invalidateProjectConfig(slug);
       }
+      if (!env.LIVE_HUB) {
+        throw new LiveError("unavailable", "LIVE_HUB Durable Object binding is not configured.", 503);
+      }
       const hubs = listPossibleProjectHubs(maxShards);
       let closedSockets = 0;
-      for (const hub of hubs) {
-        if (!env.LIVE_HUB) {
-          throw new LiveError("unavailable", "LIVE_HUB Durable Object binding is not configured.", 503);
-        }
-        const objectName = projectHubObjectName(projectId, hub);
-        const stub = env.LIVE_HUB.get(env.LIVE_HUB.idFromName(objectName));
-        const res = await stub.fetch(
-          new Request("https://durango-live.internal/__live/disconnect", {
-            method: "POST",
-            headers: { "content-type": "application/json" },
-            body: JSON.stringify({ reason, suspend }),
+      for (let i = 0; i < hubs.length; i += FANOUT_BATCH_SIZE) {
+        const batch = hubs.slice(i, i + FANOUT_BATCH_SIZE);
+        const settled = await Promise.allSettled(
+          batch.map(async (hub) => {
+            const objectName = projectHubObjectName(projectId, hub);
+            const stub = env.LIVE_HUB.get(env.LIVE_HUB.idFromName(objectName));
+            const res = await stub.fetch(
+              new Request("https://durango-live.internal/__live/disconnect", {
+                method: "POST",
+                headers: { "content-type": "application/json" },
+                body: JSON.stringify({ reason, suspend }),
+              }),
+            );
+            if (!res.ok) return 0;
+            const payload = (await res.json().catch(() => ({}))) as { closedSockets?: number };
+            return Number(payload.closedSockets ?? 0) || 0;
           }),
         );
-        if (res.ok) {
-          const payload = (await res.json().catch(() => ({}))) as { closedSockets?: number };
-          closedSockets += Number(payload.closedSockets ?? 0) || 0;
+        for (const outcome of settled) {
+          if (outcome.status === "fulfilled") {
+            closedSockets += outcome.value;
+          }
         }
       }
       return jsonWithCors({ ok: true, projectId, slug: slug ?? null, closedSockets, totalHubs: hubs.length }, 200);
@@ -811,7 +923,11 @@ export async function handleWorkerFetch(
   // 2b. Control-Plane Internal Project Proxy (/v1/internal/projects/:slug/<subpath>)
   const internalProjectMatch = /^\/v1\/internal\/projects\/([^/]+)(\/.*)?$/.exec(url.pathname);
   if (internalProjectMatch) {
-    const slug = decodeURIComponent(internalProjectMatch[1]!).trim().toLowerCase();
+    const decodedSlug = safeDecodeUriComponent(internalProjectMatch[1]!);
+    if (decodedSlug === null) {
+      return jsonWithCors({ error: "not_found", message: "Route not found." }, 404);
+    }
+    const slug = decodedSlug.trim().toLowerCase();
     const subpath = internalProjectMatch[2] && internalProjectMatch[2].length > 0 ? internalProjectMatch[2] : "/";
     return handleInternalProjectProxy(request, url, slug, subpath, env, { fetchImpl, now });
   }
@@ -823,27 +939,31 @@ export async function handleWorkerFetch(
   }
 
   const clientIp = extractEdgeClientIp(request);
-  const unknownCheck = checkUnknownSlugRateLimit(clientIp, now());
-  if (!unknownCheck.allowed) {
-    return jsonWithCors(
-      {
-        error: "limit_exceeded",
-        message: "Too many requests for unknown projects. Retry shortly.",
-      },
-      429,
-      undefined,
-      { "retry-after": String(unknownCheck.retryAfterSeconds) },
-    );
-  }
-
-  let project: LiveProjectConfig | null;
-  try {
-    project = await getProjectConfig(route.slug, env, { fetchImpl, now });
-  } catch (err) {
-    if (err instanceof LiveError) {
-      return jsonWithCors({ error: err.code, message: err.message }, err.status);
+  const nowMs = now();
+  // Check positive config cache BEFORE unknown-slug rate limit so shared-NAT/IPv6-subnet scans never block known cached projects
+  let project: LiveProjectConfig | null = getCachedProjectConfig(route.slug, nowMs);
+  if (!project) {
+    const unknownCheck = checkUnknownSlugRateLimit(clientIp, nowMs);
+    if (!unknownCheck.allowed) {
+      return jsonWithCors(
+        {
+          error: "limit_exceeded",
+          message: "Too many requests for unknown projects. Retry shortly.",
+        },
+        429,
+        undefined,
+        { "retry-after": String(unknownCheck.retryAfterSeconds) },
+      );
     }
-    return jsonWithCors({ error: "unavailable", message: "Failed to load project configuration." }, 503);
+
+    try {
+      project = await getProjectConfig(route.slug, env, { fetchImpl, now });
+    } catch (err) {
+      if (err instanceof LiveError) {
+        return jsonWithCors({ error: err.code, message: err.message }, err.status);
+      }
+      return jsonWithCors({ error: "unavailable", message: "Failed to load project configuration." }, 503);
+    }
   }
 
   if (!project) {
@@ -887,20 +1007,6 @@ export async function handleWorkerFetch(
   // Enforce Origin allowlist for browser requests (native clients without Origin pass)
   if (origin && !isOriginAllowed(origin, project.allowedOrigins)) {
     return jsonWithCors({ error: "forbidden", message: "Origin not allowed." }, 403);
-  }
-
-  // Per-project sliding-window rate limit before forwarding to any Durable Object
-  const rateCheck = checkProjectRateLimit(project, now());
-  if (!rateCheck.allowed) {
-    return jsonWithCors(
-      {
-        error: "limit_exceeded",
-        message: `Project request rate limit exceeded (${rateCheck.limit} requests/min). Retry shortly or upgrade your plan at https://andromedus.dev.`,
-      },
-      429,
-      corsHeaders,
-      { "retry-after": String(rateCheck.retryAfterSeconds) },
-    );
   }
 
   // 4. WebSocket connection endpoint
@@ -952,6 +1058,9 @@ export async function handleWorkerFetch(
         corsHeaders,
       );
     }
+
+    const wsRateLimited = enforceProjectRateLimit(project, now(), corsHeaders);
+    if (wsRateLimited) return wsRateLimited;
 
     let resolvedHub: string;
     try {
@@ -1006,8 +1115,36 @@ export async function handleWorkerFetch(
   try {
     // POST /storage/upload (?token=... OR server API key; streams raw binary body to DO)
     if (route.subpath === "/storage/upload" && request.method === "POST") {
+      const uploadToken = url.searchParams.get("token")?.trim() || null;
+      if (!matchedServerKey && !uploadToken) {
+        return jsonWithCors(
+          { error: "unauthorized", message: "Signed upload token or server API key required." },
+          401,
+          corsHeaders,
+        );
+      }
+      let tokenMaxBytes: number | null = null;
+      if (!matchedServerKey && uploadToken) {
+        const claims = await verifyHmacToken<{
+          kind?: string;
+          projectId?: string;
+          maxBytes?: number;
+        }>(uploadToken, project.signingSecret, now());
+        if (claims.kind !== "upload" || claims.projectId !== project.id) {
+          return jsonWithCors({ error: "unauthorized", message: "Invalid upload token scope." }, 401, corsHeaders);
+        }
+        if (typeof claims.maxBytes === "number" && Number.isFinite(claims.maxBytes) && claims.maxBytes > 0) {
+          tokenMaxBytes = Math.floor(claims.maxBytes);
+        }
+      }
+      const uploadRateLimited = enforceProjectRateLimit(project, now(), corsHeaders);
+      if (uploadRateLimited) return uploadRateLimited;
+
       const contentLen = Number(request.headers.get("content-length"));
-      const maxUploadBytes = Math.min(MAX_SINGLE_UPLOAD_BYTES, project.limits.maxStorageBytes);
+      let maxUploadBytes = Math.min(MAX_SINGLE_UPLOAD_BYTES, project.limits.maxStorageBytes);
+      if (tokenMaxBytes !== null) {
+        maxUploadBytes = Math.min(maxUploadBytes, tokenMaxBytes);
+      }
       if (Number.isFinite(contentLen) && contentLen > maxUploadBytes) {
         throw new LiveError(
           "payload_too_large",
@@ -1036,7 +1173,40 @@ export async function handleWorkerFetch(
     // GET /storage/files/:id (?token=... OR server API key OR public file)
     const publicStorageFileMatch = /^\/storage\/files\/([^/]+)$/.exec(route.subpath);
     if (publicStorageFileMatch && request.method === "GET") {
-      const storageId = decodeURIComponent(publicStorageFileMatch[1]!);
+      const storageId = decodePathParamOrThrow(publicStorageFileMatch[1]!);
+      const downloadToken = url.searchParams.get("token")?.trim() || null;
+      if (matchedServerKey) {
+        const dlRateLimited = enforceProjectRateLimit(project, now(), corsHeaders);
+        if (dlRateLimited) return dlRateLimited;
+      } else if (downloadToken) {
+        const claims = await verifyHmacToken<{
+          kind?: string;
+          projectId?: string;
+          storageId?: string;
+        }>(downloadToken, project.signingSecret, now());
+        if (claims.kind !== "download" || claims.projectId !== project.id || claims.storageId !== storageId) {
+          return jsonWithCors(
+            { error: "unauthorized", message: "Download token does not match requested file." },
+            401,
+            corsHeaders,
+          );
+        }
+        const dlRateLimited = enforceProjectRateLimit(project, now(), corsHeaders);
+        if (dlRateLimited) return dlRateLimited;
+      } else {
+        const publicRate = checkPublicDownloadRateLimit(project.id, clientIp, now());
+        if (!publicRate.allowed) {
+          return jsonWithCors(
+            {
+              error: "limit_exceeded",
+              message: `Public download rate limit exceeded (${publicRate.limit} requests/min per IP). Retry shortly.`,
+            },
+            429,
+            corsHeaders,
+            { "retry-after": String(publicRate.retryAfterSeconds) },
+          );
+        }
+      }
       const hub = resolveHubName({
         hub: url.searchParams.get("hub"),
         shardKey: url.searchParams.get("shardKey"),
@@ -1058,14 +1228,43 @@ export async function handleWorkerFetch(
     // POST /workflows/:id/callback/:stepName (?token=... / X-Andromedus-Callback-Token / Bearer callback token OR server API key)
     const wfCallbackMatch = /^\/workflows\/([^/]+)\/callback\/([^/]+)$/.exec(route.subpath);
     if (wfCallbackMatch && request.method === "POST") {
-      const workflowId = validateWorkflowId(decodeURIComponent(wfCallbackMatch[1]!));
-      const stepName = decodeURIComponent(wfCallbackMatch[2]!);
-      const body = await readOptionalJsonObject(request, maxJsonBytesForProject(project));
+      const workflowId = validateWorkflowId(decodePathParamOrThrow(wfCallbackMatch[1]!));
+      const stepName = decodePathParamOrThrow(wfCallbackMatch[2]!);
       const callbackToken =
         url.searchParams.get("token")?.trim() ||
         request.headers.get("x-andromedus-callback-token")?.trim() ||
-        (typeof body.token === "string" && body.token.trim() ? body.token.trim() : null) ||
         (!matchedServerKey ? extractBearerToken(request) : null);
+      if (!matchedServerKey && !callbackToken) {
+        return jsonWithCors(
+          { error: "unauthorized", message: "Valid callback token or server API key required." },
+          401,
+          corsHeaders,
+        );
+      }
+      if (!matchedServerKey && callbackToken) {
+        const claims = await verifyHmacToken<{
+          kind?: string;
+          projectId?: string;
+          workflowId?: string;
+          stepName?: string;
+        }>(callbackToken, project.signingSecret, now());
+        if (
+          claims.kind !== "workflow_callback" ||
+          claims.projectId !== project.id ||
+          claims.workflowId !== workflowId ||
+          claims.stepName !== stepName
+        ) {
+          return jsonWithCors(
+            { error: "unauthorized", message: "Callback token does not match workflow step." },
+            401,
+            corsHeaders,
+          );
+        }
+      }
+      const cbRateLimited = enforceProjectRateLimit(project, now(), corsHeaders);
+      if (cbRateLimited) return cbRateLimited;
+
+      const body = await readOptionalJsonObject(request, maxJsonBytesForProject(project));
       const hub = resolveBoundedHubForKey(`wf:${workflowId}`, project.limits.maxShards);
       const extraHeaders: Record<string, string> = {};
       if (matchedServerKey) {
@@ -1101,6 +1300,9 @@ export async function handleWorkerFetch(
       corsHeaders,
     );
   }
+
+  const serverRateLimited = enforceProjectRateLimit(project, now(), corsHeaders);
+  if (serverRateLimited) return serverRateLimited;
 
   const maxJsonBytes = maxJsonBytesForProject(project);
 
@@ -1162,6 +1364,9 @@ export async function handleWorkerFetch(
       const rawTopics = body.topics ?? (typeof body.topic === "string" ? [body.topic] : undefined);
       if (!Array.isArray(rawTopics) || rawTopics.length === 0) {
         throw new LiveError("invalid", "invalidate requires a non-empty topics array (or topic string).");
+      }
+      if (rawTopics.length > MAX_INVALIDATE_TOPICS) {
+        throw new LiveError("invalid", `invalidate accepts at most ${MAX_INVALIDATE_TOPICS} topics per request.`);
       }
       const explicitHub = typeof body.hub === "string" ? body.hub : undefined;
       const explicitShardKey = typeof body.shardKey === "string" ? body.shardKey : undefined;
@@ -1317,7 +1522,7 @@ export async function handleWorkerFetch(
     // POST /snapshots/:id/restore
     const snapshotRestoreMatch = /^\/snapshots\/([^/]+)\/restore$/.exec(route.subpath);
     if (snapshotRestoreMatch && request.method === "POST") {
-      const snapshotId = decodeURIComponent(snapshotRestoreMatch[1]!);
+      const snapshotId = decodePathParamOrThrow(snapshotRestoreMatch[1]!);
       const body = await readOptionalJsonObject(request, maxJsonBytes);
       const hub = resolveHubName({
         hub: typeof body.hub === "string" ? body.hub : url.searchParams.get("hub"),
@@ -1382,7 +1587,7 @@ export async function handleWorkerFetch(
           413,
         );
       }
-      const uploadId = decodeURIComponent(mpPartMatch[1]!);
+      const uploadId = decodePathParamOrThrow(mpPartMatch[1]!);
       const partNumber = mpPartMatch[2]!;
       const hub = resolveHubName({
         hub: url.searchParams.get("hub"),
@@ -1403,7 +1608,7 @@ export async function handleWorkerFetch(
 
     const mpCompleteMatch = /^\/storage\/multipart\/([^/]+)\/complete$/.exec(route.subpath);
     if (mpCompleteMatch && request.method === "POST") {
-      const uploadId = decodeURIComponent(mpCompleteMatch[1]!);
+      const uploadId = decodePathParamOrThrow(mpCompleteMatch[1]!);
       const body = await readOptionalJsonObject(request, maxJsonBytes);
       const hub = resolveHubName({
         hub: typeof body.hub === "string" ? body.hub : url.searchParams.get("hub"),
@@ -1424,7 +1629,7 @@ export async function handleWorkerFetch(
 
     const mpAbortMatch = /^\/storage\/multipart\/([^/]+)$/.exec(route.subpath);
     if (mpAbortMatch && request.method === "DELETE") {
-      const uploadId = decodeURIComponent(mpAbortMatch[1]!);
+      const uploadId = decodePathParamOrThrow(mpAbortMatch[1]!);
       const hub = resolveHubName({
         hub: url.searchParams.get("hub"),
         shardKey: url.searchParams.get("shardKey"),
@@ -1443,7 +1648,7 @@ export async function handleWorkerFetch(
 
     const storageMetaMatch = /^\/storage\/files\/([^/]+)\/metadata$/.exec(route.subpath);
     if (storageMetaMatch && request.method === "GET") {
-      const storageId = decodeURIComponent(storageMetaMatch[1]!);
+      const storageId = decodePathParamOrThrow(storageMetaMatch[1]!);
       const hub = resolveHubName({
         hub: url.searchParams.get("hub"),
         shardKey: url.searchParams.get("shardKey"),
@@ -1462,7 +1667,7 @@ export async function handleWorkerFetch(
 
     const storageUrlMatch = /^\/storage\/files\/([^/]+)\/url$/.exec(route.subpath);
     if (storageUrlMatch && request.method === "POST") {
-      const storageId = decodeURIComponent(storageUrlMatch[1]!);
+      const storageId = decodePathParamOrThrow(storageUrlMatch[1]!);
       const body = await readOptionalJsonObject(request, maxJsonBytes);
       const hub = resolveHubName({
         hub: typeof body.hub === "string" ? body.hub : url.searchParams.get("hub"),
@@ -1483,7 +1688,7 @@ export async function handleWorkerFetch(
 
     const storageDeleteMatch = /^\/storage\/files\/([^/]+)$/.exec(route.subpath);
     if (storageDeleteMatch && request.method === "DELETE") {
-      const storageId = decodeURIComponent(storageDeleteMatch[1]!);
+      const storageId = decodePathParamOrThrow(storageDeleteMatch[1]!);
       const hub = resolveHubName({
         hub: url.searchParams.get("hub"),
         shardKey: url.searchParams.get("shardKey"),
@@ -1503,7 +1708,7 @@ export async function handleWorkerFetch(
     // POST /workflows/:id/dispatch-external
     const wfDispatchMatch = /^\/workflows\/([^/]+)\/dispatch-external$/.exec(route.subpath);
     if (wfDispatchMatch && request.method === "POST") {
-      const workflowId = validateWorkflowId(decodeURIComponent(wfDispatchMatch[1]!));
+      const workflowId = validateWorkflowId(decodePathParamOrThrow(wfDispatchMatch[1]!));
       const body = await readOptionalJsonObject(request, maxJsonBytes);
       const hub = resolveBoundedHubForKey(`wf:${workflowId}`, project.limits.maxShards);
       const res = await forwardRpc(

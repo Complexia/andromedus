@@ -81,6 +81,8 @@ function createHarness(opts?: {
   expiresAt?: string | null;
   getDatabaseSize?: () => number;
   deleteAll?: () => Promise<void>;
+  storageBucket?: R2Bucket;
+  sql?: LiveSql;
   nowStart?: number;
   fetchImpl?: typeof fetch;
   workflowHandlers?: Map<string, WorkflowHandler>;
@@ -108,7 +110,7 @@ function createHarness(opts?: {
   };
 
   const core = new StandaloneLiveHubCore({
-    sql: createSqliteBackend(),
+    sql: opts?.sql ?? createSqliteBackend(),
     sockets: { list: () => sockets },
     alarm: {
       set: async (ts) => {
@@ -120,6 +122,7 @@ function createHarness(opts?: {
     },
     getDatabaseSize: opts?.getDatabaseSize,
     deleteAll: opts?.deleteAll,
+    storageBucket: opts?.storageBucket,
     context,
     now: () => currentNow,
     fetchImpl: opts?.fetchImpl,
@@ -851,5 +854,319 @@ describe("Abuse protection, quotas, SSRF blocking, and expiry self-destruct", ()
     h.core.setRuntimeContext({ ...h.core.getRuntimeContext(), status: "suspended" }, true);
     await h.core.onMessage(ws, JSON.stringify({ type: "ping" }));
     expect(ws.closed).toBe(true);
+  });
+
+  test("Wave 4: blocks prototype pollution topics, enforces internal topic auth, and revokes expired WS JWTs on broadcast/presence", async () => {
+    const h = createHarness({ authMode: "hs256" });
+    const anonWs = h.connect(null);
+    const authedWs = h.connect({ id: "u1", name: "Alice" }, h.getNow() + 10_000);
+    anonWs.clear();
+    authedWs.clear();
+
+    // Prototype pollution topic names rejected
+    for (const bad of ["__proto__", "constructor", "prototype", "toString", "valueOf", "hasOwnProperty"]) {
+      await h.core.onMessage(authedWs, JSON.stringify({ type: "subscribe", topic: bad }));
+      expect(authedWs.messages().at(-1)).toMatchObject({ type: "error", code: "invalid" });
+    }
+    expect(h.core.peersForTopic("toString")).toEqual([]);
+    expect(h.core.peersForTopic("constructor")).toEqual([]);
+
+    // Non-open project rejects unauthenticated subscribes to workflow:*, __fn:table:*, __fn:sub:*
+    for (const protectedTopic of ["workflow:wf-1", "__fn:table:todos", "__fn:sub:s_1234567890abcdef"]) {
+      anonWs.clear();
+      await h.core.onMessage(anonWs, JSON.stringify({ type: "subscribe", topic: protectedTopic }));
+      expect(anonWs.messages().at(-1)).toMatchObject({ type: "error", code: "forbidden", topic: protectedTopic });
+    }
+
+    // Even open-mode projects require auth for workflow:*
+    const openH = createHarness({ authMode: "open" });
+    const openAnon = openH.connect(null);
+    openAnon.clear();
+    await openH.core.onMessage(openAnon, JSON.stringify({ type: "subscribe", topic: "workflow:wf-open" }));
+    expect(openAnon.messages().at(-1)).toMatchObject({ type: "error", code: "forbidden", topic: "workflow:wf-open" });
+
+    // Authed socket subscribes to protected topic & sets presence, then JWT expires
+    authedWs.clear();
+    await h.core.onMessage(authedWs, JSON.stringify({ type: "subscribe", topic: "private:room" }));
+    await h.core.onMessage(authedWs, JSON.stringify({ type: "presence", topic: "private:room", data: { typing: true } }));
+    expect(h.core.peersForTopic("private:room")).toHaveLength(1);
+
+    // Advance past JWT expiry -> broadcast revokes topic and skips delivery
+    h.advance(15_000);
+    authedWs.clear();
+    const pub = h.core.publish("private:room", "secret", { msg: "classified" });
+    expect(pub.delivered).toBe(0);
+    expect(authedWs.messages().some((m) => m.type === "event")).toBe(false);
+    expect(authedWs.messages().some((m) => m.type === "unsubscribed" && m.topic === "private:room")).toBe(true);
+
+    // Already-subscribed presence update after expiry is also rejected & revoked
+    const expWs = h.connect({ id: "u2" }, h.getNow() + 5_000);
+    await h.core.onMessage(expWs, JSON.stringify({ type: "subscribe", topic: "auth:chat" }));
+    h.advance(6_000);
+    expWs.clear();
+    await h.core.onMessage(expWs, JSON.stringify({ type: "presence", topic: "auth:chat", data: { ok: true } }));
+    expect(expWs.messages().at(-1)).toMatchObject({ type: "error", code: "unauthorized", topic: "auth:chat" });
+    expect(expWs.getAttachment()?.topics).not.toContain("auth:chat");
+  });
+
+  test("Wave 4: WS hardening (literal null frame, no since replay when subscribed, 512B presence cap, pre-parse rate limit)", async () => {
+    const h = createHarness();
+    const ws = h.connect({ id: "u1" });
+    ws.clear();
+
+    // Literal "null" and JSON arrays return invalid error instead of throwing
+    await h.core.onMessage(ws, "null");
+    expect(ws.messages().at(-1)).toMatchObject({ type: "error", code: "invalid" });
+    await h.core.onMessage(ws, "[1,2,3]");
+    expect(ws.messages().at(-1)).toMatchObject({ type: "error", code: "invalid" });
+
+    // Presence data > 512 bytes rejected
+    await h.core.onMessage(ws, JSON.stringify({ type: "presence", topic: "room:p", data: { blob: "x".repeat(600) } }));
+    expect(ws.messages().at(-1)).toMatchObject({ type: "error", code: "payload_too_large" });
+
+    // Re-subscribing to already-subscribed topic with `since` does NOT replay events
+    h.core.publish("room:replay", "tick", { n: 1 });
+    h.core.publish("room:replay", "tick", { n: 2 });
+    await h.core.onMessage(ws, JSON.stringify({ type: "subscribe", topic: "room:replay" }));
+    ws.clear();
+    await h.core.onMessage(ws, JSON.stringify({ type: "subscribe", topic: "room:replay", since: 1 }));
+    expect(ws.messages().some((m) => m.type === "event")).toBe(false);
+
+    // Rate limit runs before JSON parse / payload size check (invalid frames count toward disconnect)
+    const spamWs = h.connect({ id: "spammer" });
+    for (let i = 0; i < 185; i++) {
+      await h.core.onMessage(spamWs, "{not-valid-json");
+    }
+    expect(spamWs.closed).toBe(true);
+  });
+
+  test("Wave 4: closes concurrent R2 quota bypass, multipart clobbering, forged ETags, and >50% SQLite multipart completion", async () => {
+    // 1. Concurrent R2 uploads reserve in-flight bytes synchronously before await
+    let putCalls = 0;
+    const r2Objects = new Map<string, Uint8Array>();
+    const deletedKeys: string[] = [];
+    const r2Multiparts = new Map<string, Map<number, { etag: string; bytes: Uint8Array }>>();
+    const mockR2 = {
+      put: async (key: string, value: Uint8Array) => {
+        putCalls += 1;
+        await new Promise((r) => setTimeout(r, 10));
+        r2Objects.set(key, value);
+        return { key, size: value.byteLength, etag: `etag_${putCalls}` };
+      },
+      get: async (key: string) => {
+        const bytes = r2Objects.get(key);
+        if (!bytes) return null;
+        return { arrayBuffer: async () => bytes.buffer };
+      },
+      delete: async (keys: string | string[]) => {
+        const list = Array.isArray(keys) ? keys : [keys];
+        for (const k of list) {
+          deletedKeys.push(k);
+          r2Objects.delete(k);
+        }
+      },
+      createMultipartUpload: async (key: string) => {
+        const uploadId = `r2_up_${crypto.randomUUID()}`;
+        r2Multiparts.set(uploadId, new Map());
+        return { key, uploadId };
+      },
+      resumeMultipartUpload: (key: string, uploadId: string) => ({
+        uploadPart: async (partNumber: number, data: Uint8Array) => {
+          // Stagger completion so concurrent uploads overlap across await
+          await new Promise((r) => setTimeout(r, partNumber === 1 ? 15 : 5));
+          const etag = `etag_p${partNumber}`;
+          r2Multiparts.get(uploadId)?.set(partNumber, { etag, bytes: data });
+          return { partNumber, etag };
+        },
+        complete: async (parts: Array<{ partNumber: number; etag: string }>) => {
+          const map = r2Multiparts.get(uploadId)!;
+          let size = 0;
+          for (const p of parts) {
+            size += map.get(p.partNumber)?.bytes.byteLength ?? 0;
+          }
+          r2Objects.set(key, new Uint8Array(size));
+          return { key, size, etag: "completed_etag" };
+        },
+        abort: async () => {
+          r2Multiparts.delete(uploadId);
+        },
+      }),
+    } as unknown as R2Bucket;
+
+    let fakeDbBytes = 0;
+    const h = createHarness({
+      limits: { maxStorageBytes: 100 },
+      storageBucket: mockR2,
+      getDatabaseSize: () => fakeDbBytes,
+    });
+
+    // Two concurrent 60-byte uploads (total 120 > 100): one MUST succeed and one MUST fail with 429
+    const [r1, r2] = await Promise.allSettled([
+      h.core.storageHandleSignedUpload({ isSecretAuthed: true, bytes: new Uint8Array(60), contentType: "application/octet-stream" }),
+      h.core.storageHandleSignedUpload({ isSecretAuthed: true, bytes: new Uint8Array(60), contentType: "application/octet-stream" }),
+    ]);
+    const fulfilled = [r1, r2].filter((r) => r.status === "fulfilled");
+    const rejected = [r1, r2].filter((r) => r.status === "rejected");
+    expect(fulfilled).toHaveLength(1);
+    expect(rejected).toHaveLength(1);
+
+    // Combined R2 (60B) + SQLite DB (50B) = 110B > 100B blocks new SQLite writes too
+    fakeDbBytes = 50;
+    expect(() => h.core.stateSet("k", { v: 1 })).toThrow(/storage quota exceeded/i);
+    fakeDbBytes = 0;
+
+    // Delete first file so we have full 100B quota for multipart tests
+    const uploadedMeta = (fulfilled[0] as PromiseFulfilledResult<{ storageId: string }>).value;
+    await h.core.storageDeleteFile(uploadedMeta.storageId);
+
+    // Concurrent multipart part uploads do NOT clobber each other's parts_json
+    const mp = await h.core.storageCreateMultipart({ contentType: "application/octet-stream" });
+    const [p1, p2] = await Promise.all([
+      h.core.storageUploadMultipartPart({ uploadId: mp.uploadId, partNumber: 1, bytes: new Uint8Array(30) }),
+      h.core.storageUploadMultipartPart({ uploadId: mp.uploadId, partNumber: 2, bytes: new Uint8Array(30) }),
+    ]);
+    expect(p1.etag).toBe("etag_p1");
+    expect(p2.etag).toBe("etag_p2");
+
+    // Completing with untracked/forged ETag is rejected with 400
+    await expect(
+      h.core.storageCompleteMultipart({
+        uploadId: mp.uploadId,
+        parts: [{ partNumber: 1, etag: "forged_etag" }],
+      }),
+    ).rejects.toThrow(/does not match any tracked uploaded part/i);
+
+    // Completing with legitimate parts succeeds (60 bytes > 50% of 100B quota!)
+    const completed = await h.core.storageCompleteMultipart({
+      uploadId: mp.uploadId,
+      parts: [
+        { partNumber: 1, etag: p1.etag },
+        { partNumber: 2, etag: p2.etag },
+      ],
+    });
+    expect(completed.sizeBytes).toBe(60);
+
+    // Purge batches R2 deletes
+    deletedKeys.length = 0;
+    const purged = await h.core.purgeAllData();
+    expect(purged.deletedR2Objects).toBe(1);
+    expect(deletedKeys).toHaveLength(1);
+
+    // SQLite fallback multipart completion > 50% of quota succeeds (no double-counting own parts)
+    const sqliteH = createHarness({ limits: { maxStorageBytes: 100 } });
+    const smp = await sqliteH.core.storageCreateMultipart({ contentType: "application/octet-stream" });
+    await sqliteH.core.storageUploadMultipartPart({ uploadId: smp.uploadId, partNumber: 1, bytes: new Uint8Array(40) });
+    await sqliteH.core.storageUploadMultipartPart({ uploadId: smp.uploadId, partNumber: 2, bytes: new Uint8Array(40) });
+    const sCompleted = await sqliteH.core.storageCompleteMultipart({ uploadId: smp.uploadId });
+    expect(sCompleted.sizeBytes).toBe(80);
+  });
+
+  test("Wave 4: meters previously unmetered write paths, clamps NaN limits, enforces callback replay/attempt checks, and preserves sandbox expiry alarm on suspend", async () => {
+    const h = createHarness({ limits: { monthlyEvents: 100, maxPendingJobs: 2 } });
+
+    // NaN limits are safely clamped instead of passing NULL to SQLite LIMIT
+    for (let i = 0; i < 5; i++) {
+      h.core.stateSet(`k${i}`, { i });
+      h.core.stateAppendLog("log1", { i }, { maxItems: Number.NaN });
+    }
+    expect(h.core.stateList("", Number.NaN).length).toBe(5);
+    expect(h.core.stateGetLog("log1", Number.NaN).length).toBe(5);
+    expect(h.core.listJobs({ limit: Number.NaN })).toEqual([]);
+    expect(h.core.queueListDeadLetters("q1", Number.NaN)).toEqual([]);
+
+    // Metering on applySchema, registerReactiveSubscription (plus 16 KiB cap), workflowSendEvent
+    const beforeSchemaEvents = h.core.getMonthlyEventsUsed();
+    h.core.applySchema({
+      version: 1,
+      tables: [{ name: "items", columns: [{ name: "title", sqlType: "TEXT", optional: false, nullable: false }], indexes: [] }],
+    });
+    expect(h.core.getMonthlyEventsUsed()).toBe(beforeSchemaEvents + 1);
+
+    const beforeSubEvents = h.core.getMonthlyEventsUsed();
+    h.core.registerReactiveSubscription({ dependencies: [{ kind: "point", table: "items", id: "1" }] });
+    expect(h.core.getMonthlyEventsUsed()).toBe(beforeSubEvents + 1);
+
+    // Oversized reactive subscription (> 16 KiB) rejected
+    expect(() =>
+      h.core.registerReactiveSubscription({
+        dependencies: [{ kind: "scan", table: "items", where: { huge: "x".repeat(20_000) } }],
+      }),
+    ).toThrow(/exceeds/i);
+
+    // scheduleJob enforces maxPendingJobs when re-scheduling a canceled job ID & caps id length
+    await expect(h.core.scheduleJob({ id: "x".repeat(129), name: "j" })).rejects.toThrow(/max 128 chars/i);
+    await h.core.scheduleJob({ id: "j1", name: "j", delayMs: 60_000 });
+    await h.core.scheduleJob({ id: "j2", name: "j", delayMs: 60_000 });
+    await h.core.cancelJob("j1");
+    await h.core.scheduleJob({ id: "j3", name: "j", delayMs: 60_000 });
+    // Now 2 pending (j2, j3) -> re-scheduling canceled j1 must hit maxPendingJobs=2!
+    await expect(h.core.scheduleJob({ id: "j1", name: "j", delayMs: 60_000 })).rejects.toThrow(/Too many pending jobs/i);
+
+    // External workflow callback rejects replay (409), stale attempt token (401), and caps timeout to 24h
+    const wfH = createHarness({
+      fetchImpl: (async () => new Response("ok", { status: 200 })) as unknown as typeof fetch,
+    });
+    await wfH.core.workflowCreate({ id: "wf-cb-1", name: "ext-wf" });
+    const d1 = await wfH.core.workflowDispatchExternal({
+      id: "wf-cb-1",
+      stepName: "step1",
+      url: "https://compute.example.com/run",
+      timeoutMs: 365 * 24 * 60 * 60 * 1000, // 1 year -> clamped to 24h
+    });
+    expect(d1.timeoutAt - wfH.getNow()).toBe(24 * 60 * 60 * 1000);
+
+    // Dispatch attempt 2 -> attempt 1 token becomes stale (401)
+    const d2 = await wfH.core.workflowDispatchExternal({
+      id: "wf-cb-1",
+      stepName: "step1",
+      url: "https://compute.example.com/run",
+    });
+    await expect(
+      wfH.core.workflowCompleteCallback({
+        id: "wf-cb-1",
+        stepName: "step1",
+        token: d1.callbackToken,
+        isSecretAuthed: false,
+        ok: true,
+        output: { stale: true },
+      }),
+    ).rejects.toThrow(/attempt does not match/i);
+
+    // Attempt 2 token succeeds once, then replay returns 409 conflict
+    const done = await wfH.core.workflowCompleteCallback({
+      id: "wf-cb-1",
+      stepName: "step1",
+      token: d2.callbackToken,
+      isSecretAuthed: false,
+      ok: true,
+      output: { ok: 1 },
+    });
+    expect(done.status).toBe("running");
+    await expect(
+      wfH.core.workflowCompleteCallback({
+        id: "wf-cb-1",
+        stepName: "step1",
+        token: d2.callbackToken,
+        isSecretAuthed: false,
+        ok: true,
+        output: { replay: true },
+      }),
+    ).rejects.toThrow(/not awaiting an external callback/i);
+
+    // Anonymous sandbox preserves expiry self-destruct alarm when suspended
+    const expTime = 1_750_000_000_000 + 60_000;
+    const anonH = createHarness({
+      nowStart: 1_750_000_000_000,
+      isAnonymous: true,
+      expiresAt: new Date(expTime).toISOString(),
+    });
+    await anonH.core.handleRpc(
+      new Request("https://durango-live.internal/__live/disconnect", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ suspend: true }),
+      }),
+    );
+    expect(anonH.getAlarmAt()).toBe(expTime);
   });
 });

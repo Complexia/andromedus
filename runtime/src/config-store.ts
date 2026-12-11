@@ -39,6 +39,16 @@ function setConfigCacheEntry(slug: string, entry: CacheEntry, nowMs: number): vo
   projectConfigCache.set(slug, entry);
 }
 
+export function getCachedProjectConfig(slug: string, nowMs = Date.now()): LiveProjectConfig | null {
+  const normalizedSlug = slug.trim().toLowerCase();
+  if (!normalizedSlug) return null;
+  const cached = projectConfigCache.get(normalizedSlug);
+  if (cached && cached.config !== null && nowMs - cached.fetchedAt < cached.ttlMs) {
+    return cached.config;
+  }
+  return null;
+}
+
 export function invalidateProjectConfig(slug?: string): void {
   if (slug && slug.trim().length > 0) {
     projectConfigCache.delete(slug.trim().toLowerCase());
@@ -75,13 +85,13 @@ function normalizeProjectConfig(raw: Record<string, unknown>): LiveProjectConfig
           maxPendingJobs:
             (rawLimits.maxPendingJobs as number | undefined) ??
             (rawLimits.maxPendingJobsPerHub as number | undefined),
-          maxShards: rawLimits.maxShards as number | undefined,
+          maxShards: isAnonymous ? 1 : (rawLimits.maxShards as number | undefined),
           maxStorageBytes:
             (rawLimits.maxStorageBytes as number | undefined) ??
             (isAnonymous ? SANDBOX_MAX_STORAGE_BYTES : undefined),
         }
       : isAnonymous
-        ? { maxStorageBytes: SANDBOX_MAX_STORAGE_BYTES }
+        ? { maxShards: 1, maxStorageBytes: SANDBOX_MAX_STORAGE_BYTES }
         : undefined,
   );
 
@@ -222,7 +232,12 @@ export async function getProjectConfig(
 
   let res: Response;
   try {
-    res = await fetchImpl(targetUrl, { method: "GET", headers });
+    res = await fetchImpl(targetUrl, {
+      method: "GET",
+      headers,
+      redirect: "error",
+      signal: AbortSignal.timeout(5_000),
+    });
   } catch (err) {
     throw new LiveError(
       "unavailable",

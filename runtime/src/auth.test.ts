@@ -9,6 +9,7 @@ import {
   buildCorsHeaders,
   clearJwksCache,
   isOriginAllowed,
+  isPrivateOrLoopbackHost,
   sha256Hex,
   signHs256Jwt,
   signWebhookPayload,
@@ -347,5 +348,111 @@ describe("API key verification, CORS origins, and HMAC webhooks", () => {
       ).rejects.toThrow();
     }
     expect(fetchCount).toBe(2);
+  });
+
+  test("Wave 4: blocks full IPv6 SSRF ranges and hardens JWKS fetches (SSRF, 128 KiB cap, 32 keys, failure cooldown)", async () => {
+    clearJwksCache();
+
+    // Full IPv6 SSRF ranges
+    const blockedHosts = [
+      "::",
+      "::1",
+      "[::1]",
+      "::ffff:127.0.0.1",
+      "::ffff:7f00:0001",
+      "0:0:0:0:0:ffff:169.254.169.254",
+      "64:ff9b::10.0.0.1",
+      "64:ff9b:1::1",
+      "100::1",
+      "2001::1",
+      "2002:7f00:0001::1",
+      "fc00::1",
+      "fd12:3456:789a::1",
+      "fe80::1%eth0",
+      "fec0::1",
+      "ff02::1",
+      "not:valid:ipv6:::",
+    ];
+    for (const h of blockedHosts) {
+      expect(isPrivateOrLoopbackHost(h)).toBe(true);
+    }
+    // Global unicast IPv6 and public IPv4-mapped IPv6 allowed
+    expect(isPrivateOrLoopbackHost("2606:4700:4700::1111")).toBe(false);
+    expect(isPrivateOrLoopbackHost("::ffff:8.8.8.8")).toBe(false);
+
+    const b64 = (obj: unknown) => Buffer.from(JSON.stringify(obj)).toString("base64url");
+    const fakeRsToken = `${b64({ alg: "RS256", typ: "JWT", kid: "k1" })}.${b64({ sub: "u1", exp: 2_000_000_000 })}.AAAA`;
+
+    // JWKS SSRF URL rejected before calling fetchImpl
+    let ssrfFetchCalls = 0;
+    const ssrfFetch = (async () => {
+      ssrfFetchCalls += 1;
+      return Response.json({ keys: [] });
+    }) as unknown as typeof fetch;
+    await expect(
+      verifyJwt(
+        fakeRsToken,
+        { authConfig: { mode: "jwks", jwksUrl: "http://169.254.169.254/latest/meta-data", allowAnonymous: false }, signingSecret: "" },
+        { nowSec: 1_750_000_000, fetchImpl: ssrfFetch },
+      ),
+    ).rejects.toThrow(/cannot target localhost/i);
+    await expect(
+      verifyJwt(
+        fakeRsToken,
+        { authConfig: { mode: "jwks", jwksUrl: "http://[64:ff9b::127.0.0.1]/jwks.json", allowAnonymous: false }, signingSecret: "" },
+        { nowSec: 1_750_000_000, fetchImpl: ssrfFetch },
+      ),
+    ).rejects.toThrow(/cannot target localhost/i);
+    expect(ssrfFetchCalls).toBe(0);
+
+    // Oversized (> 128 KiB) JWKS response rejected + failure cooldown prevents amplification
+    let oversizedCalls = 0;
+    const oversizedUrl = "https://big-jwks.example.com/.well-known/jwks.json";
+    const oversizedFetch = (async () => {
+      oversizedCalls += 1;
+      return new Response(JSON.stringify({ keys: [], pad: "x".repeat(150 * 1024) }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }) as unknown as typeof fetch;
+    await expect(
+      verifyJwt(
+        fakeRsToken,
+        { authConfig: { mode: "jwks", jwksUrl: oversizedUrl, allowAnonymous: false }, signingSecret: "" },
+        { nowSec: 1_750_000_000, fetchImpl: oversizedFetch },
+      ),
+    ).rejects.toThrow(/exceeds maximum allowed size/i);
+    expect(oversizedCalls).toBe(1);
+
+    // Immediate retry hits failure cooldown -> 0 extra fetches
+    await expect(
+      verifyJwt(
+        fakeRsToken,
+        { authConfig: { mode: "jwks", jwksUrl: oversizedUrl, allowAnonymous: false }, signingSecret: "" },
+        { nowSec: 1_750_000_005, fetchImpl: oversizedFetch },
+      ),
+    ).rejects.toThrow(/recently failed/i);
+    expect(oversizedCalls).toBe(1);
+
+    // Keys beyond 32 are ignored (capped to 32)
+    const ecPair = (await crypto.subtle.generateKey(
+      { name: "ECDSA", namedCurve: "P-256" },
+      true,
+      ["sign", "verify"],
+    )) as CryptoKeyPair;
+    const realJwk = { ...(await crypto.subtle.exportKey("jwk", ecPair.publicKey)), kid: "key-33", use: "sig", alg: "ES256" };
+    const dummyKeys = Array.from({ length: 32 }, (_, idx) => ({ kty: "EC", crv: "P-256", kid: `dummy-${idx}` }));
+    const manyKeysFetch = (async () => Response.json({ keys: [...dummyKeys, realJwk] })) as unknown as typeof fetch;
+    const esToken33 = await signAsymmetricJwt(ecPair.privateKey, "ES256", "key-33", {
+      sub: "u33",
+      exp: 2_000_000_000,
+    });
+    await expect(
+      verifyJwt(
+        esToken33,
+        { authConfig: { mode: "jwks", jwksUrl: "https://many-keys.example.com/jwks.json", allowAnonymous: false }, signingSecret: "" },
+        { nowSec: 1_750_000_000, fetchImpl: manyKeysFetch },
+      ),
+    ).rejects.toThrow(/Invalid JWT signature/i);
   });
 });

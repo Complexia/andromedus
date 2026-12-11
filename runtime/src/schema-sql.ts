@@ -1036,7 +1036,7 @@ export function rankFullTextRows<T extends Record<string, unknown>>(
   query: string,
   limit = 20,
 ): Array<T & { _score: number }> {
-  const queryTokens = Array.from(new Set(tokenizeSearchText(query)));
+  const queryTokens = Array.from(new Set(tokenizeSearchText(query))).slice(0, 32);
   if (queryTokens.length === 0 || rows.length === 0) return [];
   const normalizedQuery = query.trim().toLowerCase();
   const cappedLimit = Math.max(1, Math.floor(limit));
@@ -1320,6 +1320,10 @@ const FORBIDDEN_SQL_FUNCTIONS = new Set([
   "format",
 ]);
 
+const MAX_SQL_PAREN_DEPTH = 16;
+const MAX_SQL_CONCAT_OPS = 16;
+const MAX_SQL_TABLE_SOURCES = 6;
+
 const FORBIDDEN_LEADING_KEYWORDS = new Set([
   ...FORBIDDEN_KEYWORDS,
   "BEGIN",
@@ -1426,19 +1430,24 @@ function collectCteNames(tokens: SqlToken[]): { cteNames: Set<string>; mainKeywo
 
 interface ExtractedTablesInfo {
   referenced: string[];
+  readTables: string[];
   mutated: string[];
   forbiddenSchemaRefs: string[];
   forbiddenFunctionRefs: string[];
+  tableSourceCount: number;
 }
 
 function analyzeTableReferences(tokens: SqlToken[]): ExtractedTablesInfo {
   const { cteNames } = collectCteNames(tokens);
   const referenced: string[] = [];
   const referencedSeen = new Set<string>();
+  const readTables: string[] = [];
+  const readTablesSeen = new Set<string>();
   const mutated: string[] = [];
   const mutatedSeen = new Set<string>();
   const forbiddenSchemaRefs: string[] = [];
   const forbiddenFunctionRefs: string[] = [];
+  let tableSourceCount = 0;
 
   const addRef = (name: string, isWrite: boolean) => {
     const lower = name.toLowerCase();
@@ -1447,37 +1456,84 @@ function analyzeTableReferences(tokens: SqlToken[]): ExtractedTablesInfo {
       referencedSeen.add(lower);
       referenced.push(name);
     }
-    if (isWrite && !mutatedSeen.has(lower)) {
-      mutatedSeen.add(lower);
-      mutated.push(name);
+    if (isWrite) {
+      if (!mutatedSeen.has(lower)) {
+        mutatedSeen.add(lower);
+        mutated.push(name);
+      }
+    } else if (!readTablesSeen.has(lower)) {
+      readTablesSeen.add(lower);
+      readTables.push(name);
     }
   };
 
+  const findMatchingCloseParen = (openIdx: number, limit: number): number => {
+    let depth = 1;
+    let cursor = openIdx + 1;
+    while (cursor < limit && depth > 0) {
+      const t = tokens[cursor]!;
+      if (t.type === "punct" && t.value === "(") depth += 1;
+      else if (t.type === "punct" && t.value === ")") {
+        depth -= 1;
+        if (depth === 0) return cursor;
+      }
+      cursor += 1;
+    }
+    return limit;
+  };
+
+  const skipOptionalAlias = (idx: number, limit: number): number => {
+    const cursor = idx;
+    if (cursor >= limit) return cursor;
+    if (upperWord(tokens[cursor]) === "AS" && cursor + 1 < limit && isNameToken(tokens[cursor + 1])) {
+      return cursor + 2;
+    }
+    const next = tokens[cursor];
+    if (next && next.type === "ident") {
+      return cursor + 1;
+    }
+    if (next && next.type === "word" && !CLAUSE_STOP_WORDS.has(next.value.toUpperCase())) {
+      return cursor + 1;
+    }
+    return cursor;
+  };
+
   /**
-   * Parses `[schema.]table` starting at index `idx`.
-   * Returns next index after the table identifier (and optional schema prefix).
+   * Parses `[schema.]table`, subquery `(...)`, or table-valued function `fn(...)` starting at `idx`.
+   * Returns next index after the table source.
    */
-  const readTableTarget = (idx: number, isWrite: boolean): number => {
+  const readTableTarget = (idx: number, limit: number, isWrite: boolean): number => {
+    if (idx >= limit) return idx;
     const tok = tokens[idx];
     if (!tok) return idx;
-    if (tok.type === "punct" && tok.value === "(") {
-      // Subquery: leave '(' for the outer scanner to traverse inside
-      return idx;
+
+    // Subquery in FROM/JOIN: scan inside balanced parens and advance past ')'
+    if (!isWrite && tok.type === "punct" && tok.value === "(") {
+      const closeIdx = findMatchingCloseParen(idx, limit);
+      scanRange(idx + 1, closeIdx);
+      return closeIdx < limit ? closeIdx + 1 : limit;
     }
     if (!isNameToken(tok)) return idx;
 
     // Table-valued function in FROM/JOIN (e.g. json_each(...) or pragma_table_info(...)).
     // Note: In write contexts like `INSERT INTO todos (col1, col2)`, `(` is a column list!
-    if (!isWrite && tokens[idx + 1]?.type === "punct" && tokens[idx + 1]!.value === "(") {
+    if (!isWrite && idx + 1 < limit && tokens[idx + 1]?.type === "punct" && tokens[idx + 1]!.value === "(") {
       const fnLower = tok.value.toLowerCase();
       if (fnLower.startsWith("pragma_") || fnLower.startsWith("sqlite_")) {
         forbiddenFunctionRefs.push(tok.value);
       }
-      return idx + 1;
+      const closeIdx = findMatchingCloseParen(idx + 1, limit);
+      scanRange(idx + 2, closeIdx);
+      return closeIdx < limit ? closeIdx + 1 : limit;
     }
 
     // Schema-qualified: schema.table
-    if (tokens[idx + 1]?.type === "punct" && tokens[idx + 1]!.value === "." && isNameToken(tokens[idx + 2])) {
+    if (
+      idx + 2 < limit &&
+      tokens[idx + 1]?.type === "punct" &&
+      tokens[idx + 1]!.value === "." &&
+      isNameToken(tokens[idx + 2])
+    ) {
       const schemaName = tok.value;
       const tableName = tokens[idx + 2]!.value;
       if (schemaName.toLowerCase() !== "main") {
@@ -1491,108 +1547,101 @@ function analyzeTableReferences(tokens: SqlToken[]): ExtractedTablesInfo {
     return idx + 1;
   };
 
-  const skipOptionalAlias = (idx: number): number => {
-    let cursor = idx;
-    if (upperWord(tokens[cursor]) === "AS" && isNameToken(tokens[cursor + 1])) {
-      return cursor + 2;
-    }
-    const next = tokens[cursor];
-    if (next && next.type === "ident") {
-      return cursor + 1;
-    }
-    if (next && next.type === "word" && !CLAUSE_STOP_WORDS.has(next.value.toUpperCase())) {
-      return cursor + 1;
-    }
-    return cursor;
-  };
+  const scanRange = (startIdx: number, endIdx: number): void => {
+    const parenIsFromExprFunc: boolean[] = [];
 
-  const parenIsFromExprFunc: boolean[] = [];
+    for (let i = startIdx; i < endIdx; i++) {
+      const tok = tokens[i]!;
 
-  for (let i = 0; i < tokens.length; i++) {
-    const tok = tokens[i]!;
-
-    if (tok.type === "punct" && tok.value === "(") {
-      const prevW = upperWord(tokens[i - 1]);
-      parenIsFromExprFunc.push(FROM_EXPR_FUNCTIONS.has(prevW));
-      continue;
-    }
-    if (tok.type === "punct" && tok.value === ")") {
-      parenIsFromExprFunc.pop();
-      continue;
-    }
-
-    if (tok.type !== "word") continue;
-    const upper = tok.value.toUpperCase();
-
-    if (upper === "FROM") {
-      // Ignore TRIM(... FROM ...), EXTRACT(... FROM ...), SUBSTRING(... FROM ...)
-      if (parenIsFromExprFunc.length > 0 && parenIsFromExprFunc[parenIsFromExprFunc.length - 1]) {
+      if (tok.type === "punct" && tok.value === "(") {
+        const prevW = i > startIdx ? upperWord(tokens[i - 1]) : "";
+        parenIsFromExprFunc.push(FROM_EXPR_FUNCTIONS.has(prevW));
         continue;
       }
-      const isDeleteFrom = upperWord(tokens[i - 1]) === "DELETE";
-      let cursor = i + 1;
-      while (cursor < tokens.length) {
-        if (tokens[cursor]?.type === "punct" && tokens[cursor]!.value === "(") {
-          // Subquery in FROM; let outer loop inspect inside parens
-          break;
-        }
-        const nextCursor = readTableTarget(cursor, isDeleteFrom);
-        if (nextCursor === cursor) break;
-        cursor = skipOptionalAlias(nextCursor);
-        if (tokens[cursor]?.type === "punct" && tokens[cursor]!.value === ",") {
-          cursor += 1;
+      if (tok.type === "punct" && tok.value === ")") {
+        parenIsFromExprFunc.pop();
+        continue;
+      }
+
+      if (tok.type !== "word") continue;
+      const upper = tok.value.toUpperCase();
+
+      if (upper === "FROM") {
+        // Ignore TRIM(... FROM ...), EXTRACT(... FROM ...), SUBSTRING(... FROM ...)
+        if (parenIsFromExprFunc.length > 0 && parenIsFromExprFunc[parenIsFromExprFunc.length - 1]) {
           continue;
         }
-        break;
-      }
-      i = Math.max(i, cursor - 1);
-      continue;
-    }
-
-    if (upper === "JOIN") {
-      const nextCursor = readTableTarget(i + 1, false);
-      if (nextCursor > i + 1) {
-        i = nextCursor - 1;
-      }
-      continue;
-    }
-
-    if (upper === "INTO") {
-      // INSERT [OR <conflict>] INTO table | REPLACE INTO table
-      const prev1 = upperWord(tokens[i - 1]);
-      const prev3 = upperWord(tokens[i - 3]);
-      const isInsertInto =
-        prev1 === "INSERT" ||
-        prev1 === "REPLACE" ||
-        (CONFLICT_MODIFIERS.has(prev1) && upperWord(tokens[i - 2]) === "OR" && prev3 === "INSERT");
-      if (isInsertInto) {
-        const nextCursor = readTableTarget(i + 1, true);
-        if (nextCursor > i + 1) {
-          i = nextCursor - 1;
+        const isDeleteFrom = i > startIdx && upperWord(tokens[i - 1]) === "DELETE";
+        let cursor = i + 1;
+        while (cursor < endIdx) {
+          const nextCursor = readTableTarget(cursor, endIdx, isDeleteFrom);
+          if (nextCursor === cursor) break;
+          if (!isDeleteFrom) {
+            tableSourceCount += 1;
+          }
+          cursor = skipOptionalAlias(nextCursor, endIdx);
+          if (cursor < endIdx && tokens[cursor]?.type === "punct" && tokens[cursor]!.value === ",") {
+            cursor += 1;
+            continue;
+          }
+          break;
         }
-      }
-      continue;
-    }
-
-    if (upper === "UPDATE") {
-      // Ignore ON CONFLICT (...) DO UPDATE SET ..., ON UPDATE ..., FOR UPDATE
-      const prev = upperWord(tokens[i - 1]);
-      if (prev === "DO" || prev === "ON" || prev === "FOR") {
+        i = Math.max(i, cursor - 1);
         continue;
       }
-      let cursor = i + 1;
-      if (upperWord(tokens[cursor]) === "OR" && CONFLICT_MODIFIERS.has(upperWord(tokens[cursor + 1]))) {
-        cursor += 2;
-      }
-      const nextCursor = readTableTarget(cursor, true);
-      if (nextCursor > cursor) {
-        i = nextCursor - 1;
-      }
-      continue;
-    }
-  }
 
-  return { referenced, mutated, forbiddenSchemaRefs, forbiddenFunctionRefs };
+      if (upper === "JOIN") {
+        const nextCursor = readTableTarget(i + 1, endIdx, false);
+        if (nextCursor > i + 1) {
+          tableSourceCount += 1;
+          i = nextCursor - 1;
+        }
+        continue;
+      }
+
+      if (upper === "INTO") {
+        // INSERT [OR <conflict>] INTO table | REPLACE INTO table
+        const prev1 = i > startIdx ? upperWord(tokens[i - 1]) : "";
+        const prev3 = i - 3 >= startIdx ? upperWord(tokens[i - 3]) : "";
+        const isInsertInto =
+          prev1 === "INSERT" ||
+          prev1 === "REPLACE" ||
+          (CONFLICT_MODIFIERS.has(prev1) && i - 2 >= startIdx && upperWord(tokens[i - 2]) === "OR" && prev3 === "INSERT");
+        if (isInsertInto) {
+          const nextCursor = readTableTarget(i + 1, endIdx, true);
+          if (nextCursor > i + 1) {
+            i = nextCursor - 1;
+          }
+        }
+        continue;
+      }
+
+      if (upper === "UPDATE") {
+        // Ignore ON CONFLICT (...) DO UPDATE SET ..., ON UPDATE ..., FOR UPDATE
+        const prev = i > startIdx ? upperWord(tokens[i - 1]) : "";
+        if (prev === "DO" || prev === "ON" || prev === "FOR") {
+          continue;
+        }
+        let cursor = i + 1;
+        if (
+          cursor + 1 < endIdx &&
+          upperWord(tokens[cursor]) === "OR" &&
+          CONFLICT_MODIFIERS.has(upperWord(tokens[cursor + 1]))
+        ) {
+          cursor += 2;
+        }
+        const nextCursor = readTableTarget(cursor, endIdx, true);
+        if (nextCursor > cursor) {
+          i = nextCursor - 1;
+        }
+        continue;
+      }
+    }
+  };
+
+  scanRange(0, tokens.length);
+
+  return { referenced, readTables, mutated, forbiddenSchemaRefs, forbiddenFunctionRefs, tableSourceCount };
 }
 
 export function extractReferencedTables(sql: string): string[] {
@@ -1657,9 +1706,75 @@ export function validateUserSqlQuery(sql: string, mode: SqlValidationMode): Vali
     throw new LiveError("invalid", `SQL statement ${JSON.stringify(firstWord)} is not allowed.`);
   }
 
-  // Check forbidden DDL/admin keywords and unambiguous internal table prefixes anywhere
+  // Check forbidden DDL/admin keywords, string-expansion bombs, paren depth, concat chains, and internal table prefixes
+  let parenDepth = 0;
+  let replaceDepth = 0;
+  let hexQuoteDepth = 0;
+  let concatOpCount = 0;
+  const parenKindStack: Array<"replace" | "hex_quote" | "other"> = [];
+
   for (let i = 0; i < tokens.length; i++) {
     const tok = tokens[i]!;
+    if (tok.type === "punct" && tok.value === "(") {
+      parenDepth += 1;
+      if (parenDepth > MAX_SQL_PAREN_DEPTH) {
+        throw new LiveError(
+          "invalid",
+          `SQL query exceeds maximum nesting depth (${MAX_SQL_PAREN_DEPTH}).`,
+        );
+      }
+      const prev = tokens[i - 1];
+      const prevLower = prev && (prev.type === "word" || prev.type === "ident") ? prev.value.toLowerCase() : "";
+      if (prevLower === "replace") {
+        if (replaceDepth >= 1) {
+          throw new LiveError(
+            "forbidden",
+            "Nested REPLACE() calls are not allowed in user queries.",
+            403,
+          );
+        }
+        replaceDepth += 1;
+        parenKindStack.push("replace");
+      } else if (prevLower === "hex" || prevLower === "quote") {
+        if (hexQuoteDepth >= 2) {
+          throw new LiveError(
+            "forbidden",
+            `Deeply nested ${prev!.value}() calls are not allowed in user queries.`,
+            403,
+          );
+        }
+        hexQuoteDepth += 1;
+        parenKindStack.push("hex_quote");
+      } else {
+        parenKindStack.push("other");
+      }
+      continue;
+    }
+    if (tok.type === "punct" && tok.value === ")") {
+      parenDepth = Math.max(0, parenDepth - 1);
+      const popped = parenKindStack.pop();
+      if (popped === "replace") replaceDepth = Math.max(0, replaceDepth - 1);
+      else if (popped === "hex_quote") hexQuoteDepth = Math.max(0, hexQuoteDepth - 1);
+      continue;
+    }
+    if (
+      tok.type === "punct" &&
+      tok.value === "|" &&
+      tokens[i + 1]?.type === "punct" &&
+      tokens[i + 1]!.value === "|" &&
+      tokens[i + 1]!.start === tok.start + 1
+    ) {
+      concatOpCount += 1;
+      if (concatOpCount > MAX_SQL_CONCAT_OPS) {
+        throw new LiveError(
+          "forbidden",
+          `SQL query exceeds maximum string concatenation operators (${MAX_SQL_CONCAT_OPS}).`,
+          403,
+        );
+      }
+      i += 1;
+      continue;
+    }
     if (tok.type === "word") {
       const upper = tok.value.toUpperCase();
       if (FORBIDDEN_KEYWORDS.has(upper)) {
@@ -1754,6 +1869,13 @@ export function validateUserSqlQuery(sql: string, mode: SqlValidationMode): Vali
       403,
     );
   }
+  if (analysis.tableSourceCount > MAX_SQL_TABLE_SOURCES) {
+    throw new LiveError(
+      "forbidden",
+      `SQL query exceeds maximum table/join sources (${MAX_SQL_TABLE_SOURCES}).`,
+      403,
+    );
+  }
 
   for (const table of analysis.referenced) {
     if (isInternalTableName(table)) {
@@ -1765,25 +1887,18 @@ export function validateUserSqlQuery(sql: string, mode: SqlValidationMode): Vali
     }
   }
 
-  // Prevent exponential self-doubling bombs (`INSERT INTO t SELECT ... FROM t`)
+  // Prevent exponential self-doubling bombs (`INSERT INTO t SELECT ... FROM t`, including `main.t`, comma-joins, and CTEs)
   if (mode === "write" && (firstWord === "INSERT" || firstWord === "REPLACE" || mainKeyword === "INSERT" || mainKeyword === "REPLACE")) {
     const hasSelect = tokens.some((t) => t.type === "word" && t.value.toUpperCase() === "SELECT");
     if (hasSelect && analysis.mutated.length > 0) {
       const mutatedLower = new Set(analysis.mutated.map((t) => t.toLowerCase()));
-      for (let i = 0; i < tokens.length; i++) {
-        const tok = tokens[i]!;
-        if (tok.type === "word") {
-          const upper = tok.value.toUpperCase();
-          if (upper === "FROM" || upper === "JOIN") {
-            const next = tokens[i + 1];
-            if (next && (next.type === "word" || next.type === "ident") && mutatedLower.has(next.value.toLowerCase())) {
-              throw new LiveError(
-                "forbidden",
-                `Self-referential INSERT/REPLACE ... SELECT on table ${JSON.stringify(next.value)} is not allowed.`,
-                403,
-              );
-            }
-          }
+      for (const readTable of analysis.readTables) {
+        if (mutatedLower.has(readTable.toLowerCase())) {
+          throw new LiveError(
+            "forbidden",
+            `Self-referential INSERT/REPLACE ... SELECT on table ${JSON.stringify(readTable)} is not allowed.`,
+            403,
+          );
         }
       }
     }

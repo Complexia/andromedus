@@ -90,6 +90,7 @@ export type LiveErrorCode =
   | "conflict"
   | "payload_too_large"
   | "limit_exceeded"
+  | "storage_quota_exceeded"
   | "project_suspended"
   | "project_expired";
 
@@ -132,6 +133,7 @@ export function codeToStatus(code: LiveErrorCode): number {
     case "payload_too_large":
       return 413;
     case "limit_exceeded":
+    case "storage_quota_exceeded":
       return 429;
     default:
       return 400;

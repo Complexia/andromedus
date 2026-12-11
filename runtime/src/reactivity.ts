@@ -148,7 +148,10 @@ export const MIN_SUBSCRIPTION_TTL_MS = 1_000;
 export const SUBSCRIPTION_TOPIC_PREFIX = "__fn:sub:";
 export const TABLE_TOPIC_PREFIX = "__fn:table:";
 export const MAX_DEPENDENCIES_PER_SUBSCRIPTION = 64;
-export const MAX_ACTIVE_SUBSCRIPTIONS = 10_000;
+export const MAX_ACTIVE_SUBSCRIPTIONS = 1_000;
+export const MAX_FILTER_AST_DEPTH = 16;
+export const MAX_FILTER_AST_NODES = 128;
+export const MAX_VALUE_RECURSION_DEPTH = 16;
 
 const SUBSCRIPTION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 const VALID_REACTIVITY_MODES = new Set<ReactivityMode>([
@@ -179,12 +182,18 @@ export function fnv1a64Hex(input: string): string {
   return hash.toString(16).padStart(16, "0");
 }
 
-function canonicalizeValue(value: unknown): unknown {
+function canonicalizeValue(value: unknown, depth = 0): unknown {
+  if (depth > MAX_VALUE_RECURSION_DEPTH) {
+    throw new LiveError(
+      "invalid",
+      `Reactivity dependency value exceeds maximum nesting depth (${MAX_VALUE_RECURSION_DEPTH}).`,
+    );
+  }
   if (value === null || typeof value !== "object") {
     return value;
   }
   if (Array.isArray(value)) {
-    return value.map(canonicalizeValue);
+    return value.map((item) => canonicalizeValue(item, depth + 1));
   }
   const record = value as Record<string, unknown>;
   const sortedKeys = Object.keys(record).sort();
@@ -192,7 +201,7 @@ function canonicalizeValue(value: unknown): unknown {
   for (const key of sortedKeys) {
     const entry = record[key];
     if (entry !== undefined) {
-      out[key] = canonicalizeValue(entry);
+      out[key] = canonicalizeValue(entry, depth + 1);
     }
   }
   return out;
@@ -231,15 +240,16 @@ export function subscriptionTopicForId(subscriptionId: string): string {
 // Value equality, comparison & field path lookup (aligned with SDK)
 // ---------------------------------------------------------------------------
 
-function deepEqual(a: unknown, b: unknown): boolean {
+function deepEqual(a: unknown, b: unknown, depth = 0): boolean {
   if (a === b) return true;
+  if (depth > MAX_VALUE_RECURSION_DEPTH) return false;
   if (a === null || b === null || a === undefined || b === undefined) return false;
   if (typeof a !== typeof b) return false;
   if (typeof a !== "object") return false;
   if (Array.isArray(a) || Array.isArray(b)) {
     if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
     for (let i = 0; i < a.length; i++) {
-      if (!deepEqual(a[i], b[i])) return false;
+      if (!deepEqual(a[i], b[i], depth + 1)) return false;
     }
     return true;
   }
@@ -250,7 +260,7 @@ function deepEqual(a: unknown, b: unknown): boolean {
   if (aKeys.length !== bKeys.length) return false;
   for (const key of aKeys) {
     if (!Object.prototype.hasOwnProperty.call(bObj, key)) return false;
-    if (!deepEqual(aObj[key], bObj[key])) return false;
+    if (!deepEqual(aObj[key], bObj[key], depth + 1)) return false;
   }
   return true;
 }
@@ -277,12 +287,15 @@ function compareSortValues(a: unknown, b: unknown): number {
 
 function getFieldPath(row: Record<string, unknown>, path: string): unknown {
   if (!path.includes(".")) {
-    return row[path];
+    return Object.prototype.hasOwnProperty.call(row, path) ? row[path] : undefined;
   }
   const parts = path.split(".");
   let current: unknown = row;
   for (const part of parts) {
     if (current === null || current === undefined || typeof current !== "object") {
+      return undefined;
+    }
+    if (!Object.prototype.hasOwnProperty.call(current, part)) {
       return undefined;
     }
     current = (current as Record<string, unknown>)[part];
@@ -324,7 +337,12 @@ function matchesComparison(op: "gt" | "gte" | "lt" | "lte", left: unknown, right
 // Predicate & ReadDependency Matching
 // ---------------------------------------------------------------------------
 
-export function matchesFilterExpression(row: Record<string, unknown>, expr: FilterExpression): boolean {
+export function matchesFilterExpression(
+  row: Record<string, unknown>,
+  expr: FilterExpression,
+  depth = 0,
+): boolean {
+  if (depth > MAX_FILTER_AST_DEPTH) return false;
   if (!expr || typeof expr !== "object") return false;
   // Support both canonical SDK AST (`{ type, left, right }`) and shorthand (`{ op/type, field, value }`)
   const raw = expr as unknown as Record<string, unknown>;
@@ -398,7 +416,7 @@ export function matchesFilterExpression(row: Record<string, unknown>, expr: Filt
         : Array.isArray(raw.children)
           ? (raw.children as FilterExpression[])
           : [];
-      return clauses.every((c) => matchesFilterExpression(row, c));
+      return clauses.every((c) => matchesFilterExpression(row, c, depth + 1));
     }
     case "or": {
       const clauses = Array.isArray(raw.clauses)
@@ -406,11 +424,11 @@ export function matchesFilterExpression(row: Record<string, unknown>, expr: Filt
         : Array.isArray(raw.children)
           ? (raw.children as FilterExpression[])
           : [];
-      return clauses.some((c) => matchesFilterExpression(row, c));
+      return clauses.some((c) => matchesFilterExpression(row, c, depth + 1));
     }
     case "not": {
       const inner = (raw.expr ?? raw.child) as FilterExpression | undefined;
-      return inner ? !matchesFilterExpression(row, inner) : false;
+      return inner ? !matchesFilterExpression(row, inner, depth + 1) : false;
     }
     default:
       return false;
@@ -475,6 +493,48 @@ export function matchesReadDependency(
 // Input validation helpers
 // ---------------------------------------------------------------------------
 
+function validateFilterExpressionAst(
+  raw: unknown,
+  depth: number,
+  state: { nodes: number },
+  depIndex: number,
+): FilterExpression {
+  if (depth > MAX_FILTER_AST_DEPTH) {
+    throw new LiveError(
+      "invalid",
+      `Scan dependency at index ${depIndex} filter exceeds maximum nesting depth (${MAX_FILTER_AST_DEPTH}).`,
+    );
+  }
+  state.nodes += 1;
+  if (state.nodes > MAX_FILTER_AST_NODES) {
+    throw new LiveError(
+      "invalid",
+      `Scan dependency at index ${depIndex} filter exceeds maximum node count (${MAX_FILTER_AST_NODES}).`,
+    );
+  }
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new LiveError("invalid", `Scan dependency at index ${depIndex} filter must be an object.`);
+  }
+  const obj = raw as Record<string, unknown>;
+  const kind = typeof obj.type === "string" ? obj.type : typeof obj.op === "string" ? obj.op : "";
+  if (kind === "and" || kind === "or") {
+    const clauses = Array.isArray(obj.clauses)
+      ? obj.clauses
+      : Array.isArray(obj.children)
+        ? obj.children
+        : [];
+    for (const child of clauses) {
+      validateFilterExpressionAst(child, depth + 1, state, depIndex);
+    }
+  } else if (kind === "not") {
+    const inner = obj.expr ?? obj.child;
+    if (inner !== undefined) {
+      validateFilterExpressionAst(inner, depth + 1, state, depIndex);
+    }
+  }
+  return raw as FilterExpression;
+}
+
 function normalizeDependency(raw: unknown, index: number): ReadDependency {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
     throw new LiveError("invalid", `Dependency at index ${index} must be an object.`);
@@ -526,10 +586,7 @@ function normalizeDependency(raw: unknown, index: number): ReadDependency {
 
     let filter: FilterExpression | undefined;
     if (obj.filter !== undefined) {
-      if (!obj.filter || typeof obj.filter !== "object" || Array.isArray(obj.filter)) {
-        throw new LiveError("invalid", `Scan dependency at index ${index} filter must be an object.`);
-      }
-      filter = obj.filter as FilterExpression;
+      filter = validateFilterExpressionAst(obj.filter, 1, { nodes: 0 }, index);
     }
 
     let order: "asc" | "desc" | undefined;

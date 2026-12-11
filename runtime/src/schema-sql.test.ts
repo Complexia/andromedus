@@ -720,4 +720,63 @@ describe("Phase 4: Schema compatibility validation, search/vector DDL, vector si
       "invalid",
     );
   });
+
+  test("Wave 4: blocks nested REPLACE(), deep parens, Cartesian joins, subquery comma-join bypasses, and self-referential INSERT ... SELECT bypasses", () => {
+    // Nested replace() string-expansion memory bomb blocked, single replace() allowed
+    expect(validateUserSqlQuery("SELECT REPLACE(title, 'a', 'b') FROM todos", "read").tables).toEqual(["todos"]);
+    expectLiveError(
+      () => validateUserSqlQuery("SELECT REPLACE(REPLACE('a', 'a', 'aaaaaaaaaa'), 'a', 'aaaaaaaaaa')", "read"),
+      "forbidden",
+    );
+
+    // Excessive paren nesting (> 16) blocked
+    const deepParens = `${"(".repeat(18)}1${")".repeat(18)}`;
+    expectLiveError(() => validateUserSqlQuery(`SELECT ${deepParens}`, "read"), "invalid");
+
+    // Excessive || concatenation chaining (> 16) blocked
+    const manyConcats = Array.from({ length: 20 }, () => "'x'").join(" || ");
+    expectLiveError(() => validateUserSqlQuery(`SELECT ${manyConcats}`, "read"), "forbidden");
+
+    // Cartesian cross-join bomb (> 6 table sources) blocked
+    expectLiveError(
+      () =>
+        validateUserSqlQuery(
+          "WITH a AS (VALUES (1),(2),(3)) SELECT * FROM a a1, a a2, a a3, a a4, a a5, a a6, a a7",
+          "read",
+        ),
+      "forbidden",
+    );
+
+    // Subquery & TVF comma-join bypasses caught
+    expectLiveError(
+      () => validateUserSqlQuery("SELECT * FROM (SELECT 1) s, _live_meta", "read"),
+      "forbidden",
+    );
+    expectLiveError(
+      () => validateUserSqlQuery("SELECT * FROM (SELECT 1) AS s, temp.secret_tbl", "read"),
+      "forbidden",
+    );
+    expectLiveError(
+      () => validateUserSqlQuery("SELECT * FROM json_each('[1]') j, _live_kv", "read"),
+      "forbidden",
+    );
+
+    // Self-referential INSERT/REPLACE ... SELECT bypasses caught (main., comma-join, CTE)
+    expectLiveError(
+      () => validateUserSqlQuery("INSERT INTO todos (_id, title) SELECT _id || '_2', title FROM main.todos", "write"),
+      "forbidden",
+    );
+    expectLiveError(
+      () => validateUserSqlQuery("INSERT INTO todos (_id, title) SELECT t._id || '_2', t.title FROM other o, todos t", "write"),
+      "forbidden",
+    );
+    expectLiveError(
+      () =>
+        validateUserSqlQuery(
+          "WITH copy AS (SELECT _id, title FROM todos) INSERT INTO todos (_id, title) SELECT _id || '_2', title FROM copy",
+          "write",
+        ),
+      "forbidden",
+    );
+  });
 });

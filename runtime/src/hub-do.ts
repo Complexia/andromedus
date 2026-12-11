@@ -51,6 +51,19 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
       sql: {
         exec: <T extends Record<string, unknown>>(query: string, ...params: unknown[]) =>
           this.ctx.storage.sql.exec(query, ...params).toArray() as unknown as T[],
+        execBounded: <T extends Record<string, unknown>>(maxRows: number, query: string, ...params: unknown[]) => {
+          const cursor = this.ctx.storage.sql.exec(query, ...params);
+          const rows: T[] = [];
+          let truncated = false;
+          for (const row of cursor) {
+            if (rows.length >= maxRows) {
+              truncated = true;
+              break;
+            }
+            rows.push(row as unknown as T);
+          }
+          return { rows, truncated };
+        },
       },
       sockets: {
         list: () => this.ctx.getWebSockets().map(wrapWebSocket),
@@ -75,6 +88,7 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
     const url = new URL(request.url);
     if (url.pathname === "/__live/ws") {
       this.core.applyContextFromRequest(request);
+      await this.core.ensureAnonymousExpiryAlarm();
 
       if (request.headers.get("upgrade")?.toLowerCase() !== "websocket") {
         return Response.json(

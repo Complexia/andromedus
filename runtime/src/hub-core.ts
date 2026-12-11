@@ -3,6 +3,7 @@ import {
   LEGACY_WEBHOOK_TIMESTAMP_HEADER,
   WEBHOOK_SIGNATURE_HEADER,
   WEBHOOK_TIMESTAMP_HEADER,
+  isPrivateOrLoopbackHost,
   sha256HexBytes,
   signHmacToken,
   signHs256Jwt,
@@ -10,6 +11,7 @@ import {
   verifyHmacToken,
   verifyJwt,
 } from "./auth";
+export { isPrivateOrLoopbackHost } from "./auth";
 import { resolveProjectLimits } from "./limits";
 import {
   EdgeReactivityRegistry,
@@ -49,6 +51,7 @@ import {
   type DurationString,
   type HubStats,
   type JobStatus,
+  type LiveAuthMode,
   type LiveHubRuntimeContext,
   type LiveProjectLimits,
   type LivePresencePeer,
@@ -121,12 +124,104 @@ const MAX_CDC_SOURCE_LENGTH = 128;
 const MAX_CDC_CURSOR_LENGTH = 512;
 const MAX_CDC_IDEMPOTENCY_KEY_LENGTH = 256;
 const VALID_ROW_CHANGE_OPS = new Set(["insert", "update", "delete"]);
+const MAX_WORKFLOW_EVENTS_PER_INSTANCE = 1_000;
+const MAX_SCHEMA_HISTORY_ROWS = 100;
+const MAX_QUEUE_DLQ_ROWS = 1_000;
+const MAX_REACTIVE_SUBS_PER_HUB = 1_000;
+const MAX_REACTIVE_SUB_JSON_BYTES = 16 * 1024;
+const MAX_PRESENCE_DATA_BYTES = 512;
+const MAX_INVALIDATE_TOPICS = 100;
+const MAX_JOB_ID_LENGTH = 128;
+const MAX_EXTERNAL_STEP_TIMEOUT_MS = 24 * 60 * 60 * 1000;
+const OUTBOUND_WEBHOOK_TIMEOUT_MS = 10_000;
+const MAX_QUEUE_WEBHOOK_RESPONSE_BYTES = 64 * 1024;
+const MAX_DB_QUERY_ROWS = 5_000;
+const MAX_WS_REPLAY_BATCH = 200;
+
+const FORBIDDEN_TOPIC_NAMES = new Set([
+  "__proto__",
+  "constructor",
+  "prototype",
+  "toString",
+  "valueOf",
+  "hasOwnProperty",
+  "isPrototypeOf",
+  "propertyIsEnumerable",
+  "toLocaleString",
+  "__defineGetter__",
+  "__defineSetter__",
+  "__lookupGetter__",
+  "__lookupSetter__",
+]);
 
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
 
+function clampInt(value: unknown, fallback: number, min: number, max: number): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    return fallback;
+  }
+  return Math.max(min, Math.min(max, Math.floor(value)));
+}
+
+function safeDecodePathSegment(raw: string): string {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    throw new LiveError("not_found", "Malformed URI path segment.", 404);
+  }
+}
+
+async function readBoundedResponseText(res: Response, maxBytes: number): Promise<string | null> {
+  const contentLength = res.headers.get("content-length");
+  if (contentLength) {
+    const parsed = Number(contentLength);
+    if (Number.isFinite(parsed) && parsed > maxBytes) {
+      await res.body?.cancel().catch(() => {});
+      return null;
+    }
+  }
+  if (!res.body) {
+    const text = await res.text();
+    if (textEncoder.encode(text).byteLength > maxBytes) return null;
+    return text;
+  }
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        return null;
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  if (total === 0) return "";
+  const combined = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    combined.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return textDecoder.decode(combined);
+}
+
 export function validateTopic(topic: string): string {
-  if (typeof topic !== "string" || topic.length === 0 || topic.length > MAX_TOPIC_LENGTH || !TOPIC_RE.test(topic)) {
+  if (
+    typeof topic !== "string" ||
+    topic.length === 0 ||
+    topic.length > MAX_TOPIC_LENGTH ||
+    !TOPIC_RE.test(topic) ||
+    FORBIDDEN_TOPIC_NAMES.has(topic)
+  ) {
     throw new LiveError(
       "invalid",
       `Invalid topic ${JSON.stringify(topic)}: use 1-${MAX_TOPIC_LENGTH} chars from A-Z, a-z, 0-9, :, _, -, ., /.`,
@@ -196,89 +291,6 @@ export function validateStepName(name: string): string {
     throw new LiveError("invalid", `Invalid workflow step name ${JSON.stringify(name)}.`);
   }
   return name;
-}
-
-const BLOCKED_WEBHOOK_HOSTS = new Set([
-  "localhost",
-  "localhost.localdomain",
-  "metadata.google.internal",
-  "metadata.goog",
-  "host.docker.internal",
-  "gateway.docker.internal",
-  "0.0.0.0",
-  "::",
-  "::1",
-  "0:0:0:0:0:0:0:1",
-  "0:0:0:0:0:0:0:0",
-]);
-
-export function isPrivateOrLoopbackHost(hostname: string): boolean {
-  let host = hostname.trim().toLowerCase().replace(/\.+$/, "");
-  if (host.startsWith("[") && host.endsWith("]")) {
-    host = host.slice(1, -1);
-  }
-  if (!host) return true;
-  if (BLOCKED_WEBHOOK_HOSTS.has(host)) return true;
-  if (
-    host.endsWith(".localhost") ||
-    host.endsWith(".local") ||
-    host.endsWith(".internal") ||
-    host.endsWith(".arpa")
-  ) {
-    return true;
-  }
-
-  // IPv4-mapped IPv6 (e.g. ::ffff:127.0.0.1 or ::ffff:7f00:0001)
-  if (host.startsWith("::ffff:")) {
-    const tail = host.slice(7);
-    if (tail.includes(".")) {
-      return isPrivateOrLoopbackHost(tail);
-    }
-    const hexParts = tail.split(":");
-    if (hexParts.length === 2) {
-      const hi = parseInt(hexParts[0]!, 16);
-      const lo = parseInt(hexParts[1]!, 16);
-      if (!Number.isNaN(hi) && !Number.isNaN(lo)) {
-        const ipv4 = `${(hi >> 8) & 255}.${hi & 255}.${(lo >> 8) & 255}.${lo & 255}`;
-        return isPrivateOrLoopbackHost(ipv4);
-      }
-    }
-    return true;
-  }
-
-  // IPv6 unique local (fc00::/7), link-local (fe80::/10), loopback/unspecified
-  if (host.includes(":")) {
-    const firstHextet = host.split(":")[0];
-    if (!firstHextet) return true;
-    const value = parseInt(firstHextet, 16);
-    if (!Number.isNaN(value)) {
-      if ((value & 0xfe00) === 0xfc00) return true; // fc00::/7
-      if ((value & 0xffc0) === 0xfe80) return true; // fe80::/10
-    }
-    return false;
-  }
-
-  // Dotted IPv4 (including octal-prefixed octets like 0177.0.0.1)
-  const ipv4Match = /^(\d{1,4})\.(\d{1,4})\.(\d{1,4})\.(\d{1,4})$/.exec(host);
-  if (ipv4Match) {
-    const octets = [ipv4Match[1]!, ipv4Match[2]!, ipv4Match[3]!, ipv4Match[4]!];
-    if (octets.some((o) => o.length > 1 && o.startsWith("0"))) return true;
-    const [a, b] = [Number(octets[0]), Number(octets[1])];
-    if (a === 0 || a === 10 || a === 127) return true;
-    if (a === 169 && b === 254) return true; // link-local / cloud metadata
-    if (a === 172 && b >= 16 && b <= 31) return true;
-    if (a === 192 && b === 168) return true;
-    if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT 100.64.0.0/10
-    if (a >= 224) return true; // multicast / reserved
-    return false;
-  }
-
-  // Integer / octal / hex IPv4 literals (e.g. http://2130706433 or http://0x7f000001)
-  if (/^(0x[0-9a-f]+|0[0-7]+|\d+)$/i.test(host)) {
-    return true;
-  }
-
-  return false;
 }
 
 export function validateWebhookUrl(url: string | null | undefined): string | null {
@@ -542,17 +554,26 @@ export function nextCronTime(expression: string, afterMs = Date.now()): number {
 /**
  * Built-in topic authorization rules:
  * - `user:<id>` or `user:<id>:*`: only that signed-in user.
- * - `private:*` or `auth:*`: any signed-in user.
+ * - `private:*`, `auth:*`, `workflow:*`: any signed-in user.
+ * - `__fn:table:*` and `__fn:sub:*`: unauthenticated allowed only in `open` mode; otherwise requires signed-in user.
  * - Any other topic: public.
  */
-export function defaultTopicAllowed(topic: string, user: LiveUser | null): boolean {
+export function defaultTopicAllowed(
+  topic: string,
+  user: LiveUser | null,
+  authMode: LiveAuthMode = "open",
+): boolean {
   if (topic.startsWith("user:")) {
     const rest = topic.slice("user:".length);
     const colon = rest.indexOf(":");
     const ownerId = colon === -1 ? rest : rest.slice(0, colon);
     return Boolean(user && ownerId && user.id === ownerId);
   }
-  if (topic.startsWith("private:") || topic.startsWith("auth:")) {
+  if (topic.startsWith("private:") || topic.startsWith("auth:") || topic.startsWith("workflow:")) {
+    return Boolean(user);
+  }
+  if (topic.startsWith("__fn:table:") || topic.startsWith("__fn:sub:")) {
+    if (authMode === "open") return true;
     return Boolean(user);
   }
   return true;
@@ -633,6 +654,11 @@ async function runWithTimeout<T>(fn: () => Promise<T> | T, timeoutMs: number | u
 
 export interface LiveSql {
   exec<T extends Record<string, unknown> = Record<string, unknown>>(query: string, ...params: unknown[]): T[];
+  execBounded?<T extends Record<string, unknown> = Record<string, unknown>>(
+    maxRows: number,
+    query: string,
+    ...params: unknown[]
+  ): { rows: T[]; truncated: boolean };
 }
 
 export interface StandaloneSocketAttachment {
@@ -834,6 +860,12 @@ const ACTIVE_DOWNLOAD_MEDIA_TYPES = new Set([
   "text/xml",
   "application/xml",
   "application/x-shockwave-flash",
+  "text/xsl",
+  "application/xslt+xml",
+  "application/rss+xml",
+  "application/atom+xml",
+  "application/mathml+xml",
+  "application/pdf",
 ]);
 
 function buildSafeStorageDownloadHeaders(metadata: StorageFileMetadata): Headers {
@@ -1213,6 +1245,7 @@ export class StandaloneLiveHubCore {
   private schemaInitialized = false;
   private activeLogMeta: { userId?: string | null; impersonated?: boolean } | null = null;
   private readonly wsMsgWindows = new Map<string, { windowStart: number; count: number }>();
+  private readonly inFlightStorageBytes = new Map<string, number>();
 
   constructor(deps: StandaloneHubCoreDeps) {
     this.sql = deps.sql;
@@ -1288,20 +1321,30 @@ export class StandaloneLiveHubCore {
     return 0;
   }
 
-  private assertDatabaseStorageBudget(incomingBytes = 0): void {
-    const limit = this.context.limits.maxStorageBytes;
-    const delta = Math.max(0, Math.floor(incomingBytes));
+  private getEffectiveDatabaseBytesForBudget(limit = this.context.limits.maxStorageBytes): number {
     // Enforce against exact DO SQLite size whenever the DO getter is wired or
     // the project's storage limit is a real tier quota (>= 512 KiB, avoiding
     // false positives in synthetic unit tests with tiny byte quotas like 120 B).
     if (!this.getDatabaseSize && limit < 512 * 1024) {
+      return 0;
+    }
+    return this.getDatabaseBytes();
+  }
+
+  private assertDatabaseStorageBudget(incomingBytes = 0): void {
+    const limit = this.context.limits.maxStorageBytes;
+    const delta = Math.max(0, Math.floor(incomingBytes));
+    if (!this.getDatabaseSize && limit < 512 * 1024) {
       return;
     }
     const dbBytes = this.getDatabaseBytes();
-    if (dbBytes + delta > limit) {
+    const r2Bytes = this.getUsedStorageBytes("r2") + this.getPendingMultipartBytes({ backend: "r2" });
+    const inFlight = this.getInFlightStorageBytes();
+    const totalUsed = dbBytes + r2Bytes + inFlight;
+    if (totalUsed + delta > limit) {
       throw new LiveError(
         "limit_exceeded",
-        `Project database storage quota exceeded (${dbBytes + delta} bytes > max ${limit} bytes).`,
+        `Project database storage quota exceeded (${totalUsed + delta} bytes > max ${limit} bytes).`,
         429,
       );
     }
@@ -1323,12 +1366,53 @@ export class StandaloneLiveHubCore {
     }
   }
 
+  async ensureAnonymousExpiryAlarm(): Promise<void> {
+    if (this.context.isAnonymous && this.context.expiresAt) {
+      const expMs = Date.parse(this.context.expiresAt);
+      if (Number.isFinite(expMs) && expMs > this.now()) {
+        const syncedKey = `expiry_alarm_synced:${this.context.expiresAt}`;
+        const alreadySynced = this.sql.exec<{ value: string }>(
+          `SELECT value FROM _live_meta WHERE key = ?`,
+          syncedKey,
+        )[0];
+        if (!alreadySynced) {
+          this.sql.exec(
+            `INSERT INTO _live_meta (key, value) VALUES (?, '1')
+             ON CONFLICT(key) DO UPDATE SET value = '1'`,
+            syncedKey,
+          );
+          await this.syncAlarm();
+        }
+      }
+    }
+  }
+
+  private async preserveAnonymousExpiryOrDeleteAlarm(): Promise<void> {
+    if (this.context.isAnonymous && this.context.expiresAt) {
+      const expMs = Date.parse(this.context.expiresAt);
+      if (Number.isFinite(expMs) && expMs > this.now()) {
+        await this.alarm.set(expMs);
+        return;
+      }
+    }
+    await this.alarm.delete();
+  }
+
   disconnectAllSockets(reason = "Project suspended", markSuspended = false): { closedSockets: number } {
+    const openSockets = this.sockets.list();
     if (markSuspended && this.context.status !== "suspended") {
-      this.setRuntimeContext({ ...this.context, status: "suspended" }, true);
+      const hasPersistedContext = this.schemaInitialized
+        ? Boolean(
+            this.sql.exec<{ value: string }>(
+              `SELECT value FROM _live_meta WHERE key = ?`,
+              META_CONTEXT_KEY,
+            )[0],
+          )
+        : false;
+      this.setRuntimeContext({ ...this.context, status: "suspended" }, hasPersistedContext || openSockets.length > 0);
     }
     let closedSockets = 0;
-    for (const ws of this.sockets.list()) {
+    for (const ws of openSockets) {
       const att = ws.getAttachment();
       if (att) {
         this.wsMsgWindows.delete(att.connId);
@@ -1360,13 +1444,26 @@ export class StandaloneLiveHubCore {
         const files = this.sql.exec<{ r2_key: string | null }>(
           `SELECT r2_key FROM _live_storage_files WHERE r2_key IS NOT NULL`,
         );
+        const r2Keys: string[] = [];
         for (const row of files) {
-          if (!row.r2_key) continue;
+          if (row.r2_key) r2Keys.push(row.r2_key);
+        }
+        const BATCH_SIZE = 500;
+        for (let i = 0; i < r2Keys.length; i += BATCH_SIZE) {
+          const chunk = r2Keys.slice(i, i + BATCH_SIZE);
           try {
-            await this.storageBucket.delete(row.r2_key);
-            deletedR2Objects += 1;
+            await this.storageBucket.delete(chunk);
+            deletedR2Objects += chunk.length;
           } catch {
-            // Best-effort R2 cleanup
+            // Fallback for mock R2 buckets that only accept a single string key
+            for (const key of chunk) {
+              try {
+                await this.storageBucket.delete(key);
+                deletedR2Objects += 1;
+              } catch {
+                // Best-effort R2 cleanup
+              }
+            }
           }
         }
         const mps = this.sql.exec<{ r2_key: string | null; r2_upload_id: string | null }>(
@@ -2030,15 +2127,35 @@ export class StandaloneLiveHubCore {
 
   private broadcastToTopic(topic: string, msg: ServerLiveMessage): number {
     const encoded = JSON.stringify(msg);
+    const authMode = this.context.authConfig.mode;
+    const nowMs = this.now();
     let delivered = 0;
+    const presenceChangedTopics = new Set<string>();
     for (const ws of this.sockets.list()) {
       const att = ws.getAttachment();
       if (!att || !att.topics.includes(topic)) continue;
+      if (att.expiresAt !== null && nowMs >= att.expiresAt && !defaultTopicAllowed(topic, null, authMode)) {
+        att.topics = att.topics.filter((t) => t !== topic);
+        if (Object.prototype.hasOwnProperty.call(att.presence, topic)) {
+          const nextPresence = { ...att.presence };
+          delete nextPresence[topic];
+          att.presence = nextPresence;
+          presenceChangedTopics.add(topic);
+        }
+        ws.setAttachment(att);
+        this.send(ws, { type: "unsubscribed", topic, reason: "unauthorized" });
+        continue;
+      }
       try {
         ws.send(encoded);
         delivered += 1;
       } catch {
         // Socket already closed; cleaned up on close/error.
+      }
+    }
+    if (msg.type !== "presence") {
+      for (const t of presenceChangedTopics) {
+        this.broadcastPresence(t);
       }
     }
     return delivered;
@@ -2049,7 +2166,7 @@ export class StandaloneLiveHubCore {
     for (const ws of this.sockets.list()) {
       const att = ws.getAttachment();
       if (!att) continue;
-      const entry = att.presence[topic];
+      const entry = Object.prototype.hasOwnProperty.call(att.presence, topic) ? att.presence[topic] : undefined;
       if (!entry) continue;
       peers.push({
         id: att.connId,
@@ -2089,38 +2206,10 @@ export class StandaloneLiveHubCore {
       return;
     }
 
-    const byteLength = typeof raw === "string" ? textEncoder.encode(raw).byteLength : raw.byteLength;
-    if (byteLength > this.context.limits.maxPayloadBytes) {
-      this.send(ws, {
-        type: "error",
-        code: "payload_too_large",
-        message: `Frame (${byteLength} bytes) exceeds the ${this.context.limits.maxPayloadBytes} byte limit.`,
-      });
-      return;
-    }
-
-    const text = typeof raw === "string" ? raw : textDecoder.decode(raw);
-    if (text === "ping") {
-      try {
-        ws.send("pong");
-      } catch {
-        // Ignore closed socket
-      }
-      return;
-    }
-
-    let msg: ClientLiveMessage;
-    try {
-      msg = JSON.parse(text) as ClientLiveMessage;
-    } catch {
-      this.send(ws, { type: "error", code: "invalid", message: "Invalid JSON frame." });
-      return;
-    }
-
     const att = ws.getAttachment();
     if (!att) return;
 
-    // Per-socket WebSocket message rate limit (60 frames / 10s; disconnect at 3x burst)
+    // Per-socket WebSocket message rate limit BEFORE payload sizing or JSON parsing (60 frames / 10s; disconnect at 3x burst)
     const wsNow = this.now();
     const WS_MSG_WINDOW_MS = 10_000;
     const WS_MSG_LIMIT = 60;
@@ -2148,6 +2237,40 @@ export class StandaloneLiveHubCore {
         return;
       }
     }
+
+    const byteLength = typeof raw === "string" ? textEncoder.encode(raw).byteLength : raw.byteLength;
+    if (byteLength > this.context.limits.maxPayloadBytes) {
+      this.send(ws, {
+        type: "error",
+        code: "payload_too_large",
+        message: `Frame (${byteLength} bytes) exceeds the ${this.context.limits.maxPayloadBytes} byte limit.`,
+      });
+      return;
+    }
+
+    const text = typeof raw === "string" ? raw : textDecoder.decode(raw);
+    if (text === "ping") {
+      try {
+        ws.send("pong");
+      } catch {
+        // Ignore closed socket
+      }
+      return;
+    }
+
+    let parsedMsg: unknown;
+    try {
+      parsedMsg = JSON.parse(text);
+    } catch {
+      this.send(ws, { type: "error", code: "invalid", message: "Invalid JSON frame." });
+      return;
+    }
+    if (!parsedMsg || typeof parsedMsg !== "object" || Array.isArray(parsedMsg)) {
+      this.send(ws, { type: "error", code: "invalid", message: "WebSocket frame must be a JSON object." });
+      return;
+    }
+    const msg = parsedMsg as ClientLiveMessage;
+    const authMode = this.context.authConfig.mode;
 
     if (msg.type === "ping") {
       this.send(ws, { type: "pong", ts: this.now() });
@@ -2186,11 +2309,11 @@ export class StandaloneLiveHubCore {
         const keptTopics: string[] = [];
 
         for (const topic of att.topics) {
-          if (defaultTopicAllowed(topic, att.user)) {
+          if (defaultTopicAllowed(topic, att.user, authMode)) {
             keptTopics.push(topic);
           } else {
             revokedTopics.push(topic);
-            if (topic in att.presence) {
+            if (Object.prototype.hasOwnProperty.call(att.presence, topic)) {
               const nextPresence = { ...att.presence };
               delete nextPresence[topic];
               att.presence = nextPresence;
@@ -2237,7 +2360,7 @@ export class StandaloneLiveHubCore {
       }
 
       const { user, expired } = this.effectiveSocketUser(att);
-      if (!defaultTopicAllowed(topic, user)) {
+      if (!defaultTopicAllowed(topic, user, authMode)) {
         this.send(ws, {
           type: "error",
           code: expired ? "unauthorized" : "forbidden",
@@ -2249,8 +2372,9 @@ export class StandaloneLiveHubCore {
         return;
       }
 
+      const alreadySubscribed = att.topics.includes(topic);
       const maxTopics = this.context.limits.maxTopicsPerSocket;
-      if (!att.topics.includes(topic)) {
+      if (!alreadySubscribed) {
         if (att.topics.length >= maxTopics) {
           this.send(ws, {
             type: "error",
@@ -2270,11 +2394,18 @@ export class StandaloneLiveHubCore {
       }
       this.send(ws, { type: "subscribed", topic, seq: latest, peers: this.peersForTopic(topic) });
 
-      if (typeof msg.since === "number" && Number.isFinite(msg.since) && msg.since > 0 && latest > msg.since) {
+      if (
+        !alreadySubscribed &&
+        typeof msg.since === "number" &&
+        Number.isFinite(msg.since) &&
+        msg.since > 0 &&
+        latest > msg.since
+      ) {
         const earliest = this.earliestSeq(topic);
         if (earliest !== null && msg.since < earliest - 1) {
           this.send(ws, { type: "resync", topic, seq: latest });
         } else {
+          const maxReplay = Math.min(Math.max(1, this.context.limits.maxRingEventsPerTopic), MAX_WS_REPLAY_BATCH);
           const missed = this.sql.exec<{
             seq: number;
             kind: "delta" | "invalidate";
@@ -2282,20 +2413,36 @@ export class StandaloneLiveHubCore {
             payload: string;
             created_at: number;
           }>(
-            `SELECT seq, kind, event, payload, created_at FROM _live_events WHERE topic = ? AND seq > ? ORDER BY seq ASC`,
+            `SELECT seq, kind, event, payload, created_at FROM _live_events WHERE topic = ? AND seq > ? ORDER BY seq ASC LIMIT ?`,
             topic,
             Math.floor(msg.since),
+            maxReplay + 1,
           );
-          for (const row of missed) {
-            this.send(ws, {
-              type: "event",
-              topic,
-              seq: row.seq,
-              kind: row.kind,
-              event: row.event,
-              payload: safeParseJson(row.payload, null),
-              ts: row.created_at,
-            });
+          if (missed.length > maxReplay) {
+            this.send(ws, { type: "resync", topic, seq: latest });
+          } else if (missed.length > 0) {
+            try {
+              this.consumeMonthlyEvents(missed.length);
+            } catch (err) {
+              this.send(ws, {
+                type: "error",
+                code: err instanceof LiveError ? err.code : "limit_exceeded",
+                message: err instanceof Error ? err.message : "Monthly event quota exceeded.",
+                topic,
+              });
+              return;
+            }
+            for (const row of missed) {
+              this.send(ws, {
+                type: "event",
+                topic,
+                seq: row.seq,
+                kind: row.kind,
+                event: row.event,
+                payload: safeParseJson(row.payload, null),
+                ts: row.created_at,
+              });
+            }
           }
         }
       }
@@ -2305,7 +2452,7 @@ export class StandaloneLiveHubCore {
     if (msg.type === "unsubscribe") {
       const topic = msg.topic;
       if (typeof topic !== "string") return;
-      const hadPresence = topic in att.presence;
+      const hadPresence = Object.prototype.hasOwnProperty.call(att.presence, topic);
       att.topics = att.topics.filter((t) => t !== topic);
       if (hadPresence) {
         const nextPresence = { ...att.presence };
@@ -2332,19 +2479,31 @@ export class StandaloneLiveHubCore {
         return;
       }
 
-      if (!att.topics.includes(topic)) {
-        const { user, expired } = this.effectiveSocketUser(att);
-        if (!defaultTopicAllowed(topic, user)) {
-          this.send(ws, {
-            type: "error",
-            code: expired ? "unauthorized" : "forbidden",
-            message: expired
-              ? `Authentication token expired; send an auth message to refresh.`
-              : `Not authorized for topic ${topic}.`,
-            topic,
-          });
-          return;
+      const { user, expired } = this.effectiveSocketUser(att);
+      if (!defaultTopicAllowed(topic, user, authMode)) {
+        if (att.topics.includes(topic) || Object.prototype.hasOwnProperty.call(att.presence, topic)) {
+          const hadPresence = Object.prototype.hasOwnProperty.call(att.presence, topic);
+          att.topics = att.topics.filter((t) => t !== topic);
+          if (hadPresence) {
+            const nextPresence = { ...att.presence };
+            delete nextPresence[topic];
+            att.presence = nextPresence;
+          }
+          ws.setAttachment(att);
+          if (hadPresence) this.broadcastPresence(topic);
         }
+        this.send(ws, {
+          type: "error",
+          code: expired ? "unauthorized" : "forbidden",
+          message: expired
+            ? `Authentication token expired; send an auth message to refresh.`
+            : `Not authorized for topic ${topic}.`,
+          topic,
+        });
+        return;
+      }
+
+      if (!att.topics.includes(topic)) {
         const maxTopics = this.context.limits.maxTopicsPerSocket;
         if (att.topics.length >= maxTopics) {
           this.send(ws, {
@@ -2360,7 +2519,11 @@ export class StandaloneLiveHubCore {
 
       const data = msg.data && typeof msg.data === "object" && !Array.isArray(msg.data) ? msg.data : {};
       try {
-        serializeJsonPayload(data, "presence data", this.context.limits.maxPayloadBytes);
+        serializeJsonPayload(
+          data,
+          "presence data",
+          Math.min(MAX_PRESENCE_DATA_BYTES, this.context.limits.maxPayloadBytes),
+        );
       } catch (err) {
         this.send(ws, {
           type: "error",
@@ -2463,6 +2626,9 @@ export class StandaloneLiveHubCore {
     if (!Array.isArray(topics) || topics.length === 0) {
       throw new LiveError("invalid", "invalidate requires a non-empty topics array.");
     }
+    if (topics.length > MAX_INVALIDATE_TOPICS) {
+      throw new LiveError("invalid", `invalidate accepts at most ${MAX_INVALIDATE_TOPICS} topics per request.`);
+    }
     this.consumeMonthlyEvents(topics.length);
     this.assertDatabaseStorageBudget();
     const seqs: Record<string, number> = {};
@@ -2529,7 +2695,10 @@ export class StandaloneLiveHubCore {
     const serialized = serializeJsonPayload(value, "value", this.context.limits.maxPayloadBytes);
     this.consumeMonthlyEvents(1);
     this.assertDatabaseStorageBudget(textEncoder.encode(serialized).byteLength);
-    const expiresAt = typeof options?.ttlMs === "number" && options.ttlMs > 0 ? now + Math.floor(options.ttlMs) : null;
+    const expiresAt =
+      typeof options?.ttlMs === "number" && Number.isFinite(options.ttlMs) && options.ttlMs > 0
+        ? now + Math.floor(options.ttlMs)
+        : null;
 
     // Fetch current non-expired row (also removes expired rows so INSERT resets version cleanly to 1)
     const existing = this.stateGet(key);
@@ -2649,7 +2818,7 @@ export class StandaloneLiveHubCore {
   ): { id: number; item: unknown; ts: number } {
     validateStateKey(key);
     const ts = this.now();
-    const maxItems = Math.max(1, Math.min(1000, Math.floor(options?.maxItems ?? 100)));
+    const maxItems = clampInt(options?.maxItems, 100, 1, 1000);
     const serialized = serializeJsonPayload(item, "item", this.context.limits.maxPayloadBytes);
     this.consumeMonthlyEvents(1);
     this.assertDatabaseStorageBudget(textEncoder.encode(serialized).byteLength);
@@ -2673,7 +2842,7 @@ export class StandaloneLiveHubCore {
 
   stateGetLog(key: string, limit = 100): Array<{ id: number; item: unknown; ts: number }> {
     validateStateKey(key);
-    const capped = Math.max(1, Math.min(1000, Math.floor(limit)));
+    const capped = clampInt(limit, 100, 1, 1000);
     const rows = this.sql.exec<{ id: number; item: string; ts: number }>(
       `SELECT id, item, ts FROM _live_logs WHERE key = ? ORDER BY id DESC LIMIT ?`,
       key,
@@ -2688,7 +2857,7 @@ export class StandaloneLiveHubCore {
 
   stateList(prefix = "", limit = 100): LiveStateEntry[] {
     const now = this.now();
-    const capped = Math.max(1, Math.min(500, Math.floor(limit)));
+    const capped = clampInt(limit, 100, 1, 500);
     const escaped = prefix.replace(/[\\%_]/g, "\\$&");
     const rows = this.sql.exec<{
       key: string;
@@ -2800,6 +2969,7 @@ export class StandaloneLiveHubCore {
       headers,
       body,
       redirect: "error",
+      signal: AbortSignal.timeout(OUTBOUND_WEBHOOK_TIMEOUT_MS),
     });
   }
 
@@ -2843,11 +3013,18 @@ export class StandaloneLiveHubCore {
     const webhookUrl = validateWebhookUrl(input.webhookUrl);
     this.assertOutboundWebhooksAllowed(webhookUrl ?? this.context.webhookUrl ?? null);
     const now = this.now();
+    if (input.id !== undefined) {
+      if (typeof input.id !== "string" || input.id.trim().length === 0 || input.id.trim().length > MAX_JOB_ID_LENGTH) {
+        throw new LiveError("invalid", `Job id must be a non-empty string (max ${MAX_JOB_ID_LENGTH} chars).`);
+      }
+    }
     const id = input.id?.trim() || crypto.randomUUID();
-    const maxAttempts = Math.max(1, Math.min(10, Math.floor(input.maxAttempts ?? 3)));
-    const backoffMs = Math.max(100, Math.min(600_000, Math.floor(input.backoffMs ?? 1000)));
+    const maxAttempts = clampInt(input.maxAttempts, 3, 1, 10);
+    const backoffMs = clampInt(input.backoffMs, 1000, 100, 600_000);
     const intervalMs =
-      input.intervalMs != null ? Math.max(MIN_EVERY_INTERVAL_MS, Math.floor(input.intervalMs)) : null;
+      input.intervalMs != null
+        ? clampInt(input.intervalMs, MIN_EVERY_INTERVAL_MS, MIN_EVERY_INTERVAL_MS, 365 * 24 * 60 * 60 * 1000)
+        : null;
     const cronExpr = input.cron ? input.cron.trim() : null;
     if (this.context.isAnonymous && (cronExpr || intervalMs !== null)) {
       throw new LiveError(
@@ -2874,7 +3051,8 @@ export class StandaloneLiveHubCore {
     }
 
     const existing = this.getJob(id);
-    if (!existing) {
+    const alreadyPending = existing !== null && (existing.status === "scheduled" || existing.status === "running");
+    if (!alreadyPending) {
       const countRows = this.sql.exec<{ c: number }>(
         `SELECT COUNT(*) AS c FROM _live_jobs WHERE status IN ('scheduled', 'running')`,
       );
@@ -2942,7 +3120,7 @@ export class StandaloneLiveHubCore {
   }
 
   listJobs(filter?: { status?: JobStatus; name?: string; limit?: number }): ScheduledJob[] {
-    const limit = Math.max(1, Math.min(200, Math.floor(filter?.limit ?? 50)));
+    const limit = clampInt(filter?.limit, 50, 1, 200);
     const clauses: string[] = [];
     const params: unknown[] = [];
     if (filter?.status) {
@@ -2978,7 +3156,7 @@ export class StandaloneLiveHubCore {
       return { ran: 0, succeeded: 0, failed: 0 };
     }
     if (this.context.status === "suspended") {
-      await this.alarm.delete();
+      await this.preserveAnonymousExpiryOrDeleteAlarm();
       return { ran: 0, succeeded: 0, failed: 0 };
     }
 
@@ -3001,6 +3179,24 @@ export class StandaloneLiveHubCore {
     for (const row of due) {
       const attempt = row.attempts + 1;
       const startTs = this.now();
+      const isRecurringOrRetry = row.cron_expr !== null || row.interval_ms !== null || attempt > 1;
+      if (isRecurringOrRetry) {
+        try {
+          this.consumeMonthlyEvents(1);
+          this.assertDatabaseStorageBudget();
+        } catch (quotaErr) {
+          const msg = quotaErr instanceof Error ? quotaErr.message : String(quotaErr);
+          this.sql.exec(
+            `UPDATE _live_jobs SET status = 'scheduled', run_at = ?, last_error = ?, updated_at = ? WHERE id = ?`,
+            startTs + MAX_BACKOFF_MS,
+            msg,
+            startTs,
+            row.id,
+          );
+          failed += 1;
+          break;
+        }
+      }
       this.sql.exec(
         `UPDATE _live_jobs SET status = 'running', attempts = ?, updated_at = ? WHERE id = ? AND status = 'scheduled'`,
         attempt,
@@ -3025,6 +3221,7 @@ export class StandaloneLiveHubCore {
             attempt,
             timestamp: startTs,
           });
+          await res.body?.cancel().catch(() => {});
           if (!res.ok) {
             throw new Error(`Job webhook returned HTTP ${res.status}.`);
           }
@@ -3129,15 +3326,17 @@ export class StandaloneLiveHubCore {
     const webhookUrl = validateWebhookUrl(opts.webhookUrl);
     this.assertOutboundWebhooksAllowed(webhookUrl ?? this.context.webhookUrl ?? null);
     const delaySeconds =
-      opts.delaySeconds !== undefined
+      opts.delaySeconds !== undefined && typeof opts.delaySeconds === "number" && Number.isFinite(opts.delaySeconds)
         ? Math.max(0, Math.min(MAX_QUEUE_RETRY_DELAY_SECONDS, opts.delaySeconds))
         : 0;
     const availableAt = now + Math.floor(delaySeconds * 1000);
     const idempotencyKey = opts.idempotencyKey?.trim() ? opts.idempotencyKey.trim() : null;
     const def = this.queueHandlers.get(queue);
-    const maxRetries = Math.max(
+    const maxRetries = clampInt(
+      opts.maxRetries ?? def?.maxRetries,
+      DEFAULT_QUEUE_MAX_RETRIES,
       1,
-      Math.min(MAX_QUEUE_RETRIES, Math.floor(opts.maxRetries ?? def?.maxRetries ?? DEFAULT_QUEUE_MAX_RETRIES)),
+      MAX_QUEUE_RETRIES,
     );
 
     if (idempotencyKey !== null) {
@@ -3275,7 +3474,7 @@ export class StandaloneLiveHubCore {
 
   queueListDeadLetters<T = unknown>(queue: string, limit = 50): DeadLetterMessage<T>[] {
     validateQueueName(queue);
-    const capped = Math.max(1, Math.min(200, Math.floor(limit)));
+    const capped = clampInt(limit, 50, 1, 200);
     const rows = this.sql.exec<QueueDlqRow>(
       `SELECT * FROM live_queue_dlq WHERE queue = ? ORDER BY dead_lettered_at DESC, rowid DESC LIMIT ?`,
       queue,
@@ -3322,6 +3521,8 @@ export class StandaloneLiveHubCore {
       id,
     )[0];
     if (!row) return false;
+    this.consumeMonthlyEvents(1);
+    this.assertDatabaseStorageBudget();
     this.replayDlqRow(row, this.now());
     await this.syncAlarm();
     return true;
@@ -3329,13 +3530,15 @@ export class StandaloneLiveHubCore {
 
   async queueReplayAllDeadLetters(queue: string, limit = 100): Promise<{ replayed: number }> {
     validateQueueName(queue);
-    const capped = Math.max(1, Math.min(500, Math.floor(limit)));
+    const capped = clampInt(limit, 100, 1, 500);
     const rows = this.sql.exec<QueueDlqRow>(
       `SELECT * FROM live_queue_dlq WHERE queue = ? ORDER BY dead_lettered_at ASC, rowid ASC LIMIT ?`,
       queue,
       capped,
     );
     if (rows.length === 0) return { replayed: 0 };
+    this.consumeMonthlyEvents(rows.length);
+    this.assertDatabaseStorageBudget();
     const now = this.now();
     for (const row of rows) {
       this.replayDlqRow(row, now);
@@ -3369,6 +3572,12 @@ export class StandaloneLiveHubCore {
       now,
     );
     this.sql.exec(`DELETE FROM live_queue_messages WHERE id = ?`, row.id);
+    this.sql.exec(
+      `DELETE FROM live_queue_dlq WHERE rowid NOT IN (
+        SELECT rowid FROM live_queue_dlq ORDER BY dead_lettered_at DESC, rowid DESC LIMIT ?
+      )`,
+      MAX_QUEUE_DLQ_ROWS,
+    );
   }
 
   private async processDueQueues(): Promise<{ ran: number; succeeded: number; failed: number }> {
@@ -3488,17 +3697,21 @@ export class StandaloneLiveHubCore {
             timestamp: lockTs,
           });
           if (!res.ok) {
+            await res.body?.cancel().catch(() => {});
             throw new Error(`Queue webhook returned HTTP ${res.status}.`);
           }
-          // Optionally honor structured per-message ack/retry response JSON
+          // Optionally honor structured per-message ack/retry response JSON (bounded to 64 KiB)
           const contentType = res.headers.get("content-type") ?? "";
           if (contentType.includes("application/json")) {
-            const parsed = (await res.json().catch(() => null)) as {
-              ackIds?: string[];
-              retryIds?: Array<string | { id: string; delaySeconds?: number }>;
-              ackAll?: boolean;
-              retryAll?: boolean | { delaySeconds?: number };
-            } | null;
+            const rawText = await readBoundedResponseText(res, MAX_QUEUE_WEBHOOK_RESPONSE_BYTES);
+            const parsed = rawText
+              ? (safeParseJson<Record<string, unknown> | null>(rawText, null) as {
+                  ackIds?: string[];
+                  retryIds?: Array<string | { id: string; delaySeconds?: number }>;
+                  ackAll?: boolean;
+                  retryAll?: boolean | { delaySeconds?: number };
+                } | null)
+              : null;
             if (parsed && typeof parsed === "object") {
               if (parsed.ackAll === true) batch.ackAll();
               if (parsed.retryAll === true) batch.retryAll();
@@ -3518,6 +3731,8 @@ export class StandaloneLiveHubCore {
                 }
               }
             }
+          } else {
+            await res.body?.cancel().catch(() => {});
           }
         } else {
           throw new Error(`No webhookUrl or local handler configured for queue ${JSON.stringify(queueName)}.`);
@@ -3717,6 +3932,18 @@ export class StandaloneLiveHubCore {
     if (!row || row.status === "complete" || row.status === "errored" || row.status === "terminated") {
       return { accepted: false };
     }
+    const existingEventCount =
+      this.sql.exec<{ c: number }>(`SELECT COUNT(*) AS c FROM live_workflow_events WHERE instance_id = ?`, input.id)[0]
+        ?.c ?? 0;
+    if (existingEventCount >= MAX_WORKFLOW_EVENTS_PER_INSTANCE) {
+      throw new LiveError(
+        "limit_exceeded",
+        `Workflow instance ${JSON.stringify(input.id)} has reached the maximum pending/recorded events limit (${MAX_WORKFLOW_EVENTS_PER_INSTANCE}).`,
+        429,
+      );
+    }
+    this.consumeMonthlyEvents(1);
+    this.assertDatabaseStorageBudget(textEncoder.encode(serialized).byteLength);
     const now = this.now();
     this.sql.exec(
       `INSERT INTO live_workflow_events (instance_id, event_type, payload, created_at, consumed_at)
@@ -3882,6 +4109,23 @@ export class StandaloneLiveHubCore {
     let succeeded = 0;
     let failed = 0;
     for (const row of due) {
+      try {
+        this.consumeMonthlyEvents(1);
+        this.assertDatabaseStorageBudget();
+      } catch (quotaErr) {
+        const msg = quotaErr instanceof Error ? quotaErr.message : String(quotaErr);
+        this.sql.exec(
+          `UPDATE live_workflow_instances
+           SET wake_at = ?, error = ?, updated_at = ?
+           WHERE id = ?`,
+          now + MAX_BACKOFF_MS,
+          msg,
+          now,
+          row.id,
+        );
+        failed += 1;
+        break;
+      }
       ran += 1;
       if (
         row.status === "waiting" &&
@@ -3990,7 +4234,7 @@ export class StandaloneLiveHubCore {
           throw new Error(existing.error ?? `Workflow step ${JSON.stringify(stepName)} failed.`);
         }
 
-        const retryLimit = Math.max(0, Math.min(20, Math.floor(config.retries?.limit ?? DEFAULT_WORKFLOW_STEP_RETRIES)));
+        const retryLimit = clampInt(config.retries?.limit, DEFAULT_WORKFLOW_STEP_RETRIES, 0, 20);
         const retryBaseDelayMs =
           config.retries?.delay !== undefined
             ? parseDurationMs(config.retries.delay, "step retry delay")
@@ -4427,7 +4671,7 @@ export class StandaloneLiveHubCore {
     const now = this.now();
     const timeoutMs =
       input.timeoutMs !== undefined
-        ? Math.max(1_000, parseDurationMs(input.timeoutMs, "timeoutMs"))
+        ? Math.min(MAX_EXTERNAL_STEP_TIMEOUT_MS, Math.max(1_000, parseDurationMs(input.timeoutMs, "timeoutMs")))
         : 30 * 60_000;
     const timeoutAt = now + timeoutMs;
 
@@ -4538,6 +4782,7 @@ export class StandaloneLiveHubCore {
         headers,
         body: bodyText,
         redirect: "error",
+        signal: AbortSignal.timeout(OUTBOUND_WEBHOOK_TIMEOUT_MS),
       });
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
@@ -4552,6 +4797,8 @@ export class StandaloneLiveHubCore {
       );
       throw new LiveError("unavailable", `Failed to dispatch external compute step: ${message}`, 503);
     }
+
+    await res.body?.cancel().catch(() => {});
 
     if (!res.ok) {
       const errMsg = `External compute target returned HTTP ${res.status}.`;
@@ -4598,6 +4845,7 @@ export class StandaloneLiveHubCore {
     const id = validateWorkflowId(input.id);
     const stepName = validateStepName(input.stepName);
 
+    let tokenAttempt: number | null = null;
     if (!input.isSecretAuthed) {
       if (!input.token || typeof input.token !== "string") {
         throw new LiveError("unauthorized", "Valid callback token or server API key required.", 401);
@@ -4607,6 +4855,7 @@ export class StandaloneLiveHubCore {
         projectId?: string;
         workflowId?: string;
         stepName?: string;
+        attempt?: number;
       }>(input.token, this.context.signingSecret, this.now());
       if (
         claims.kind !== "workflow_callback" ||
@@ -4616,6 +4865,7 @@ export class StandaloneLiveHubCore {
       ) {
         throw new LiveError("unauthorized", "Callback token does not match workflow step.", 401);
       }
+      tokenAttempt = typeof claims.attempt === "number" && Number.isInteger(claims.attempt) ? claims.attempt : null;
     }
 
     const wf = this.getWorkflowRow(id);
@@ -4626,6 +4876,19 @@ export class StandaloneLiveHubCore {
     if (!stepRow) {
       throw new LiveError("not_found", `Workflow step ${JSON.stringify(stepName)} not found.`, 404);
     }
+    if (wf.status !== "waiting" || stepRow.kind !== "external" || stepRow.status !== "waiting_callback") {
+      throw new LiveError(
+        "conflict",
+        `Workflow step ${JSON.stringify(stepName)} is not awaiting an external callback (workflow=${wf.status}, step=${stepRow.status}).`,
+        409,
+      );
+    }
+    if (!input.isSecretAuthed && tokenAttempt !== stepRow.attempts) {
+      throw new LiveError("unauthorized", "Callback token attempt does not match current step attempt.", 401);
+    }
+
+    this.consumeMonthlyEvents(1);
+    this.assertDatabaseStorageBudget();
 
     const now = this.now();
     const durationMs = Math.max(0, now - stepRow.started_at);
@@ -4897,6 +5160,8 @@ export class StandaloneLiveHubCore {
       "schema snapshot",
       this.context.limits.maxPayloadBytes,
     );
+    this.consumeMonthlyEvents(1);
+    this.assertDatabaseStorageBudget(textEncoder.encode(serialized).byteLength);
 
     for (const stmt of diff.statements) {
       try {
@@ -4934,6 +5199,12 @@ export class StandaloneLiveHubCore {
       JSON.stringify(diff.warnings),
       serialized,
     );
+    this.sql.exec(
+      `DELETE FROM _live_schema_history WHERE version <= (
+        SELECT version FROM _live_schema_history ORDER BY version DESC LIMIT 1 OFFSET ?
+      )`,
+      MAX_SCHEMA_HISTORY_ROWS,
+    );
 
     return {
       version: nextVersion,
@@ -4946,7 +5217,7 @@ export class StandaloneLiveHubCore {
   }
 
   getSchemaHistory(limit = 50): SchemaHistoryEntry[] {
-    const capped = Math.max(1, Math.min(200, Math.floor(limit)));
+    const capped = clampInt(limit, 50, 1, 200);
     const rows = this.sql.exec<{
       version: number;
       applied_at: number;
@@ -5065,7 +5336,7 @@ export class StandaloneLiveHubCore {
   }
 
   listSnapshots(limit = 25): SnapshotMetadata[] {
-    const capped = Math.max(1, Math.min(100, Math.floor(limit)));
+    const capped = clampInt(limit, 25, 1, 100);
     const rows = this.sql.exec<{
       id: string;
       label: string | null;
@@ -5338,7 +5609,10 @@ export class StandaloneLiveHubCore {
     if (typeof input.query !== "string") {
       throw new LiveError("invalid", "db/search requires a query string.");
     }
-    const limit = Math.max(1, Math.min(200, Math.floor(input.limit ?? 20)));
+    if (input.query.length > 512) {
+      throw new LiveError("invalid", "db/search query exceeds maximum length (512 characters).");
+    }
+    const limit = clampInt(input.limit, 20, 1, 200);
 
     const schema = this.getCurrentSchemaSnapshot();
     const tableSpec = schema.tables.find((t) => t.name.toLowerCase() === tableName.toLowerCase());
@@ -5356,10 +5630,14 @@ export class StandaloneLiveHubCore {
       );
     }
 
-    const tokens = input.query
-      .trim()
-      .split(/[^a-zA-Z0-9_]+/)
-      .filter((t) => t.length > 0);
+    const tokens = Array.from(
+      new Set(
+        input.query
+          .trim()
+          .split(/[^a-zA-Z0-9_]+/)
+          .filter((t) => t.length > 0),
+      ),
+    ).slice(0, 32);
     if (tokens.length === 0) {
       return { items: [], engine: "token" };
     }
@@ -5428,7 +5706,7 @@ export class StandaloneLiveHubCore {
     if (metric !== "cosine" && metric !== "dot" && metric !== "euclidean") {
       throw new LiveError("invalid", `Invalid vector similarity metric ${JSON.stringify(metric)}.`);
     }
-    const limit = Math.max(1, Math.min(200, Math.floor(input.limit ?? 10)));
+    const limit = clampInt(input.limit, 10, 1, 200);
     const minScore = input.minScore;
     if (minScore !== undefined && (typeof minScore !== "number" || !Number.isFinite(minScore))) {
       throw new LiveError("invalid", "minScore must be a finite number.");
@@ -5505,23 +5783,44 @@ export class StandaloneLiveHubCore {
   // Phase 4: Built-In File Storage (R2-first with DO-SQLite fallback)
   // -------------------------------------------------------------------------
 
-  private getUsedStorageBytes(): number {
-    const row = this.sql.exec<{ total: number | null }>(
-      `SELECT SUM(size_bytes) AS total FROM _live_storage_files`,
-    )[0];
+  private getUsedStorageBytes(backend?: "r2" | "sqlite"): number {
+    const row = backend
+      ? this.sql.exec<{ total: number | null }>(
+          `SELECT SUM(size_bytes) AS total FROM _live_storage_files WHERE storage_backend = ?`,
+          backend,
+        )[0]
+      : this.sql.exec<{ total: number | null }>(`SELECT SUM(size_bytes) AS total FROM _live_storage_files`)[0];
     return Number(row?.total ?? 0) || 0;
   }
 
-  private getPendingMultipartBytes(exclude?: { uploadId: string; partNumber: number }): number {
-    const rows = this.sql.exec<{ upload_id: string; parts_json: string }>(
-      `SELECT upload_id, parts_json FROM _live_storage_multiparts WHERE expires_at > ?`,
-      this.now(),
-    );
+  private getPendingMultipartBytes(exclude?: {
+    uploadId?: string;
+    partNumber?: number;
+    backend?: "r2" | "sqlite";
+  }): number {
+    const rows = exclude?.backend
+      ? this.sql.exec<{ upload_id: string; parts_json: string }>(
+          `SELECT upload_id, parts_json FROM _live_storage_multiparts WHERE expires_at > ? AND storage_backend = ?`,
+          this.now(),
+          exclude.backend,
+        )
+      : this.sql.exec<{ upload_id: string; parts_json: string }>(
+          `SELECT upload_id, parts_json FROM _live_storage_multiparts WHERE expires_at > ?`,
+          this.now(),
+        );
     let total = 0;
     for (const row of rows) {
+      if (exclude?.uploadId && exclude.partNumber === undefined && row.upload_id === exclude.uploadId) {
+        continue;
+      }
       const parts = safeParseJson<Array<{ partNumber: number; sizeBytes: number }>>(row.parts_json, []);
       for (const p of parts) {
-        if (exclude && row.upload_id === exclude.uploadId && p.partNumber === exclude.partNumber) {
+        if (
+          exclude?.uploadId &&
+          exclude.partNumber !== undefined &&
+          row.upload_id === exclude.uploadId &&
+          p.partNumber === exclude.partNumber
+        ) {
           continue;
         }
         if (typeof p.sizeBytes === "number" && Number.isFinite(p.sizeBytes) && p.sizeBytes > 0) {
@@ -5530,6 +5829,42 @@ export class StandaloneLiveHubCore {
       }
     }
     return total;
+  }
+
+  private getInFlightStorageBytes(excludeReservationId?: string): number {
+    let total = 0;
+    for (const [id, bytes] of this.inFlightStorageBytes) {
+      if (excludeReservationId && id === excludeReservationId) continue;
+      total += bytes;
+    }
+    return total;
+  }
+
+  private getCombinedStorageUsage(options?: {
+    excludeMultipartPart?: { uploadId: string; partNumber: number };
+    excludeUploadId?: string;
+    excludeReservationId?: string;
+    includePendingMultiparts?: boolean;
+  }): number {
+    const limit = this.context.limits.maxStorageBytes;
+    const allCompleted = this.getUsedStorageBytes();
+    const excludeOpts = options?.excludeMultipartPart
+      ? { uploadId: options.excludeMultipartPart.uploadId, partNumber: options.excludeMultipartPart.partNumber }
+      : options?.excludeUploadId
+        ? { uploadId: options.excludeUploadId }
+        : undefined;
+    const allPending =
+      options?.includePendingMultiparts === false ? 0 : this.getPendingMultipartBytes(excludeOpts);
+    const r2Completed = this.getUsedStorageBytes("r2");
+    const r2Pending =
+      options?.includePendingMultiparts === false
+        ? 0
+        : this.getPendingMultipartBytes({ ...(excludeOpts ?? {}), backend: "r2" });
+    const dbBytes = this.getEffectiveDatabaseBytesForBudget(limit);
+    const inFlight = this.getInFlightStorageBytes(options?.excludeReservationId);
+    // Combine R2 tracked bytes + pending multiparts AND SQLite databaseSize (1x maxStorageBytes total),
+    // while avoiding double-counting SQLite fallback blobs against SQLite databaseSize.
+    return Math.max(allCompleted + allPending, r2Completed + r2Pending + dbBytes) + inFlight;
   }
 
   private async pruneExpiredMultiparts(): Promise<number> {
@@ -5560,14 +5895,14 @@ export class StandaloneLiveHubCore {
 
   private assertStorageQuota(
     incomingBytes: number,
-    options?: { excludeMultipartPart?: { uploadId: string; partNumber: number }; includePendingMultiparts?: boolean },
+    options?: {
+      excludeMultipartPart?: { uploadId: string; partNumber: number };
+      excludeUploadId?: string;
+      excludeReservationId?: string;
+      includePendingMultiparts?: boolean;
+    },
   ): void {
-    const completedUsed = this.getUsedStorageBytes();
-    const pendingUsed =
-      options?.includePendingMultiparts === false
-        ? 0
-        : this.getPendingMultipartBytes(options?.excludeMultipartPart);
-    const used = completedUsed + pendingUsed;
+    const used = this.getCombinedStorageUsage(options);
     const limit = this.context.limits.maxStorageBytes;
     if (used + incomingBytes > limit) {
       throw new LiveError(
@@ -5579,6 +5914,55 @@ export class StandaloneLiveHubCore {
     if (!this.storageBucket) {
       this.assertDatabaseStorageBudget(incomingBytes);
     }
+  }
+
+  private async verifyUploadTokenClaims(token: string): Promise<{
+    jti: string | null;
+    exp: number;
+    contentType?: string;
+    maxBytes?: number;
+    access: StorageAccess;
+    metadata: Record<string, unknown> | null;
+    ownerId: string | null;
+  }> {
+    const claims = await verifyHmacToken<{
+      kind?: string;
+      jti?: string;
+      exp?: number;
+      projectId?: string;
+      contentType?: string;
+      maxBytes?: number;
+      access?: StorageAccess;
+      metadata?: Record<string, unknown>;
+      ownerId?: string;
+    }>(token, this.context.signingSecret, this.now());
+
+    if (claims.kind !== "upload" || claims.projectId !== this.context.projectId) {
+      throw new LiveError("unauthorized", "Invalid upload token scope.", 401);
+    }
+    let jti: string | null = null;
+    let exp = this.now() + 86_400_000;
+    if (typeof claims.jti === "string" && claims.jti.length > 0) {
+      const usedKey = `used_upload_jti:${claims.jti}`;
+      const alreadyUsed = this.sql.exec<{ value: string }>(
+        `SELECT value FROM _live_meta WHERE key = ?`,
+        usedKey,
+      )[0];
+      if (alreadyUsed) {
+        throw new LiveError("unauthorized", "Upload token has already been used.", 401);
+      }
+      jti = claims.jti;
+      exp = typeof claims.exp === "number" && Number.isFinite(claims.exp) ? claims.exp : exp;
+    }
+    return {
+      jti,
+      exp,
+      contentType: typeof claims.contentType === "string" ? claims.contentType : undefined,
+      maxBytes: typeof claims.maxBytes === "number" && Number.isFinite(claims.maxBytes) ? claims.maxBytes : undefined,
+      access: claims.access === "public" ? "public" : "private",
+      metadata: claims.metadata ?? null,
+      ownerId: claims.ownerId ?? null,
+    };
   }
 
   private rowToStorageFileMetadata(row: {
@@ -5626,8 +6010,8 @@ export class StandaloneLiveHubCore {
         ? Math.min(defaultMaxBytes, Math.floor(input.maxBytes))
         : defaultMaxBytes;
 
-    // Reject early if project is already at or over quota (including pending multipart parts)
-    const used = this.getUsedStorageBytes() + this.getPendingMultipartBytes();
+    // Reject early if project is already at or over quota (combined R2 + SQLite + pending + in-flight)
+    const used = this.getCombinedStorageUsage();
     if (used >= this.context.limits.maxStorageBytes) {
       throw new LiveError(
         "limit_exceeded",
@@ -5647,10 +6031,7 @@ export class StandaloneLiveHubCore {
     const ownerId =
       typeof input.ownerId === "string" && input.ownerId.trim().length > 0 ? input.ownerId.trim() : undefined;
 
-    const expiresInSeconds = Math.max(
-      10,
-      Math.min(86_400, Math.floor(input.expiresInSeconds ?? 900)),
-    );
+    const expiresInSeconds = clampInt(input.expiresInSeconds, 900, 10, 86_400);
     const expiresAt = this.now() + expiresInSeconds * 1000;
 
     const jti = crypto.randomUUID();
@@ -5719,33 +6100,9 @@ export class StandaloneLiveHubCore {
     let uploadTokenExp = 0;
 
     if (input.token) {
-      const claims = await verifyHmacToken<{
-        kind?: string;
-        jti?: string;
-        exp?: number;
-        projectId?: string;
-        contentType?: string;
-        maxBytes?: number;
-        access?: StorageAccess;
-        metadata?: Record<string, unknown>;
-        ownerId?: string;
-      }>(input.token, this.context.signingSecret, this.now());
-
-      if (claims.kind !== "upload" || claims.projectId !== this.context.projectId) {
-        throw new LiveError("unauthorized", "Invalid upload token scope.", 401);
-      }
-      if (typeof claims.jti === "string" && claims.jti.length > 0) {
-        const usedKey = `used_upload_jti:${claims.jti}`;
-        const alreadyUsed = this.sql.exec<{ value: string }>(
-          `SELECT value FROM _live_meta WHERE key = ?`,
-          usedKey,
-        )[0];
-        if (alreadyUsed) {
-          throw new LiveError("unauthorized", "Upload token has already been used.", 401);
-        }
-        uploadTokenJti = claims.jti;
-        uploadTokenExp = typeof claims.exp === "number" ? claims.exp : this.now() + 86_400_000;
-      }
+      const claims = await this.verifyUploadTokenClaims(input.token);
+      uploadTokenJti = claims.jti;
+      uploadTokenExp = claims.exp;
       if (typeof claims.maxBytes === "number" && input.bytes.byteLength > claims.maxBytes) {
         throw new LiveError(
           "payload_too_large",
@@ -5766,11 +6123,22 @@ export class StandaloneLiveHubCore {
         }
         resolvedContentType = claims.contentType;
       }
-      resolvedAccess = claims.access === "public" ? "public" : "private";
-      resolvedMetadata = claims.metadata ?? null;
-      resolvedOwnerId = claims.ownerId ?? null;
+      resolvedAccess = claims.access;
+      resolvedMetadata = claims.metadata;
+      resolvedOwnerId = claims.ownerId;
     } else if (!input.isSecretAuthed) {
       throw new LiveError("unauthorized", "Signed upload token or server API key required.", 401);
+    }
+
+    // Re-check single-use JTI synchronously right before reserving & persisting (prevents concurrent replay TOCTOU)
+    if (uploadTokenJti) {
+      const alreadyUsed = this.sql.exec<{ value: string }>(
+        `SELECT value FROM _live_meta WHERE key = ?`,
+        `used_upload_jti:${uploadTokenJti}`,
+      )[0];
+      if (alreadyUsed) {
+        throw new LiveError("unauthorized", "Upload token has already been used.", 401);
+      }
     }
 
     this.consumeMonthlyEvents(1);
@@ -5791,61 +6159,68 @@ export class StandaloneLiveHubCore {
       );
     }
 
-    const sha256 = await sha256HexBytes(input.bytes);
-    const storageId = `st_${crypto.randomUUID().replace(/-/g, "")}`;
-    const createdAt = this.now();
-    const metadataJson = resolvedMetadata ? JSON.stringify(resolvedMetadata) : null;
+    // Reserve incoming bytes synchronously BEFORE any await (sha256 / R2 put) to prevent concurrent quota bypass
+    const reservationId = crypto.randomUUID();
+    this.inFlightStorageBytes.set(reservationId, input.bytes.byteLength);
+    try {
+      const sha256 = await sha256HexBytes(input.bytes);
+      const storageId = `st_${crypto.randomUUID().replace(/-/g, "")}`;
+      const createdAt = this.now();
+      const metadataJson = resolvedMetadata ? JSON.stringify(resolvedMetadata) : null;
 
-    let storageBackend: "r2" | "sqlite" = "sqlite";
-    let r2Key: string | null = null;
+      let storageBackend: "r2" | "sqlite" = "sqlite";
+      let r2Key: string | null = null;
 
-    if (this.storageBucket) {
-      r2Key = `projects/${this.context.projectId}/${storageId}`;
-      await this.storageBucket.put(r2Key, input.bytes, {
-        httpMetadata: { contentType: resolvedContentType },
-        customMetadata: {
-          projectId: this.context.projectId,
+      if (this.storageBucket) {
+        r2Key = `projects/${this.context.projectId}/${storageId}`;
+        await this.storageBucket.put(r2Key, input.bytes, {
+          httpMetadata: { contentType: resolvedContentType },
+          customMetadata: {
+            projectId: this.context.projectId,
+            storageId,
+            sha256,
+          },
+        });
+        storageBackend = "r2";
+      } else {
+        this.sql.exec(
+          `INSERT INTO _live_storage_blobs (id, data_base64) VALUES (?, ?)`,
           storageId,
-          sha256,
-        },
-      });
-      storageBackend = "r2";
-    } else {
+          bytesToBase64(input.bytes),
+        );
+      }
+
       this.sql.exec(
-        `INSERT INTO _live_storage_blobs (id, data_base64) VALUES (?, ?)`,
+        `INSERT INTO _live_storage_files
+          (id, content_type, size_bytes, sha256, access, metadata_json, owner_id, storage_backend, r2_key, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         storageId,
-        bytesToBase64(input.bytes),
+        resolvedContentType,
+        input.bytes.byteLength,
+        sha256,
+        resolvedAccess,
+        metadataJson,
+        resolvedOwnerId,
+        storageBackend,
+        r2Key,
+        createdAt,
       );
+
+      return {
+        storageId,
+        id: storageId,
+        contentType: resolvedContentType,
+        sizeBytes: input.bytes.byteLength,
+        sha256,
+        access: resolvedAccess,
+        metadata: resolvedMetadata,
+        ownerId: resolvedOwnerId,
+        storageBackend,
+        createdAt,
+      };
+    } finally {
+      this.inFlightStorageBytes.delete(reservationId);
     }
-
-    this.sql.exec(
-      `INSERT INTO _live_storage_files
-        (id, content_type, size_bytes, sha256, access, metadata_json, owner_id, storage_backend, r2_key, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      storageId,
-      resolvedContentType,
-      input.bytes.byteLength,
-      sha256,
-      resolvedAccess,
-      metadataJson,
-      resolvedOwnerId,
-      storageBackend,
-      r2Key,
-      createdAt,
-    );
-
-    return {
-      storageId,
-      id: storageId,
-      contentType: resolvedContentType,
-      sizeBytes: input.bytes.byteLength,
-      sha256,
-      access: resolvedAccess,
-      metadata: resolvedMetadata,
-      ownerId: resolvedOwnerId,
-      storageBackend,
-      createdAt,
-    };
   }
 
   storageGetFileMetadata(storageId: string): StorageFileMetadata | null {
@@ -5875,7 +6250,7 @@ export class StandaloneLiveHubCore {
     ownerId?: string;
     access?: string;
   }): { files: StorageFileMetadata[]; usedBytes: number; maxStorageBytes: number } {
-    const limit = Math.max(1, Math.min(200, Math.floor(opts?.limit ?? 50)));
+    const limit = clampInt(opts?.limit, 50, 1, 200);
     const clauses: string[] = [];
     const params: unknown[] = [];
     if (opts?.ownerId) {
@@ -5923,10 +6298,7 @@ export class StandaloneLiveHubCore {
     if (!meta) {
       throw new LiveError("not_found", `Storage file ${JSON.stringify(input.storageId)} not found.`, 404);
     }
-    const expiresInSeconds = Math.max(
-      10,
-      Math.min(7 * 86_400, Math.floor(input.expiresInSeconds ?? 3600)),
-    );
+    const expiresInSeconds = clampInt(input.expiresInSeconds, 3600, 10, 7 * 86_400);
     const expiresAt = this.now() + expiresInSeconds * 1000;
     const token = await signHmacToken(
       {
@@ -6119,7 +6491,7 @@ export class StandaloneLiveHubCore {
         429,
       );
     }
-    const used = this.getUsedStorageBytes() + this.getPendingMultipartBytes();
+    const used = this.getCombinedStorageUsage();
     if (used >= this.context.limits.maxStorageBytes) {
       throw new LiveError(
         "limit_exceeded",
@@ -6128,6 +6500,7 @@ export class StandaloneLiveHubCore {
       );
     }
     this.consumeMonthlyEvents(1);
+    this.assertDatabaseStorageBudget();
 
     const contentType =
       typeof input.contentType === "string" && input.contentType.trim().length > 0
@@ -6207,50 +6580,80 @@ export class StandaloneLiveHubCore {
       throw new LiveError("invalid", `Multipart upload ${JSON.stringify(input.uploadId)} has expired.`);
     }
 
-    const existingParts = safeParseJson<Array<{ partNumber: number; etag: string; sizeBytes: number }>>(
-      mp.parts_json,
-      [],
-    );
+    this.consumeMonthlyEvents(1);
+    this.assertDatabaseStorageBudget();
     this.assertStorageQuota(input.bytes.byteLength, {
       excludeMultipartPart: { uploadId: mp.upload_id, partNumber: input.partNumber },
     });
 
-    let etag: string;
-    if (mp.storage_backend === "r2" && this.storageBucket && mp.r2_key && mp.r2_upload_id) {
-      const r2Mpu = this.storageBucket.resumeMultipartUpload(mp.r2_key, mp.r2_upload_id);
-      const uploaded = await r2Mpu.uploadPart(input.partNumber, input.bytes);
-      etag = uploaded.etag;
-    } else {
-      etag = await sha256HexBytes(input.bytes);
-      this.sql.exec(
-        `INSERT OR REPLACE INTO _live_storage_multipart_parts
-          (upload_id, part_number, etag, size_bytes, data_base64)
-         VALUES (?, ?, ?, ?, ?)`,
+    // Reserve incoming bytes synchronously BEFORE any await to close concurrent R2 quota bypass
+    const reservationId = crypto.randomUUID();
+    this.inFlightStorageBytes.set(reservationId, input.bytes.byteLength);
+    try {
+      let etag: string;
+      if (mp.storage_backend === "r2" && this.storageBucket && mp.r2_key && mp.r2_upload_id) {
+        const r2Mpu = this.storageBucket.resumeMultipartUpload(mp.r2_key, mp.r2_upload_id);
+        const uploaded = await r2Mpu.uploadPart(input.partNumber, input.bytes);
+        etag = uploaded.etag;
+      } else {
+        etag = await sha256HexBytes(input.bytes);
+      }
+
+      // Re-read latest multipart state AFTER await (atomic between awaits in DO SQLite) to prevent clobbering
+      const latestMp = this.sql.exec<{ parts_json: string; expires_at: number }>(
+        `SELECT parts_json, expires_at FROM _live_storage_multiparts WHERE upload_id = ?`,
         mp.upload_id,
-        input.partNumber,
-        etag,
-        input.bytes.byteLength,
-        bytesToBase64(input.bytes),
+      )[0];
+      if (!latestMp) {
+        throw new LiveError("not_found", `Multipart upload ${JSON.stringify(input.uploadId)} no longer exists.`, 404);
+      }
+      if (latestMp.expires_at <= this.now()) {
+        throw new LiveError("invalid", `Multipart upload ${JSON.stringify(input.uploadId)} has expired.`);
+      }
+
+      // Re-verify quota right before recording the part (excluding our own reservation and replaced part)
+      this.assertStorageQuota(input.bytes.byteLength, {
+        excludeMultipartPart: { uploadId: mp.upload_id, partNumber: input.partNumber },
+        excludeReservationId: reservationId,
+      });
+
+      if (!(mp.storage_backend === "r2" && this.storageBucket && mp.r2_key && mp.r2_upload_id)) {
+        this.sql.exec(
+          `INSERT OR REPLACE INTO _live_storage_multipart_parts
+            (upload_id, part_number, etag, size_bytes, data_base64)
+           VALUES (?, ?, ?, ?, ?)`,
+          mp.upload_id,
+          input.partNumber,
+          etag,
+          input.bytes.byteLength,
+          bytesToBase64(input.bytes),
+        );
+      }
+
+      const latestParts = safeParseJson<Array<{ partNumber: number; etag: string; sizeBytes: number }>>(
+        latestMp.parts_json,
+        [],
       );
+      const nextParts = [
+        ...latestParts.filter((p) => p.partNumber !== input.partNumber),
+        { partNumber: input.partNumber, etag, sizeBytes: input.bytes.byteLength },
+      ].sort((a, b) => a.partNumber - b.partNumber);
+
+      this.sql.exec(
+        `UPDATE _live_storage_multiparts SET parts_json = ? WHERE upload_id = ?`,
+        JSON.stringify(nextParts),
+        mp.upload_id,
+      );
+
+      return {
+        uploadId: mp.upload_id,
+        partNumber: input.partNumber,
+        etag,
+        sizeBytes: input.bytes.byteLength,
+      };
+    } finally {
+      this.inFlightStorageBytes.delete(reservationId);
     }
-
-    const nextParts = [
-      ...existingParts.filter((p) => p.partNumber !== input.partNumber),
-      { partNumber: input.partNumber, etag, sizeBytes: input.bytes.byteLength },
-    ].sort((a, b) => a.partNumber - b.partNumber);
-
-    this.sql.exec(
-      `UPDATE _live_storage_multiparts SET parts_json = ? WHERE upload_id = ?`,
-      JSON.stringify(nextParts),
-      mp.upload_id,
-    );
-
-    return {
-      uploadId: mp.upload_id,
-      partNumber: input.partNumber,
-      etag,
-      sizeBytes: input.bytes.byteLength,
-    };
   }
 
   async storageCompleteMultipart(input: {
@@ -6288,18 +6691,63 @@ export class StandaloneLiveHubCore {
         mp.parts_json,
         [],
       );
-      const selectedParts =
-        input.parts && input.parts.length > 0
-          ? [...input.parts].sort((a, b) => a.partNumber - b.partNumber)
-          : storedParts.map((p) => ({ partNumber: p.partNumber, etag: p.etag }));
+      const storedByPart = new Map(storedParts.map((p) => [p.partNumber, p]));
+      let selectedParts: Array<{ partNumber: number; etag: string }>;
+      let verifiedTotalSize = 0;
+
+      if (input.parts && input.parts.length > 0) {
+        const seenPartNums = new Set<number>();
+        const sortedRequested = [...input.parts].sort((a, b) => a.partNumber - b.partNumber);
+        selectedParts = [];
+        for (const req of sortedRequested) {
+          if (
+            !req ||
+            typeof req.partNumber !== "number" ||
+            !Number.isInteger(req.partNumber) ||
+            typeof req.etag !== "string" ||
+            req.etag.length === 0
+          ) {
+            throw new LiveError("invalid", "Each multipart completion part requires an integer partNumber and etag.", 400);
+          }
+          if (seenPartNums.has(req.partNumber)) {
+            throw new LiveError("invalid", `Duplicate multipart partNumber ${req.partNumber}.`, 400);
+          }
+          seenPartNums.add(req.partNumber);
+          const recorded = storedByPart.get(req.partNumber);
+          if (!recorded || recorded.etag !== req.etag) {
+            throw new LiveError(
+              "invalid",
+              `Multipart part ${req.partNumber} etag does not match any tracked uploaded part.`,
+              400,
+            );
+          }
+          selectedParts.push({ partNumber: recorded.partNumber, etag: recorded.etag });
+          verifiedTotalSize += recorded.sizeBytes;
+        }
+      } else {
+        selectedParts = storedParts.map((p) => ({ partNumber: p.partNumber, etag: p.etag }));
+        verifiedTotalSize = storedParts.reduce((acc, p) => acc + p.sizeBytes, 0);
+      }
+
       if (selectedParts.length === 0) {
         throw new LiveError("invalid", "Cannot complete multipart upload with zero parts.");
       }
-      const totalSize = storedParts.reduce((acc, p) => acc + p.sizeBytes, 0);
-      this.assertStorageQuota(totalSize, { includePendingMultiparts: false });
+
+      this.assertStorageQuota(verifiedTotalSize, { excludeUploadId: mp.upload_id });
 
       const r2Mpu = this.storageBucket.resumeMultipartUpload(mp.r2_key, mp.r2_upload_id);
       const completed = await r2Mpu.complete(selectedParts);
+      const usedWithoutThis = this.getCombinedStorageUsage({ excludeUploadId: mp.upload_id });
+      if (usedWithoutThis + completed.size > this.context.limits.maxStorageBytes) {
+        await this.storageBucket.delete(mp.r2_key).catch(() => {});
+        this.sql.exec(`DELETE FROM _live_storage_multiparts WHERE upload_id = ?`, mp.upload_id);
+        throw new LiveError(
+          "storage_quota_exceeded",
+          `Completed multipart object (${completed.size} bytes) exceeds project storage quota (max ${this.context.limits.maxStorageBytes} bytes).`,
+          429,
+        );
+      }
+
       const storageId = mp.r2_key.split("/").pop() || `st_${crypto.randomUUID().replace(/-/g, "")}`;
       const sha256 = completed.etag;
 
@@ -6369,7 +6817,7 @@ export class StandaloneLiveHubCore {
 
     const decodedChunks = orderedRows.map((p) => base64ToBytes(p.data_base64));
     const totalSize = decodedChunks.reduce((acc, c) => acc + c.byteLength, 0);
-    this.assertStorageQuota(totalSize);
+    this.assertStorageQuota(totalSize, { excludeUploadId: mp.upload_id });
 
     const combined = new Uint8Array(totalSize);
     let offset = 0;
@@ -6569,6 +7017,29 @@ export class StandaloneLiveHubCore {
     };
   }
 
+  private execUserSqlBounded(sql: string, params: unknown[], maxRows = MAX_DB_QUERY_ROWS): Record<string, unknown>[] {
+    if (this.sql.execBounded) {
+      const { rows, truncated } = this.sql.execBounded<Record<string, unknown>>(maxRows, sql, ...params);
+      if (truncated) {
+        throw new LiveError(
+          "payload_too_large",
+          `SQL query returned more than ${maxRows} rows, exceeding the maximum allowed per query (${maxRows}). Add a LIMIT clause.`,
+          413,
+        );
+      }
+      return rows;
+    }
+    const rows = this.sql.exec<Record<string, unknown>>(sql, ...params);
+    if (rows.length > maxRows) {
+      throw new LiveError(
+        "payload_too_large",
+        `SQL query returned ${rows.length} rows, exceeding the maximum allowed per query (${maxRows}). Add a LIMIT clause.`,
+        413,
+      );
+    }
+    return rows;
+  }
+
   dbQuery(sql: string, params?: unknown[]): { rows: Record<string, unknown>[]; tables: string[] } {
     const fallbackTarget = typeof sql === "string" ? sql.trim().slice(0, 80) : "sql";
     return this.runWithExecLog(
@@ -6578,14 +7049,7 @@ export class StandaloneLiveHubCore {
         const validated = validateUserSqlQuery(sql, "read");
         const normalizedParams = this.normalizeSqlParams(params);
         try {
-          const rows = this.sql.exec<Record<string, unknown>>(validated.sql, ...normalizedParams);
-          if (rows.length > 5_000) {
-            throw new LiveError(
-              "payload_too_large",
-              `SQL query returned ${rows.length} rows, exceeding the maximum allowed per query (5000). Add a LIMIT clause.`,
-              413,
-            );
-          }
+          const rows = this.execUserSqlBounded(validated.sql, normalizedParams, MAX_DB_QUERY_ROWS);
           return { rows, tables: validated.tables };
         } catch (err) {
           if (err instanceof LiveError) throw err;
@@ -6784,8 +7248,39 @@ export class StandaloneLiveHubCore {
 
   registerReactiveSubscription(input: RegisterReactivityInput): ReactiveSubscriptionRegistrationResult {
     this.ensureReactivityHydrated();
+    this.pruneExpiredReactiveSubs();
     const spec = this.reactivity.register(input);
-    const serialized = serializeJsonPayload(spec, "reactive subscription", this.context.limits.maxPayloadBytes);
+    const maxSubBytes = Math.min(MAX_REACTIVE_SUB_JSON_BYTES, this.context.limits.maxPayloadBytes);
+    let serialized: string;
+    try {
+      serialized = serializeJsonPayload(spec, "reactive subscription", maxSubBytes);
+      const existingRow = this.sql.exec<{ id: string }>(
+        `SELECT id FROM _live_reactive_subs WHERE id = ?`,
+        spec.subscriptionId,
+      )[0];
+      if (!existingRow) {
+        const count =
+          this.sql.exec<{ c: number }>(`SELECT COUNT(*) AS c FROM _live_reactive_subs`)[0]?.c ?? 0;
+        if (count >= MAX_REACTIVE_SUBS_PER_HUB) {
+          throw new LiveError(
+            "limit_exceeded",
+            `Active reactive subscriptions exceeded hub limit (${MAX_REACTIVE_SUBS_PER_HUB}).`,
+            429,
+          );
+        }
+      }
+      this.consumeMonthlyEvents(1);
+      this.assertDatabaseStorageBudget(textEncoder.encode(serialized).byteLength);
+    } catch (err) {
+      const existingRow = this.sql.exec<{ id: string }>(
+        `SELECT id FROM _live_reactive_subs WHERE id = ?`,
+        spec.subscriptionId,
+      )[0];
+      if (!existingRow) {
+        this.reactivity.unregister(spec.subscriptionId);
+      }
+      throw err;
+    }
     this.sql.exec(
       `INSERT INTO _live_reactive_subs (id, spec_json, expires_at)
        VALUES (?, ?, ?)
@@ -6796,7 +7291,6 @@ export class StandaloneLiveHubCore {
       serialized,
       spec.expiresAt,
     );
-    this.pruneExpiredReactiveSubs();
     return {
       subscriptionId: spec.subscriptionId,
       subscriptionTopic: spec.subscriptionTopic,
@@ -7105,12 +7599,14 @@ export class StandaloneLiveHubCore {
 
       let rows: Record<string, unknown>[];
       try {
-        rows = this.sql.exec<Record<string, unknown>>(stmt.sql, ...stmt.params);
+        rows = this.execUserSqlBounded(stmt.sql, stmt.params, MAX_DB_QUERY_ROWS);
         results.push({ rows, tables: stmt.tables });
       } catch (err) {
+        if (err instanceof LiveError) throw err;
         const message = err instanceof Error ? err.message : String(err);
         throw new LiveError("invalid", `SQL mutation error at statement ${i}: ${message}`);
       }
+      this.assertDatabaseStorageBudget();
 
       if (validatedExplicitChanges) continue;
 
@@ -7273,7 +7769,7 @@ export class StandaloneLiveHubCore {
 
   getStats(): HubStats {
     const sockets = this.sockets.list();
-    const topics: Record<string, number> = {};
+    const topics: Record<string, number> = Object.create(null);
     for (const ws of sockets) {
       const att = ws.getAttachment();
       if (!att) continue;
@@ -7953,28 +8449,11 @@ export class StandaloneLiveHubCore {
         const body = await this.readJsonBody<{ reason?: string; suspend?: boolean }>(request, {});
         const res = this.disconnectAllSockets(body.reason ?? "Project suspended", body.suspend === true);
         if (body.suspend === true) {
-          await this.alarm.delete();
+          await this.preserveAnonymousExpiryOrDeleteAlarm();
         }
         return jsonResponse({ ok: true, ...res });
       }
-      if (this.context.isAnonymous && this.context.expiresAt) {
-        const expMs = Date.parse(this.context.expiresAt);
-        if (Number.isFinite(expMs) && expMs > this.now()) {
-          const syncedKey = `expiry_alarm_synced:${this.context.expiresAt}`;
-          const alreadySynced = this.sql.exec<{ value: string }>(
-            `SELECT value FROM _live_meta WHERE key = ?`,
-            syncedKey,
-          )[0];
-          if (!alreadySynced) {
-            this.sql.exec(
-              `INSERT INTO _live_meta (key, value) VALUES (?, '1')
-               ON CONFLICT(key) DO UPDATE SET value = '1'`,
-              syncedKey,
-            );
-            await this.syncAlarm();
-          }
-        }
-      }
+      await this.ensureAnonymousExpiryAlarm();
       if (pathname === "/__live/stats" && request.method === "GET") {
         return jsonResponse(this.getStats());
       }
@@ -8227,10 +8706,31 @@ export class StandaloneLiveHubCore {
       }
       if (pathname === "/__live/storage/upload" && request.method === "POST") {
         const isSecretAuthed = request.headers.get(INTERNAL_SECRET_AUTHED_HEADER) === "1";
-        const token = url.searchParams.get("token");
+        const token = url.searchParams.get("token")?.trim() || null;
+        if (!isSecretAuthed && !token) {
+          throw new LiveError("unauthorized", "Signed upload token or server API key required.", 401);
+        }
         const accessParam = url.searchParams.get("access");
         const ownerIdParam = url.searchParams.get("ownerId") ?? undefined;
-        const maxUploadBytes = Math.min(50 * 1024 * 1024, this.context.limits.maxStorageBytes);
+        let maxUploadBytes = Math.min(50 * 1024 * 1024, this.context.limits.maxStorageBytes);
+        if (token) {
+          const claims = await this.verifyUploadTokenClaims(token);
+          if (typeof claims.maxBytes === "number" && claims.maxBytes > 0) {
+            maxUploadBytes = Math.min(maxUploadBytes, Math.floor(claims.maxBytes));
+          }
+          const reqContentType = request.headers.get("content-type");
+          if (
+            claims.contentType &&
+            reqContentType &&
+            reqContentType.trim().length > 0 &&
+            normalizeMediaType(reqContentType) !== normalizeMediaType(claims.contentType)
+          ) {
+            throw new LiveError(
+              "invalid",
+              `Upload Content-Type ${JSON.stringify(reqContentType)} does not match signed Content-Type ${JSON.stringify(claims.contentType)}.`,
+            );
+          }
+        }
         const bytes = await this.readBoundedBytes(request, maxUploadBytes);
         const file = await this.storageHandleSignedUpload({
           token,
@@ -8265,7 +8765,7 @@ export class StandaloneLiveHubCore {
 
       const multipartPartMatch = /^\/__live\/storage\/multipart\/([^/]+)\/part\/(\d+)$/.exec(pathname);
       if (multipartPartMatch && request.method === "PUT") {
-        const uploadId = decodeURIComponent(multipartPartMatch[1]!);
+        const uploadId = safeDecodePathSegment(multipartPartMatch[1]!);
         const partNumber = Number(multipartPartMatch[2]);
         const maxPartBytes = Math.min(50 * 1024 * 1024, this.context.limits.maxStorageBytes);
         const bytes = await this.readBoundedBytes(request, maxPartBytes);
@@ -8274,7 +8774,7 @@ export class StandaloneLiveHubCore {
 
       const multipartCompleteMatch = /^\/__live\/storage\/multipart\/([^/]+)\/complete$/.exec(pathname);
       if (multipartCompleteMatch && request.method === "POST") {
-        const uploadId = decodeURIComponent(multipartCompleteMatch[1]!);
+        const uploadId = safeDecodePathSegment(multipartCompleteMatch[1]!);
         const body = await this.readJsonBody<{ parts?: Array<{ partNumber: number; etag: string }> }>(
           request,
           {},
@@ -8284,13 +8784,13 @@ export class StandaloneLiveHubCore {
 
       const multipartAbortMatch = /^\/__live\/storage\/multipart\/([^/]+)$/.exec(pathname);
       if (multipartAbortMatch && request.method === "DELETE") {
-        const uploadId = decodeURIComponent(multipartAbortMatch[1]!);
+        const uploadId = safeDecodePathSegment(multipartAbortMatch[1]!);
         return jsonResponse(await this.storageAbortMultipart(uploadId));
       }
 
       const storageMetaMatch = /^\/__live\/storage\/files\/([^/]+)\/metadata$/.exec(pathname);
       if (storageMetaMatch && request.method === "GET") {
-        const storageId = decodeURIComponent(storageMetaMatch[1]!);
+        const storageId = safeDecodePathSegment(storageMetaMatch[1]!);
         const file = this.storageGetFileMetadata(storageId);
         if (!file) {
           throw new LiveError("not_found", `Storage file ${JSON.stringify(storageId)} not found.`, 404);
@@ -8300,7 +8800,7 @@ export class StandaloneLiveHubCore {
 
       const storageUrlMatch = /^\/__live\/storage\/files\/([^/]+)\/url$/.exec(pathname);
       if (storageUrlMatch && request.method === "POST") {
-        const storageId = decodeURIComponent(storageUrlMatch[1]!);
+        const storageId = safeDecodePathSegment(storageUrlMatch[1]!);
         const body = await this.readJsonBody<{ expiresInSeconds?: number; baseUrl?: string }>(request, {});
         return jsonResponse(
           await this.storageGenerateSignedFileUrl({
@@ -8313,7 +8813,7 @@ export class StandaloneLiveHubCore {
 
       const storageFileMatch = /^\/__live\/storage\/files\/([^/]+)$/.exec(pathname);
       if (storageFileMatch && request.method === "GET") {
-        const storageId = decodeURIComponent(storageFileMatch[1]!);
+        const storageId = safeDecodePathSegment(storageFileMatch[1]!);
         const isSecretAuthed = request.headers.get(INTERNAL_SECRET_AUTHED_HEADER) === "1";
         const token = url.searchParams.get("token");
         const { metadata, body } = await this.storageGetFileStream({
@@ -8335,14 +8835,14 @@ export class StandaloneLiveHubCore {
         });
       }
       if (storageFileMatch && request.method === "DELETE") {
-        const storageId = decodeURIComponent(storageFileMatch[1]!);
+        const storageId = safeDecodePathSegment(storageFileMatch[1]!);
         return jsonResponse(await this.storageDeleteFile(storageId));
       }
 
       // Phase 4: Heavy-Compute External Workflow Bridge RPC routes
       const wfDispatchMatch = /^\/__live\/workflows\/([^/]+)\/dispatch-external$/.exec(pathname);
       if (wfDispatchMatch && request.method === "POST") {
-        const id = decodeURIComponent(wfDispatchMatch[1]!);
+        const id = safeDecodePathSegment(wfDispatchMatch[1]!);
         const body = await this.readJsonBody<{
           stepName: string;
           url: string;
@@ -8357,8 +8857,8 @@ export class StandaloneLiveHubCore {
 
       const wfCallbackMatch = /^\/__live\/workflows\/([^/]+)\/callback\/([^/]+)$/.exec(pathname);
       if (wfCallbackMatch && request.method === "POST") {
-        const id = decodeURIComponent(wfCallbackMatch[1]!);
-        const stepName = decodeURIComponent(wfCallbackMatch[2]!);
+        const id = safeDecodePathSegment(wfCallbackMatch[1]!);
+        const stepName = safeDecodePathSegment(wfCallbackMatch[2]!);
         const isSecretAuthed = request.headers.get(INTERNAL_SECRET_AUTHED_HEADER) === "1";
         const body = await this.readJsonBody<{
           ok?: boolean;
@@ -8442,17 +8942,17 @@ export class StandaloneLiveHubCore {
       }
       const jobCancelMatch = /^\/__live\/jobs\/([^/]+)\/cancel$/.exec(pathname);
       if (jobCancelMatch && request.method === "POST") {
-        const id = decodeURIComponent(jobCancelMatch[1]!);
+        const id = safeDecodePathSegment(jobCancelMatch[1]!);
         return jsonResponse(await this.cancelJob(id));
       }
       const snapRestoreMatch = /^\/__live\/snapshots\/([^/]+)\/restore$/.exec(pathname);
       if (snapRestoreMatch && request.method === "POST") {
-        const snapshotId = decodeURIComponent(snapRestoreMatch[1]!);
+        const snapshotId = safeDecodePathSegment(snapRestoreMatch[1]!);
         return jsonResponse(this.restoreSnapshot(snapshotId));
       }
       const queueDlqListMatch = /^\/__live\/queues\/([^/]+)\/dlq$/.exec(pathname);
       if (queueDlqListMatch && request.method === "GET") {
-        const queue = decodeURIComponent(queueDlqListMatch[1]!);
+        const queue = safeDecodePathSegment(queueDlqListMatch[1]!);
         const limitParam = url.searchParams.get("limit");
         const limit = limitParam ? Number(limitParam) : undefined;
         return jsonResponse({
@@ -8461,7 +8961,7 @@ export class StandaloneLiveHubCore {
       }
       const queueDlqReplayMatch = /^\/__live\/queues\/([^/]+)\/dlq\/replay$/.exec(pathname);
       if (queueDlqReplayMatch && request.method === "POST") {
-        const queue = decodeURIComponent(queueDlqReplayMatch[1]!);
+        const queue = safeDecodePathSegment(queueDlqReplayMatch[1]!);
         const body = await this.readJsonBody<{ id?: string; limit?: number }>(request, {});
         if (typeof body.id === "string" && body.id.trim().length > 0) {
           const ok = await this.queueReplayDeadLetter(queue, body.id.trim());
@@ -8472,12 +8972,12 @@ export class StandaloneLiveHubCore {
       }
       const queueDlqPurgeMatch = /^\/__live\/queues\/([^/]+)\/dlq\/purge$/.exec(pathname);
       if (queueDlqPurgeMatch && request.method === "POST") {
-        const queue = decodeURIComponent(queueDlqPurgeMatch[1]!);
+        const queue = safeDecodePathSegment(queueDlqPurgeMatch[1]!);
         return jsonResponse(this.queuePurgeDeadLetters(queue));
       }
       const wfActionMatch = /^\/__live\/workflows\/([^/]+)\/(pause|resume|terminate|events)$/.exec(pathname);
       if (wfActionMatch && request.method === "POST") {
-        const id = decodeURIComponent(wfActionMatch[1]!);
+        const id = safeDecodePathSegment(wfActionMatch[1]!);
         const action = wfActionMatch[2]!;
         if (action === "pause") return jsonResponse(await this.workflowPause(id));
         if (action === "resume") return jsonResponse(await this.workflowResume(id));
@@ -8487,7 +8987,7 @@ export class StandaloneLiveHubCore {
       }
       const wfGetMatch = /^\/__live\/workflows\/([^/]+)$/.exec(pathname);
       if (wfGetMatch && request.method === "GET") {
-        const id = decodeURIComponent(wfGetMatch[1]!);
+        const id = safeDecodePathSegment(wfGetMatch[1]!);
         const instance = this.workflowGet(id);
         if (!instance) {
           throw new LiveError("not_found", `Workflow instance ${JSON.stringify(id)} not found.`, 404);
