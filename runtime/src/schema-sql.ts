@@ -98,6 +98,7 @@ export interface ValidatedSqlQuery {
   mode: SqlValidationMode;
   tables: string[];
   mutatedTables: string[];
+  hasReplaceCall: boolean;
 }
 
 // ---------------------------------------------------------------------------
@@ -1714,6 +1715,7 @@ export function validateUserSqlQuery(sql: string, mode: SqlValidationMode): Vali
   let totalHexQuoteCalls = 0;
   let subqueryDepth = 0;
   let concatOpCount = 0;
+  let hasMultiTableStringAggregate = false;
   const parenKindStack: Array<"replace" | "hex_quote" | "concat" | "subquery" | "other"> = [];
 
   for (let i = 0; i < tokens.length; i++) {
@@ -1768,6 +1770,13 @@ export function validateUserSqlQuery(sql: string, mode: SqlValidationMode): Vali
           );
         }
         parenKindStack.push("concat");
+      } else if (
+        prevLower === "group_concat" ||
+        prevLower === "json_group_array" ||
+        prevLower === "json_group_object"
+      ) {
+        hasMultiTableStringAggregate = true;
+        parenKindStack.push("other");
       } else if (nextWord === "SELECT" || nextWord === "WITH" || nextWord === "VALUES") {
         subqueryDepth += 1;
         parenKindStack.push("subquery");
@@ -1818,10 +1827,10 @@ export function validateUserSqlQuery(sql: string, mode: SqlValidationMode): Vali
       i += 1;
       continue;
     }
-    if (replaceDepth > 0 && tok.type === "string" && tok.value.length > 4096) {
+    if (replaceDepth > 0 && tok.type === "string" && tok.value.length > 256) {
       throw new LiveError(
         "payload_too_large",
-        "String literal inside REPLACE() exceeds maximum allowed length (4096 characters).",
+        "String literal inside REPLACE() exceeds maximum allowed length (256 characters).",
         413,
       );
     }
@@ -1926,6 +1935,13 @@ export function validateUserSqlQuery(sql: string, mode: SqlValidationMode): Vali
       403,
     );
   }
+  if (hasMultiTableStringAggregate && analysis.tableSourceCount > 1) {
+    throw new LiveError(
+      "forbidden",
+      "Aggregate string/JSON builders (group_concat, json_group_array, json_group_object) are not allowed in multi-table joins.",
+      403,
+    );
+  }
 
   for (const table of analysis.referenced) {
     if (isInternalTableName(table)) {
@@ -1959,5 +1975,6 @@ export function validateUserSqlQuery(sql: string, mode: SqlValidationMode): Vali
     mode,
     tables: analysis.referenced,
     mutatedTables: analysis.mutated,
+    hasReplaceCall: totalReplaceCalls > 0,
   };
 }

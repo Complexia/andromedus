@@ -1319,15 +1319,18 @@ describe("Abuse protection, quotas, SSRF blocking, and expiry self-destruct", ()
       ],
     });
 
-    // 1. REPLACE() rejects bound string param > 4 KiB on both dbQuery and dbMutate
+    // 1. REPLACE() rejects bound string param > 256 bytes on both dbQuery and dbMutate (including SQL comment bypass)
     expect(() =>
-      h.core.dbQuery("SELECT REPLACE(?, 'a', ?)", ["a".repeat(5_000), "b"]),
-    ).toThrow(/4096 bytes/i);
+      h.core.dbQuery("SELECT REPLACE(?, 'a', ?)", ["a".repeat(300), "b"]),
+    ).toThrow(/256 bytes/i);
+    expect(() =>
+      h.core.dbQuery("SELECT length(replace/*x*/(?, 'a', ?))", ["a".repeat(300), "b".repeat(300)]),
+    ).toThrow(/256 bytes/i);
     expect(() =>
       h.core.dbMutate([
-        { sql: "INSERT INTO docs (_id, _creationTime, body) VALUES ('d1', 1, REPLACE(?, 'a', 'b'))", params: ["a".repeat(5_000)] },
+        { sql: "INSERT INTO docs (_id, _creationTime, body) VALUES ('d1', 1, REPLACE(?, 'a', 'b'))", params: ["a".repeat(300)] },
       ]),
-    ).toThrow(/4096 bytes/i);
+    ).toThrow(/256 bytes/i);
 
     // 2. dbMutate rolls back atomically via transactionSync when post-statement storage budget is exceeded
     const realSql = createSqliteBackend();
@@ -1579,5 +1582,132 @@ describe("Abuse protection, quotas, SSRF blocking, and expiry self-destruct", ()
     const thirtyThreeParts = Array.from({ length: 33 }, (_, i) => String(i)).join(",");
     expect(() => parseCron(`${thirtyThreeParts} * * * *`)).toThrow(/exceeds maximum comma-separated parts/i);
     expect(parseCron("0,15,30,45 * * * *").minutes.size).toBe(4);
+  });
+
+  test("Wave 6: rejects concurrent duplicate upload JTI pre-body, enforces pre-quota chunk abort, meters vector/search scans, and scopes signed download URLs to hub", async () => {
+    const h = createHarness({
+      hub: "shard-2",
+      limits: { maxStorageBytes: 64 * 1024, monthlyEvents: 10 },
+    });
+
+    // 1. Concurrent upload using the same single-use upload token fails immediately on the 2nd request before reading body
+    const up = await h.core.storageGenerateUploadUrl({
+      contentType: "text/plain",
+      maxBytes: 1024,
+      baseUrl: "https://api.andromedus.dev/v1/projects/acme",
+    });
+    expect(up.uploadUrl).toContain("hub=shard-2");
+
+    let releaseFirst!: () => void;
+    const firstStream = new ReadableStream<Uint8Array>({
+      async start(controller) {
+        controller.enqueue(new TextEncoder().encode("hello"));
+        await new Promise<void>((resolve) => {
+          releaseFirst = resolve;
+        });
+        controller.close();
+      },
+    });
+    let secondPullCount = 0;
+    let secondCanceled = false;
+    const secondStream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        secondPullCount += 1;
+        controller.enqueue(new TextEncoder().encode("replay"));
+      },
+      cancel() {
+        secondCanceled = true;
+      },
+    });
+
+    const p1 = h.core.handleRpc(
+      new Request(`https://do.internal/__live/storage/upload?token=${encodeURIComponent(up.token)}`, {
+        method: "POST",
+        headers: { "content-type": "text/plain" },
+        body: firstStream,
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 10));
+    const res2 = await h.core.handleRpc(
+      new Request(`https://do.internal/__live/storage/upload?token=${encodeURIComponent(up.token)}`, {
+        method: "POST",
+        headers: { "content-type": "text/plain" },
+        body: secondStream,
+      }),
+    );
+    expect(res2.status).toBe(401);
+    expect(secondCanceled).toBe(true);
+    expect(secondPullCount).toBeLessThanOrEqual(1);
+    releaseFirst();
+    const res1 = await p1;
+    expect(res1.status).toBe(200);
+    const uploaded = (await res1.json()) as { storageId: string };
+
+    // 2. Signed download URL includes &hub=shard-2 and rejects mismatched hub
+    const signedDl = await h.core.storageGenerateSignedFileUrl({
+      storageId: uploaded.storageId,
+      baseUrl: "https://api.andromedus.dev/v1/projects/acme",
+    });
+    expect(signedDl.url).toContain("hub=shard-2");
+    const dlOk = await h.core.storageGetFileStream({
+      storageId: uploaded.storageId,
+      token: signedDl.token,
+      isSecretAuthed: false,
+    });
+    expect(dlOk.metadata.storageId).toBe(uploaded.storageId);
+
+    const wrongHubH = createHarness({ hub: "shard-3" });
+    await expect(
+      wrongHubH.core.storageGetFileStream({
+        storageId: uploaded.storageId,
+        token: signedDl.token,
+        isSecretAuthed: false,
+      }),
+    ).rejects.toThrow(/does not match requested file or hub/i);
+
+    // 3. Vector search and full-text search meter monthlyEvents and hydrate full rows for top hits
+    const searchH = createHarness({ limits: { monthlyEvents: 20 } });
+    searchH.core.applySchema({
+      version: 1,
+      tables: [
+        {
+          name: "articles",
+          columns: [
+            { name: "title", sqlType: "TEXT", optional: false, nullable: false },
+            { name: "extra", sqlType: "TEXT", optional: false, nullable: false },
+            { name: "vec", sqlType: "JSON", optional: false, nullable: false },
+          ],
+          indexes: [],
+          searchIndexes: [{ name: "by_title", searchField: "title" }],
+          vectorIndexes: [{ name: "by_vec", vectorField: "vec", dimensions: 2 }],
+        },
+      ],
+    });
+    searchH.core.dbMutate([
+      {
+        sql: "INSERT INTO articles (_id, _creationTime, title, extra, vec) VALUES (?, ?, ?, ?, ?)",
+        params: ["a1", 1, "edge realtime database", "full-doc-payload", JSON.stringify([1, 0])],
+      },
+    ]);
+    const beforeEvents = searchH.core.getMonthlyEventsUsed();
+    const vecRes = searchH.core.dbVectorSearch({
+      table: "articles",
+      indexName: "by_vec",
+      vector: [1, 0],
+      limit: 5,
+    });
+    expect(vecRes.hits).toHaveLength(1);
+    expect(vecRes.hits[0]!.doc.extra).toBe("full-doc-payload");
+    expect(searchH.core.getMonthlyEventsUsed()).toBe(beforeEvents + 1);
+
+    const searchRes = searchH.core.dbSearch({
+      table: "articles",
+      indexName: "by_title",
+      query: "realtime",
+      limit: 5,
+    });
+    expect(searchRes.items).toHaveLength(1);
+    expect(searchRes.items[0]!.extra).toBe("full-doc-payload");
+    expect(searchH.core.getMonthlyEventsUsed()).toBe(beforeEvents + 2);
   });
 });

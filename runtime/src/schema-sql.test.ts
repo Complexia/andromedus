@@ -846,4 +846,34 @@ describe("Phase 4: Schema compatibility validation, search/vector DDL, vector si
     expectLiveError(() => validateUserSqlQuery(`SELECT CONCAT(${manyConcatArgs})`, "read"), "forbidden");
     expectLiveError(() => validateUserSqlQuery(`SELECT CONCAT_WS('-', ${manyConcatArgs})`, "read"), "forbidden");
   });
+
+  test("Wave 6: tracks hasReplaceCall through SQL comments, caps REPLACE literals at 256 chars, and blocks multi-table group_concat/json_group_* Cartesian bombs", () => {
+    const commented = validateUserSqlQuery("SELECT length(replace/*x*/(?, 'a', ?))", "read");
+    expect(commented.hasReplaceCall).toBe(true);
+    expect(validateUserSqlQuery("SELECT title FROM todos", "read").hasReplaceCall).toBe(false);
+
+    // Literal > 256 chars inside REPLACE() blocked
+    expectLiveError(
+      () => validateUserSqlQuery(`SELECT REPLACE(title, 'a', '${"b".repeat(300)}') FROM todos`, "read"),
+      "payload_too_large",
+    );
+
+    // Single-table group_concat / json_group_array still allowed
+    expect(validateUserSqlQuery("SELECT group_concat(title) FROM todos", "read").tables).toEqual(["todos"]);
+    expect(validateUserSqlQuery("SELECT json_group_array(title) FROM todos", "read").tables).toEqual(["todos"]);
+
+    // Multi-table Cartesian aggregate bombs blocked
+    expectLiveError(
+      () => validateUserSqlQuery("SELECT length(group_concat(a.title)) FROM todos a, todos b", "read"),
+      "forbidden",
+    );
+    expectLiveError(
+      () => validateUserSqlQuery("SELECT json_group_array(a.title) FROM todos a JOIN todos b ON 1=1", "read"),
+      "forbidden",
+    );
+    expectLiveError(
+      () => validateUserSqlQuery("SELECT json_group_object(a._id, b.title) FROM todos a, todos b", "read"),
+      "forbidden",
+    );
+  });
 });

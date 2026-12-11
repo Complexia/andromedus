@@ -148,11 +148,20 @@ const MAX_SINGLE_UPLOAD_BYTES = 50 * 1024 * 1024;
 const projectRateWindows = new Map<string, { windowStart: number; count: number }>();
 const unknownSlugRateWindows = new Map<string, { windowStart: number; count: number }>();
 const publicDownloadRateWindows = new Map<string, { windowStart: number; count: number }>();
+const publicDownloadProjectWindows = new Map<string, { windowStart: number; count: number }>();
+
+const PUBLIC_DOWNLOAD_PROJECT_LIMITS_PER_MIN: Record<string, number> = {
+  sandbox: 600,
+  free: 1_200,
+  pro: 12_000,
+  scale: 60_000,
+};
 
 export function resetProjectRateLimits(): void {
   projectRateWindows.clear();
   unknownSlugRateWindows.clear();
   publicDownloadRateWindows.clear();
+  publicDownloadProjectWindows.clear();
 }
 
 function evictRateWindowMap(
@@ -272,23 +281,49 @@ function recordUnknownSlugMiss(clientIp: string, nowMs: number): void {
 }
 
 function checkPublicDownloadRateLimit(
-  projectId: string,
+  project: LiveProjectConfig,
   clientIp: string,
   nowMs: number,
-): { allowed: true } | { allowed: false; limit: number; retryAfterSeconds: number } {
-  const key = `${projectId}:${clientIp}`;
+): { allowed: true } | { allowed: false; limit: number; scope: "ip" | "project"; retryAfterSeconds: number } {
+  const key = `${project.id}:${clientIp}`;
   const existing = publicDownloadRateWindows.get(key);
   if (!existing || nowMs - existing.windowStart >= RATE_LIMIT_WINDOW_MS) {
     evictRateWindowMap(publicDownloadRateWindows, key, nowMs);
     publicDownloadRateWindows.set(key, { windowStart: nowMs, count: 1 });
+  } else if (existing.count >= PUBLIC_DOWNLOAD_LIMIT_PER_MIN) {
+    const retryAfterSeconds = Math.max(1, Math.ceil((existing.windowStart + RATE_LIMIT_WINDOW_MS - nowMs) / 1000));
+    return { allowed: false, limit: PUBLIC_DOWNLOAD_LIMIT_PER_MIN, scope: "ip", retryAfterSeconds };
+  } else {
+    existing.count += 1;
+  }
+
+  const bucketKey = project.isAnonymous ? "sandbox" : project.tier;
+  const projectLimit = PUBLIC_DOWNLOAD_PROJECT_LIMITS_PER_MIN[bucketKey] ?? 1_200;
+  const existingProj = publicDownloadProjectWindows.get(project.id);
+  if (!existingProj || nowMs - existingProj.windowStart >= RATE_LIMIT_WINDOW_MS) {
+    evictRateWindowMap(publicDownloadProjectWindows, project.id, nowMs);
+    publicDownloadProjectWindows.set(project.id, { windowStart: nowMs, count: 1 });
     return { allowed: true };
   }
-  if (existing.count >= PUBLIC_DOWNLOAD_LIMIT_PER_MIN) {
-    const retryAfterSeconds = Math.max(1, Math.ceil((existing.windowStart + RATE_LIMIT_WINDOW_MS - nowMs) / 1000));
-    return { allowed: false, limit: PUBLIC_DOWNLOAD_LIMIT_PER_MIN, retryAfterSeconds };
+  if (existingProj.count >= projectLimit) {
+    const retryAfterSeconds = Math.max(1, Math.ceil((existingProj.windowStart + RATE_LIMIT_WINDOW_MS - nowMs) / 1000));
+    return { allowed: false, limit: projectLimit, scope: "project", retryAfterSeconds };
   }
-  existing.count += 1;
+  existingProj.count += 1;
   return { allowed: true };
+}
+
+function buildSanitizedDownloadSearch(url: URL): string {
+  const allowedKeys = ["token", "hub", "shardKey", "download"] as const;
+  const clean = new URLSearchParams();
+  for (const key of allowedKeys) {
+    const value = url.searchParams.get(key);
+    if (value !== null) {
+      clean.set(key, value);
+    }
+  }
+  const serialized = clean.toString();
+  return serialized ? `?${serialized}` : "";
 }
 
 function checkProjectRateLimit(
@@ -597,6 +632,16 @@ const INTERNAL_DASHBOARD_POST_EXACT = new Set([
   "/schema/apply",
   "/manifest",
   "/snapshots/create",
+  "/snapshots/restore",
+  "/queues/dlq/replay",
+  "/queues/dlq/replay-all",
+  "/queues/dlq/purge",
+  "/jobs/cancel",
+  "/jobs/list",
+  "/workflows/pause",
+  "/workflows/resume",
+  "/workflows/terminate",
+  "/workflows/event",
   "/db/query",
   "/db/mutate",
   "/db/search",
@@ -634,10 +679,73 @@ const READ_ONLY_INTERNAL_POST_ROUTES = new Set([
   "/db/query",
   "/db/search",
   "/db/vector-search",
+  "/jobs/list",
   "/obs/usage",
   "/obs/queues",
   "/obs/logs",
 ]);
+
+function resolveInternalDashboardHub(
+  subpath: string,
+  url: URL,
+  body: Record<string, unknown> | undefined,
+  project: LiveProjectConfig,
+): string {
+  const explicitHub = url.searchParams.get("hub") ?? (typeof body?.hub === "string" ? body.hub : undefined);
+  const explicitShardKey =
+    url.searchParams.get("shardKey") ?? (typeof body?.shardKey === "string" ? body.shardKey : undefined);
+  if (explicitHub || explicitShardKey) {
+    return resolveHubName({
+      hub: explicitHub,
+      shardKey: explicitShardKey,
+      shardConfig: project.shardConfig,
+      maxShards: project.limits.maxShards,
+    });
+  }
+
+  // Match public API bounded shard routing for queue and workflow operations
+  const restQueueMatch = /^\/queues\/([^/]+)\/dlq(?:\/(?:replay|purge))?$/.exec(subpath);
+  if (restQueueMatch) {
+    const queueName = validateQueueName(decodePathParamOrThrow(restQueueMatch[1]!));
+    return resolveBoundedHubForKey(`queue:${queueName}`, project.limits.maxShards);
+  }
+  if (subpath.startsWith("/queues/dlq/")) {
+    const rawQueue = url.searchParams.get("queue") ?? (typeof body?.queue === "string" ? body.queue : undefined);
+    if (rawQueue && rawQueue.trim()) {
+      const queueName = validateQueueName(rawQueue);
+      return resolveBoundedHubForKey(`queue:${queueName}`, project.limits.maxShards);
+    }
+  }
+
+  const restWfMatch = /^\/workflows\/([^/]+)(?:\/(?:pause|resume|terminate|events))?$/.exec(subpath);
+  if (restWfMatch && !["pause", "resume", "terminate", "event"].includes(restWfMatch[1]!)) {
+    const workflowId = validateWorkflowId(decodePathParamOrThrow(restWfMatch[1]!));
+    return resolveBoundedHubForKey(`wf:${workflowId}`, project.limits.maxShards);
+  }
+  if (
+    subpath === "/workflows/pause" ||
+    subpath === "/workflows/resume" ||
+    subpath === "/workflows/terminate" ||
+    subpath === "/workflows/event"
+  ) {
+    const rawId =
+      url.searchParams.get("id") ??
+      url.searchParams.get("workflowId") ??
+      (typeof body?.id === "string" ? body.id : undefined) ??
+      (typeof body?.workflowId === "string" ? body.workflowId : undefined);
+    if (rawId && rawId.trim()) {
+      const workflowId = validateWorkflowId(rawId);
+      return resolveBoundedHubForKey(`wf:${workflowId}`, project.limits.maxShards);
+    }
+  }
+
+  return resolveHubName({
+    hub: undefined,
+    shardKey: undefined,
+    shardConfig: project.shardConfig,
+    maxShards: project.limits.maxShards,
+  });
+}
 
 function isMutatingInternalProxyRequest(method: string, subpath: string): boolean {
   if (method === "GET" || method === "HEAD" || method === "OPTIONS") return false;
@@ -710,27 +818,38 @@ async function handleInternalProjectProxy(
 
     if (request.method === "POST") {
       const body = await readOptionalJsonObject(request);
-      const hub = resolveHubName({
-        hub: url.searchParams.get("hub") ?? (typeof body.hub === "string" ? body.hub : undefined),
-        shardKey: url.searchParams.get("shardKey") ?? (typeof body.shardKey === "string" ? body.shardKey : undefined),
-        shardConfig: project.shardConfig,
-        maxShards: project.limits.maxShards,
-      });
+      const explicitHub = url.searchParams.get("hub") ?? (typeof body.hub === "string" ? body.hub : undefined);
+      const explicitShardKey =
+        url.searchParams.get("shardKey") ?? (typeof body.shardKey === "string" ? body.shardKey : undefined);
+      const hub = resolveInternalDashboardHub(subpath, url, body, project);
       const payload =
         /^\/storage\/files\/[^/]+\/url$/.test(subpath) && typeof body.baseUrl !== "string"
           ? { ...body, baseUrl: `${url.origin}/v1/projects/${encodeURIComponent(project.slug)}` }
           : body;
-      return await forwardRpc(env, project, hub, "POST", `/__live${subpath}${url.search}`, payload, secretHeaders);
+      const res = await forwardRpc(env, project, hub, "POST", `/__live${subpath}${url.search}`, payload, secretHeaders);
+      if (!explicitHub && !explicitShardKey && hub !== "global") {
+        if (res.status === 404) {
+          return await forwardRpc(env, project, "global", "POST", `/__live${subpath}${url.search}`, payload, secretHeaders);
+        }
+        if (res.status === 200 && subpath.includes("/dlq/")) {
+          const clone = await res.clone().json().catch(() => null) as { ok?: boolean; replayed?: number; purged?: number } | null;
+          if (clone && (clone.ok === false || (clone.replayed === 0 && clone.purged === undefined) || clone.purged === 0)) {
+            return await forwardRpc(env, project, "global", "POST", `/__live${subpath}${url.search}`, payload, secretHeaders);
+          }
+        }
+      }
+      return res;
     }
 
-    const hub = resolveHubName({
-      hub: url.searchParams.get("hub"),
-      shardKey: url.searchParams.get("shardKey"),
-      shardConfig: project.shardConfig,
-      maxShards: project.limits.maxShards,
-    });
+    const explicitHub = url.searchParams.get("hub");
+    const explicitShardKey = url.searchParams.get("shardKey");
+    const hub = resolveInternalDashboardHub(subpath, url, undefined, project);
     const method = request.method as "GET" | "DELETE";
-    return await forwardRpc(env, project, hub, method, `/__live${subpath}${url.search}`, undefined, secretHeaders);
+    const res = await forwardRpc(env, project, hub, method, `/__live${subpath}${url.search}`, undefined, secretHeaders);
+    if (!explicitHub && !explicitShardKey && hub !== "global" && res.status === 404) {
+      return await forwardRpc(env, project, "global", method, `/__live${subpath}${url.search}`, undefined, secretHeaders);
+    }
+    return res;
   } catch (err) {
     if (err instanceof LiveError) {
       return jsonWithCors({ error: err.code, message: err.message, ...(err.details ?? {}) }, err.status);
@@ -1185,6 +1304,12 @@ export async function handleWorkerFetch(
     if (publicStorageFileMatch && request.method === "GET") {
       const storageId = decodePathParamOrThrow(publicStorageFileMatch[1]!);
       const downloadToken = url.searchParams.get("token")?.trim() || null;
+      const hub = resolveHubName({
+        hub: url.searchParams.get("hub"),
+        shardKey: url.searchParams.get("shardKey"),
+        shardConfig: project.shardConfig,
+        maxShards: project.limits.maxShards,
+      });
       if (matchedServerKey) {
         const dlRateLimited = enforceProjectRateLimit(project, now(), corsHeaders);
         if (dlRateLimited) return dlRateLimited;
@@ -1193,10 +1318,17 @@ export async function handleWorkerFetch(
           kind?: string;
           projectId?: string;
           storageId?: string;
+          hub?: string;
         }>(downloadToken, project.signingSecret, now());
-        if (claims.kind !== "download" || claims.projectId !== project.id || claims.storageId !== storageId) {
+        const expectedHub = claims.hub ?? "global";
+        if (
+          claims.kind !== "download" ||
+          claims.projectId !== project.id ||
+          claims.storageId !== storageId ||
+          expectedHub !== hub
+        ) {
           return jsonWithCors(
-            { error: "unauthorized", message: "Download token does not match requested file." },
+            { error: "unauthorized", message: "Download token does not match requested file or hub." },
             401,
             corsHeaders,
           );
@@ -1204,12 +1336,15 @@ export async function handleWorkerFetch(
         const dlRateLimited = enforceProjectRateLimit(project, now(), corsHeaders);
         if (dlRateLimited) return dlRateLimited;
       } else {
-        const publicRate = checkPublicDownloadRateLimit(project.id, clientIp, now());
+        const publicRate = checkPublicDownloadRateLimit(project, clientIp, now());
         if (!publicRate.allowed) {
           return jsonWithCors(
             {
               error: "limit_exceeded",
-              message: `Public download rate limit exceeded (${publicRate.limit} requests/min per IP). Retry shortly.`,
+              message:
+                publicRate.scope === "project"
+                  ? `Project public download rate limit exceeded (${publicRate.limit} requests/min). Retry shortly.`
+                  : `Public download rate limit exceeded (${publicRate.limit} requests/min per IP). Retry shortly.`,
             },
             429,
             corsHeaders,
@@ -1217,18 +1352,13 @@ export async function handleWorkerFetch(
           );
         }
       }
-      const hub = resolveHubName({
-        hub: url.searchParams.get("hub"),
-        shardKey: url.searchParams.get("shardKey"),
-        shardConfig: project.shardConfig,
-        maxShards: project.limits.maxShards,
-      });
+      const sanitizedSearch = buildSanitizedDownloadSearch(url);
       const res = await forwardRawToHub(
         env,
         project,
         hub,
         "GET",
-        `/__live/storage/files/${encodeURIComponent(storageId)}${url.search}`,
+        `/__live/storage/files/${encodeURIComponent(storageId)}${sanitizedSearch}`,
         request,
         matchedServerKey ? { [INTERNAL_SECRET_AUTHED_HEADER]: "1" } : undefined,
       );

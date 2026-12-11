@@ -3901,4 +3901,206 @@ describe("Edge abuse hardening: bounded sharding, rate limits, sandbox storage c
     expect(cachedAgain?.slug).toBe("good-proj");
     expect(cpCalls).toBe(callsBeforeHit);
   });
+
+  test("Wave 6: restores internal dashboard RPC routes with bounded shard routing, enforces per-project public download rate limit + query stripping, and scopes signed download tokens to hub", async () => {
+    resetProjectRateLimits();
+    invalidateProjectConfig();
+    const nowMs = 1_750_000_000_000;
+    const mockNs = createMockLiveHubNamespace({ now: () => nowMs });
+    const { config: projCfg, serverKey } = await makeProjectConfig({
+      id: "proj_wave6",
+      slug: "wave6-app",
+      tier: "free",
+      isAnonymous: false,
+      limits: {
+        maxConnectionsPerProject: 50,
+        monthlyEvents: 100_000,
+        maxPayloadBytes: 64 * 1024,
+        maxTopicsPerSocket: 32,
+        maxRingEventsPerTopic: 100,
+        maxPendingJobs: 250,
+        maxShards: 4,
+        maxStorageBytes: 1024 * 1024,
+      },
+      shardConfig: { strategy: "auto", shardCount: 4 },
+    });
+    const { config: sandboxCfg, serverKey: sbServerKey } = await makeProjectConfig({
+      id: "proj_wave6_sb",
+      slug: "wave6-sb",
+      tier: "free",
+      isAnonymous: true,
+      limits: {
+        maxConnectionsPerProject: 15,
+        monthlyEvents: 25_000,
+        maxPayloadBytes: 32 * 1024,
+        maxTopicsPerSocket: 16,
+        maxRingEventsPerTopic: 50,
+        maxPendingJobs: 25,
+        maxShards: 1,
+        maxStorageBytes: 1024 * 1024,
+      },
+      shardConfig: { strategy: "manual", shardCount: 1 },
+    });
+
+    const env: LiveEnv = {
+      LIVE_HUB: mockNs.namespace,
+      LIVE_DOMAIN: "api.andromedus.dev",
+      DURANGO_CONTROL_PLANE_SECRET: "cp_wave6_sec",
+      DURANGO_LIVE_STATIC_PROJECTS_JSON: JSON.stringify([projCfg, sandboxCfg]),
+    };
+
+    // 1. H3: Internal dashboard RPC routes (/snapshots/restore, /queues/dlq/*, /jobs/cancel, /jobs/list, /workflows/*) are allowlisted and route to bounded shards
+    const wfCreate = await handleWorkerFetch(
+      new Request("https://api.andromedus.dev/v1/projects/wave6-app/workflows/create", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${serverKey}`, "content-type": "application/json" },
+        body: JSON.stringify({ id: "wf-shard-test", name: "demo", params: {} }),
+      }),
+      env,
+      { now: () => nowMs },
+    );
+    expect(wfCreate.status).toBe(200);
+
+    // Pause and resume via RPC paths on internal dashboard proxy (without passing ?hub=) -> routes to wf:wf-shard-test bounded shard!
+    const pauseRes = await handleWorkerFetch(
+      new Request("https://api.andromedus.dev/v1/internal/projects/wave6-app/workflows/pause", {
+        method: "POST",
+        headers: { "x-control-plane-secret": "cp_wave6_sec", "content-type": "application/json" },
+        body: JSON.stringify({ id: "wf-shard-test" }),
+      }),
+      env,
+      { now: () => nowMs },
+    );
+    expect(pauseRes.status).toBe(200);
+
+    const resumeRes = await handleWorkerFetch(
+      new Request("https://api.andromedus.dev/v1/internal/projects/wave6-app/workflows/resume", {
+        method: "POST",
+        headers: { "x-control-plane-secret": "cp_wave6_sec", "content-type": "application/json" },
+        body: JSON.stringify({ id: "wf-shard-test" }),
+      }),
+      env,
+      { now: () => nowMs },
+    );
+    expect(resumeRes.status).toBe(200);
+
+    const jobsListRes = await handleWorkerFetch(
+      new Request("https://api.andromedus.dev/v1/internal/projects/wave6-app/jobs/list", {
+        method: "POST",
+        headers: { "x-control-plane-secret": "cp_wave6_sec", "content-type": "application/json" },
+        body: JSON.stringify({}),
+      }),
+      env,
+      { now: () => nowMs },
+    );
+    expect(jobsListRes.status).toBe(200);
+
+    const snapCreate = await handleWorkerFetch(
+      new Request("https://api.andromedus.dev/v1/internal/projects/wave6-app/snapshots/create", {
+        method: "POST",
+        headers: { "x-control-plane-secret": "cp_wave6_sec", "content-type": "application/json" },
+        body: JSON.stringify({ label: "v1" }),
+      }),
+      env,
+      { now: () => nowMs },
+    );
+    expect(snapCreate.status).toBe(200);
+    const snapJson = (await snapCreate.json()) as { id: string };
+
+    const snapRestore = await handleWorkerFetch(
+      new Request("https://api.andromedus.dev/v1/internal/projects/wave6-app/snapshots/restore", {
+        method: "POST",
+        headers: { "x-control-plane-secret": "cp_wave6_sec", "content-type": "application/json" },
+        body: JSON.stringify({ snapshotId: snapJson.id }),
+      }),
+      env,
+      { now: () => nowMs },
+    );
+    expect(snapRestore.status).toBe(200);
+
+    // 2. M3: Sharded signed download URL includes &hub=shard-1 and rejects mismatched hub at Worker edge
+    const shardUp = await handleWorkerFetch(
+      new Request("https://api.andromedus.dev/v1/projects/wave6-app/storage/upload?hub=shard-1", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${serverKey}`, "content-type": "text/plain" },
+        body: "sharded-secret-file",
+      }),
+      env,
+      { now: () => nowMs },
+    );
+    expect(shardUp.status).toBe(200);
+    const shardFile = (await shardUp.json()) as { storageId: string };
+
+    const signedUrlRes = await handleWorkerFetch(
+      new Request(`https://api.andromedus.dev/v1/projects/wave6-app/storage/files/${shardFile.storageId}/url?hub=shard-1`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${serverKey}`, "content-type": "application/json" },
+        body: JSON.stringify({}),
+      }),
+      env,
+      { now: () => nowMs },
+    );
+    expect(signedUrlRes.status).toBe(200);
+    const signedUrlJson = (await signedUrlRes.json()) as { url: string; token: string };
+    expect(signedUrlJson.url).toContain("hub=shard-1");
+
+    // Downloading on the correct shard succeeds
+    const dlRightShard = await handleWorkerFetch(new Request(signedUrlJson.url), env, { now: () => nowMs });
+    expect(dlRightShard.status).toBe(200);
+    expect(await dlRightShard.text()).toBe("sharded-secret-file");
+
+    // Replaying token against a different shard is rejected at edge with 401
+    const dlWrongShard = await handleWorkerFetch(
+      new Request(
+        `https://api.andromedus.dev/v1/projects/wave6-app/storage/files/${shardFile.storageId}?token=${encodeURIComponent(signedUrlJson.token)}&hub=shard-2`,
+      ),
+      env,
+      { now: () => nowMs },
+    );
+    expect(dlWrongShard.status).toBe(401);
+
+    // 3. M2: Per-project public download rate limit stops distributed multi-IP abuse without starving authed traffic
+    const pubUp = await handleWorkerFetch(
+      new Request("https://api.andromedus.dev/v1/projects/wave6-sb/storage/upload?access=public", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${sbServerKey}`, "content-type": "text/plain" },
+        body: "public-asset",
+      }),
+      env,
+      { now: () => nowMs },
+    );
+    expect(pubUp.status).toBe(200);
+    const pubFile = (await pubUp.json()) as { storageId: string };
+
+    // 600 hits across 6 distinct IPs (100/IP < 300/IP limit) exhausts the 600/min sandbox per-project public download bucket
+    for (let i = 0; i < 600; i++) {
+      const ip = `203.0.113.${(i % 6) + 1}`;
+      const r = await handleWorkerFetch(
+        new Request(`https://api.andromedus.dev/v1/projects/wave6-sb/storage/files/${pubFile.storageId}?r=${i}`, {
+          headers: { "cf-connecting-ip": ip },
+        }),
+        env,
+        { now: () => nowMs },
+      );
+      expect(r.status).toBe(200);
+    }
+    const blockedPub = await handleWorkerFetch(
+      new Request(`https://api.andromedus.dev/v1/projects/wave6-sb/storage/files/${pubFile.storageId}?r=601`, {
+        headers: { "cf-connecting-ip": "203.0.113.99" },
+      }),
+      env,
+      { now: () => nowMs },
+    );
+    expect(blockedPub.status).toBe(429);
+
+    // Authenticated server API on the same sandbox is completely unaffected by the public download flood!
+    const authedStats = await handleWorkerFetch(
+      new Request("https://api.andromedus.dev/v1/projects/wave6-sb/stats", {
+        headers: { Authorization: `Bearer ${sbServerKey}` },
+      }),
+      env,
+      { now: () => nowMs },
+    );
+    expect(authedStats.status).toBe(200);
+  });
 });

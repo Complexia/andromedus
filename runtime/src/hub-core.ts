@@ -140,8 +140,8 @@ const OUTBOUND_WEBHOOK_TIMEOUT_MS = 10_000;
 const MAX_QUEUE_WEBHOOK_RESPONSE_BYTES = 64 * 1024;
 const MAX_DB_QUERY_ROWS = 5_000;
 export const MAX_DB_QUERY_RESULT_BYTES = 4 * 1024 * 1024;
-const MAX_SQL_REPLACE_PARAM_BYTES = 4 * 1024;
-const SQL_REPLACE_CALL_RE = /\breplace["`\]]?\s*\(/i;
+const MAX_SQL_REPLACE_PARAM_BYTES = 256;
+const MAX_IN_FLIGHT_UPLOAD_BODY_BYTES = 48 * 1024 * 1024;
 const SNAPSHOT_PAGE_ROWS = 250;
 const MAX_WS_REPLAY_BATCH = 200;
 
@@ -1317,6 +1317,8 @@ export class StandaloneLiveHubCore {
   private activeLogMeta: { userId?: string | null; impersonated?: boolean } | null = null;
   private readonly wsMsgWindows = new Map<string, { windowStart: number; count: number }>();
   private readonly inFlightStorageBytes = new Map<string, number>();
+  private inFlightUploadBodyBytes = 0;
+  private readonly inFlightUploadJtis = new Set<string>();
   private inFlightMultipartCreates = 0;
 
   constructor(deps: StandaloneHubCoreDeps) {
@@ -5840,6 +5842,8 @@ export class StandaloneLiveHubCore {
       return { items: [], engine: "token" };
     }
 
+    this.consumeMonthlyEvents(1);
+
     const ftsName = ftsTableName(tableSpec.name, searchIndex.name);
     const ftsFilter = this.buildEqualityFilterClauses(tableSpec, input.filter, searchIndex.filterFields, "t");
     const matchExpr = tokens.map((t) => `"${t.replace(/"/g, '""')}"*`).join(" OR ");
@@ -5852,22 +5856,51 @@ export class StandaloneLiveHubCore {
                       WHERE ${whereParts.join(" AND ")}
                       ORDER BY bm25("${ftsName}") ASC, t."_creationTime" DESC
                       LIMIT ?`;
-      const items = this.sql.exec<Record<string, unknown>>(
+      const items = this.execUserSqlBounded(
         ftsSql,
-        matchExpr,
-        ...this.normalizeSqlParams(ftsFilter.params),
+        [matchExpr, ...this.normalizeSqlParams(ftsFilter.params), limit],
         limit,
+        MAX_DB_QUERY_RESULT_BYTES,
       );
       return { items, engine: "fts5" };
-    } catch {
-      // Fallback to pure JS tokenized relevance ranking when FTS5 is unavailable
+    } catch (err) {
+      if (err instanceof LiveError && err.code === "payload_too_large") {
+        throw err;
+      }
+      // Fallback to pure JS tokenized relevance ranking when FTS5 is unavailable.
+      // Project only _id, _creationTime, and searchField within the 4 MiB scan cap, then hydrate top-K full rows.
       const plainFilter = this.buildEqualityFilterClauses(tableSpec, input.filter, searchIndex.filterFields);
       const whereSql = plainFilter.clauses.length > 0 ? `WHERE ${plainFilter.clauses.join(" AND ")}` : "";
-      const candidates = this.sql.exec<Record<string, unknown>>(
-        `SELECT * FROM "${tableSpec.name}" ${whereSql} LIMIT 5000`,
-        ...this.normalizeSqlParams(plainFilter.params),
+      const selectCols = Array.from(new Set(["_id", "_creationTime", searchIndex.searchField]))
+        .map((c) => `"${c}"`)
+        .join(", ");
+      const candidates = this.execUserSqlBounded(
+        `SELECT ${selectCols} FROM "${tableSpec.name}" ${whereSql} LIMIT 5000`,
+        this.normalizeSqlParams(plainFilter.params),
+        5_000,
+        MAX_DB_QUERY_RESULT_BYTES,
       );
-      const items = rankFullTextRows(candidates, searchIndex.searchField, input.query, limit);
+      const ranked = rankFullTextRows(candidates, searchIndex.searchField, input.query, limit);
+      if (ranked.length === 0) {
+        return { items: [], engine: "token" };
+      }
+      const winIds = ranked.map((r) => String(r._id ?? "")).filter((id) => id.length > 0);
+      const fullRows = this.sql.exec<Record<string, unknown>>(
+        `SELECT * FROM "${tableSpec.name}" WHERE "_id" IN (${winIds.map(() => "?").join(", ")})`,
+        ...winIds,
+      );
+      const byId = new Map<string, Record<string, unknown>>();
+      for (const row of fullRows) {
+        byId.set(String(row._id ?? ""), row);
+      }
+      const items: Record<string, unknown>[] = [];
+      for (const hit of ranked) {
+        const id = String(hit._id ?? "");
+        const full = byId.get(id);
+        if (full) {
+          items.push({ ...full, _score: hit._score });
+        }
+      }
       return { items, engine: "token" };
     }
   }
@@ -5932,16 +5965,22 @@ export class StandaloneLiveHubCore {
       );
     }
 
+    this.consumeMonthlyEvents(1);
+
     const filter = this.buildEqualityFilterClauses(tableSpec, input.filter, vectorIndex.filterFields);
     const whereParts = [`"${vectorIndex.vectorField}" IS NOT NULL`, ...filter.clauses];
     const MAX_VECTOR_SCAN_CANDIDATES = 5_000;
-    const candidates = this.sql.exec<Record<string, unknown>>(
-      `SELECT * FROM "${tableSpec.name}" WHERE ${whereParts.join(" AND ")} LIMIT ?`,
-      ...this.normalizeSqlParams(filter.params),
+    const selectCols = Array.from(new Set(["_id", vectorIndex.vectorField]))
+      .map((c) => `"${c}"`)
+      .join(", ");
+    const candidates = this.execUserSqlBounded(
+      `SELECT ${selectCols} FROM "${tableSpec.name}" WHERE ${whereParts.join(" AND ")} LIMIT ?`,
+      [...this.normalizeSqlParams(filter.params), MAX_VECTOR_SCAN_CANDIDATES],
       MAX_VECTOR_SCAN_CANDIDATES,
+      MAX_DB_QUERY_RESULT_BYTES,
     );
 
-    const hits: DbVectorSearchHit[] = [];
+    const scored: Array<{ _id: string; _score: number }> = [];
     for (const row of candidates) {
       const rawVec = row[vectorIndex.vectorField];
       let parsedVec: unknown = rawVec;
@@ -5962,19 +6001,40 @@ export class StandaloneLiveHubCore {
 
       const score = computeVectorSimilarity(input.vector, parsedVec as number[], metric);
       if (minScore !== undefined && score < minScore) continue;
-      hits.push({
+      scored.push({
         _id: String(row._id ?? ""),
         _score: score,
-        doc: row,
       });
     }
 
-    hits.sort((a, b) => {
+    scored.sort((a, b) => {
       if (b._score !== a._score) return b._score - a._score;
       return a._id.localeCompare(b._id);
     });
 
-    return { hits: hits.slice(0, limit) };
+    const topScored = scored.slice(0, limit);
+    if (topScored.length === 0) {
+      return { hits: [] };
+    }
+
+    const topIds = topScored.map((h) => h._id).filter((id) => id.length > 0);
+    const fullRows = this.sql.exec<Record<string, unknown>>(
+      `SELECT * FROM "${tableSpec.name}" WHERE "_id" IN (${topIds.map(() => "?").join(", ")})`,
+      ...topIds,
+    );
+    const byId = new Map<string, Record<string, unknown>>();
+    for (const row of fullRows) {
+      byId.set(String(row._id ?? ""), row);
+    }
+    const hits: DbVectorSearchHit[] = [];
+    for (const item of topScored) {
+      const doc = byId.get(item._id);
+      if (doc) {
+        hits.push({ _id: item._id, _score: item._score, doc });
+      }
+    }
+
+    return { hits };
   }
 
   // -------------------------------------------------------------------------
@@ -6268,6 +6328,7 @@ export class StandaloneLiveHubCore {
     access?: StorageAccess;
     metadata?: Record<string, unknown>;
     ownerId?: string;
+    preReservedId?: string;
   }): Promise<StorageFileMetadata> {
     const fallbackTarget = input?.contentType?.trim() || "storage_upload";
     return this.runWithExecLogAsync(
@@ -6295,6 +6356,7 @@ export class StandaloneLiveHubCore {
     access?: StorageAccess;
     metadata?: Record<string, unknown>;
     ownerId?: string;
+    preReservedId?: string;
   }): Promise<StorageFileMetadata> {
     let resolvedContentType = input.contentType?.trim() || "application/octet-stream";
     let resolvedAccess: StorageAccess = input.access === "public" ? "public" : "private";
@@ -6347,7 +6409,9 @@ export class StandaloneLiveHubCore {
     }
 
     this.consumeMonthlyEvents(1);
-    this.assertStorageQuota(input.bytes.byteLength);
+    this.assertStorageQuota(input.bytes.byteLength, {
+      excludeReservationId: input.preReservedId,
+    });
 
     if (uploadTokenJti) {
       const now = this.now();
@@ -6365,7 +6429,8 @@ export class StandaloneLiveHubCore {
     }
 
     // Reserve incoming bytes synchronously BEFORE any await (sha256 / R2 put) to prevent concurrent quota bypass
-    const reservationId = crypto.randomUUID();
+    const ownsReservation = !input.preReservedId;
+    const reservationId = input.preReservedId ?? crypto.randomUUID();
     this.inFlightStorageBytes.set(reservationId, input.bytes.byteLength);
     try {
       const sha256 = await sha256HexBytes(input.bytes);
@@ -6424,7 +6489,9 @@ export class StandaloneLiveHubCore {
         createdAt,
       };
     } finally {
-      this.inFlightStorageBytes.delete(reservationId);
+      if (ownsReservation) {
+        this.inFlightStorageBytes.delete(reservationId);
+      }
     }
   }
 
@@ -6509,13 +6576,15 @@ export class StandaloneLiveHubCore {
       {
         kind: "download",
         projectId: this.context.projectId,
+        hub: this.context.hub,
         storageId: meta.storageId,
         exp: expiresAt,
       },
       this.context.signingSecret,
     );
     const cleanBase = input.baseUrl ? input.baseUrl.replace(/\/+$/, "") : "";
-    const url = `${cleanBase}/storage/files/${encodeURIComponent(meta.storageId)}?token=${encodeURIComponent(token)}`;
+    const hubQuery = this.context.hub !== "global" ? `&hub=${encodeURIComponent(this.context.hub)}` : "";
+    const url = `${cleanBase}/storage/files/${encodeURIComponent(meta.storageId)}?token=${encodeURIComponent(token)}${hubQuery}`;
     return { url, token, storageId: meta.storageId, expiresAt };
   }
 
@@ -6534,14 +6603,17 @@ export class StandaloneLiveHubCore {
       const claims = await verifyHmacToken<{
         kind?: string;
         projectId?: string;
+        hub?: string;
         storageId?: string;
       }>(input.token, this.context.signingSecret, this.now());
+      const expectedHub = claims.hub ?? "global";
       if (
         claims.kind !== "download" ||
         claims.projectId !== this.context.projectId ||
-        claims.storageId !== cleanId
+        claims.storageId !== cleanId ||
+        expectedHub !== this.context.hub
       ) {
-        throw new LiveError("unauthorized", "Download token does not match requested file.", 401);
+        throw new LiveError("unauthorized", "Download token does not match requested file or hub.", 401);
       }
       tokenVerified = true;
     }
@@ -6604,14 +6676,17 @@ export class StandaloneLiveHubCore {
       const claims = await verifyHmacToken<{
         kind?: string;
         projectId?: string;
+        hub?: string;
         storageId?: string;
       }>(input.token, this.context.signingSecret, this.now());
+      const expectedHub = claims.hub ?? "global";
       if (
         claims.kind !== "download" ||
         claims.projectId !== this.context.projectId ||
-        claims.storageId !== cleanId
+        claims.storageId !== cleanId ||
+        expectedHub !== this.context.hub
       ) {
-        throw new LiveError("unauthorized", "Download token does not match requested file.", 401);
+        throw new LiveError("unauthorized", "Download token does not match requested file or hub.", 401);
       }
       tokenVerified = true;
     }
@@ -6772,6 +6847,7 @@ export class StandaloneLiveHubCore {
     uploadId: string;
     partNumber: number;
     bytes: Uint8Array;
+    preReservedId?: string;
   }): Promise<StorageMultipartPartResult> {
     if (typeof input.uploadId !== "string" || !input.uploadId.trim()) {
       throw new LiveError("invalid", "uploadId must be a non-empty string.");
@@ -6800,10 +6876,12 @@ export class StandaloneLiveHubCore {
     this.assertDatabaseStorageBudget();
     this.assertStorageQuota(input.bytes.byteLength, {
       excludeMultipartPart: { uploadId: mp.upload_id, partNumber: input.partNumber },
+      excludeReservationId: input.preReservedId,
     });
 
     // Reserve incoming bytes synchronously BEFORE any await to close concurrent R2 quota bypass
-    const reservationId = crypto.randomUUID();
+    const ownsReservation = !input.preReservedId;
+    const reservationId = input.preReservedId ?? crypto.randomUUID();
     this.inFlightStorageBytes.set(reservationId, input.bytes.byteLength);
     try {
       let etag: string;
@@ -6868,7 +6946,9 @@ export class StandaloneLiveHubCore {
         sizeBytes: input.bytes.byteLength,
       };
     } finally {
-      this.inFlightStorageBytes.delete(reservationId);
+      if (ownsReservation) {
+        this.inFlightStorageBytes.delete(reservationId);
+      }
     }
   }
 
@@ -7249,8 +7329,8 @@ export class StandaloneLiveHubCore {
     };
   }
 
-  private assertSqlParamsSafeForQuery(sql: string, params: unknown[]): void {
-    if (!SQL_REPLACE_CALL_RE.test(sql)) return;
+  private assertSqlParamsSafeForQuery(hasReplaceCall: boolean, params: unknown[]): void {
+    if (!hasReplaceCall) return;
     for (let i = 0; i < params.length; i++) {
       const p = params[i];
       if (typeof p === "string" && textEncoder.encode(p).byteLength > MAX_SQL_REPLACE_PARAM_BYTES) {
@@ -7328,7 +7408,7 @@ export class StandaloneLiveHubCore {
       () => {
         const validated = validateUserSqlQuery(sql, "read");
         const normalizedParams = this.normalizeSqlParams(params);
-        this.assertSqlParamsSafeForQuery(validated.sql, normalizedParams);
+        this.assertSqlParamsSafeForQuery(validated.hasReplaceCall, normalizedParams);
         try {
           const rows = this.execUserSqlBounded(validated.sql, normalizedParams, MAX_DB_QUERY_ROWS);
           return { rows, tables: validated.tables };
@@ -7834,7 +7914,7 @@ export class StandaloneLiveHubCore {
       }
       const validated = validateUserSqlQuery(entry.sql, "write");
       const params = this.normalizeSqlParams(entry.params);
-      this.assertSqlParamsSafeForQuery(validated.sql, params);
+      this.assertSqlParamsSafeForQuery(validated.hasReplaceCall, params);
       estimatedIncomingBytes += validated.sql.length;
       for (const p of params) {
         if (typeof p === "string") estimatedIncomingBytes += p.length;
@@ -8664,7 +8744,11 @@ export class StandaloneLiveHubCore {
     }
   }
 
-  private async readBoundedBytes(request: Request, maxBytes: number): Promise<Uint8Array> {
+  private async readBoundedBytes(
+    request: Request,
+    maxBytes: number,
+    onChunk?: (chunkBytes: number, totalBytes: number) => void,
+  ): Promise<Uint8Array> {
     const contentLength = request.headers.get("content-length");
     let expectedLength: number | null = null;
     if (contentLength) {
@@ -8706,6 +8790,15 @@ export class StandaloneLiveHubCore {
               `Request body exceeds maximum allowed size (${maxBytes} bytes).`,
               413,
             );
+          }
+          if (onChunk) {
+            try {
+              onChunk(value.byteLength, total);
+            } catch (err) {
+              await reader.cancel().catch(() => {});
+              if (overflowChunks) overflowChunks.length = 0;
+              throw err;
+            }
           }
           if (!overflowChunks && offset + value.byteLength <= target.byteLength) {
             target.set(value, offset);
@@ -8751,6 +8844,15 @@ export class StandaloneLiveHubCore {
             413,
           );
         }
+        if (onChunk) {
+          try {
+            onChunk(value.byteLength, total);
+          } catch (err) {
+            await reader.cancel().catch(() => {});
+            chunks.length = 0;
+            throw err;
+          }
+        }
         chunks.push(value);
       }
     } finally {
@@ -8771,6 +8873,78 @@ export class StandaloneLiveHubCore {
     }
     chunks.length = 0;
     return combined;
+  }
+
+  private async readUploadBytesWithGuards(
+    request: Request,
+    maxBytes: number,
+    options?: {
+      excludeMultipartPart?: { uploadId: string; partNumber: number };
+    },
+  ): Promise<{ bytes: Uint8Array; reservationId: string; release: () => void }> {
+    const reservationId = crypto.randomUUID();
+    let reservedBytes = 0;
+    let released = false;
+    const release = () => {
+      if (released) return;
+      released = true;
+      if (reservedBytes > 0) {
+        this.inFlightUploadBodyBytes = Math.max(0, this.inFlightUploadBodyBytes - reservedBytes);
+        reservedBytes = 0;
+      }
+      this.inFlightStorageBytes.delete(reservationId);
+    };
+
+    const reserveTo = (nextTotal: number) => {
+      if (nextTotal <= reservedBytes) return;
+      const delta = nextTotal - reservedBytes;
+      if (this.inFlightUploadBodyBytes + delta > MAX_IN_FLIGHT_UPLOAD_BODY_BYTES) {
+        throw new LiveError(
+          "unavailable",
+          "Too many concurrent upload bytes in flight for this hub. Retry shortly.",
+          503,
+        );
+      }
+      this.assertStorageQuota(nextTotal, {
+        ...options,
+        excludeReservationId: reservationId,
+      });
+      this.inFlightUploadBodyBytes += delta;
+      reservedBytes = nextTotal;
+      this.inFlightStorageBytes.set(reservationId, nextTotal);
+    };
+
+    try {
+      const contentLengthHeader = request.headers.get("content-length");
+      if (contentLengthHeader) {
+        const parsed = Number(contentLengthHeader);
+        if (Number.isFinite(parsed) && parsed > 0) {
+          if (parsed > maxBytes) {
+            await request.body?.cancel().catch(() => {});
+            throw new LiveError(
+              "payload_too_large",
+              `Request body (${parsed} bytes) exceeds maximum allowed size (${maxBytes} bytes).`,
+              413,
+            );
+          }
+          reserveTo(Math.floor(parsed));
+        }
+      }
+      const bytes = await this.readBoundedBytes(request, maxBytes, (_chunkBytes, totalBytes) => {
+        reserveTo(totalBytes);
+      });
+      // Reconcile actual byte count if Content-Length overestimated
+      if (bytes.byteLength < reservedBytes) {
+        const diff = reservedBytes - bytes.byteLength;
+        this.inFlightUploadBodyBytes = Math.max(0, this.inFlightUploadBodyBytes - diff);
+        reservedBytes = bytes.byteLength;
+        this.inFlightStorageBytes.set(reservationId, bytes.byteLength);
+      }
+      return { bytes, reservationId, release };
+    } catch (err) {
+      release();
+      throw err;
+    }
   }
 
   private async readJsonBody<T>(request: Request, fallback?: T): Promise<T> {
@@ -9065,6 +9239,7 @@ export class StandaloneLiveHubCore {
         const accessParam = url.searchParams.get("access");
         const ownerIdParam = url.searchParams.get("ownerId") ?? undefined;
         let maxUploadBytes = Math.min(50 * 1024 * 1024, this.context.limits.maxStorageBytes);
+        let claimedJti: string | null = null;
         if (token) {
           const claims = await this.verifyUploadTokenClaims(token);
           if (typeof claims.maxBytes === "number" && claims.maxBytes > 0) {
@@ -9082,17 +9257,36 @@ export class StandaloneLiveHubCore {
               `Upload Content-Type ${JSON.stringify(reqContentType)} does not match signed Content-Type ${JSON.stringify(claims.contentType)}.`,
             );
           }
+          if (claims.jti) {
+            if (this.inFlightUploadJtis.has(claims.jti)) {
+              await request.body?.cancel().catch(() => {});
+              throw new LiveError("unauthorized", "Upload token is already being used.", 401);
+            }
+            this.inFlightUploadJtis.add(claims.jti);
+            claimedJti = claims.jti;
+          }
         }
-        const bytes = await this.readBoundedBytes(request, maxUploadBytes);
-        const file = await this.storageHandleSignedUpload({
-          token,
-          isSecretAuthed,
-          bytes,
-          contentType: request.headers.get("content-type"),
-          access: accessParam === "public" ? "public" : "private",
-          ownerId: ownerIdParam,
-        });
-        return jsonResponse(file, 200);
+        try {
+          const guarded = await this.readUploadBytesWithGuards(request, maxUploadBytes);
+          try {
+            const file = await this.storageHandleSignedUpload({
+              token,
+              isSecretAuthed,
+              bytes: guarded.bytes,
+              contentType: request.headers.get("content-type"),
+              access: accessParam === "public" ? "public" : "private",
+              ownerId: ownerIdParam,
+              preReservedId: guarded.reservationId,
+            });
+            return jsonResponse(file, 200);
+          } finally {
+            guarded.release();
+          }
+        } finally {
+          if (claimedJti) {
+            this.inFlightUploadJtis.delete(claimedJti);
+          }
+        }
       }
       if (pathname === "/__live/storage/files" && request.method === "GET") {
         const limitParam = url.searchParams.get("limit");
@@ -9119,9 +9313,34 @@ export class StandaloneLiveHubCore {
       if (multipartPartMatch && request.method === "PUT") {
         const uploadId = safeDecodePathSegment(multipartPartMatch[1]!);
         const partNumber = Number(multipartPartMatch[2]);
+        const mp = this.sql.exec<{ upload_id: string; expires_at: number }>(
+          `SELECT upload_id, expires_at FROM _live_storage_multiparts WHERE upload_id = ?`,
+          uploadId.trim(),
+        )[0];
+        if (!mp) {
+          await request.body?.cancel().catch(() => {});
+          throw new LiveError("not_found", `Multipart upload ${JSON.stringify(uploadId)} not found.`, 404);
+        }
+        if (mp.expires_at <= this.now()) {
+          await request.body?.cancel().catch(() => {});
+          throw new LiveError("invalid", `Multipart upload ${JSON.stringify(uploadId)} has expired.`);
+        }
         const maxPartBytes = Math.min(50 * 1024 * 1024, this.context.limits.maxStorageBytes);
-        const bytes = await this.readBoundedBytes(request, maxPartBytes);
-        return jsonResponse(await this.storageUploadMultipartPart({ uploadId, partNumber, bytes }));
+        const guarded = await this.readUploadBytesWithGuards(request, maxPartBytes, {
+          excludeMultipartPart: { uploadId: mp.upload_id, partNumber },
+        });
+        try {
+          return jsonResponse(
+            await this.storageUploadMultipartPart({
+              uploadId,
+              partNumber,
+              bytes: guarded.bytes,
+              preReservedId: guarded.reservationId,
+            }),
+          );
+        } finally {
+          guarded.release();
+        }
       }
 
       const multipartCompleteMatch = /^\/__live\/storage\/multipart\/([^/]+)\/complete$/.exec(pathname);
