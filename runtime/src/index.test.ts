@@ -3511,4 +3511,47 @@ describe("Edge abuse hardening: bounded sharding, rate limits, sandbox storage c
     const inst = mockNs.getInstance("proj:proj_wave3:hub:global");
     expect(inst.core.getRuntimeContext().status).toBe("suspended");
   });
+
+  test("collapses IPv6 /64 subnet addresses into one bucket for unknown-slug rate limiting", async () => {
+    resetProjectRateLimits();
+    const mockNs = createMockLiveHubNamespace();
+    const env: LiveEnv = {
+      LIVE_HUB: mockNs.namespace,
+      LIVE_DOMAIN: "api.andromedus.dev",
+      DURANGO_LIVE_STATIC_PROJECTS_JSON: "[]",
+    };
+    const nowMs = 1_750_000_000_000;
+
+    // 60 unknown-slug hits from 60 different lower-64-bit IPv6 addresses in the same /64
+    for (let i = 0; i < 60; i += 1) {
+      const res = await handleWorkerFetch(
+        new Request(`https://api.andromedus.dev/v1/projects/missing-${i}/stats`, {
+          headers: { "cf-connecting-ip": `2001:db8:cafe:1234::${(i + 1).toString(16)}` },
+        }),
+        env,
+        { now: () => nowMs },
+      );
+      expect(res.status).toBe(404);
+    }
+
+    // 61st hit from yet another host in the same /64 is rate-limited
+    const blocked = await handleWorkerFetch(
+      new Request("https://api.andromedus.dev/v1/projects/missing-61/stats", {
+        headers: { "cf-connecting-ip": "2001:db8:cafe:1234:ffff:eeee:dddd:cccc" },
+      }),
+      env,
+      { now: () => nowMs },
+    );
+    expect(blocked.status).toBe(429);
+
+    // A different /64 subnet is unaffected
+    const otherSubnet = await handleWorkerFetch(
+      new Request("https://api.andromedus.dev/v1/projects/missing-other/stats", {
+        headers: { "cf-connecting-ip": "2001:db8:cafe:9999::1" },
+      }),
+      env,
+      { now: () => nowMs },
+    );
+    expect(otherSubnet.status).toBe(404);
+  });
 });

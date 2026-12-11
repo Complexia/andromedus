@@ -135,15 +135,70 @@ function maxJsonBytesForProject(project?: LiveProjectConfig): number {
   return Math.min(MAX_JSON_BODY_CEILING_BYTES, Math.max(256 * 1024, project.limits.maxPayloadBytes * 4));
 }
 
+function normalizeEdgeIpForRateLimit(raw: string): string {
+  let value = raw.trim().toLowerCase();
+  if (!value) return "unknown";
+  if (value.startsWith("[")) {
+    const close = value.indexOf("]");
+    if (close > 1) value = value.slice(1, close);
+  }
+  const zoneIdx = value.indexOf("%");
+  if (zoneIdx !== -1) value = value.slice(0, zoneIdx);
+  value = value.replace(/^::ffff:(?=(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?$)/, "");
+  const ipv4Port = /^((?:\d{1,3}\.){3}\d{1,3}):\d+$/.exec(value);
+  if (ipv4Port) value = ipv4Port[1]!;
+  if (/^(?:\d{1,3}\.){3}\d{1,3}$/.test(value)) {
+    return `v4:${value}`;
+  }
+  if (value.includes(":")) {
+    let addr = value;
+    const lastColon = addr.lastIndexOf(":");
+    if (lastColon !== -1 && addr.slice(lastColon + 1).includes(".")) {
+      const octets = addr.slice(lastColon + 1).split(".").map(Number);
+      if (octets.length === 4 && octets.every((n) => Number.isInteger(n) && n >= 0 && n <= 255)) {
+        const hi = ((octets[0]! << 8) | octets[1]!).toString(16);
+        const lo = ((octets[2]! << 8) | octets[3]!).toString(16);
+        addr = `${addr.slice(0, lastColon + 1)}${hi}:${lo}`;
+      }
+    }
+    const halves = addr.split("::");
+    if (halves.length <= 2) {
+      const left = halves[0] ? halves[0].split(":").filter(Boolean) : [];
+      const right = halves.length === 2 && halves[1] ? halves[1].split(":").filter(Boolean) : [];
+      const missing = halves.length === 2 ? 8 - (left.length + right.length) : 0;
+      if (missing >= 0) {
+        const groups = [...left, ...Array.from({ length: missing }, () => "0"), ...right];
+        if (groups.length === 8 && groups.every((g) => /^[0-9a-f]{1,4}$/.test(g))) {
+          const padded = groups.map((g) => g.padStart(4, "0"));
+          if (
+            padded[0] === "0000" &&
+            padded[1] === "0000" &&
+            padded[2] === "0000" &&
+            padded[3] === "0000" &&
+            padded[4] === "0000" &&
+            padded[5] === "ffff"
+          ) {
+            const hi = parseInt(padded[6]!, 16);
+            const lo = parseInt(padded[7]!, 16);
+            return `v4:${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+          }
+          return `v6:${padded[0]}:${padded[1]}:${padded[2]}:${padded[3]}::/64`;
+        }
+      }
+    }
+  }
+  return value;
+}
+
 function extractEdgeClientIp(request: Request): string {
   const cf = request.headers.get("cf-connecting-ip")?.trim();
-  if (cf) return cf.toLowerCase();
+  if (cf) return normalizeEdgeIpForRateLimit(cf);
   const real = request.headers.get("x-real-ip")?.trim();
-  if (real) return real.toLowerCase();
+  if (real) return normalizeEdgeIpForRateLimit(real);
   const xff = request.headers.get("x-forwarded-for");
   if (xff) {
     const first = xff.split(",")[0]?.trim();
-    if (first) return first.toLowerCase();
+    if (first) return normalizeEdgeIpForRateLimit(first);
   }
   return "unknown";
 }

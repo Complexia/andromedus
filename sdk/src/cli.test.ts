@@ -380,6 +380,93 @@ describe("andromedus CLI", () => {
     }
   });
 
+  test("dev --cloud silently solves 428 pow_required SHA-256 challenges and retries provisioning", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "andromedus-cloud-pow-cli-"));
+    try {
+      const { createHash } = await import("node:crypto");
+      const futureIso = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
+      const challengePrefix = "a1b2c3d4e5f60718293a4b5c6d7e8f90";
+      const challengeFixture = `${"pow"}.${"fixture"}`;
+      const challengeDifficulty = 10;
+      let sandboxAttempts = 0;
+
+      const mockFetch = async (input: string | URL | Request, init?: RequestInit) => {
+        const url = String(input);
+        if ((init?.method ?? "GET") === "POST" && url.endsWith("/api/live/sandbox")) {
+          sandboxAttempts += 1;
+          const body = JSON.parse(String(init?.body ?? "{}")) as {
+            name?: string;
+            pow?: { token?: string; nonce?: string };
+          };
+          if (!body.pow) {
+            return new Response(
+              JSON.stringify({
+                error: "Proof-of-work verification required.",
+                code: "pow_required",
+                challenge: {
+                  algorithm: "sha256",
+                  token: challengeFixture,
+                  prefix: challengePrefix,
+                  difficulty: challengeDifficulty,
+                  expiresAt: futureIso,
+                },
+              }),
+              { status: 428, headers: { "content-type": "application/json" } },
+            );
+          }
+
+          expect(body.pow.token).toBe(challengeFixture);
+          const digest = createHash("sha256")
+            .update(`${challengePrefix}:${body.pow.nonce}`, "utf8")
+            .digest();
+          let zeroBits = 0;
+          for (const b of digest) {
+            if (b === 0) zeroBits += 8;
+            else {
+              zeroBits += Math.clz32(b) - 24;
+              break;
+            }
+          }
+          expect(zeroBits).toBeGreaterThanOrEqual(challengeDifficulty);
+
+          return new Response(
+            JSON.stringify({
+              project: {
+                id: "proj_pow_1",
+                slug: "sandbox-pow-1",
+                name: body.name ?? "Sandbox PoW",
+                endpointUrl: "https://api.andromedus.dev",
+                edgeUrl: "https://api.andromedus.dev",
+                isAnonymous: true,
+                expiresAt: futureIso,
+              },
+              credentials: {
+                publishableKey: "and_pub_pow_1",
+                secretKey: "and_sec_pow_1",
+                signingSecret: "and_jwt_pow_1",
+              },
+              claim: {
+                token: "and_claim_pow_1",
+                url: "https://andromedus.dev/claim/and_claim_pow_1",
+                expiresAt: futureIso,
+              },
+            }),
+            { status: 201, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response(JSON.stringify({ error: "not_found" }), { status: 404 });
+      };
+
+      const run = createTestIo(dir);
+      expect(await runCli(["dev", "--cloud", "--json"], { ...run.io, fetch: mockFetch })).toBe(0);
+      expect(sandboxAttempts).toBe(2);
+      const parsed = JSON.parse(run.out.join("\n"));
+      expect(parsed.project.slug).toBe("sandbox-pow-1");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   test("auto-loads .env.local (with .env fallback) while respecting CLI flags > io.env > .env.local > .env > andromedus.json", async () => {
     const dir = mkdtempSync(join(tmpdir(), "andromedus-dotenv-cli-"));
     try {
