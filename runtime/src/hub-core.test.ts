@@ -1882,6 +1882,7 @@ describe("Hosted handler lifetime and atomic notifications", () => {
       expect(event).toMatchObject({kind:"invalidate", payload:{commitSeq:3, tables:["tasks","other"]}});
     }
     expect(sql.exec("SELECT title FROM tasks")).toEqual([{title:"staged"}]);
+    expect(h.core.getObsAnalytics().buckets.at(-1)).toMatchObject({ calls: 2, mutations: 2, failures: 1 });
   });
 });
 
@@ -1907,6 +1908,68 @@ test("preview snapshots preserve SQL row values and oversized vector searches fa
     INSERT INTO articles (_id, _creationTime, vec) SELECT 'row' || n, n, '[1,0]' FROM seq`);
   expect(() => h.core.exportApplication()).toThrow(/5000/);
   expect(() => h.core.dbVectorSearch({ table: "articles", indexName: "by_vec", vector: [1,0], limit: 1 })).toThrow(/5000/);
+});
+
+describe("project function analytics", () => {
+  const hour = 3_600_000;
+
+  test("hourly counters survive log eviction and hibernation and expire without new traffic", () => {
+    const sql = createSqliteBackend();
+    const h = createHarness({ sql, nowStart: Date.UTC(2026, 11, 1, 23, 59) });
+    const start = h.getNow();
+    const firstHour = start - start % hour;
+    const common = { target: "tasks:list", durationMs: 3, ok: true };
+    h.core.recordExecLog({ ...common, kind: "query", userId: "alice" });
+    h.core.recordExecLog({ ...common, kind: "action", ok: false, durationMs: 8 });
+    h.core.recordExecLog({ ...common, kind: "db_query" });
+    h.advance(hour + 60_000);
+    for (let i = 0; i < 501; i++) h.core.recordExecLog({ ...common, kind: "mutation" });
+    expect(h.core.getObsLogs({ limit: 500 }).logs).toHaveLength(500);
+    const resumed = createHarness({ sql, nowStart: h.getNow() });
+    const result = resumed.core.getObsAnalytics();
+    expect(result.since).toBe(start);
+    expect(result.buckets).toHaveLength(168);
+    expect(result.buckets.at(-3)).toEqual({
+      ts: firstHour, calls: 2, queries: 1, actions: 1, mutations: 0,
+      authenticatedCalls: 1, durationMs: 11, failures: 1,
+    });
+    expect(result.buckets.at(-2)).toMatchObject({ ts: firstHour + hour, calls: 0 });
+    expect(result.buckets.at(-1)).toMatchObject({ mutations: 501, calls: 501, durationMs: 1503 });
+    expect(JSON.stringify(result)).not.toContain("alice");
+    resumed.advance(hour * 168);
+    expect(resumed.core.getObsAnalytics().buckets.every((b) => b.calls === 0)).toBe(true);
+    resumed.core.recordExecLog({ ...common, kind: "query" });
+    expect(sql.exec("SELECT ts FROM _live_function_hours")).toHaveLength(1);
+  });
+
+  test("upgrade backfills only known history once and purges aggregate rows with project deletion", async () => {
+    const sql = createSqliteBackend();
+    const h = createHarness({ sql });
+    const start = h.getNow();
+    h.core.recordExecLog({ kind: "action", ok: false, durationMs: 23, target: "task:send" });
+    sql.exec("DELETE FROM _live_meta WHERE key = 'function_analytics_since'");
+    sql.exec("DROP TABLE _live_function_hours");
+    h.advance(hour);
+    h.core.initSchema();
+    h.core.initSchema();
+    const result = h.core.getObsAnalytics();
+    expect(result.since).toBe(start);
+    expect(result.buckets.at(-2)).toMatchObject({ calls: 1, actions: 1, failures: 1, durationMs: 23 });
+    await h.core.purgeAllData();
+    expect(sql.exec("SELECT ts FROM _live_function_hours")).toHaveLength(0);
+  });
+
+  test("counts connected identities once, excludes expired tokens and never exports claims", () => {
+    const h = createHarness();
+    h.connect({ id: "u", claims: { private: "hidden" } });
+    h.connect({ id: "u" });
+    h.connect({ id: "expired" }, h.getNow() + 10);
+    h.connect();
+    h.advance(11);
+    const result = h.core.getObsAnalytics();
+    expect(result).toMatchObject({ activeConnections: 4, connectedUsers: 1, anonymousConnections: 2 });
+    expect(result.users).toEqual([{ userId: "u", connections: 2 }]);
+  });
 });
 
 describe("durable hosted budgets", () => {

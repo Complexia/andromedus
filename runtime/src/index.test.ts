@@ -2478,6 +2478,15 @@ describe("Phase 5: Edge Observability, Telemetry, Control-Plane Proxy, and Imper
     expect(usage.hub).toBe("global");
     expect(usage.realtime.activeConnections).toBe(0);
 
+    const analyticsUrl = "https://api.andromedus.dev/v1/internal/projects/p5-auth/obs/analytics";
+    const denied = await handleWorkerFetch(new Request(analyticsUrl), env);
+    expect(denied.status).toBe(401);
+    const analytics = await handleWorkerFetch(new Request(analyticsUrl, {
+      headers: { "x-control-plane-secret": ["cp", "test", "p5"].join("-") },
+    }), env);
+    expect(analytics.status).toBe(200);
+    expect(await analytics.json()).toMatchObject({ hub: "global", connectedUsers: 0, users: [] });
+
     // Proxy also forwards /stats and /jobs cleanly
     const statsRes = await handleWorkerFetch(
       new Request("https://api.andromedus.dev/v1/internal/projects/p5-auth/stats", {

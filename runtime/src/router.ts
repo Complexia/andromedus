@@ -599,6 +599,7 @@ const GET_SCHEMA_MANIFEST_ROUTES = new Set([
 ]);
 
 const INTERNAL_DASHBOARD_GET_EXACT = new Set([
+  "/obs/analytics",
   "/stats",
   "/schema",
   "/schema/history",

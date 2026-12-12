@@ -13,6 +13,7 @@ import {
 } from "./auth";
 export { isPrivateOrLoopbackHost } from "./auth";
 import { HostedFunctions, type FunctionTrace } from "./hosted-functions";
+import { FunctionAnalytics, initFunctionAnalytics } from "./function-analytics";
 import type { FunctionDatabase } from "./function-db";
 import { resolveProjectLimits } from "./limits";
 import { chargeHub } from "./hosted-budgets";
@@ -1317,6 +1318,7 @@ export class StandaloneLiveHubCore {
   private readonly workflowHandlers: Map<string, WorkflowHandler>;
   private readonly reactivity: EdgeReactivityRegistry;
   private readonly hosted: HostedFunctions;
+  private readonly analytics: FunctionAnalytics;
   private readonly refreshContext: StandaloneHubCoreDeps["refreshContext"];
   private reactivityHydrated = false;
   private context: LiveHubRuntimeContext;
@@ -1330,6 +1332,7 @@ export class StandaloneLiveHubCore {
 
   constructor(deps: StandaloneHubCoreDeps) {
     this.sql = deps.sql;
+    this.analytics = new FunctionAnalytics(this.sql);
     this.sockets = deps.sockets;
     this.alarm = deps.alarm;
     this.getDatabaseSize = deps.getDatabaseSize;
@@ -1629,6 +1632,7 @@ export class StandaloneLiveHubCore {
         "_live_storage_multiparts",
         "_live_storage_multipart_parts",
         "_live_exec_logs",
+        "_live_function_hours",
         "_live_meta",
       ];
       for (const table of tables) {
@@ -1972,6 +1976,7 @@ export class StandaloneLiveHubCore {
       ON _live_exec_logs(ts DESC)
     `);
 
+    initFunctionAnalytics(this.sql, this.now());
     this.hosted.init();
     this.schemaInitialized = true;
     this.hydratePersistedContext();
@@ -2077,6 +2082,7 @@ export class StandaloneLiveHubCore {
         )`,
         MAX_EXEC_LOG_ROWS,
       );
+      this.analytics.record(ts, kind, durationMs, entry.ok, Boolean(userId));
     } catch {
       // Observability logging must never break primary operations.
     }
@@ -8364,6 +8370,37 @@ export class StandaloneLiveHubCore {
     return { logs };
   }
 
+  getObsAnalytics() {
+    const fetchedAt = this.now();
+    const sockets = this.sockets.list();
+    // Each socket contributes once even when it appears in multiple rooms.
+    const connections = new Map<string, number>();
+    let anonymousConnections = 0;
+    for (const socket of sockets) {
+      const att = socket.getAttachment();
+      if (!att?.user?.id || (att.expiresAt !== null && att.expiresAt <= fetchedAt)) {
+        anonymousConnections++;
+        continue;
+      }
+      const id = att.user.id;
+      connections.set(id, (connections.get(id) ?? 0) + 1);
+    }
+    const users = [];
+    for (const [userId, count] of connections) {
+      users.push({ userId, connections: count });
+      if (users.length === 200) break;
+    }
+    return {
+      ...this.analytics.read(fetchedAt),
+      hub: this.context.hub,
+      fetchedAt,
+      activeConnections: sockets.length,
+      anonymousConnections,
+      connectedUsers: connections.size,
+      users,
+    };
+  }
+
   getObsPresence(): ObsPresenceResult {
     const sockets = this.sockets.list();
     let totalSubscriptions = 0;
@@ -9745,6 +9782,12 @@ export class StandaloneLiveHubCore {
       }
 
       // Phase 5: Edge Observability & RESTful Dashboard RPC routes
+      if (pathname === "/__live/obs/analytics" && request.method === "GET") {
+        if (request.headers.get(INTERNAL_SECRET_AUTHED_HEADER) !== "1") {
+          throw new LiveError("unauthorized", "Control plane required.");
+        }
+        return jsonResponse(this.getObsAnalytics());
+      }
       if (pathname === "/__live/obs/logs" && request.method === "GET") {
         const limitParam = url.searchParams.get("limit");
         const limit = limitParam ? Number(limitParam) : undefined;
