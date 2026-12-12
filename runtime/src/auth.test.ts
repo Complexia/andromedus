@@ -157,7 +157,9 @@ describe("JWT verification (HS256, RS256, ES256)", () => {
 
     let currentKeys = [jwk1];
     let fetchCount = 0;
-    const mockFetch = (async () => {
+    const mockFetch = (async function (this: unknown) {
+      // Workers rejects global fetch when called as a method of an options object.
+      if (this !== undefined && this !== globalThis) throw new TypeError("Illegal invocation");
       fetchCount += 1;
       return Response.json({ keys: currentKeys });
     }) as unknown as typeof fetch;

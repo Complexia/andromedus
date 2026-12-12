@@ -401,7 +401,9 @@ async function fetchJwks(
 
   let res: Response;
   try {
-    res = await opts.fetchImpl(jwksUrl, {
+    // Call fetch directly so Workers never receives opts as its receiver.
+    const { fetchImpl } = opts;
+    res = await fetchImpl(jwksUrl, {
       method: "GET",
       headers: { accept: "application/json" },
       redirect: "manual",
