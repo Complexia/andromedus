@@ -23,7 +23,7 @@ const BLOCKED = /(?:^|\/)(?:package(?:-lock)?\.json|bun\.lockb?|pnpm-lock\.yaml|
 type FileEntry = { path: string; sha256: string; size: number };
 // Only a fresh deployment made by the claimed owner can leave the shell.
 type Release = { id: string; spa: boolean; files: FileEntry[]; ownerPublished?: true };
-type Owner = Pick<LiveProjectConfig, "id" | "slug" | "expiresAt" | "isAnonymous"> & { tier?: LiveProjectConfig["tier"] };
+type Owner = Pick<LiveProjectConfig, "id" | "slug" | "expiresAt" | "isAnonymous" | "hostedLabel"> & { tier?: LiveProjectConfig["tier"] };
 type State = {
   owner: Owner;
   active?: Release;
@@ -41,7 +41,8 @@ function origin(site: string): string {
   return "https://" + site + DOMAIN;
 }
 
-export async function isHostedOrigin(id: string, value: string | null): Promise<boolean> {
+export async function isHostedOrigin(id: string, value: string | null, hostedLabel?: string | null): Promise<boolean> {
+  if (hostedLabel && value === origin(hostedLabel)) return true;
   if (!value || !/^https:\/\/amdp?-/.test(value)) return false;
   const site = await siteLabel(id);
   return value === origin(site) || value === origin(site.replace(/^amd-/, "amdp-"));
@@ -99,7 +100,7 @@ function expired(owner: Owner): boolean {
 
 function result(site: string, owner: Owner, state: State | null, extra = {}) {
   return Response.json({
-    url: origin(site),
+    url: origin(owner.hostedLabel || site),
     release: state?.active?.id ?? null,
     previous: state?.previous?.id ?? null,
     expiresAt: owner.expiresAt ?? null,
@@ -116,7 +117,7 @@ function writer(env: LiveEnv, site: string) {
 // Only the authenticated Worker constructs these internal headers. In particular,
 // the public read service never forwards an arbitrary request to the writer.
 export async function hostingRequest(env: LiveEnv, project: LiveProjectConfig, path: string, request: Request) {
-  const { id, slug, expiresAt, isAnonymous, tier } = project;
+  const { id, slug, expiresAt, isAnonymous, tier, hostedLabel } = project;
   const site = await siteLabel(id);
   const stub = writer(env, site);
   if (request.method === "GET" && path === "/hosting/status") {
@@ -130,7 +131,7 @@ export async function hostingRequest(env: LiveEnv, project: LiveProjectConfig, p
     method: request.method,
     body: request.body,
     headers: {
-      "x-owner": JSON.stringify({ id, slug, expiresAt, isAnonymous, tier }),
+      "x-owner": JSON.stringify({ id, slug, expiresAt, isAnonymous, tier, hostedLabel }),
       "x-preview": request.headers.has("x-andromedus-preview") ? "1" : "0",
     },
   }));
@@ -491,9 +492,14 @@ export async function serveHosted(request: Request, env: LiveEnv): Promise<Respo
     return reply(403, "Service workers are disabled on shareable origins.");
   }
   const label = url.hostname.slice(0, -DOMAIN.length);
-  const site = label.replace(/^amdp-/, "amd-");
-  if (url.origin !== origin(label) || !SITE.test(site)) return notFound();
-  const guest = label !== site;
+  // Only the service binding can supply a route hint. The id selects storage,
+  // never authority. Validate the actual host against the control plane below.
+  const hint = request.headers.get("x-durango-hosted-project");
+  const legacy = label.replace(/^amdp-/, "amd-");
+  const named = !SITE.test(legacy);
+  if (url.origin !== origin(label) || (named && !hint)) return notFound();
+  const site = named ? await siteLabel(hint!) : legacy;
+  const guest = !named && label !== site;
   const bucket = env.STORAGE_BUCKET;
   if (!bucket) return reply(503, "Hosting unavailable.");
   try {
@@ -503,6 +509,7 @@ export async function serveHosted(request: Request, env: LiveEnv): Promise<Respo
     if (state.pausedAt && state.pausedAt + DEFAULT_CONFIG_CACHE_TTL_MS > Date.now()) return notFound();
     const project = await getProjectConfig(state.owner.slug, env);
     if (!project || project.id !== state.owner.id || project.status !== "active") return notFound();
+    if (named && (project.id !== hint || project.hostedLabel !== label)) return notFound();
     if (expired(project)) return reply(410, "This preview has expired.");
     const bill = (bytes: number) => chargeRead(env, project, request.method === "HEAD" ? 0 : bytes, site);
     const text = async (status: number, message: string) =>
@@ -527,7 +534,7 @@ export async function serveHosted(request: Request, env: LiveEnv): Promise<Respo
     }
     const restricted = project.isAnonymous || !active.ownerPublished;
     if (guest && !restricted) return notFound();
-    if (restricted && !env.DURANGO_LIVE_CONTROL_SECRET?.trim()) return reply(503, "Preview unavailable.");
+    if (restricted && project.isAnonymous !== false && !env.DURANGO_LIVE_CONTROL_SECRET?.trim()) return reply(503, "Preview unavailable.");
     if (path === "__andromedus/release") return await text(200, active.id);
     const directory = !path || path.endsWith("/");
     if (directory) path += "index.html";
@@ -546,10 +553,14 @@ export async function serveHosted(request: Request, env: LiveEnv): Promise<Respo
     if (restricted) {
       if (!guest) {
         if (!html) return notFound();
-        const report = await reportLink(env, project.slug, active.id);
-        if (!report) return reply(503, "Preview unavailable.");
+        // Claim removes the notice, but never elevates pre-claim scripts to
+        // the owner origin. Keep their existing frame, CSP and storage.
+        const claimed = project.isAnonymous === false;
+        const report = claimed ? null : await reportLink(env, project.slug, active.id);
+        if (!claimed && !report) return reply(503, "Preview unavailable.");
+        headers.set("link", '</__andromedus/report>; rel="help"; title="Report abuse"');
         const child = origin(site.replace(/^amd-/, "amdp-"));
-        return await text(200, previewShell(headers, child, report));
+        return await text(200, previewShell(headers, child, report, project.hostedLabel || project.slug));
       }
       // The only navigable entry is the platform shell. The frame and its
       // same-origin resources have separate CSP and no platform credentials.
@@ -557,7 +568,9 @@ export async function serveHosted(request: Request, env: LiveEnv): Promise<Respo
       if (dest === "document" || (html && dest !== "iframe" && dest !== "empty")) {
         return reply(403, "Open this preview through its original share link.");
       }
-      previewPolicy(headers, origin(site), project.slug, env);
+      const parents = [origin(site)];
+      if (project.hostedLabel) parents.push(origin(project.hostedLabel));
+      previewPolicy(headers, parents.join(" "), project.slug, env);
     }
     if (html) headers.set("link", '</__andromedus/report>; rel="help"; title="Report abuse"');
     const denied = await bill(file.size);

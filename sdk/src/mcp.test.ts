@@ -49,7 +49,7 @@ test("opt-in fork binds source and destination and never exposes management toke
   const calls: string[][] = [];
   const send = createMcpSession(true, async argv => {
     calls.push(argv);
-    return { url: "https://amd-" + "f".repeat(32) + ".durango.run", release: "abc", claim: "private" };
+    return { url: "https://mossbell-fern.durango.run", release: "abc", claim: "private" };
   });
   await send(request("initialize"));
   const result = JSON.stringify(await send(tool("fork_application",{source:"base",destination:"fork"})));

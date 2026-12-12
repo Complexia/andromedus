@@ -69,7 +69,11 @@ These ceilings bound individual project usage. Rejected traffic, site metadata l
 Route both `amd-<hash>.durango.run` (public URL) and `amdp-<hash>.durango.run`
 (untrusted frame) to the hosting service. Keep the parent domain free of sensitive
 domain cookies. Never place control-plane credentials on hosted origins. Anonymous
-releases keep their warning and content restrictions on claim and rollback. Only a
+releases keep their content restrictions on claim and rollback. The warning
+appears only while the project is anonymous. For a friendly project hostname,
+the front door supplies an internal `x-durango-hosted-project` id through the
+service binding. The runtime requires an exact match to the project's hosted
+label and shares storage and budgets with its original hash URL. Only a
 new owner-authorized build can publish directly. Screening is a supplemental check.
 Treat hosted JavaScript as untrusted.
 

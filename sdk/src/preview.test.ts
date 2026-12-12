@@ -19,7 +19,7 @@ function fixture() {
   const output: string[] = [];
   const calls: string[] = [];
   const env: Record<string, string> = { ANDROMEDUS_SECRET_KEY: "production-credential", ANDROMEDUS_PROJECT: "production" };
-  const state = { live: "first", deleted: false, claimed: false, pending: false };
+  const state = { name: "", live: "first", deleted: false, claimed: false, pending: false };
   const app = "https://amd-example.durango.run";
   const projectId = "preview-project";
   const run = (...args: string[]) =>
@@ -38,6 +38,7 @@ function fixture() {
             expect(auth).toBe("Bearer claim-private");
             return Response.json({}, { status: state.deleted ? 200 : 503 });
           }
+          state.name = JSON.parse(String(init?.body)).name;
           expect(JSON.parse(String(init?.body)).appAuth).toBe(true);
           return Response.json(
             {
@@ -79,6 +80,12 @@ function fixture() {
     });
   return { cwd, env, run, calls, output, state, dist, file: join(cwd, ".andromedus/previews/feat-x/cloud.json") };
 }
+
+test("an explicit app name is independent of the local preview branch", async () => {
+  const { run, state } = fixture();
+  expect(await run("preview", "--branch", "feat/x", "--name", "Mossbell", "--out", "dist")).toBe(0);
+  expect(state.name).toBe("Mossbell");
+});
 
 test("missing or ambiguous preview targets never reach the configured production backend", async () => {
   const { run, calls } = fixture();

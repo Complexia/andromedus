@@ -35,6 +35,7 @@ export interface LiveProjectApiKey {
 }
 
 export interface LiveProjectConfig {
+  hostedLabel?: string | null;
   id: string;
   slug: string;
   status: LiveProjectStatus;

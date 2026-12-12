@@ -1096,7 +1096,7 @@ export async function handleWorkerFetch(
   }
 
   const origin = request.headers.get("origin");
-  const allowedOrigins = env.LIVE_HOSTING && await isHostedOrigin(project.id, origin)
+  const allowedOrigins = env.LIVE_HOSTING && await isHostedOrigin(project.id, origin, project.hostedLabel)
     ? [origin!] : project.allowedOrigins;
   const corsHeaders = buildCorsHeaders(origin, allowedOrigins);
 

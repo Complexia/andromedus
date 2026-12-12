@@ -25,7 +25,11 @@ Andromedus API. Native form submissions, third-party requests, popups and servic
 workers are restricted. Use **Report abuse** or open `/__andromedus/report` on the app
 to report the current release. Each report identifies the app, release and category.
 
-Claiming keeps the URL, data and warning page. A fresh owner deployment can serve directly.
+The first preview requests your project directory name as its subdomain. Use
+`andromedus preview --name mossbell` to choose a name on first creation. If the
+name is unavailable, the service tries a short word suffix such as `mossbell-fern`.
+Claiming keeps the URL and data and removes the warning. Existing code stays
+in its isolated frame. A fresh owner deployment can serve directly.
 Restoring an unclaimed release restores its restrictions. If the claim pauses while
 closing old sessions, return to the private claim link with the same Durango account
 and retry. Active clients must reconnect and obtain fresh signed credentials.

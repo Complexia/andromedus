@@ -182,14 +182,48 @@ describe("shareable static hosting", () => {
     expect(await (await frame()).text()).toContain("title");
   });
 
-  test("a claim alone never changes release permissions, including after rollback", async () => {
+  test("friendly labels require exact ownership and share the immutable hash site", async () => {
+    const { env, project, stage, json, open, frame, guest, url } = await fixture();
+    const label = "mossbell";
+    const friendly = "https://" + label + ".durango.run";
+    env.DURANGO_LIVE_STATIC_PROJECTS_JSON = JSON.stringify([{ ...project, hostedLabel: label }]);
+    invalidateProjectConfig(project.slug);
+    expect((await json("reserve", {})).url).toBe(friendly);
+    const req = (href: string, id = project.id) => serveHosted(new Request(href,
+      { headers: { "x-durango-hosted-project": id } }), env);
+    expect((await req(friendly)).status).toBe(202);
+    expect((await req(friendly, crypto.randomUUID())).status).toBe(404);
+    expect((await req("https://other.durango.run")).status).toBe(404);
+    expect((await serveHosted(new Request(friendly), env)).status).toBe(404);
+    const item = await stage("guest");
+    await item.upload();
+    await item.publish();
+    const page = await req(friendly);
+    expect(page.headers.get("x-andromedus-release")).toBe((await open()).headers.get("x-andromedus-release"));
+    const html = await page.text();
+    expect(html).toContain("Unverified preview");
+    expect(html).toContain(guest);
+    expect((await frame()).headers.get("content-security-policy")).toContain("frame-ancestors " + url + " " + friendly);
+    env.DURANGO_LIVE_STATIC_PROJECTS_JSON = JSON.stringify([{ ...project, hostedLabel: label, isAnonymous: false, expiresAt: null }]);
+    invalidateProjectConfig(project.slug);
+    const claimed = await (await req(friendly)).text();
+    expect(claimed).toContain("<title>mossbell</title>");
+    expect(claimed).not.toContain("<header>");
+    expect(claimed).not.toContain("Unverified preview");
+    expect(claimed).toContain(guest);
+    expect((await req(friendly + "/__andromedus/report")).status).toBe(303);
+  });
+
+  test("a claim removes the notice while preserving isolation, including after rollback", async () => {
     const { env, project, stage, open, frame, call } = await fixture();
     const preview = await stage("guest");
     await preview.upload();
     await preview.publish();
     env.DURANGO_LIVE_STATIC_PROJECTS_JSON = JSON.stringify([{ ...project, isAnonymous: false, expiresAt: null }]);
     invalidateProjectConfig(project.slug);
-    expect(await (await open()).text()).toContain("Unverified preview");
+    const shell = await (await open()).text();
+    expect(shell).not.toContain("Unverified preview");
+    expect(shell).toContain("<iframe");
     const leaked = new TextEncoder().encode("dgo_" + "a".repeat(43));
     const digest = await sha256Hex(new TextDecoder().decode(leaked));
     const pending = await call("prepare", { files: [{ path: "index.html", sha256: digest, size: leaked.length }] }, undefined, false);
@@ -208,7 +242,7 @@ describe("shareable static hosting", () => {
     expect((await open("/__andromedus/report")).status).toBe(303);
     expect((await frame()).status).toBe(404);
     expect((await call("rollback", {}, undefined, false)).status).toBe(200);
-    expect(await (await open()).text()).toContain("Unverified preview");
+    expect(await (await open()).text()).not.toContain("Unverified preview");
     expect(await (await frame()).text()).toBe("guest");
   });
 

@@ -49,7 +49,10 @@ export async function reportLink(env: LiveEnv, slug: string, release: string): P
 const SANDBOX = "allow-scripts allow-same-origin allow-forms";
 const PERMISSIONS = "camera=(), microphone=(), geolocation=(), fullscreen=(), display-capture=(), payment=(), clipboard-read=(), clipboard-write=(), publickey-credentials-get=(), usb=(), serial=(), document-domain=()";
 
-export function previewShell(headers: Headers, guest: string, report: string) {
+export function previewShell(headers: Headers, guest: string, report: string | null, label: string) {
+  const title = report ? "Unverified preview · Andromedus" : label.replace(/[^a-z0-9-]/gi, "");
+  const notice = report ? `<header><strong>Unverified preview</strong><span>Anyone can create this page. Never enter passwords, payment details or private information.</span>
+<a href="${report.replaceAll("&", "&amp;")}" target="_blank" rel="noopener noreferrer">Report abuse</a></header>` : "";
   const nonce = crypto.randomUUID().replaceAll("-", "");
   headers.set("content-type", "text/html; charset=utf-8");
   headers.set("permissions-policy", PERMISSIONS);
@@ -61,9 +64,9 @@ export function previewShell(headers: Headers, guest: string, report: string) {
 <html lang="en">
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Unverified preview · Andromedus</title>
+<title>${title}</title>
 <style nonce="${nonce}">
-*{box-sizing:border-box}body{margin:0;display:grid;grid-template-rows:auto minmax(0,1fr);height:100vh;height:100dvh;background:#111820;color:#fff;font:14px/1.4 system-ui,sans-serif}
+*{box-sizing:border-box}body{margin:0;display:grid;grid-template-rows:${report ? "auto " : ""}minmax(0,1fr);height:100vh;height:100dvh;background:#111820;color:#fff;font:14px/1.4 system-ui,sans-serif}
 header{display:flex;align-items:center;justify-content:center;gap:8px 20px;padding:10px 16px;border-bottom:2px solid #fbbf24}
 strong{color:#fbbf24}span{color:#e1e6ec}a{color:#fff;font-weight:600;text-underline-offset:3px;white-space:nowrap}
 iframe{border:none;width:100%;height:100%;background:white}
@@ -71,9 +74,8 @@ iframe{border:none;width:100%;height:100%;background:white}
 </style>
 </head>
 <body>
-<header><strong>Unverified preview</strong><span>Anyone can create this page. Never enter passwords, payment details or private information.</span>
-<a href="${report.replaceAll("&", "&amp;")}" target="_blank" rel="noopener noreferrer">Report abuse</a></header>
-<iframe title="User-created preview" sandbox="${SANDBOX}" referrerpolicy="no-referrer"></iframe>
+${notice}
+<iframe title="${report ? "User-created preview" : title}" sandbox="${SANDBOX}" referrerpolicy="no-referrer"></iframe>
 <script nonce="${nonce}">
 const app = new URL("${guest}");
 app.pathname = location.pathname;

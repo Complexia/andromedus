@@ -1057,7 +1057,7 @@ function printHelp(stdout: (line: string) => void): void {
       "  mcp [--allow-build]                                   Serve project tools over stdio",
       "  trace <id> [--preview <branch>]                       Inspect function execution metrics",
       "  create <name>                                         Scaffold a Vite + React application",
-      "  preview [--branch <name>] [--out <dir>] [--seed <mutation>] [--from <branch>] Publish an isolated app",
+      "  preview [--branch <name>] [--name <app>] [--out <dir>] [--seed <mutation>] [--from <branch>] Publish an isolated app",
       "  dev --share [--branch <name>]                         Rebuild and refresh a hosted preview on file changes",
       "  preview status|rollback [branch]                      Inspect or roll back the frontend release",
       "  deploy --app [--claimed <branch>] [--out <dir>]         Publish an app. Set ANDROMEDUS_CLAIMED_KEY in the shell after claiming.",
@@ -2478,11 +2478,12 @@ async function deployApp(flags: Flags, io: CliIo, asJson: boolean, anonymous: bo
   let fresh = false;
   if (branch) {
     if (["project", "secret-key", "publishable-key", "secret", "url"].some(k => flags[k] !== undefined)) throw new Error("Preview targets cannot be overridden.");
-    const {dir, slug} = previewDirPath(io.cwd, branch);
+    const {dir} = previewDirPath(io.cwd, branch);
     if (existsSync(join(dir, "cloud.json")) || !anonymous) {
       record = requirePreview(io.cwd, branch, flags);
     } else {
-      record = await provisionPreview(branch, basename(io.cwd) + "-" + slug, flags, io);
+      const name = flagString(flags, "name") ?? basename(resolve(io.cwd));
+      record = await provisionPreview(branch, name, flags, io);
       fresh = true;
     }
   }

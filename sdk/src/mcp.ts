@@ -34,7 +34,7 @@ function identifier(value: unknown) {
 
 function deployment(result: Json) {
   return {
-    url: typeof result.url === "string" && /^https:\/\/amd-[a-f0-9]{32}\.durango\.run\/?$/.test(result.url) ? result.url : undefined,
+    url: typeof result.url === "string" && /^https:\/\/[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.durango\.run\/?$/.test(result.url) ? result.url : undefined,
     release: identifier(result.release),
     expiresAt: typeof result.expiresAt === "string" && Number.isFinite(Date.parse(result.expiresAt))
       ? new Date(result.expiresAt).toISOString() : count(result.expiresAt),
