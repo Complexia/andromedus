@@ -12,7 +12,10 @@ import {
   verifyJwt,
 } from "./auth";
 export { isPrivateOrLoopbackHost } from "./auth";
+import { HostedFunctions, type FunctionTrace } from "./hosted-functions";
+import type { FunctionDatabase } from "./function-db";
 import { resolveProjectLimits } from "./limits";
+import { chargeHub } from "./hosted-budgets";
 import {
   EdgeReactivityRegistry,
   SUBSCRIPTION_TOPIC_PREFIX,
@@ -958,6 +961,8 @@ function buildSafeStorageDownloadHeaders(metadata: StorageFileMetadata): Headers
 }
 
 export interface StandaloneHubCoreDeps {
+  functionLoader?: WorkerLoader;
+  refreshContext?: (prior: LiveHubRuntimeContext) => Promise<LiveHubRuntimeContext | null>;
   sql: LiveSql;
   sockets: LiveSocketPool;
   alarm: LiveAlarmControl;
@@ -1311,6 +1316,8 @@ export class StandaloneLiveHubCore {
   private readonly queueHandlers: Map<string, LocalQueueDefinition>;
   private readonly workflowHandlers: Map<string, WorkflowHandler>;
   private readonly reactivity: EdgeReactivityRegistry;
+  private readonly hosted: HostedFunctions;
+  private readonly refreshContext: StandaloneHubCoreDeps["refreshContext"];
   private reactivityHydrated = false;
   private context: LiveHubRuntimeContext;
   private schemaInitialized = false;
@@ -1328,6 +1335,7 @@ export class StandaloneLiveHubCore {
     this.getDatabaseSize = deps.getDatabaseSize;
     this.deleteAll = deps.deleteAll;
     this.storageBucket = deps.storageBucket;
+    this.refreshContext = deps.refreshContext;
     this.now = deps.now ?? (() => Date.now());
     this.fetchImpl = deps.fetchImpl ?? fetch;
     this.jobHandlers = deps.jobHandlers ?? new Map();
@@ -1335,6 +1343,35 @@ export class StandaloneLiveHubCore {
     this.workflowHandlers = deps.workflowHandlers ?? new Map();
     this.reactivity = new EdgeReactivityRegistry(() => this.now());
     this.context = deps.context ?? defaultRuntimeContext();
+    this.hosted = new HostedFunctions({
+      sql: this.sql,
+      loader: deps.functionLoader,
+      charge: (kind) => chargeHub(this.sql, this.context, kind, this.now()),
+      projectId: () => this.context.projectId,
+      storage: (request, baseUrl, user) => this.functionStorage(request, baseUrl, user),
+      manifest: () => this.getManifest().manifest,
+      applySchema: (schema) => this.applySchema(schema as Parameters<typeof this.applySchema>[0]),
+      setManifest: (manifest, version) => this.setManifest(manifest, version),
+      maxPayload: () => this.context.limits.maxPayloadBytes,
+      now: this.now,
+      assertActive: () => {
+        if (this.isProjectExpired()) throw new LiveError("project_expired", "Project expired.");
+        if (this.context.status === "suspended") throw new LiveError("project_suspended", "Project suspended.");
+      },
+      read: (query, params) => this.execUserSqlBounded(query, params),
+      search: { search: (input) => this.dbSearch(input), vector: (input) => this.dbVectorSearch(input) },
+      budget: (bytes) => this.assertDatabaseStorageBudget(bytes),
+      latestSeq: (topic) => this.latestSeq(topic),
+      commit: (db, save) => this.commitFunction(db, save),
+      queueReload: () => {
+        this.consumeMonthlyEvents(1);
+        const topic = "__fn:reload";
+        const event = this.appendEvent(topic, "invalidate", "invalidate", null);
+        return () => this.broadcastToTopic(topic, {
+          type: "event", topic, ...event, kind: "invalidate", event: "invalidate", payload: null,
+        });
+      },
+    });
   }
 
   private getMonthlyEventsKey(ts = this.now()): string {
@@ -1472,7 +1509,7 @@ export class StandaloneLiveHubCore {
     await this.alarm.delete();
   }
 
-  disconnectAllSockets(reason = "Project suspended", markSuspended = false): { closedSockets: number } {
+  disconnectAllSockets(reason = "Project suspended", markSuspended = false): { closedSockets: number; failedSockets: number } {
     const openSockets = this.sockets.list();
     if (markSuspended && this.context.status !== "suspended") {
       const hasPersistedContext = this.schemaInitialized
@@ -1486,6 +1523,7 @@ export class StandaloneLiveHubCore {
       this.setRuntimeContext({ ...this.context, status: "suspended" }, hasPersistedContext || openSockets.length > 0);
     }
     let closedSockets = 0;
+    let failedSockets = 0;
     for (const ws of openSockets) {
       const att = ws.getAttachment();
       if (att) {
@@ -1495,13 +1533,14 @@ export class StandaloneLiveHubCore {
         ws.close(1008, reason);
         closedSockets += 1;
       } catch {
-        // Ignore already-closed sockets
+        failedSockets++;
       }
     }
-    return { closedSockets };
+    return { closedSockets, failedSockets };
   }
 
   async purgeAllData(): Promise<{ purged: boolean; closedSockets: number; deletedR2Objects: number }> {
+    this.hosted.changed(true);
     let closedSockets = 0;
     for (const ws of this.sockets.list()) {
       try {
@@ -1577,6 +1616,8 @@ export class StandaloneLiveHubCore {
         "live_workflow_events",
         "_live_app_schema",
         "_live_app_manifest",
+        "_live_fn_code",
+        "_live_fn_receipts",
         "_live_change_log",
         "_live_cdc_cursors",
         "_live_cdc_dedup",
@@ -1931,6 +1972,7 @@ export class StandaloneLiveHubCore {
       ON _live_exec_logs(ts DESC)
     `);
 
+    this.hosted.init();
     this.schemaInitialized = true;
     this.hydratePersistedContext();
   }
@@ -2199,7 +2241,7 @@ export class StandaloneLiveHubCore {
     return { seq, ts };
   }
 
-  private broadcastToTopic(topic: string, msg: ServerLiveMessage): number {
+  private broadcastToTopic(topic: string, msg: ServerLiveMessage, changedTables?: Set<string>): number {
     const encoded = JSON.stringify(msg);
     const authMode = this.context.authConfig.mode;
     const allowAnonymous = this.context.authConfig.allowAnonymous;
@@ -2222,7 +2264,16 @@ export class StandaloneLiveHubCore {
         continue;
       }
       try {
-        ws.send(encoded);
+        if (changedTables && changedTables.size > 1 && msg.type === "event") {
+          // Never reveal unrelated table names to subscribers. Stored replay
+          // events carry only their own table, as subscribers may have changed.
+          const tables = att.topics.filter((name) => name.startsWith("__fn:dirty:"))
+            .map((name) => name.slice("__fn:dirty:".length)).filter((name) => changedTables.has(name));
+          ws.send(tables.length > 1
+            ? JSON.stringify({ ...msg, payload: { ...msg.payload as Record<string, unknown>, tables } }) : encoded);
+        } else {
+          ws.send(encoded);
+        }
         delivered += 1;
       } catch {
         // Socket already closed; cleaned up on close/error.
@@ -2474,17 +2525,16 @@ export class StandaloneLiveHubCore {
       if (topic.startsWith(SUBSCRIPTION_TOPIC_PREFIX)) {
         this.touchReactiveSubscription(topic.slice(SUBSCRIPTION_TOPIC_PREFIX.length));
       }
-      this.send(ws, { type: "subscribed", topic, seq: latest, peers: this.peersForTopic(topic) });
 
       if (
         !alreadySubscribed &&
         typeof msg.since === "number" &&
         Number.isFinite(msg.since) &&
-        msg.since > 0 &&
+        msg.since >= 0 &&
         latest > msg.since
       ) {
         const earliest = this.earliestSeq(topic);
-        if (earliest !== null && msg.since < earliest - 1) {
+        if (earliest === null || msg.since < earliest - 1) {
           this.send(ws, { type: "resync", topic, seq: latest });
         } else {
           const maxReplay = Math.min(Math.max(1, this.context.limits.maxRingEventsPerTopic), MAX_WS_REPLAY_BATCH);
@@ -2528,6 +2578,8 @@ export class StandaloneLiveHubCore {
           }
         }
       }
+      // Acknowledging latest before replay makes clients discard every replayed event.
+      this.send(ws, { type: "subscribed", topic, seq: latest, peers: this.peersForTopic(topic) });
       return;
     }
 
@@ -3050,7 +3102,7 @@ export class StandaloneLiveHubCore {
       method: "POST",
       headers,
       body,
-      redirect: "error",
+      redirect: "manual",
       signal: AbortSignal.timeout(OUTBOUND_WEBHOOK_TIMEOUT_MS),
     });
   }
@@ -3231,11 +3283,40 @@ export class StandaloneLiveHubCore {
   async runAlarm(): Promise<{ ran: number; succeeded: number; failed: number }> {
     const now = this.now();
 
-    // Prevent zombie alarms on expired anonymous sandboxes or suspended projects.
-    // Expired sandboxes wipe their entire DO SQLite state and R2 objects immediately.
+    // A claim invalidates router caches, but an idle hub can still hold the
+    // original anonymous expiry for days. Only the control plane can authorize
+    // destructive expiry. Never infer it from absence, slug reuse or errors.
     if (this.isProjectExpired(now)) {
-      await this.purgeAllData();
-      return { ran: 0, succeeded: 0, failed: 0 };
+      const prior = this.context;
+      const idle = { ran: 0, succeeded: 0, failed: 0 };
+      let current: LiveHubRuntimeContext | null | undefined;
+      try {
+        current = await this.refreshContext?.(prior);
+      } catch {
+        await this.alarm.set(this.now() + 60_000);
+        return idle;
+      }
+      if (prior !== this.context) {
+        // A newer request supplied authoritative context while we were waiting.
+        if (this.isProjectExpired()) await this.alarm.set(this.now() + 60_000);
+        else await this.syncAlarm();
+        return idle;
+      }
+      if (!current || current.projectId !== prior.projectId || current.projectSlug !== prior.projectSlug ||
+          current.hub !== prior.hub || (current.isAnonymous && !Number.isFinite(Date.parse(current.expiresAt ?? "")))) {
+        await this.alarm.set(this.now() + 3_600_000);
+        return idle;
+      }
+      this.setRuntimeContext(current);
+      if (this.isProjectExpired()) {
+        // A claim started immediately before expiry may still be committing.
+        // Give it one minute and make another uncached check before deletion.
+        const purgeAt = Date.parse(current.expiresAt!) + 60_000;
+        if (!current.isAnonymous) await this.alarm.set(this.now() + 3_600_000);
+        else if (this.now() < purgeAt) await this.alarm.set(purgeAt);
+        else await this.purgeAllData();
+        return idle;
+      }
     }
     if (this.context.status === "suspended") {
       await this.preserveAnonymousExpiryOrDeleteAlarm();
@@ -4921,7 +5002,7 @@ export class StandaloneLiveHubCore {
         method: "POST",
         headers,
         body: bodyText,
-        redirect: "error",
+        redirect: "manual",
         signal: AbortSignal.timeout(OUTBOUND_WEBHOOK_TIMEOUT_MS),
       });
     } catch (err) {
@@ -5239,6 +5320,7 @@ export class StandaloneLiveHubCore {
     destructiveChanges: string[];
     tables: string[];
   } {
+    this.hosted.changed(true);
     let rawSnapshot: SchemaSnapshot | SchemaSnapshotInput;
     let expectedVersion: number | undefined = options?.expectedVersion;
     let allowBreaking: boolean = Boolean(options?.allowBreaking);
@@ -5390,6 +5472,21 @@ export class StandaloneLiveHubCore {
   // -------------------------------------------------------------------------
   // Phase 4: Point-in-Time Snapshots & Restore
   // -------------------------------------------------------------------------
+
+  // One synchronous read of the current hub. Never include credentials, jobs, storage or system tables.
+  exportApplication() {
+    const schema = this.getSchema();
+    const tables = Object.create(null) as Record<string, Record<string, unknown>[]>;
+    let remaining = MAX_DB_QUERY_RESULT_BYTES;
+    for (const table of schema.tables) {
+      const name = validateTableName(table.name);
+      const rows = this.execUserSqlBounded(`SELECT * FROM "${name}" LIMIT ${MAX_DB_QUERY_ROWS + 1}`, [], MAX_DB_QUERY_ROWS, remaining);
+      remaining -= textEncoder.encode(JSON.stringify(rows)).length;
+      if (remaining < 0) throw new LiveError("payload_too_large", "Export exceeds 4 MiB.", 413);
+      tables[name] = rows;
+    }
+    return { schema: schema.snapshot, tables };
+  }
 
   createSnapshot(label?: string): SnapshotMetadata {
     let cleanLabel: string | null = null;
@@ -5564,11 +5661,17 @@ export class StandaloneLiveHubCore {
   }
 
   restoreSnapshot(snapshotId: string): SnapshotRestoreResult {
+    this.hosted.changed(true);
     const fallbackTarget = typeof snapshotId === "string" ? snapshotId : "snapshot";
     return this.runWithExecLog(
       "snapshot_restore",
       fallbackTarget,
-      () => this.restoreSnapshotInner(snapshotId),
+      () => {
+        const restore = () => this.restoreSnapshotInner(snapshotId);
+        const { result, broadcast } = this.sql.transactionSync ? this.sql.transactionSync(restore) : restore();
+        broadcast();
+        return result;
+      },
       (res) => ({
         target: res.snapshotId,
         detail: {
@@ -5581,7 +5684,7 @@ export class StandaloneLiveHubCore {
     );
   }
 
-  private restoreSnapshotInner(snapshotId: string): SnapshotRestoreResult {
+  private restoreSnapshotInner(snapshotId: string): { result: SnapshotRestoreResult; broadcast: () => void } {
     if (typeof snapshotId !== "string" || snapshotId.trim().length === 0) {
       throw new LiveError("invalid", "restoreSnapshot requires a non-empty snapshotId.");
     }
@@ -5694,23 +5797,20 @@ export class StandaloneLiveHubCore {
     this.ensureReactivityHydrated();
     const invalidatedTopics = new Set<string>();
     for (const table of restoredTables) {
-      for (const topic of this.reactivity.getSubscriptionTopicsForTable(table)) {
-        if (!invalidatedTopics.has(topic)) {
-          invalidatedTopics.add(topic);
-          this.invalidate([topic]);
-        }
-      }
+      for (const topic of this.reactivity.getSubscriptionTopicsForTable(table)) invalidatedTopics.add(topic);
     }
-    if (restoredTables.length > 0) {
-      this.invalidate(restoredTables.map((table) => `__fn:table:${table}`));
-    }
-
+    if (restoredTables.length > 0) this.sql.exec("DELETE FROM _live_fn_receipts");
+    const broadcast = this.stageTableInvalidations(restoredTables, invalidatedTopics);
+    this.assertDatabaseStorageBudget();
     return {
-      ok: true,
-      snapshotId: cleanId,
-      restoredTables,
-      restoredRows,
-      schemaVersion: parsed.schemaVersion ?? snapRow.schema_version,
+      broadcast,
+      result: {
+        ok: true,
+        snapshotId: cleanId,
+        restoredTables,
+        restoredRows,
+        schemaVersion: parsed.schemaVersion ?? snapRow.schema_version,
+      },
     };
   }
 
@@ -5885,9 +5985,9 @@ export class StandaloneLiveHubCore {
         return { items: [], engine: "token" };
       }
       const winIds = ranked.map((r) => String(r._id ?? "")).filter((id) => id.length > 0);
-      const fullRows = this.sql.exec<Record<string, unknown>>(
+      const fullRows = this.execUserSqlBounded(
         `SELECT * FROM "${tableSpec.name}" WHERE "_id" IN (${winIds.map(() => "?").join(", ")})`,
-        ...winIds,
+        winIds,
       );
       const byId = new Map<string, Record<string, unknown>>();
       for (const row of fullRows) {
@@ -5975,7 +6075,7 @@ export class StandaloneLiveHubCore {
       .join(", ");
     const candidates = this.execUserSqlBounded(
       `SELECT ${selectCols} FROM "${tableSpec.name}" WHERE ${whereParts.join(" AND ")} LIMIT ?`,
-      [...this.normalizeSqlParams(filter.params), MAX_VECTOR_SCAN_CANDIDATES],
+      [...this.normalizeSqlParams(filter.params), MAX_VECTOR_SCAN_CANDIDATES + 1],
       MAX_VECTOR_SCAN_CANDIDATES,
       MAX_DB_QUERY_RESULT_BYTES,
     );
@@ -6018,9 +6118,9 @@ export class StandaloneLiveHubCore {
     }
 
     const topIds = topScored.map((h) => h._id).filter((id) => id.length > 0);
-    const fullRows = this.sql.exec<Record<string, unknown>>(
+    const fullRows = this.execUserSqlBounded(
       `SELECT * FROM "${tableSpec.name}" WHERE "_id" IN (${topIds.map(() => "?").join(", ")})`,
-      ...topIds,
+      topIds,
     );
     const byId = new Map<string, Record<string, unknown>>();
     for (const row of fullRows) {
@@ -6519,12 +6619,17 @@ export class StandaloneLiveHubCore {
 
   storageListFiles(opts?: {
     limit?: number;
+    prefix?: string;
     ownerId?: string;
     access?: string;
   }): { files: StorageFileMetadata[]; usedBytes: number; maxStorageBytes: number } {
     const limit = clampInt(opts?.limit, 50, 1, 200);
     const clauses: string[] = [];
     const params: unknown[] = [];
+    if (opts?.prefix) {
+      clauses.push("substr(id, 1, length(?)) = ?");
+      params.push(opts.prefix, opts.prefix);
+    }
     if (opts?.ownerId) {
       clauses.push("owner_id = ?");
       params.push(opts.ownerId);
@@ -6639,6 +6744,7 @@ export class StandaloneLiveHubCore {
     if (!input.isSecretAuthed && !tokenVerified && metadata.access !== "public") {
       throw new LiveError("unauthorized", "Signed download token or server API key required.", 401);
     }
+    chargeHub(this.sql, this.context, "downloads", this.now(), metadata.sizeBytes);
 
     if (row.storage_backend === "r2" && this.storageBucket && row.r2_key) {
       const obj = await this.storageBucket.get(row.r2_key);
@@ -6712,6 +6818,7 @@ export class StandaloneLiveHubCore {
     if (!input.isSecretAuthed && !tokenVerified && metadata.access !== "public") {
       throw new LiveError("unauthorized", "Signed download token or server API key required.", 401);
     }
+    chargeHub(this.sql, this.context, "downloads", this.now(), metadata.sizeBytes);
 
     let bytes: Uint8Array;
     if (row.storage_backend === "r2" && this.storageBucket && row.r2_key) {
@@ -7259,6 +7366,7 @@ export class StandaloneLiveHubCore {
     updatedAt: number;
     manifest: Record<string, unknown>;
   } {
+    this.hosted.changed(true);
     if (!manifest || typeof manifest !== "object" || Array.isArray(manifest)) {
       throw new LiveError("invalid", "manifest must be a JSON object.");
     }
@@ -7296,6 +7404,8 @@ export class StandaloneLiveHubCore {
       updatedAt,
     );
 
+    // A metadata-only deployment must never keep executing an older bundle.
+    this.sql.exec("DELETE FROM _live_fn_code");
     return {
       version: resolvedVersion,
       updatedAt,
@@ -8056,34 +8166,38 @@ export class StandaloneLiveHubCore {
 
       const effectiveChanges = validatedExplicitChanges ?? capturedChanges;
       const commitSeq = this.persistChangeLog(effectiveChanges, "edge_sqlite", ts);
+      const invalidatedTables: string[] = [];
+      const seen = new Set<string>();
+      const addTable = (name: string) => {
+        const lower = name.toLowerCase();
+        if (!seen.has(lower)) {
+          seen.add(lower);
+          invalidatedTables.push(name);
+        }
+      };
+      for (const stmt of prepared) {
+        for (const table of stmt.mutatedTables) {
+          addTable(table);
+        }
+      }
+      for (const change of effectiveChanges) {
+        addTable(change.table);
+      }
+      for (const table of extraTables) {
+        addTable(table);
+      }
+
+      const broadcast = this.stageTableInvalidations(invalidatedTables);
       this.assertDatabaseStorageBudget();
-      return { effectiveChanges, commitSeq };
+      return { effectiveChanges, commitSeq, invalidatedTables, broadcast };
     };
 
-    const { effectiveChanges, commitSeq } = this.sql.transactionSync
+    const { effectiveChanges, commitSeq, invalidatedTables, broadcast } = this.sql.transactionSync
       ? this.sql.transactionSync(runStatements)
       : runStatements();
 
-    const invalidatedTables: string[] = [];
-    const seen = new Set<string>();
-    const addTable = (name: string) => {
-      const lower = name.toLowerCase();
-      if (!seen.has(lower)) {
-        seen.add(lower);
-        invalidatedTables.push(name);
-      }
-    };
-    for (const stmt of prepared) {
-      for (const table of stmt.mutatedTables) {
-        addTable(table);
-      }
-    }
-    for (const change of effectiveChanges) {
-      addTable(change.table);
-    }
-    for (const table of extraTables) {
-      addTable(table);
-    }
+    this.hosted.changed();
+    broadcast();
 
     // Dispatch fine-grained reactive deltas & targeted invalidations
     this.ensureReactivityHydrated();
@@ -8116,11 +8230,6 @@ export class StandaloneLiveHubCore {
           matchedSubscriptions += 1;
         }
       }
-    }
-
-    // Backwards-compatible legacy __fn:table:<table> invalidations for touched tables
-    if (invalidatedTables.length > 0) {
-      this.invalidate(invalidatedTables.map((table) => `__fn:table:${table}`));
     }
 
     return {
@@ -8740,11 +8849,38 @@ export class StandaloneLiveHubCore {
     if (!raw) return;
     const parsed = safeParseJson<LiveHubRuntimeContext | null>(raw, null);
     if (parsed && parsed.projectId && parsed.limits) {
+      const prior = this.context;
+      if (prior.projectId === parsed.projectId) {
+        if ((prior.configVersion ?? 0) > (parsed.configVersion ?? 0) ||
+            (prior.isAnonymous === false && parsed.isAnonymous === true)) {
+          throw new LiveError("forbidden", "Project access changed. Retry with fresh configuration.");
+        }
+        if (prior.signingSecret !== parsed.signingSecret ||
+            (prior.status !== "suspended" && parsed.status === "suspended")) this.hosted.changed(true);
+      }
       this.setRuntimeContext(parsed, true);
     }
   }
 
+  assertSameAccess(prior: LiveHubRuntimeContext) {
+    if (prior.signingSecret !== this.context.signingSecret || prior.status !== this.context.status ||
+        prior.isAnonymous !== this.context.isAnonymous || prior.configVersion !== this.context.configVersion) {
+      throw new LiveError("forbidden", "Project access changed while processing request.");
+    }
+  }
+
   private async readBoundedBytes(
+    request: Request,
+    maxBytes: number,
+    onChunk?: (chunkBytes: number, totalBytes: number) => void,
+  ): Promise<Uint8Array> {
+    const access = this.context;
+    const bytes = await this.consumeBody(request, maxBytes, onChunk);
+    this.assertSameAccess(access);
+    return bytes;
+  }
+
+  private async consumeBody(
     request: Request,
     maxBytes: number,
     onChunk?: (chunkBytes: number, totalBytes: number) => void,
@@ -8947,6 +9083,105 @@ export class StandaloneLiveHubCore {
     }
   }
 
+  // This operation list is the entire storage capability of a hosted handler.
+  // Never let a guest override signing keys, bucket names, owner or quota reservations.
+  private async functionStorage(request: Record<string, unknown>, baseUrl: string, user: LiveUser | null) {
+    const { op, id } = request;
+    const storageId = typeof id === "string" ? id : "";
+    const options = {
+      ownerId: user?.id,
+      access: request.access === "public" ? "public" as const : "private" as const,
+      contentType: typeof request.contentType === "string" ? request.contentType : undefined,
+      metadata: request.metadata as Record<string, unknown> | undefined,
+      maxBytes: typeof request.maxBytes === "number" ? request.maxBytes : undefined,
+      expiresInSeconds: typeof request.expiresInSeconds === "number" ? request.expiresInSeconds : undefined,
+    };
+    if (options.metadata !== undefined && (!options.metadata || typeof options.metadata !== "object" ||
+        Array.isArray(options.metadata) || JSON.stringify(options.metadata).length > 4096)) {
+      throw new LiveError("invalid", "Invalid storage metadata.");
+    }
+    if ((options.contentType?.length ?? 0) > 256) throw new LiveError("invalid", "Invalid content type.");
+    const maxInlineBytes = 256 * 1024;
+    switch (op) {
+      case "getMetadata": return this.storageGetFileMetadata(storageId);
+      case "getUrl": {
+        if (!this.storageGetFileMetadata(storageId)) return null;
+        return (await this.storageGenerateSignedFileUrl({ storageId, baseUrl, expiresInSeconds: options.expiresInSeconds })).url;
+      }
+      case "generateUploadUrl": return this.storageGenerateUploadUrl({ ...options, baseUrl });
+      case "list": {
+        const prefix = typeof request.prefix === "string" ? request.prefix : "";
+        const limit = clampInt(request.limit as number, 50, 1, 100);
+        return this.storageListFiles({ limit, prefix }).files;
+      }
+      case "delete": return (await this.storageDeleteFile(storageId)).deleted;
+      case "store": {
+        if (typeof request.encoded !== "string") throw new LiveError("invalid", "Invalid content.");
+        const bytes = base64ToBytes(request.encoded);
+        if (bytes.length > maxInlineBytes) throw new LiveError("payload_too_large", "Use signed uploads above 256 KiB.");
+        return this.storageHandleSignedUpload({ ...options, bytes, isSecretAuthed: true });
+      }
+      case "get": {
+        const meta = this.storageGetFileMetadata(storageId);
+        if (!meta) return null;
+        if (meta.sizeBytes > maxInlineBytes) throw new LiveError("payload_too_large", "Use signed links above 256 KiB.");
+        const result = await this.storageGetFile({ storageId, isSecretAuthed: true });
+        return { metadata: result.metadata, encoded: bytesToBase64(result.bytes) };
+      }
+      default: throw new LiveError("invalid", "Unsupported storage operation.");
+    }
+  }
+
+  // Raw SQL can write hosted tables too. Store both versions of the table
+  // notification before commit so quota failures cannot leave a silent write.
+  private stageTableInvalidations(tables: string[], topics = new Set<string>()) {
+    if (tables.length > MAX_INVALIDATE_TOPICS) throw new LiveError("invalid", "Too many invalidation topics.");
+    for (const table of tables) topics.add("__fn:table:" + table);
+    if (tables.length && this.sql.exec("SELECT 1 FROM _live_fn_code WHERE id = 1").length) {
+      const row = this.sql.exec<{ snapshot_json: string }>("SELECT snapshot_json FROM _live_app_schema WHERE id = 1")[0];
+      const schema: SchemaSnapshot | undefined = row && JSON.parse(row.snapshot_json);
+      const names = new Map(schema?.tables.map(({ name }) => [name.toLowerCase(), name]));
+      for (const table of tables) topics.add("__fn:dirty:" + (names.get(table.toLowerCase()) ?? table));
+    }
+    if (topics.size) this.consumeMonthlyEvents(topics.size);
+    const events = [...topics].map((topic) => ({ topic, ...this.appendEvent(validateTopic(topic), "invalidate", "invalidate", null) }));
+    return () => {
+      for (const event of events) {
+        this.broadcastToTopic(event.topic, { type: "event", ...event, kind: "invalidate", event: "invalidate", payload: null });
+      }
+    };
+  }
+
+  private commitFunction(db: FunctionDatabase, save: () => void): number {
+    const tables = new Set(db.writes.map((w) => w.table.name));
+    const topics = new Set<string>();
+    if (tables.size) this.ensureReactivityHydrated();
+    for (const table of tables) {
+      topics.add("__fn:dirty:" + table);
+      topics.add("__fn:table:" + table);
+      for (const topic of this.reactivity.getSubscriptionTopicsForTable(table)) topics.add(topic);
+    }
+    const events: Array<{ topic: string; seq: number; ts: number; payload: { commitSeq: number; tables: string[] } | null }> = [];
+    const commitSeq = this.sql.transactionSync!(() => {
+      const changes = db.apply();
+      const seq = this.persistChangeLog(changes, "hosted", this.now());
+      save();
+      if (topics.size) this.consumeMonthlyEvents(topics.size);
+      for (const topic of topics) {
+        const payload = topic.startsWith("__fn:dirty:") ? { commitSeq: seq, tables: [topic.slice("__fn:dirty:".length)] } : null;
+        events.push({ topic, payload, ...this.appendEvent(topic, "invalidate", "invalidate", payload) });
+      }
+      this.assertDatabaseStorageBudget();
+      return seq;
+    });
+    if (tables.size) this.hosted.changed();
+    for (const event of events) {
+      this.broadcastToTopic(event.topic, { type: "event", ...event, kind: "invalidate", event: "invalidate" },
+        event.payload ? tables : undefined);
+    }
+    return commitSeq;
+  }
+
   private async readJsonBody<T>(request: Request, fallback?: T): Promise<T> {
     const maxJsonBytes = Math.min(4 * 1024 * 1024, Math.max(256 * 1024, this.context.limits.maxPayloadBytes * 4));
     const bytes = await this.readBoundedBytes(request, maxJsonBytes);
@@ -8963,11 +9198,11 @@ export class StandaloneLiveHubCore {
   }
 
   async handleRpc(request: Request): Promise<Response> {
-    this.applyContextFromRequest(request);
     const url = new URL(request.url);
     const pathname = url.pathname;
 
     try {
+      this.applyContextFromRequest(request);
       if (pathname === "/__live/purge" && request.method === "POST") {
         return jsonResponse(await this.purgeAllData());
       }
@@ -8977,9 +9212,58 @@ export class StandaloneLiveHubCore {
         if (body.suspend === true) {
           await this.preserveAnonymousExpiryOrDeleteAlarm();
         }
-        return jsonResponse({ ok: true, ...res });
+        return jsonResponse({ ok: res.failedSockets === 0, ...res });
       }
+      const access = this.context;
       await this.ensureAnonymousExpiryAlarm();
+      this.assertSameAccess(access);
+      if (pathname.startsWith("/__live/fn/")) {
+        const kind = pathname.slice("/__live/fn/".length);
+        if (request.method === "POST" && ["query", "mutation", "action"].includes(kind)) {
+          const { call, user, server, baseUrl } = await this.readJsonBody<{
+            call: Record<string, unknown>; user: LiveUser | null; server: boolean; baseUrl: string;
+          }>(request);
+          this.consumeMonthlyEvents(1);
+          const start = this.measureStart();
+          const traceId = crypto.randomUUID();
+          const detail: FunctionTrace = {
+            traceId, readTables: [], writtenTables: [], sqlStatements: 0, rowsRead: 0,
+            rowsWritten: 0, retries: 0, storageCalls: 0,
+          };
+          const log = (status: number) => this.recordExecLog({
+            kind, target: typeof call.path === "string" ? call.path : "unknown", durationMs: this.measureDurationMs(start),
+            ok: status === 200, userId: user?.id ?? null, status, detail,
+          });
+          try {
+            const result = await this.hosted.invoke(kind, call, user, server === true, baseUrl, detail);
+            log(200);
+            return jsonResponse({ ...result, traceId });
+          } catch (err) {
+            const error = err instanceof LiveError ? err : new LiveError("invalid", "Function could not complete.");
+            log(error.status);
+            return errorResponse(error.code, error.message, error.status, { traceId });
+          }
+        }
+        if (request.headers.get(INTERNAL_SECRET_AUTHED_HEADER) !== "1") {
+          throw new LiveError("unauthorized", "Server key required.");
+        }
+        if (request.method === "POST" && kind === "deploy") {
+          const bytes = await this.readBoundedBytes(request, 2 * 1024 * 1024);
+          return jsonResponse(await this.hosted.deploy(JSON.parse(textDecoder.decode(bytes))));
+        }
+        if (request.method === "GET" && kind === "manifest") return jsonResponse(this.getManifest().manifest ?? {});
+        if (request.method === "GET" && kind === "logs") {
+          const limit = Math.max(1, Math.min(500, Math.floor(Number(url.searchParams.get("limit")) || 100)));
+          const logs = this.sql.exec(`SELECT id, ts, kind, target AS path, duration_ms AS durationMs, detail_json,
+              CASE WHEN ok THEN 'success' ELSE 'error' END AS status
+            FROM _live_exec_logs WHERE kind IN ('query','mutation','action') ORDER BY id DESC LIMIT 500`);
+          const entries: Record<string, unknown>[] = logs.map(({ detail_json, ...entry }) =>
+            ({ ...entry, ...safeParseJson<Record<string, unknown>>(String(detail_json), {}) }));
+          return jsonResponse({ logs: entries.filter((row) => ["kind", "path", "status", "traceId"].every((key) =>
+              !url.searchParams.has(key) || url.searchParams.get(key) === row[key]) &&
+              Number(row.ts) >= (Number(url.searchParams.get("since")) || 0)).slice(0, limit) });
+        }
+      }
       if (pathname === "/__live/stats" && request.method === "GET") {
         return jsonResponse(this.getStats());
       }
@@ -9174,6 +9458,9 @@ export class StandaloneLiveHubCore {
       if (pathname === "/__live/manifest" && request.method === "POST") {
         const body = await this.readJsonBody<{ manifest: Record<string, unknown>; version?: string }>(request);
         return jsonResponse(this.setManifest(body.manifest, body.version));
+      }
+      if (pathname === "/__live/export" && request.method === "GET") {
+        return jsonResponse(this.exportApplication());
       }
       if (pathname === "/__live/manifest" && request.method === "GET") {
         return jsonResponse(this.getManifest());

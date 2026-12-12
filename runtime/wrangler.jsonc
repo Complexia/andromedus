@@ -4,11 +4,16 @@
   "main": "src/index.ts",
   "compatibility_date": "2026-08-01",
   "workers_dev": true,
+  "worker_loaders": [{ "binding": "FUNCTION_LOADER" }],
   "durable_objects": {
     "bindings": [
       {
         "name": "LIVE_HUB",
         "class_name": "DurangoLiveHub"
+      },
+      {
+        "name": "LIVE_HOSTING",
+        "class_name": "LiveHosting"
       }
     ]
   },
@@ -22,10 +27,16 @@
     {
       "tag": "v1",
       "new_sqlite_classes": ["DurangoLiveHub"]
+    },
+    {
+      "tag": "v2",
+      "new_sqlite_classes": ["LiveHosting"]
     }
   ],
   "vars": {
     "LIVE_DOMAIN": "api.andromedus.dev",
+    "LIVE_DISABLE_ANONYMOUS_PREVIEWS": "false",
+    "LIVE_DISABLE_HOSTED_FUNCTIONS": "false",
     "DURANGO_CONTROL_PLANE_URL": "https://durango.sh"
   },
   "observability": {

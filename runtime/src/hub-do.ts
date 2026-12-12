@@ -1,4 +1,5 @@
 import { DurableObject } from "cloudflare:workers";
+import { buildRuntimeContext, getProjectConfig } from "./config-store";
 import {
   estimateSqlRowBytes,
   MAX_DB_QUERY_RESULT_BYTES,
@@ -92,6 +93,11 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
         await this.ctx.storage.deleteAll();
       },
       storageBucket: env.STORAGE_BUCKET,
+      functionLoader: env.FUNCTION_LOADER,
+      refreshContext: async ({ projectSlug, hub }) => {
+        const project = await getProjectConfig(projectSlug, env, { bypassCache: true });
+        return project && buildRuntimeContext(project, hub);
+      },
     });
     this.ctx.blockConcurrencyWhile(async () => {
       this.core.initSchema();
@@ -101,8 +107,15 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
   override async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
     if (url.pathname === "/__live/ws") {
-      this.core.applyContextFromRequest(request);
-      await this.core.ensureAnonymousExpiryAlarm();
+      try {
+        this.core.applyContextFromRequest(request);
+        const access = this.core.getRuntimeContext();
+        await this.core.ensureAnonymousExpiryAlarm();
+        this.core.assertSameAccess(access);
+      } catch (error) {
+        if (!(error instanceof LiveError)) throw error;
+        return Response.json({ error: error.code, message: error.message }, { status: error.status });
+      }
 
       if (request.headers.get("upgrade")?.toLowerCase() !== "websocket") {
         return Response.json(

@@ -26,6 +26,68 @@ Supports both path routing (`/v1/projects/:slug/...`) and subdomain routing (`<s
   - `POST /v1/projects/:slug/workflows/{create,get,event,pause,resume,terminate}`
   - `GET  /v1/projects/:slug/stats`
 
+## Hosted functions
+
+Configure the `FUNCTION_LOADER` [Dynamic Workers binding](https://developers.cloudflare.com/dynamic-workers/usage/bindings/) in the parent Worker. Each project uses its global SQLite hub for hosted functions. The runtime rejects shard overrides. A missing loader or transaction support disables execution.
+
+- The CLI posts a browser-compatible ESM bundle, manifest, environment and optional schema to `POST /v1/projects/:slug/fn/deploy` with a server key. The hub checks exported handlers in an isolated Worker, then commits code, schema, variables and a reload event together. Supply `expectedDeployment` with the active manifest version for optimistic concurrency, or `null` for the first publish. An unexpected version returns HTTP 409. The optional schema version check runs inside the same transaction.
+- Call public functions via `POST /fn/query`, `/fn/mutation` or `/fn/action` under the same project prefix. The browser SDK supplies `X-Andromedus-Publishable-Key` and a bearer JWT when available. The Worker verifies identity against the project configuration. Function authors must check access to individual documents and files. Internal functions require a server key or a call from another deployed function.
+- Keep credentials in the project's backend environment. The runtime stores variables in private project SQLite storage and supplies them to the deployed code through `ctx.env`. Omitting the environment from a deployment preserves existing variables. Supplying an empty object clears them. Only deploy trusted application code. A handler can return any value it reads. Worker globals can persist across requests for one release, so keep request-specific data in handler scope.
+- Server keys can access `GET /fn/manifest` and `GET /fn/logs?traceId=...`. Traces report timing, table names, database calls and returned or written rows. The log filter searches the latest 500 function entries. Exceptions from handler code are redacted.
+
+### Consistency and bounds
+
+Handlers can perform indexed queries, filtered reads, full-text and vector search, document writes and nested action calls. Changes are staged while a handler runs. A successful commit atomically saves the database writes, optional mutation receipt, change log and table invalidations. Queries track all tables read and return replay positions for each one. A conflicting write can cause up to three retries. Keep database handlers deterministic.
+
+Use a high-entropy `idempotencyKey` on a mutation for a 24-hour receipt scoped to the verified caller and project. Retrying with different arguments or a different path returns HTTP 409. A queued mutation can include `expectedSubject` to reject playback under another identity. Restoring a data snapshot clears receipts.
+
+The runtime caps bundles at 768 KiB, variables at 64 KiB and concurrent calls at 16 per hub. Each attempt gets 50 ms of isolate CPU time and a five-second response deadline. Database access is limited to 100 calls, four searches and 4 MiB of aggregate RPC data per attempt. Project payload, storage and event quotas also apply. Paginate long queries with non-null scalar sort keys. Search and post-filter expressions cannot be combined with pagination.
+
+The guest receives no platform bindings and outbound networking is disabled. Use signed upload URLs for large files. Actions can also read, store or delete files directly up to 256 KiB per inline transfer. Storage writes occur separately from database commits, can survive a failed action, and disable automatic conflict retries. A call has at most eight storage operations. Raw SQL, multipart storage, hot state, custom realtime messages, HTTP handlers, scheduled jobs, queues and workflows remain outside the hosted handler API.
+
+### Daily budgets and incident controls
+
+The hosting writer and the project's global function hub reserve usage before serving a file, compiling a deployment or running a handler. Counters persist across regions, restarts and release changes. Claiming a sandbox changes its limits and retains usage. Unknown tiers use free limits.
+
+| Project | Site responses | Site bytes | Function attempts | Deployment attempts |
+| --- | ---: | ---: | ---: | ---: |
+| Anonymous | 25,000 | 512 MiB | 5,000 | 150 |
+| Free | 100,000 | 2 GiB | 25,000 | 500 |
+| Pro | 2,000,000 | 100 GiB | 1,000,000 | 2,000 |
+| Scale | 20,000,000 | 1,000 GiB | 10,000,000 | 10,000 |
+
+These limits reset at midnight UTC. Exhaustion returns HTTP 429. A guest frame and its parent share a site budget. HEAD requests consume one response and zero bytes. GET reserves the full uncompressed response body even if the client disconnects. Each response requires a round trip to the site's writer. Storage file downloads have separate counters with the same response and byte allowances **per hub**. Function retries and failed attempts count. Replaying a saved mutation receipt consumes no execution attempt.
+
+Each project's hosting writes have a separate 24-hour window starting with the first write. Anonymous limits are 12,000 operations and 256 MiB of request bodies. Free, Pro and Scale limits are respectively 4, 32 and 256 times those values. Deletion and moderation remain available.
+
+Set `LIVE_DISABLE_ANONYMOUS_PREVIEWS=true` to pause anonymous site access, publishing and hosted execution. Set `LIVE_DISABLE_HOSTED_FUNCTIONS=true` to stop new function deployments and invocations on all tiers. Set `LIVE_DISABLE_ANONYMOUS_PREVIEWS=true` separately on the control plane to stop issuing new sandboxes and challenges. Both Worker variables default to `false`. Existing calls can finish. Abuse report redirects remain available.
+
+These ceilings bound individual project usage. Rejected traffic, site metadata lookups, reporting and activity across many projects can still incur costs. Use edge traffic controls and provider spend alerts alongside these limits.
+
+## Preview safety and ownership
+
+Route both `amd-<hash>.durango.run` (public URL) and `amdp-<hash>.durango.run`
+(untrusted frame) to the hosting service. Keep the parent domain free of sensitive
+domain cookies. Never place control-plane credentials on hosted origins. Anonymous
+releases keep their warning and content restrictions on claim and rollback. Only a
+new owner-authorized build can publish directly. Screening is a supplemental check.
+Treat hosted JavaScript as untrusted.
+
+Configure the same `DURANGO_LIVE_CONTROL_SECRET` on the Worker and account service.
+The warning and `/__andromedus/report` link to a signed release report. Operators
+should assign a moderator, protect the report endpoint at the edge and test both
+shutdown and recovery. The suspension notification pauses hosting during the
+configuration cache window. The account service must keep returning suspended
+status until the hold is lifted.
+
+When transferring ownership, revoke private API keys and rotate the signing secret
+atomically. Keep the app suspended while calling the authenticated internal
+disconnect with `claim: true`, the project ID, slug and sandbox shard count.
+Verify the successful response, project ID and all hub acknowledgements before
+resuming access. A retry must be restricted to the same authenticated owner.
+Send a monotonically increasing ISO `updatedAt` on access changes. Hubs reject
+requests authorized against an older configuration.
+
 ## Development & Verification
 
 ```bash
@@ -33,4 +95,11 @@ bun install
 bun run typecheck
 bun test
 bun run dev
+```
+
+Run the integration smoke test in local workerd after installing dependencies in both packages. It exercises the generated starter, deployment, signed clients, database and storage on an ephemeral project.
+
+```bash
+(cd ../sdk && bun run build)
+node scripts/smoke-functions.mjs
 ```

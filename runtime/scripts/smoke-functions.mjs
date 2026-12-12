@@ -1,0 +1,296 @@
+// Run after building ../sdk. Miniflare starts workerd locally, no provider access required.
+import assert from "node:assert/strict";
+import { createHash, createHmac, randomUUID } from "node:crypto";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { build } from "esbuild";
+import { Miniflare, convertV4MiniflareOptions } from "miniflare";
+import { createAndromedusClient } from "../../sdk/dist/client.js";
+import { createLiveServer } from "../../sdk/dist/server.js";
+import { anyApi } from "../../sdk/dist/functions.js";
+import { runCli } from "../../sdk/dist/cli.js";
+import { scaffoldBackendProject } from "../../sdk/dist/codegen.js";
+
+const root = fileURLToPath(new URL("../", import.meta.url));
+const cwd = mkdtempSync(join(root, ".smoke-functions-"));
+const api = "https://api.andromedus.dev";
+const slug = "hosted";
+const key = randomUUID();
+const pk = randomUUID();
+const hash = (token) => createHash("sha256").update(token).digest("hex");
+const config = {
+  id: "project1",
+  slug,
+  allowedOrigins: ["https://frontend.example"],
+  authConfig: { mode: "mixed", allowAnonymous: true },
+  signingSecret: randomUUID(),
+  apiKeys: [
+    { id: "owner", role: "server", keyHash: hash(key) },
+    { id: "guest", role: "publishable", keyHash: hash(pk) },
+  ],
+};
+const source = await build({
+  entryPoints: [join(root, "src/index.ts")],
+  write: false,
+  bundle: true,
+  format: "esm",
+  external: ["cloudflare:workers"],
+});
+const mf = new Miniflare(
+  convertV4MiniflareOptions({
+    modules: true,
+    script: source.outputFiles[0].text,
+    compatibilityDate: "2026-08-01",
+    bindings: {
+      DURANGO_LIVE_STATIC_PROJECTS_JSON: JSON.stringify([config, { ...config, id: "project2", slug: "sibling" }]),
+    },
+    workerLoaders: { FUNCTION_LOADER: {} },
+    durableObjects: { LIVE_HUB: { className: "DurangoLiveHub", useSQLite: true } },
+  }),
+);
+try {
+  const { functionsDir } = scaffoldBackendProject(cwd);
+  const schemaFile = join(functionsDir, "schema.ts");
+  writeFileSync(
+    schemaFile,
+    readFileSync(schemaFile, "utf8").replace(
+      "  tasks: defineTable(",
+      `
+  docs: defineTable({
+    title:v.string(), embedding:v.array(v.number())
+  }).searchIndex("by_title",{searchField:"title"}).vectorIndex("by_embedding",{vectorField:"embedding",dimensions:3}),
+  tasks: defineTable(`,
+    ),
+  );
+  writeFileSync(
+    join(functionsDir, "other.ts"),
+    `
+    import { action, internalQuery, mutation, query } from "./_generated/server";
+    import { internal } from "./_generated/api";
+    export const noEgress = action(async () => {
+      try { await fetch("https://unreachable.invalid/"); return false; }
+      catch { return true; }
+    });
+    export const byId = query(async (ctx, args)=>ctx.db.get("tasks", args.id));
+    export const owned = query(async ctx=>ctx.db.query("tasks").where({createdBy:ctx.auth.getUser()?.id}).collect());
+    export const identity = query(async ctx=>ctx.auth.requireUser().id);
+    export const doc = mutation(async ctx=>ctx.db.insert("docs",{title:"searchable",embedding:[1,0,0]}));
+    export const search = query(async ctx=>ctx.db.query("docs").withSearchIndex("by_title",q=>q.search("title","searchable")).collect());
+    export const vector = query(async ctx=>ctx.db.vectorSearch("docs","by_embedding",{vector:[1,0,0],limit:5}));
+    export const filtered = query(async ctx=>ctx.db.query("tasks").filter(q=>q.eq("done",false)).collect());
+    export const secret = internalQuery(async ctx => ctx.env.PRIVATE);
+    export const roundTrip = action(async ctx => {
+      const meta = await ctx.storage.store("hello");
+      const { storageId } = meta;
+      const info = await ctx.storage.getMetadata(storageId);
+      const file = await ctx.storage.get(storageId);
+      const link = await ctx.storage.getUrl(storageId);
+      const listed = await ctx.storage.list({prefix:storageId});
+      const deleted = await ctx.storage.delete(storageId);
+      return { text: new TextDecoder().decode(file.bytes), size:info.sizeBytes,
+        link:link.startsWith("https://api.andromedus.dev/v1/projects/hosted/"), listed:listed.length, deleted };
+    });
+    export const upload = mutation(async ctx => (await ctx.storage.generateUploadUrl()).uploadUrl);
+    export const ping = action(async ctx => Boolean(await ctx.runQuery(internal.other.secret, {})));
+    export const count = query(async ctx => ctx.db.query("tasks").count());
+    export const page = query(async (ctx, args) => ctx.db.query("tasks").paginate({ limit: 1, cursor: args.cursor }));
+    export const rollback = mutation(async ctx => {
+      await ctx.db.insert("tasks", { title: "gone", roomId: "r", done: false });
+      throw new Error(ctx.env.PRIVATE);
+    });
+    export const insertAndCheck = mutation(async ctx => {
+      const id = await ctx.db.insert("tasks", {title:"created", roomId:"r", done:false});
+      return (await ctx.db.get("tasks", id)).title;
+    });
+    export const collide = mutation(async ctx => {
+      const item = { _id:"dupe", title:"collision", roomId:"r", done:false };
+      await ctx.db.insert("tasks", item);
+      await ctx.db.insert("tasks", item);
+    });
+  `,
+  );
+  const secret = randomUUID();
+  let deployment;
+  const io = {
+    cwd,
+    stdout: () => {},
+    env: { ANDROMEDUS_URL: api, ANDROMEDUS_PROJECT: slug, ANDROMEDUS_SECRET_KEY: key },
+    fetch: (url, init) => {
+      if (String(url).endsWith("/fn/deploy")) deployment = JSON.parse(init.body);
+      return mf.dispatchFetch(String(url), {
+        ...init,
+        headers: Object.fromEntries(new Headers(init.headers)),
+        signal: undefined,
+      });
+    },
+  };
+  assert.equal(await runCli(["env", "set", "PRIVATE", secret], io), 0);
+  assert.equal(await runCli(["deploy", "--json"], io), 0);
+  const pub = { "X-Andromedus-Publishable-Key": pk };
+  const auth = { Authorization: "Bearer " + key };
+  async function request(route, body, headers = pub, expected = 200, project = slug) {
+    const res = await mf.dispatchFetch(api + "/v1/projects/" + project + "/fn/" + route, {
+      method: body ? "POST" : "GET",
+      headers: { ...headers, "Content-Type": "application/json" },
+      body: body ? JSON.stringify(body) : undefined,
+    });
+    const text = await res.text();
+    assert.equal(res.status, expected, route + ": " + text);
+    assert(!text.includes(secret), "environment leaked");
+    return JSON.parse(text);
+  }
+  const cors = await mf.dispatchFetch(api + "/v1/projects/" + slug + "/fn/query", {
+    method: "OPTIONS",
+    headers: {
+      origin: "https://frontend.example",
+      "Access-Control-Request-Method": "POST",
+      "Access-Control-Request-Headers": "authorization, content-type, x-andromedus-publishable-key",
+    },
+  });
+  assert(cors.ok);
+  assert.match(cors.headers.get("access-control-allow-headers"), /x-andromedus-publishable-key/i);
+  await request("deploy", {}, pub, 401);
+  assert(deployment.schema);
+  deployment.expectedDeployment = deployment.version;
+  await request("deploy", { ...deployment, version: randomUUID() }, auth, 400);
+  await request("deploy", { ...deployment, expectedDeployment: null }, auth, 409);
+  await request("deploy", { ...deployment, expectedDeployment: randomUUID() }, auth, 409);
+  await request("deploy", { ...deployment, expectedDeployment: null, env: {} }, auth, 200, "sibling");
+  assert.equal((await request("action", { path: "other:ping" }, pub, 200, "sibling")).value, false);
+  assert.equal((await request("action", { path: "other:ping" })).value, true);
+  deployment.expectedDeployment = undefined;
+  await request("deploy", { ...deployment, bundle: "invalid code" }, auth, 400);
+  await request("deploy", { ...deployment, schema: { ...deployment.schema, expectedVersion: 0 } }, auth, 409);
+  // Verify the schema migration rolls back even when the manifest fails AFTER the DDL succeeds.
+  const extra = { name: "otherTable", indexes: [], columns: [] };
+  const snapshot = { ...deployment.schema.snapshot, tables: [...deployment.schema.snapshot.tables, extra] };
+  await request(
+    "deploy",
+    {
+      ...deployment,
+      manifest: { ...deployment.manifest, blob: "x".repeat(100_000) },
+      schema: { snapshot, expectedVersion: 1 },
+    },
+    auth,
+    413,
+  );
+  const schema = await (await mf.dispatchFetch(api + "/v1/projects/" + slug + "/schema", { headers: auth })).json();
+  assert.equal(schema.version, 1);
+  assert.deepEqual(schema.tables.map((table) => table.name).sort(), ["docs", "tasks"]);
+  assert.deepEqual((await request("action", { path: "other:roundTrip" })).value, {
+    text: "hello",
+    size: 5,
+    link: true,
+    listed: 1,
+    deleted: true,
+  });
+  assert((await request("mutation", { path: "other:upload" })).value.includes("/storage/upload?token="));
+  await request("query", { path: "other:count" }, {}, 401);
+  await request("query", { path: "other:count" }, { ...pub, Authorization: "Bearer malformed" }, 401);
+  const encoded = (data) => Buffer.from(JSON.stringify(data)).toString("base64url");
+  const header = encoded({ alg: "HS256" });
+  const payload = encoded({ sub: "verified", exp: Math.floor(Date.now() / 1000) + 300 });
+  const signature = createHmac("sha256", config.signingSecret)
+    .update(header + "." + payload)
+    .digest("base64url");
+  const signed = { ...pub, Authorization: "Bearer " + header + "." + payload + "." + signature };
+  assert.equal((await request("query", { path: "other:identity", user: { id: "spoofed" } }, signed)).value, "verified");
+  await request("query", { path: "other:identity", user: { id: "spoofed" } }, pub, 400);
+  const options = { url: api, project: slug, fetch: io.fetch };
+  const server = createLiveServer({ ...options, secretKey: key });
+  assert.equal(await server.fn.query("other:secret"), secret);
+  const client = createAndromedusClient({
+    ...options,
+    publishableKey: pk,
+    getToken: async () => signed.Authorization.slice(7),
+  });
+  assert.equal(await client.query(anyApi.other.identity), "verified");
+  const queued = { path: "other:upload", expectedSubject: "verified", idempotencyKey: randomUUID() };
+  await request("mutation", queued, pub, 401);
+  await request("mutation", { ...queued, expectedSubject: "other-user" }, signed, 401);
+  await request("mutation", { ...queued, expectedSubject: null }, signed, 401);
+  await request("mutation", queued, signed);
+  assert((await request("mutation", queued, signed)).deduplicated);
+  const docId = (await request("mutation", { path: "other:doc" })).value;
+  assert.equal((await request("query", { path: "other:search" })).value[0]._id, docId);
+  assert.equal((await request("query", { path: "other:vector" })).value.length, 1);
+  await request("query", { path: "other:secret", server: true }, pub, 404);
+  await request("mutation", { path: "tasks:create", args: { roomId: "r" } }, pub, 400);
+  await request("mutation", { path: "other:rollback" }, pub, 400);
+  const failed = await mf.dispatchFetch(api + "/v1/projects/" + slug + "/fn/mutation", {
+    method: "POST",
+    headers: pub,
+    body: JSON.stringify({ path: "other:collide" }),
+  });
+  assert(failed.status >= 400);
+  assert.equal((await request("query", { path: "other:count" })).value, 0);
+  assert.equal((await request("action", { path: "other:ping" })).value, true);
+  const args = { roomId: "r", title: "test" };
+  const create = { path: "tasks:create", args, idempotencyKey: randomUUID() };
+  const [a, b] = await Promise.all([request("mutation", create), request("mutation", create)]);
+  assert.equal(a.value, b.value);
+  await request("mutation", { ...create, args: { ...args, title: "changed" } }, pub, 409);
+  const list = await request("query", { path: "tasks:list", args: { roomId: "r" } });
+  assert.equal(list.value.length, 1);
+  assert.equal(list.value[0].done, false);
+  assert(list.tableSeq.tasks > 0);
+  const trace = (await request("logs?traceId=" + list.traceId, undefined, auth)).logs;
+  assert.equal(trace.length, 1);
+  assert.equal(trace[0].path, "tasks:list");
+  assert.equal(trace[0].rowsRead, 1);
+  assert.deepEqual(trace[0].readTables, ["tasks"]);
+  const toggles = await Promise.all(
+    [1, 2].map(() => request("mutation", { path: "tasks:toggle", args: { id: a.value } })),
+  );
+  assert.notEqual(toggles[0].value.done, toggles[1].value.done);
+  assert.equal((await request("mutation", { path: "tasks:toggle", args: { id: a.value } })).value.done, true);
+  assert.equal((await request("mutation", { path: "other:insertAndCheck" })).value, "created");
+  await request("query", { path: "other:byId" }, pub, 400);
+  await request("query", { path: "other:owned" }, pub, 400);
+  assert.equal((await request("query", { path: "other:filtered" })).value.length, 1);
+  const first = (await request("query", { path: "other:page" })).value;
+  const second = (await request("query", { path: "other:page", args: { cursor: first.nextCursor } })).value;
+  assert.notEqual(first.items[0]._id, second.items[0]._id);
+  assert(second.isDone);
+  assert.equal((await request("mutation", { path: "tasks:remove", args: { id: a.value } })).value, true);
+  assert.equal((await request("query", { path: "other:count" })).value, 1);
+  assert((await request("manifest", undefined, auth)).queries.length > 0);
+  assert((await request("logs", undefined, auth)).logs.length > 0);
+  const noStoreVersion = randomUUID();
+  const withoutStore = {
+    ...deployment,
+    version: noStoreVersion,
+    manifest: { ...deployment.manifest, version: noStoreVersion },
+    env: undefined,
+    expectedDeployment: deployment.version,
+  };
+  await request("deploy", { ...withoutStore, env: null }, auth, 400);
+  await request("deploy", withoutStore, auth);
+  assert.equal(await server.fn.query("other:secret"), secret);
+  // Competing publishers have both finished staging against the same version.
+  const next = randomUUID();
+  const updated = {
+    ...deployment,
+    expectedDeployment: noStoreVersion,
+    version: next,
+    manifest: { ...deployment.manifest, version: next },
+    env: {},
+  };
+  await request("deploy", updated, auth);
+  const competingVersion = randomUUID();
+  await request(
+    "deploy",
+    { ...updated, version: competingVersion, manifest: { ...updated.manifest, version: competingVersion } },
+    auth,
+    409,
+  );
+  assert.equal((await request("action", { path: "other:ping" })).value, false);
+  assert.equal((await request("query", { path: "other:count" }, pub, 200, "sibling")).value, 0);
+  console.log(
+    "Hosted functions passed on workerd: CLI deploy, SDK calls, auth, validation, rollback, receipts, CRUD, search, pagination, storage, traces.",
+  );
+} finally {
+  await mf.dispose();
+  rmSync(cwd, { recursive: true, force: true });
+}

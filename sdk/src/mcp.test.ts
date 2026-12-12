@@ -1,0 +1,70 @@
+import { expect, test } from "bun:test";
+import { createMcpSession } from "./mcp.js";
+
+const request = (method: string, params = {}, id = 1) => JSON.stringify({ jsonrpc: "2.0", id, method, params });
+const tool = (name: string, args: object) => request("tools/call", { name, arguments: args });
+
+test("MCP is read-only by default, rejects overrides and redacts logs, schema and build failures", async () => {
+  const calls: string[][] = [];
+  const send = createMcpSession(false, async argv => {
+    calls.push(argv);
+    if (argv[0] === "schema") return {
+      version: 1, snapshot: "private", tables: [{name: "notes", rowCount: 12, rows: ["private"]}],
+    };
+    if (argv[0] === "trace") return {
+      logs: [{ id: 1, path: "notes:get", traceId: "tr_12", userId: "private", error: "private",
+        detail: { rowsRead: 3, params: "private" } }],
+    };
+    throw new Error("private");
+  });
+  expect(await send("}")).toMatchObject({ error: { code: -32700 } });
+  expect(await send(request("initialize", { protocolVersion: "2025-11-25" }))).toMatchObject({result: { protocolVersion: "2025-11-25" }});
+  const tools = JSON.stringify(await send(request("tools/list")));
+  expect(tools).toContain("compare_previews");
+  expect(tools).not.toContain("create_preview");
+  for (const input of [tool("create_preview", {branch:"x"}), tool("get_errors", {branch:"--url"}),
+    tool("trace_request",{branch:"demo",id:"../bad"}), tool("inspect_database", {branch:"demo",url:"https://bad.invalid"})]) {
+    expect(await send(input)).toMatchObject({ error: { code: -32602 } });
+  }
+  // JSON-RPC notifications must never execute a tool.
+  expect(await send(JSON.stringify({jsonrpc:"2.0",method:"tools/call",params:{name:"get_errors",arguments:{branch:"x"}}}))).toBeUndefined();
+  expect(calls).toHaveLength(0);
+  const db = JSON.stringify(await send(tool("inspect_database",{ branch:"feature/test" })));
+  expect(db).toContain("rowCount");
+  expect(db).not.toContain("private");
+  const trace = JSON.stringify(await send(tool("trace_request",{branch:"demo",id:"tr_12"})));
+  expect(trace).toContain("rowsRead");
+  expect(trace).not.toContain("private");
+  const fail = JSON.stringify(await send(tool("get_errors",{branch:"demo"})));
+  expect(fail).toContain("isError");
+  expect(fail).not.toContain("private");
+  expect(calls).toEqual([
+    ["schema","status","--preview","feature/test"],
+    ["trace","tr_12","--preview","demo"],
+    ["logs","--errors","--limit","20","--preview","demo"],
+  ]);
+});
+
+test("opt-in fork binds source and destination and never exposes management tokens", async () => {
+  const calls: string[][] = [];
+  const send = createMcpSession(true, async argv => {
+    calls.push(argv);
+    return { url: "https://amd-" + "f".repeat(32) + ".durango.run", release: "abc", claim: "private" };
+  });
+  await send(request("initialize"));
+  const result = JSON.stringify(await send(tool("fork_application",{source:"base",destination:"fork"})));
+  expect(calls).toEqual([["preview","--branch","fork","--from","base"]]);
+  expect(result).toContain("durango.run");
+  expect(result).not.toContain("private");
+});
+
+test("cancelled preview operations produce no response", async () => {
+  const send = createMcpSession(true, async (_,signal) => {
+    await new Promise(resolve => signal.addEventListener("abort", resolve, {once:true}));
+    return {};
+  });
+  await send(request("initialize"));
+  const result = send(tool("create_preview",{branch:"demo"}));
+  await send(JSON.stringify({jsonrpc:"2.0",method:"notifications/cancelled",params:{requestId:1}}));
+  expect(await result).toBeUndefined();
+});

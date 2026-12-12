@@ -61,6 +61,8 @@ export type ReactivityMode =
   | "invalidate";
 
 export interface QueryReactivitySpec {
+  /** Event cursor captured while reading the query snapshot. */
+  startSeq?: number;
   subscriptionId: string;
   subscriptionTopic: string; // `__fn:sub:<subscriptionId>`
   mode: ReactivityMode;
@@ -88,6 +90,8 @@ export interface RowDiffPayload {
 }
 
 export interface RegisterSubscriptionInput {
+  /** Optional server-only owner of a local function subscription. */
+  principal?: string;
   fnPath: string;
   argsKey: string;
   readSet: readonly ReadDependency[];
@@ -103,6 +107,7 @@ export interface RegisterSubscriptionInput {
 }
 
 export interface ActiveSubscription extends QueryReactivitySpec {
+  principal?: string;
   fnPath: string;
   argsKey: string;
   firstRowId?: string | null;
@@ -626,6 +631,7 @@ export class ReactivityEngine {
       subscriptionId,
       subscriptionTopic,
       fnPath: input.fnPath,
+      principal: input.principal,
       argsKey: input.argsKey,
       mode: input.mode,
       table: resolvedTable,

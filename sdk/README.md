@@ -2,7 +2,69 @@
 
 Universal, zero-lock-in realtime edge backend SDK and CLI for **Andromedus** ([andromedus.dev](https://andromedus.dev), powered by Durango): typed backend-as-code functions (`schema.ts`, queries, transactional mutations, actions, HTTP routes, crons, queues, workflows), hibernatable WebSockets, automatic table-reactive queries on TanStack Query, live presence, and atomic hot SQLite state.
 
-Works across **browsers, Next.js, TanStack Start, Expo / React Native, Node.js, Bun, Deno, and Edge runtimes** with zero runtime dependencies.
+Works across **browsers, Next.js, TanStack Start, Expo / React Native, Node.js, Bun, Deno, and Edge runtimes** with no external dependencies in the core client. The deployment CLI uses esbuild.
+
+## Share a working app
+
+```sh
+bunx andromedus create taskboard
+cd taskboard
+bun install
+bunx andromedus preview --branch demo
+```
+
+The demo is a public, editable board. In an existing Vite, Next.js static export or prerendered
+TanStack Start project, run just the last command. The CLI reserves a URL before building,
+stages changed assets, deploys the schema and hosted functions, publishes the static release
+and checks the public release ID. Anonymous apps expire after 72 hours. Keep the private
+`.andromedus/` directory out of source control and backups shared with other users.
+
+Unclaimed releases run inside a warning page. Use synthetic data and avoid collecting
+sensitive information. The preview permits local scripts and connections to its own
+Andromedus API. Native form submissions, third-party requests, popups and service
+workers are restricted. Use **Report abuse** or open `/__andromedus/report` on the app
+to report the current release. Each report identifies the app, release and category.
+
+Claiming keeps the URL, data and warning page. A fresh owner deployment can serve directly.
+Restoring an unclaimed release restores its restrictions. If the claim pauses while
+closing old sessions, return to the private claim link with the same Durango account
+and retry. Active clients must reconnect and obtain fresh signed credentials.
+
+| Goal | Command |
+| --- | --- |
+| Rebuild and refresh a shared link on save | `andromedus dev --share --branch demo` |
+| Inspect a preview or its trace | `andromedus preview status demo` or `andromedus trace <id> --preview demo` |
+| Copy table data from an unclaimed preview | `andromedus preview --branch experiment --from demo` |
+| Call a public mutation with empty arguments on a fresh project | `andromedus preview --branch sample --seed tasks:seed` |
+| Switch to the previous frontend | `andromedus preview rollback demo` |
+| Get a private link to keep the app in your account | `andromedus claim --preview demo` |
+| Update a claimed app using an owner-issued Server key | `andromedus deploy --app --claimed demo` |
+| Delete an unclaimed sandbox and local state | `andromedus preview delete demo` |
+
+Use `--json` for automation. Only share the public app URL. The claim command prints an ownership
+capability. Preview credentials are local to this checkout. The CLI refuses preview writes once
+claimed. Use `--local-only` on delete to forget local credentials without deleting the remote app.
+
+- Claiming keeps the publishable key and rotates signing and server credentials. Create a
+  Server key in the claimed project's API Keys panel and set `ANDROMEDUS_CLAIMED_KEY` in
+  your shell or CI secret store. Keep it out of project files and frontend builds. For a
+  self-hosted deployment, also set `ANDROMEDUS_CONTROL_URL` and `ANDROMEDUS_CLAIMED_EDGE_URL`
+  in the shell to the trusted hosts for this preview.
+- Use `andromedus env set KEY VALUE --preview demo` for preview function variables, then redeploy.
+  Preview deployment never inherits the primary function env file. A claimed deployment keeps
+  the branch env file. An absent env file preserves hosted values. An explicit empty object
+  clears them. Do not embed secrets in client source or build artifacts.
+- A fork copies up to 100 rows in a single 32 KiB write, preserving IDs. It excludes files, KV,
+  secrets and jobs. Forks and seeds require a fresh branch. If initialization fails, inspect
+  the branch before deleting and recreating it. Use synthetic data for public previews.
+- Backend code, schema and environment activate together. Frontend publication is a separate
+  step. Use backward-compatible schema changes and check status after failures. Rolling the
+  frontend back preserves backend changes and user data.
+- Hosted handlers support queries, mutations and actions on the global hub. They have no
+  arbitrary outbound network access. Custom HTTP, cron, queue and workflow handlers require
+  a separate runtime. The CLI rejects unsupported bundles.
+- For configured projects, `andromedus deploy` updates the backend and `andromedus deploy --app`
+  includes the frontend. Build only trusted projects. The CLI loads backend modules locally.
 
 ## Zero-Account Quick Start
 
@@ -340,3 +402,151 @@ const isValid = await verifyWebhookSignature({
 ## License
 
 MIT
+
+### Static frontend builds
+
+From an app with installed dependencies, run `bunx andromedus preview`. The CLI invokes the
+local framework executable and publishes only the static output. Run `andromedus preview --no-spa`
+for sites where unknown page URLs should return 404.
+
+| Framework | Configuration | Published directory |
+| --- | --- | --- |
+| Vite | A root `index.html` and a client build. Uses `--mode andromedus`. | `dist` |
+| Next.js | Set `output: "export"` in `next.config.*`. Next 16+ uses `--webpack` for this build. | `out` |
+| TanStack Start | Set `prerender: { enabled: true }` in `tanstackStart(...)` and prerender the root page. | `dist/client` or `.output/public` |
+
+These builds require a generated `index.html`. SSR, dynamic API routes, server functions in the
+frontend framework, and on-demand image optimization require a separate server. Use the hosted
+Andromedus API for dynamic data. For custom build commands or monorepos with dependencies outside
+the app, use `andromedus preview --out <built-directory>` after building with the correct public
+backend settings. Prebuilt files are published as supplied.
+
+The CLI builds trusted local project code in a temporary source copy with linked dependencies.
+It excludes dotfiles (including local credentials and `.env*`), stale build directories, and local
+deployment state. It passes public `ANDROMEDUS_URL`, `ANDROMEDUS_PROJECT`, and
+`ANDROMEDUS_PUBLISHABLE_KEY` values with framework prefixes such as `VITE_` or `NEXT_PUBLIC_`.
+Build scripts run with your user permissions. Review the output before sharing a project.
+
+## Hosted app sign-in
+
+Claim the project and publish an owner deployment first. App sign-in is unavailable
+inside the anonymous preview frame. Mount the button on the app's authorized hosted origin. Keep it mounted while
+the user is signed in and pass the session token to the provider. Place the app
+under a TanStack QueryClientProvider if it uses the query hooks.
+
+```tsx
+import { useState, type ReactNode } from "react";
+import { AndromedusProvider, DurangoSignInButton, type DurangoSession } from "andromedus/react";
+
+export function HostedApp({ project, publishableKey, children }: { project: string, publishableKey: string, children: ReactNode }) {
+  const [session, setSession] = useState<DurangoSession | null>(null);
+  return (
+    <AndromedusProvider url="https://api.andromedus.dev" project={project}
+      publishableKey={publishableKey} token={session?.token ?? null}>
+      <DurangoSignInButton project={project} onSession={setSession} />
+      {session && children}
+    </AndromedusProvider>
+  );
+}
+```
+
+Key the whole component by project when switching apps. The button reports
+`null` on sign-out, expiry, project change or unmount. For custom UI call
+`signInWithDurango(project, signal)` from a click handler and clear the
+session when its millisecond `expiresAt` deadline passes. Keep credentials in memory.
+
+## Realtime queries and offline use
+
+Typed React queries isolate in-memory data by client and credential. Manual
+`queryKey` users must include tenant, account and route in their own keys.
+Hosted function queries subscribe to table invalidations from the sequence
+returned with the result. Related queries refresh together on a commit, but
+their responses can arrive separately. Return related data from a single query
+if it must be rendered as one snapshot. Fine-grained row deltas are available
+on the local function server and compatible backends.
+
+```tsx
+const notes = useLiveQuery(api.notes.list, { folder }, {
+  persist: { storage: window.localStorage, scope: JSON.stringify([tenantId, userId]), maxAgeMs: 3_600_000 },
+});
+const save = useLiveMutation(api.notes.save, { offline: "queue" });
+```
+
+Both options are opt-in. Use persistence only for non-sensitive JSON data in
+a browser. Storage contains arguments and results in clear text. Supply a
+separate scope for each identity and tenant and clear stored data when needed.
+The default expiry is 24 hours. TanStack's online manager controls offline
+restoration and dispatch. A client can queue up to 100 mutations in memory,
+in order. A credential change rejects unsent writes. Reloading discards the
+queue. An ambiguous network failure is returned to the caller for reconciliation.
+
+### Persist hosted mutations across reloads
+
+For a signed-in user on the hosted API, replace `offline: "queue"` with
+the following option. Pass the authenticated JWT subject as `userId` and
+use a separate `scope` for each tenant.
+
+```tsx
+const save = useLiveMutation(api.notes.save, {
+  offline: {
+    storage: window.localStorage,
+    userId,
+    scope: tenantId,
+    maxAgeMs: 3_600_000,
+    onReplayError(error, key) {
+      showSyncFailure(error.code, key);
+    },
+  },
+});
+```
+
+This stores arguments and a random idempotency key in clear text **before**
+dispatch. Use it only for data suitable for device storage. Keep this hook
+mounted after sign-in so it can recover its pending writes on mount and when
+TanStack reports connectivity. The SDK and server check the account before
+delivery. Signing out stops dispatch but keeps pending records for the same
+account. The default lifetime is 12 hours, with a maximum of 23 hours.
+Expired writes are removed during recovery. Each function and scope can
+hold up to 100 records. Recovery orders them by save time within that function.
+
+The hosted server keeps mutation receipts for 24 hours. Network failures,
+timeouts and server errors get two retries using the original key. After
+that, the write stays available for recovery along with throttled requests
+and requests awaiting authentication. Handle errors from new writes in the
+returned promise or `onError`. Recovered failures go to `onReplayError`.
+Conflicts and other terminal errors remove the write. Reconcile against
+current data before submitting a replacement. A new call creates a new key.
+
+## Inspect an existing Postgres database
+
+Set `DATABASE_URL` in the environment first. Run with Bun SQL or with the
+project's `pg` driver under Node. Give the connection read access only.
+
+```sh
+andromedus introspect --schema public --tables notes,folders --dry-run
+andromedus connect postgres --schema public --tables notes,folders
+```
+
+Both commands inspect the catalog in a read-only transaction. Use `--env` to
+specify another environment variable name, `--out` to change the destination,
+and `--force` to replace edited output. Generated files under
+`andromedus/postgres/` include `schema.ts` with validators and `Row<"notes">`
+types, plus `outbox.sql` for tables with a single-column primary key.
+Review the warnings before use. Exact decimals and large integer values may
+need a text projection. The CLI never runs the generated SQL.
+
+To enable change capture, review the SQL with your database administrator.
+Triggers copy full row images, including sensitive columns. Ensure writers
+can insert into the outbox and use its sequence when you install the triggers.
+Use the Postgres relay example above with a dedicated connection, the same
+schema and restricted access to the outbox. Arrange an initial data load
+separately if you need existing rows.
+
+## Preview tools for agents
+
+Run `andromedus mcp` in a project for a stdio MCP server with preview schema
+counts, failure summaries, request traces and preview comparisons. Use
+`--allow-build` only for a trusted project to opt into scaffolding, publishing
+and forking. Builds execute project code locally and can publish data publicly.
+See the [tool reference](https://github.com/Complexia/andromedus/blob/main/sdk/MCP.md)
+for setup and arguments.

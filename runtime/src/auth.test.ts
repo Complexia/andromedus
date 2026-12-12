@@ -339,7 +339,7 @@ describe("API key verification, CORS origins, and HMAC webhooks", () => {
       verifyJwt(makeFakeRs256("missing-1"), { authConfig, signingSecret: "" }, { nowSec: 1_750_000_000, fetchImpl: fakeFetch }),
     ).rejects.toThrow();
     expect(fetchCount).toBe(2);
-    expect(sawRedirectMode).toBe("error");
+    expect(sawRedirectMode).toBe("manual");
 
     // 10 more unknown-kid spam attempts within cooldown window trigger ZERO extra HTTP fetches
     for (let i = 0; i < 10; i++) {

@@ -1,6 +1,6 @@
 {
   "name": "andromedus",
-  "version": "0.5.2",
+  "version": "0.6.0",
   "description": "Universal, zero-lock-in realtime edge SDK and CLI for Andromedus (powered by Durango): pub/sub, presence, hot SQLite state, queues, and durable workflows.",
   "homepage": "https://andromedus.dev",
   "repository": {
@@ -19,6 +19,7 @@
   },
   "files": [
     "dist",
+    "MCP.md",
     "README.md",
     "LICENSE"
   ],
@@ -128,5 +129,8 @@
     "react": "^19.0.0",
     "react-dom": "^19.0.0",
     "typescript": "^5.9.3"
+  },
+  "dependencies": {
+    "esbuild": "0.28.2"
   }
 }

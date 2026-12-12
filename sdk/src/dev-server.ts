@@ -10,6 +10,7 @@ import type { Duplex } from "node:stream";
 import { resolveFunctionsDir, runCodegen } from "./codegen.js";
 import {
   createBackendRuntime,
+  queryPrincipal,
   ingestCdcChanges,
   validateRowChanges,
   type BackendLiveBridge,
@@ -1113,7 +1114,9 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
     const encoded = JSON.stringify(msg);
     let delivered = 0;
     for (const conn of connections) {
-      if (conn.hub !== hub || !conn.topics.includes(topic)) continue;
+      if (!conn.topics.includes(topic)) continue;
+      if (conn.hub !== hub && !(hub === DEFAULT_HUB && topic.startsWith("__fn:"))) continue;
+      if (topic.startsWith(SUBSCRIPTION_TOPIC_PREFIX) && !maySubscribe(topic, effectiveUser(conn).user)) continue;
       try {
         conn.ws.send(encoded);
         delivered += 1;
@@ -2055,6 +2058,12 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
     return { user: conn.user, expired: false };
   };
 
+  const maySubscribe = (topic: string, user: LiveUser | null) => {
+    if (!topic.startsWith(SUBSCRIPTION_TOPIC_PREFIX)) return defaultTopicAllowed(topic, user);
+    const sub = reactivity.getSubscription(topic.slice(SUBSCRIPTION_TOPIC_PREFIX.length));
+    return Boolean(sub && (!sub.principal || sub.principal === queryPrincipal(user)));
+  };
+
   const handleWsMessage = (conn: ConnectedSocket, raw: string | Uint8Array): void => {
     const byteLength = typeof raw === "string" ? textEncoder.encode(raw).byteLength : raw.byteLength;
     if (byteLength > limits.maxPayloadBytes) {
@@ -2103,7 +2112,7 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
         const presenceChanged: string[] = [];
         const keptTopics: string[] = [];
         for (const topic of conn.topics) {
-          if (defaultTopicAllowed(topic, conn.user)) {
+          if (maySubscribe(topic, conn.user)) {
             keptTopics.push(topic);
           } else {
             revokedTopics.push(topic);
@@ -2150,7 +2159,7 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
       }
 
       const { user, expired } = effectiveUser(conn);
-      if (!defaultTopicAllowed(topic, user)) {
+      if (!maySubscribe(topic, user)) {
         sendWs(conn.ws, {
           type: "error",
           code: expired ? "unauthorized" : "forbidden",
@@ -2178,13 +2187,15 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
         reactivity.touch(topic.slice(SUBSCRIPTION_TOPIC_PREFIX.length));
       }
 
-      const latest = storage.latestSeq(conn.hub, topic);
-      if (typeof msg.since === "number" && Number.isFinite(msg.since) && msg.since > 0 && latest > msg.since) {
-        const earliest = storage.earliestSeq(conn.hub, topic);
-        if (earliest !== null && msg.since < earliest - 1) {
+      // Local function data lives in one database even when app sockets are sharded.
+      const replayHub = topic.startsWith("__fn:") ? DEFAULT_HUB : conn.hub;
+      const latest = storage.latestSeq(replayHub, topic);
+      if (typeof msg.since === "number" && Number.isFinite(msg.since) && msg.since >= 0 && latest > msg.since) {
+        const earliest = storage.earliestSeq(replayHub, topic);
+        if (earliest === null || msg.since < earliest - 1) {
           sendWs(conn.ws, { type: "resync", topic, seq: latest });
         } else {
-          const missed = storage.getEventsSince(conn.hub, topic, msg.since);
+          const missed = storage.getEventsSince(replayHub, topic, msg.since);
           for (const row of missed) {
             sendWs(conn.ws, {
               type: "event",
@@ -2239,7 +2250,7 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
 
       if (!conn.topics.includes(topic)) {
         const { user, expired } = effectiveUser(conn);
-        if (!defaultTopicAllowed(topic, user)) {
+        if (!maySubscribe(topic, user)) {
           sendWs(conn.ws, {
             type: "error",
             code: expired ? "unauthorized" : "forbidden",

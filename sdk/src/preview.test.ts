@@ -1,0 +1,183 @@
+import { afterEach, expect, test } from "bun:test";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { runCli } from "./cli";
+import { collectAssets } from "./hosting";
+
+const dirs: string[] = [];
+afterEach(() => {
+  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
+
+function fixture() {
+  const cwd = mkdtempSync(join(tmpdir(), "andromedus-preview-"));
+  dirs.push(cwd);
+  const dist = join(cwd, "dist");
+  mkdirSync(dist);
+  writeFileSync(join(dist, "index.html"), "Hello");
+  const output: string[] = [];
+  const calls: string[] = [];
+  const env: Record<string, string> = { ANDROMEDUS_SECRET_KEY: "production-credential", ANDROMEDUS_PROJECT: "production" };
+  const state = { live: "first", deleted: false, claimed: false, pending: false };
+  const app = "https://amd-example.durango.run";
+  const projectId = "preview-project";
+  const run = (...args: string[]) =>
+    runCli([...args, "--json"], {
+      cwd,
+      env,
+      stdout: (s) => output.push(s),
+      stderr: (s) => output.push(s),
+      fetch: async (input, init) => {
+        const url = String(input);
+        const headers = new Headers(init?.headers);
+        const auth = headers.get("authorization");
+        calls.push(url + "|" + auth);
+        if (url.endsWith("/api/live/sandbox")) {
+          if (init?.method === "DELETE") {
+            expect(auth).toBe("Bearer claim-private");
+            return Response.json({}, { status: state.deleted ? 200 : 503 });
+          }
+          expect(JSON.parse(String(init?.body)).appAuth).toBe(true);
+          return Response.json(
+            {
+              project: {
+                id: projectId,
+                slug: "sandbox-1",
+                name: "Test",
+                edgeUrl: "https://api.andromedus.dev",
+                endpointUrl: "https://api.andromedus.dev",
+                isAnonymous: true,
+                expiresAt: new Date(Date.now() + 3600000).toISOString(),
+              },
+              credentials: {
+                publishableKey: "dl_pub_test",
+                secretKey: "dl_sec_private",
+                signingSecret: "jwt-private",
+              },
+              claim: { token: "claim-private", url: "https://andromedus.dev/claim/claim-private" },
+            },
+            { status: 201 },
+          );
+        }
+        if (url.endsWith("/api/live/claim/claim-private")) {
+          expect(auth).toBeNull();
+          return Response.json({status:state.claimed ? "claimed" : "claimable", disconnectPending:state.pending, project:{slug:"sandbox-1"}});
+        }
+        if (url === app) {
+          expect(init?.method).toBe("HEAD");
+          expect(auth).toBeNull();
+          return new Response(null, { headers: { "x-andromedus-release": state.live } });
+        }
+        expect(auth).toBe(state.claimed ? "Bearer " + env.ANDROMEDUS_CLAIMED_KEY : "Bearer dl_sec_private");
+        expect(headers.get("x-andromedus-preview")).toBe(state.claimed ? null : projectId);
+        if (url.endsWith("/hosting/reserve")) return Response.json({ url: app, release: null });
+        if (url.endsWith("/hosting/prepare")) return Response.json({ uploadId: "up", missing: [] });
+        if (url.endsWith("/hosting/publish")) return Response.json({ url: app, release: "first" });
+        throw Error("Unexpected request " + url);
+      },
+    });
+  return { cwd, env, run, calls, output, state, dist, file: join(cwd, ".andromedus/previews/feat-x/cloud.json") };
+}
+
+test("missing or ambiguous preview targets never reach the configured production backend", async () => {
+  const { run, calls } = fixture();
+  for (const args of [
+    ["deploy", "--app", "--preview"],
+    ["deploy", "--app", "--preview", "missing"],
+    ["dev", "--preview", "other", "--cloud"],
+    ["preview", "--branch", "x", "--url", "https://example.org"],
+    ["deploy", "--app", "--claimed", "a", "--preview", "b"],
+    ["preview", "rollback", "--branch", "oops"],
+    ["deploy", "--branch", "x"],
+    ["preview", "--branch="],
+    ["deploy", "--app", "--dry-run=true"],
+    ["preview", "--share=false"],
+  ])
+    expect(await run(...args)).toBe(1);
+  expect(calls).toEqual([]);
+});
+
+test("preview isolates credentials, detects stale releases and retains local state for cleanup retries", async () => {
+  const { run, calls, output, state, file } = fixture();
+  const publish = () => run("preview", "--branch", "feat/x", "--out", "dist");
+  expect(await publish()).toBe(0);
+  if (process.platform !== "win32") expect(statSync(file).mode & 0o777).toBe(0o600);
+  expect(await run("preview", "list")).toBe(0);
+  expect(output.join(" ")).not.toMatch(/private|production-credential/);
+  const count = calls.length;
+  expect(await run("preview", "delete", "feat-x", "--local-only")).toBe(1);
+  expect(await run("preview", "create", "feat-x")).toBe(1);
+  expect(await run("env", "set", "TOKEN", "oops", "--preview", "feat-x")).toBe(1);
+  expect(calls.length).toBe(count);
+  state.live = "old";
+  expect(await publish()).toBe(1);
+  expect(output.join(" ")).toContain("not confirmed");
+  expect(calls.join(" ")).not.toContain("production-credential");
+  expect(await run("preview", "delete", "feat/x")).toBe(1);
+  expect(existsSync(file)).toBe(true);
+  state.deleted = true;
+  expect(await run("preview", "delete", "feat/x")).toBe(0);
+  expect(existsSync(file)).toBe(false);
+});
+
+test("refuses private content and links in static exports", () => {
+  const { dist } = fixture();
+  writeFileSync(join(dist, "bundle.js"), "production-credential");
+  expect(() => collectAssets(dist, ["production-credential"])).toThrow(/credential/);
+  writeFileSync(join(dist, "bundle.js"), "dgo_" + "k".repeat(43));
+  expect(() => collectAssets(dist, [])).toThrow(/credential/);
+  writeFileSync(join(dist, "bundle.js"), "");
+  if (process.platform !== "win32") {
+    symlinkSync("../", join(dist, "escape"));
+    expect(() => collectAssets(dist, [])).toThrow(/Refusing/);
+  }
+});
+
+test("environment writes reserve branch names before provisioning and reject corrupt files", async () => {
+  const { run, calls, file, output } = fixture();
+  expect(await run("env", "set", "TOKEN", "local-only", "--preview", "feat/x")).toBe(0);
+  expect(await run("preview", "--branch", "feat-x", "--out", "dist")).toBe(1);
+  expect(calls.length).toBe(0);
+  writeFileSync(join(file, "..", "env.json"), '{"TOKEN":local-only}');
+  expect(await run("env", "list", "--preview", "feat/x")).toBe(1);
+  expect(output.join(" ")).not.toContain("local-only");
+});
+
+test("prebuilt previews reject publishable keys for other apps", async () => {
+  const { run, dist, calls, output } = fixture();
+  writeFileSync(join(dist, "app.js"), "const key = 'and_pub_" + "a".repeat(32) + "';");
+  expect(await run("preview", "--branch", "feat/x", "--out", "dist")).toBe(1);
+  expect(output.join(" ")).toContain("different project's publishable key");
+  expect(calls.join(" ")).not.toContain("/hosting/prepare");
+});
+
+test("claim needs a separate owner key and never trusts project-provided credentials or destination hosts", async () => {
+  const { cwd, run, state, calls, output, env, file } = fixture();
+  expect(await run("preview", "--branch", "feat/x", "--out", "dist")).toBe(0);
+  calls.length = 0;
+  const deploy = () => run("deploy", "--app", "--claimed", "feat/x", "--out", "dist");
+  const key = crypto.randomUUID();
+  writeFileSync(join(cwd, ".env.local"), "ANDROMEDUS_CLAIMED_KEY=" + key);
+  expect(await deploy()).toBe(1);
+  env.ANDROMEDUS_CLAIMED_KEY = "dl_sec_private";
+  expect(await deploy()).toBe(1);
+  env.ANDROMEDUS_CLAIMED_KEY = key;
+  const record = JSON.parse(readFileSync(file, "utf8"));
+  writeFileSync(file, JSON.stringify({...record, project:{...record.project, edgeUrl:"https://other.invalid"}}));
+  expect(await deploy()).toBe(1);
+  expect(calls.length).toBe(0);
+  writeFileSync(file, JSON.stringify(record));
+  expect(await deploy()).toBe(1);
+  expect(calls).toEqual(["https://andromedus.dev/api/live/claim/claim-private|null"]);
+  state.claimed = true;
+  state.pending = true;
+  expect(await deploy()).toBe(1);
+  expect(calls.join(" ")).not.toContain("Bearer");
+  state.pending = false;
+  expect(await deploy()).toBe(0);
+  expect(calls.join(" ")).toContain("Bearer " + key);
+  expect(calls.join(" ")).not.toMatch(/production-credential|dl_sec_private/);
+  expect(output.join(" ")).not.toContain(key);
+  expect(readFileSync(file, "utf8")).not.toContain(key);
+});

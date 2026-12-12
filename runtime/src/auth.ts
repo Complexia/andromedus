@@ -404,7 +404,7 @@ async function fetchJwks(
     res = await opts.fetchImpl(jwksUrl, {
       method: "GET",
       headers: { accept: "application/json" },
-      redirect: "error",
+      redirect: "manual",
       signal: AbortSignal.timeout(JWKS_FETCH_TIMEOUT_MS),
     });
   } catch (err) {

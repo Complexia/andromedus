@@ -1,11 +1,13 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { onlineManager, QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { Window } from "happy-dom";
 import { act, useState } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
 import {
   AndromedusProvider,
+  AndromedusClient,
+  DurangoSignInButton,
   DurangoLiveProvider,
   anyApi,
   makeFunctionReference,
@@ -1450,4 +1452,330 @@ describe("React hooks & SSR", () => {
     });
     expect(container.textContent).toBe("First");
   });
+});
+
+test("typed caches follow client, auth and shard and replay from the hosted snapshot", async () => {
+  const container = setupDom();
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
+  const ref = makeFunctionReference<"query", {}, string>("profile:get");
+  const requests: string[] = [];
+  const make = (shardKey: string) => new AndromedusClient({
+    url: "https://api.andromedus.dev", project: "demo", token: "secret-a", shardKey,
+    WebSocket: MockReactWebSocket, pingIntervalMs: 0, idleCloseMs: 0,
+    fetch: async (_, init) => {
+      const owner = new Headers(init?.headers).get("authorization") === "Bearer secret-a" ? "a" : "b";
+      requests.push(owner);
+      return Response.json({ value: owner + shardKey, tables: ["profiles"], tableSeq: { profiles: 0 } });
+    },
+  });
+  const one = make("1"), two = make("2");
+  function Profile({ client }: { client: AndromedusClient }) {
+    const q = useLiveQuery(ref, {}, { client });
+    return <span>{q.data}</span>;
+  }
+  activeRoot = createRoot(container);
+  await act(async () => {
+    activeRoot!.render(<QueryClientProvider client={qc}><Profile client={one}/><Profile client={two}/></QueryClientProvider>);
+    await flushUpdates();
+  });
+  await act(flushUpdates);
+  expect(container.textContent).toBe("a1a2");
+  const ws = MockReactWebSocket.instances[0]!;
+  await act(async () => {
+    ws.simulateOpen();
+    await flushUpdates();
+  });
+  expect(ws.sentJson()).toContainEqual({ type: "subscribe", topic: "__fn:dirty:profiles", since: 0 });
+  await act(async () => {
+    const change = one.setToken("secret-b");
+    ws.simulateServerMessage({ type: "auth_ok", user: { id: "b" }, expiresAt: null });
+    await change;
+    await flushUpdates();
+  });
+  await act(flushUpdates);
+  expect(container.textContent).toBe("b1a2");
+  expect(requests).toEqual(["a", "a", "b"]);
+  expect(JSON.stringify(qc.getQueryCache().getAll().map(q => q.queryKey))).not.toContain("secret-");
+});
+
+test("opt-in queue dispatches in order once online and cancels writes on logout", async () => {
+  const container = setupDom();
+  const qc = new QueryClient();
+  const writes: number[] = [];
+  const client = new AndromedusClient({
+    url: "https://api.andromedus.dev", project: "demo", token: "s1",
+    fetch: async (_url, init) => {
+      const payload = JSON.parse(String(init?.body));
+      writes.push(payload.args.index);
+      expect(payload.idempotencyKey).toBeTruthy();
+      return Response.json({ value: payload.args.index });
+    },
+  });
+  const save = makeFunctionReference<"mutation", { index: number }, number>("notes:save");
+  let mutate!: LiveMutationHandle<{ index: number }, number>;
+  function Editor() {
+    mutate = useLiveMutation(save, { client, offline: "queue" });
+    return <span>{String(mutate.isPending)}</span>;
+  }
+  activeRoot = createRoot(container);
+  try {
+    onlineManager.setOnline(false);
+    await act(async () => {
+      activeRoot!.render(<QueryClientProvider client={qc}><Editor/></QueryClientProvider>);
+    });
+    let pending!: Promise<number[]>;
+    await act(async () => {
+      const input = { index: 1 };
+      pending = Promise.all([mutate(input), mutate({ index: 2 })]);
+      input.index = 44;
+      await flushUpdates();
+    });
+    expect(container.textContent).toBe("true");
+    expect(writes).toEqual([]);
+    await act(async () => {
+      onlineManager.setOnline(true);
+      expect(await pending).toEqual([1, 2]);
+      onlineManager.setOnline(false);
+      const never = mutate({ index: 3 });
+      await client.setToken(null);
+      await expect(never).rejects.toThrow(/session/i);
+      onlineManager.setOnline(true);
+    });
+    expect(writes).toEqual([1, 2]);
+  } finally {
+    onlineManager.setOnline(true);
+  }
+});
+
+test("DurangoSignInButton checks popup identity and state, cancels pending sign-in and expires sessions", async () => {
+  const container = setupDom();
+  const sessions: Array<string | null> = [];
+  let popup!: { closed: boolean; close: () => void };
+  let state: string | null = null;
+  window.open = ((url: string) => {
+    state = new URL(url).searchParams.get("state");
+    popup = { closed: false, close() { this.closed = true; } };
+    return popup;
+  }) as unknown as typeof window.open;
+  const click = () => act(async () => { container.querySelector("button")!.click(); });
+  const receive = (nonce: string | null, origin = "https://andromedus.dev", source: object = popup) => {
+    const event = new activeDom!.MessageEvent("message", {
+      origin,
+      source: source as any,
+      data: { type: "andromedus:session", state: nonce, token: "secret-token", expiresAt: Date.now() + 100 },
+    });
+    activeDom!.dispatchEvent(event);
+  };
+  activeRoot = createRoot(container);
+  await act(async () => {
+    activeRoot!.render(<DurangoSignInButton project="demo" onSession={session => sessions.push(session?.token ?? null)} />);
+  });
+  await click();
+  expect(state).toHaveLength(64);
+  expect(container.textContent).toContain("Cancel sign-in");
+  await act(async () => {
+    receive("incorrect-state");
+    receive(state, "https://other.invalid");
+    receive(state, "https://andromedus.dev", {});
+  });
+  expect(sessions).toEqual([]);
+  await click();
+  expect(popup.closed).toBe(true);
+  await click();
+  await act(async () => { receive(state); });
+  expect(sessions).toEqual(["secret-token"]);
+  expect(container.textContent).toContain("Sign out");
+  expect(container.textContent).not.toContain("secret-token");
+  await click();
+  expect(sessions.at(-1)).toBeNull();
+  await click();
+  await act(async () => { receive(state); });
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 150)); });
+  expect(sessions).toEqual(["secret-token", null, "secret-token", null]);
+  expect(container.querySelector("[role=status]")?.textContent).toContain("expired");
+});
+
+test("a multi-table hosted commit invalidates each affected query once even with multiple observers", async () => {
+  const container = setupDom();
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
+  const counts: string[] = [];
+  const client = new AndromedusClient({
+    url: "https://api.andromedus.dev", project: "demo", WebSocket: MockReactWebSocket,
+    pingIntervalMs: 0, idleCloseMs: 0,
+    fetch: async (_, init) => {
+      const table = JSON.parse(String(init?.body)).args.table;
+      counts.push(table);
+      return Response.json({ value: table, tables: [table], tableSeq: { [table]: 0 } });
+    },
+  });
+  const ref = makeFunctionReference<"query", {table: string}, string>("tasks:summary");
+  function Pane({table}: {table: string}) {
+    const q = useLiveQuery(ref, {table}, {client});
+    return <span>{q.data}</span>;
+  }
+  activeRoot = createRoot(container);
+  await act(async () => {
+    activeRoot!.render(<QueryClientProvider client={qc}>
+      <Pane table="users"/><Pane table="users"/><Pane table="notes"/>
+    </QueryClientProvider>);
+    await flushUpdates();
+  });
+  const ws = MockReactWebSocket.instances[0]!;
+  await act(async () => { ws.simulateOpen(); await flushUpdates(); });
+  expect(counts).toEqual(["users","notes"]);
+  const dirty = (table: string) => ws.simulateServerMessage({
+    type: "event", topic: "__fn:dirty:" + table, seq: 1, kind: "invalidate", event: "invalidate",
+    payload: { commitSeq: 42, tables: ["users", "notes"] }, ts: Date.now(),
+  });
+  await act(async () => { dirty("notes"); await flushUpdates(); });
+  expect(counts).toEqual(["users","notes","users","notes"]);
+  await act(async () => { dirty("users"); await flushUpdates(); });
+  expect(counts).toHaveLength(4);
+});
+
+test("offline persistence rehydrates only a matching principal and project", async () => {
+  const container = setupDom();
+  const ref = makeFunctionReference<"query", {}, string>("drafts:latest");
+  const storage = window.localStorage;
+  let requests = 0;
+  const render = async (project: string, scope: string) => {
+    const client = new AndromedusClient({
+      url: "https://api.andromedus.dev", project, token: "secret-token",
+      WebSocket: MockReactWebSocket, pingIntervalMs: 0, idleCloseMs: 0,
+      fetch: async () => {
+        requests++;
+        return Response.json({ value: "draft", tables: ["drafts"] });
+      },
+    });
+    function View() {
+      const q = useLiveQuery(ref, {}, { client, persist: { storage, scope } });
+      return <span>{q.data ?? "pending"}</span>;
+    }
+    await act(async () => {
+      activeRoot!.render(<QueryClientProvider client={new QueryClient()}><View/></QueryClientProvider>);
+      await flushUpdates();
+    });
+    await act(flushUpdates);
+    return container.textContent;
+  };
+  activeRoot = createRoot(container);
+  try {
+    expect(await render("app","a")).toBe("draft");
+    expect(storage.key(0)).not.toContain("secret-token");
+    onlineManager.setOnline(false);
+    expect(await render("app","a")).toBe("draft");
+    expect(await render("app","b")).toBe("pending");
+    expect(await render("app-2","a")).toBe("pending");
+    expect(requests).toBe(1);
+  } finally {
+    await act(async () => { activeRoot?.unmount(); activeRoot = null; onlineManager.setOnline(true); });
+  }
+});
+
+test("removing an owned provider cancels queued work before reconnection", async () => {
+  const container = setupDom();
+  const save = makeFunctionReference<"mutation", { index: number }, number>("notes:save");
+  let mutate!: LiveMutationHandle<{ index: number }, number>;
+  let writes = 0;
+  function Editor() {
+    mutate = useLiveMutation(save, { offline: "queue" });
+    return null;
+  }
+  activeRoot = createRoot(container);
+  try {
+    onlineManager.setOnline(false);
+    await act(async () => {
+      activeRoot!.render(
+        <DurangoLiveProvider url="https://api.andromedus.dev" project="demo" token="session"
+          fetch={async () => { writes++; return Response.json({ value: 1 }); }}>
+          <Editor />
+        </DurangoLiveProvider>,
+      );
+    });
+    let completion!: Promise<unknown>;
+    await act(async () => {
+      completion = mutate({ index: 1 }).catch(err => err);
+      await flushUpdates();
+    });
+    await act(async () => { activeRoot?.unmount(); activeRoot = null; });
+    onlineManager.setOnline(true);
+    expect((await completion as Error).message).toMatch(/session/i);
+    expect(writes).toBe(0);
+  } finally {
+    onlineManager.setOnline(true);
+  }
+});
+
+test("persisted hosted mutations resume by subject, reuse receipts and surface conflicts and expiry", async () => {
+  const container = setupDom();
+  const storage = window.localStorage;
+  const ref = makeFunctionReference<"mutation", { index: number }, number>("notes:save");
+  const token = (sub: string) => "stub." + btoa(JSON.stringify({ sub })) + ".stub";
+  const requests: Array<{ idempotencyKey: string; expectedSubject: string; args: { index: number } }> = [];
+  const failures: string[] = [];
+  let mutate!: LiveMutationHandle<{ index: number }, number>;
+  function Editor({ userId }: { userId: string }) {
+    mutate = useLiveMutation(ref, { offline: { storage, userId, scope: "tenant", onReplayError: e => failures.push(e.code) } });
+    return null;
+  }
+  const render = async (sub: string, userId = sub) => {
+    activeRoot = createRoot(container);
+    await act(async () => {
+      activeRoot!.render(
+        <DurangoLiveProvider url="https://api.andromedus.dev" project="demo" token={token(sub)}
+          fetch={async (_url, init) => {
+            const payload = JSON.parse(String(init?.body));
+            requests.push(payload);
+            if (requests.length === 1) throw new Error("Response lost");
+            if (payload.args.index === 2) return Response.json({ code: "conflict" }, { status: 409 });
+            return Response.json({ value: payload.args.index });
+          }}>
+          <Editor userId={userId}/>
+        </DurangoLiveProvider>,
+      );
+    });
+    await act(flushUpdates);
+  };
+  const close = async () => {
+    await act(async () => { activeRoot?.unmount(); activeRoot = null; });
+  };
+  try {
+    onlineManager.setOnline(false);
+    await render("ada");
+    const pending: Promise<unknown>[] = [];
+    await act(async () => {
+      for (const index of [1, 2, 3]) pending.push(mutate({ index }).catch(err => err));
+      await flushUpdates();
+    });
+    expect(storage.length).toBe(3);
+    const saved = new Map<number, string>();
+    for (let i = 0; i < storage.length; i++) {
+      const key = storage.key(i)!;
+      const raw = storage.getItem(key)!;
+      expect(key + raw).not.toContain(token("ada"));
+      const write = JSON.parse(raw);
+      saved.set(write.args.index, write.key);
+      if (write.args.index === 3) storage.setItem(key, JSON.stringify({ ...write, expiresAt: Date.now() - 1 }));
+    }
+    await close();
+    await Promise.all(pending);
+    onlineManager.setOnline(true);
+    await render("bob");
+    expect(requests).toEqual([]);
+    expect(storage.length).toBe(3);
+    await close();
+    await render("bob", "ada");
+    expect(requests).toEqual([]);
+    expect(failures).toContain("unauthorized");
+    expect(failures).toContain("timeout");
+    await close();
+    await render("ada");
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 550)); });
+    expect(requests.map(r => r.expectedSubject)).toEqual(["ada", "ada", "ada"]);
+    expect(requests.map(r => r.idempotencyKey)).toEqual([saved.get(1)!, saved.get(1)!, saved.get(2)!]);
+    expect(failures).toContain("conflict");
+    expect(storage.length).toBe(0);
+  } finally {
+    onlineManager.setOnline(true);
+  }
 });

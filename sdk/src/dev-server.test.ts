@@ -1148,6 +1148,7 @@ export const moveRoom = mutation({
           tables: string[];
           reactivity: QueryReactivitySpec;
         };
+        expect(qA.reactivity.startSeq).toBe(0);
         expect(qA.reactivity.mode).toBe("row_list");
         expect(qA.reactivity.table).toBe("tasks");
         expect(qA.reactivity.subscriptionTopic.startsWith("__fn:sub:")).toBe(true);
@@ -1222,6 +1223,23 @@ export const moveRoom = mutation({
           const payload1 = roomAEvents[0]!.payload as RowDiffPayload;
           expect(payload1.ops).toHaveLength(1);
           expect(payload1.ops[0]!.op).toBe("upsert");
+
+          // Another tab fetched before the first write but didn't connect until afterwards.
+          const late = createLiveClient({
+            url: dev.url, project: dev.project, publishableKey: dev.credentials.publishableKey,
+            pingIntervalMs: 0, shardKey: "late-reader",
+          });
+          try {
+            const missed: LiveEventMessage[] = [];
+            late.subscribe(qA.reactivity.subscriptionTopic, {
+              since: qA.reactivity.startSeq,
+              onEvent: event => missed.push(event),
+            });
+            await waitFor(() => missed.length === 1);
+            expect(missed[0]!.seq).toBe(roomAEvents[0]!.seq);
+          } finally {
+            late.disconnect();
+          }
 
           // 3. Move task from Room A to Room B -> Room A gets remove, Room B gets upsert, titlesB gets invalidate
           const moveRes = await fetch(`${base}/fn/mutation`, {

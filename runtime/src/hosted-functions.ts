@@ -1,0 +1,403 @@
+import { sha256Hex } from "./auth";
+import { FunctionDatabase, type SearchOperations } from "./function-db";
+import type { LiveSql } from "./hub-core";
+import type { SchemaSnapshot } from "./schema-sql";
+import { LiveError, type LiveUser } from "./types";
+
+type Input = Record<string, unknown>;
+type Handler = [string, string, string];
+export interface FunctionTrace {
+  traceId: string;
+  readTables: string[];
+  writtenTables: string[];
+  sqlStatements: number;
+  rowsRead: number;
+  rowsWritten: number;
+  retries: number;
+  storageCalls: number;
+}
+
+interface Isolate {
+  describe(): Promise<string>;
+  run(
+    input: Input,
+    database: (request: string) => string,
+    storage: (request: string) => Promise<string>,
+  ): Promise<string>;
+}
+
+interface Dependencies {
+  sql: LiveSql;
+  storage: (request: Input, baseUrl: string, user: LiveUser | null) => Promise<unknown>;
+  loader?: WorkerLoader;
+  projectId: () => string;
+  manifest: () => Input | null;
+  applySchema: (schema: unknown) => unknown;
+  setManifest: (manifest: Input, version: string) => void;
+  maxPayload: () => number;
+  now: () => number;
+  assertActive: () => void;
+  charge: (kind: "deploys" | "attempts") => void;
+  budget: (bytes: number) => void;
+  search: SearchOperations;
+  read: (query: string, params: unknown[]) => Input[];
+  commit: (db: FunctionDatabase, save: () => void) => number;
+  latestSeq: (topic: string) => number;
+  queueReload: () => () => void;
+}
+
+function bounded(value: unknown, size: number, what: string): asserts value is string {
+  if (typeof value !== "string" || !value || value.length > size || new TextEncoder().encode(value).length > size) {
+    throw new LiveError("invalid", `Invalid ${what} (maximum ${size} bytes).`);
+  }
+}
+
+function handlers(manifest: Input): Handler[] {
+  const result: Handler[] = [];
+  const paths = new Set<string>();
+  for (const [key, kind] of [
+    ["queries", "query"],
+    ["mutations", "mutation"],
+    ["actions", "action"],
+  ] as const) {
+    const items = manifest[key];
+    if (!Array.isArray(items)) throw new LiveError("invalid", "Malformed function manifest.");
+    for (const entry of items) {
+      if (
+        !entry ||
+        entry.kind !== kind ||
+        typeof entry.path !== "string" ||
+        !entry.path ||
+        entry.path.length > 256 ||
+        paths.has(entry.path) ||
+        !["public", "internal"].includes(entry.visibility)
+      ) {
+        throw new LiveError("invalid", "Invalid or duplicate function.");
+      }
+      paths.add(entry.path);
+      result.push([entry.path, kind, entry.visibility]);
+    }
+  }
+  return result;
+}
+
+function canonical(value: unknown, depth = 0): unknown {
+  if (depth > 64) throw new LiveError("invalid", "Arguments too deeply nested.");
+  if (Array.isArray(value)) return value.map((item) => canonical(item, depth + 1));
+  if (!value || typeof value !== "object") return value;
+  return Object.fromEntries(
+    Object.keys(value)
+      .sort()
+      .map((key) => [key, canonical((value as Input)[key], depth + 1)]),
+  );
+}
+
+async function deadline<T>(promise: Promise<T>): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new LiveError("unavailable", "Hosted function timed out.")), 5000);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export class HostedFunctions {
+  // A DO is the single writer for its SQLite store. Never hold a transaction or
+  // a concurrency lock across an RPC. If data changed during a read, rerun the
+  // isolated, network-disabled handler before committing its staged writes.
+  private revision = 0;
+  private generation = 0;
+  private inFlight = 0;
+
+  constructor(private readonly deps: Dependencies) {}
+
+  changed(replaced = false) {
+    this.revision++;
+    if (replaced) this.generation++;
+  }
+
+  init() {
+    this.deps.sql.exec(`CREATE TABLE IF NOT EXISTS _live_fn_code (
+      id INTEGER PRIMARY KEY CHECK (id = 1), release TEXT NOT NULL, source TEXT NOT NULL, vars TEXT NOT NULL
+    )`);
+    this.deps.sql.exec(`CREATE TABLE IF NOT EXISTS _live_fn_receipts (
+      key TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, result TEXT NOT NULL, expires INTEGER NOT NULL
+    )`);
+    this.deps.sql.exec("CREATE INDEX IF NOT EXISTS _live_fn_expiry ON _live_fn_receipts(expires)");
+  }
+
+  private isolate(release: string, source?: string): Isolate {
+    const { loader, sql } = this.deps;
+    if (!loader || !sql.transactionSync) throw new LiveError("unavailable", "Hosted execution is unavailable.");
+    // Cache identity is platform-issued, tenant-specific and independent of
+    // the display version. Even the same app version gets a new isolate on redeploy.
+    return loader
+      .get(this.deps.projectId() + ":" + release, () => {
+        const code =
+          source ??
+          sql.exec<{ source: string }>("SELECT source FROM _live_fn_code WHERE release = ?", release)[0]?.source;
+        if (!code) throw new LiveError("conflict", "Deployment changed.");
+        return {
+          compatibilityDate: "2026-08-01",
+          limits: { cpuMs: 50, subRequests: 110 },
+          mainModule: "handlers.js",
+          modules: { "handlers.js": code },
+          globalOutbound: null,
+        };
+      })
+      .getEntrypoint() as unknown as Isolate;
+  }
+
+  async deploy(input: Input) {
+    const { bundle, manifest, version } = input;
+    bounded(bundle, 768 * 1024, "function bundle");
+    bounded(version, 128, "version");
+    if (!manifest || typeof manifest !== "object" || Array.isArray(manifest))
+      throw new LiveError("invalid", "Missing manifest.");
+    if (version !== version.trim() || ("version" in manifest && manifest.version !== version)) {
+      throw new LiveError("invalid", "Deployment version must match manifest version.");
+    }
+    const expected = handlers(manifest as Input);
+    const env = input.env === undefined ? {} : input.env;
+    if (
+      !env || typeof env !== "object" ||
+      Array.isArray(env) ||
+      Object.entries(env).some(
+        ([key, value]) => !/^[A-Za-z_][A-Za-z0-9_]{0,127}$/.test(key) || typeof value !== "string",
+      )
+    ) {
+      throw new LiveError("invalid", "Invalid function environment.");
+    }
+    const vars = JSON.stringify(env);
+    bounded(vars, 64 * 1024, "function environment");
+    const generation = this.generation;
+    const release = crypto.randomUUID();
+    this.deps.charge("deploys");
+    const isolate = this.isolate(release, bundle);
+    let description: string;
+    try {
+      description = await deadline(isolate.describe());
+    } catch {
+      throw new LiveError("invalid", "Invalid function bundle. Check imports and Worker compatibility.");
+    }
+    if (description !== JSON.stringify(expected))
+      throw new LiveError("invalid", "Bundle does not match function manifest.");
+    this.deps.assertActive();
+    if (generation !== this.generation) throw new LiveError("conflict", "Deployment changed.");
+    const { schemaResult, broadcast } = this.deps.sql.transactionSync!(() => {
+      // Check in the same transaction as schema and code activation, after
+      // compilation. null intentionally means "no deployment yet".
+      if (input.expectedDeployment !== undefined) {
+        const active =
+          this.deps.sql.exec<{ version: string }>("SELECT version FROM _live_app_manifest WHERE id = 1")[0]?.version ??
+          null;
+        if (active !== input.expectedDeployment || active === version.trim()) {
+          throw new LiveError("conflict", "Application deployment changed. Refresh before publishing.");
+        }
+      }
+      const schemaResult =
+        input.schema === undefined || input.schema === null ? null : this.deps.applySchema(input.schema);
+      // setManifest invalidates the previous executable. Read its environment
+      // in this transaction first. An explicit empty object clears the store.
+      const activeVars = input.env === undefined
+        ? this.deps.sql.exec<{ vars: string }>("SELECT vars FROM _live_fn_code WHERE id = 1")[0]?.vars ?? "{}"
+        : vars;
+      this.deps.setManifest(manifest as Input, version);
+      this.deps.sql.exec(
+        "INSERT OR REPLACE INTO _live_fn_code (id, release, source, vars) VALUES (1, ?, ?, ?)",
+        release,
+        bundle,
+        activeVars,
+      );
+      const broadcast = this.deps.queueReload();
+      this.deps.budget(0);
+      return { schemaResult, broadcast };
+    });
+    this.changed(true);
+    broadcast();
+    return { ok: true, version, schemaResult };
+  }
+
+  async invoke(
+    kind: string,
+    body: Input,
+    user: LiveUser | null,
+    server: boolean,
+    baseUrl: string,
+    trace: FunctionTrace,
+  ) {
+    const { sql, now } = this.deps;
+    const generation = this.generation;
+    if (body.expectedSubject !== undefined && body.expectedSubject !== (user?.id ?? null)) {
+      throw new LiveError("unauthorized", "Queued function belongs to a different session.");
+    }
+    const path = body.path;
+    bounded(path, 256, "function path");
+    const manifest = this.deps.manifest();
+    const entry = manifest && handlers(manifest).find(([name, type]) => name === path && type === kind);
+    if (!entry || (!server && entry[2] !== "public")) throw new LiveError("not_found", "Function not found.");
+    const current = sql.exec<{ release: string; vars: string }>(
+      "SELECT release, vars FROM _live_fn_code WHERE id = 1",
+    )[0];
+    if (!current) throw new LiveError("not_found", "No executable deployment found.");
+    const args = body.args ?? {};
+    const maxPayload = this.deps.maxPayload();
+    bounded(JSON.stringify(args), maxPayload, "arguments");
+    const input = { kind, path, args, user, server, env: JSON.parse(current.vars) };
+    let key: string | undefined;
+    let fingerprint: string | undefined;
+    if (body.idempotencyKey !== undefined) {
+      if (kind !== "mutation") throw new LiveError("invalid", "Only mutations accept idempotency keys.");
+      bounded(body.idempotencyKey, 256, "idempotency key");
+      [key, fingerprint] = await Promise.all([
+        sha256Hex(JSON.stringify([server, user?.id, body.idempotencyKey])),
+        sha256Hex(JSON.stringify([path, canonical(args)])),
+      ]);
+    }
+
+    const check = () => {
+      this.deps.assertActive();
+      if (this.generation !== generation) throw new LiveError("conflict", "Deployment changed during invocation.");
+    };
+    const receipt = () => {
+      if (!key) return null;
+      const row = sql.exec<{ fingerprint: string; result: string }>(
+        "SELECT fingerprint, result FROM _live_fn_receipts WHERE key = ? AND expires > ?",
+        key,
+        now(),
+      )[0];
+      if (!row) return null;
+      if (row.fingerprint !== fingerprint)
+        throw new LiveError("conflict", "Idempotency key already used for a different mutation.");
+      return { value: JSON.parse(row.result).value, deduplicated: true };
+    };
+    check();
+    const prior = receipt();
+    if (prior) return prior;
+    const schema = sql.exec<{ snapshot_json: string }>("SELECT snapshot_json FROM _live_app_schema WHERE id = 1")[0];
+    const snapshot: SchemaSnapshot = schema ? JSON.parse(schema.snapshot_json) : { tables: [], version: 0 };
+    if (this.inFlight >= 16) throw new LiveError("limit_exceeded", "Too many active function calls.");
+    this.inFlight++;
+    let db: FunctionDatabase | undefined;
+    const measure = () => {
+      if (!db) return;
+      trace.sqlStatements += db.sqlStatements;
+      trace.rowsRead += db.rowsRead;
+      trace.readTables = [...db.reads];
+      trace.writtenTables = [...new Set(db.writes.map((w) => w.table.name))];
+    };
+    try {
+      for (let attempt = 0; attempt < 4; attempt++) {
+        this.deps.charge("attempts");
+        trace.retries = attempt;
+        measure();
+        const session = (db = new FunctionDatabase(
+          sql,
+          this.deps.read,
+          snapshot,
+          kind !== "query",
+          maxPayload,
+          this.deps.search,
+        ));
+        const revision = this.revision;
+        let active = true;
+        let failed = false;
+        let storageWrite = false;
+        let result: string;
+        try {
+          const isolate = this.isolate(current.release);
+          result = await deadline(
+            isolate.run(
+              input,
+              (request) => {
+                if (!active || failed) throw new Error("Closed invocation.");
+                try {
+                  check();
+                  return session.call(request);
+                } catch {
+                  failed = true;
+                  throw new Error("Database operation failed.");
+                }
+              },
+              async (request) => {
+                if (!active || failed || ++trace.storageCalls > 8) throw new Error("Storage capability exhausted.");
+                try {
+                  check();
+                  bounded(request, 384 * 1024, "storage request");
+                  const operation = JSON.parse(request);
+                  const op = operation?.op;
+                  if (op === "store" || op === "delete") {
+                    if (kind !== "action") throw new Error("Storage writes require an action.");
+                    storageWrite = true;
+                  }
+                  if (op === "generateUploadUrl" && kind === "query")
+                    throw new Error("Upload URLs require a mutation.");
+                  const response = JSON.stringify(await this.deps.storage(operation, baseUrl, user));
+                  bounded(response, 384 * 1024, "storage response");
+                  return response;
+                } catch {
+                  failed = true;
+                  throw new Error("Storage operation failed.");
+                }
+              },
+            ),
+          );
+          if (failed) throw new Error("Database operation failed.");
+        } catch (err) {
+          check();
+          if (err instanceof LiveError) throw err;
+          // A conflicting write can change an intermediate read and cause the
+          // application to throw before we reach the normal revision check.
+          if (revision !== this.revision && db.reads.size && !storageWrite) continue;
+          // Application exceptions can contain secrets. Do not return their messages to callers.
+          throw new LiveError("invalid", "Function failed. Check arguments, permissions and deployment.");
+        } finally {
+          active = false;
+        }
+        check();
+        const replay = receipt();
+        if (replay) return replay;
+        if (revision !== this.revision && db.reads.size) {
+          if (storageWrite)
+            throw new LiveError("conflict", "Database changed during action. Storage writes may have completed.");
+          continue;
+        }
+        bounded(result, maxPayload, "function result");
+        const parsed = JSON.parse(result);
+        if (!parsed || !Object.hasOwn(parsed, "value")) throw new LiveError("invalid", "Malformed function result.");
+        if (kind === "query") {
+          const tables = [...db.reads];
+          const tableSeq = Object.fromEntries(
+            tables.map((table) => [table, this.deps.latestSeq("__fn:dirty:" + table)]),
+          );
+          return { value: parsed.value, tables, tableSeq };
+        }
+        const commitSeq = this.deps.commit(db, () => {
+          if (!key) return;
+          sql.exec(
+            "DELETE FROM _live_fn_receipts WHERE key IN (SELECT key FROM _live_fn_receipts WHERE expires <= ? LIMIT 100)",
+            now(),
+          );
+          sql.exec(
+            "INSERT OR REPLACE INTO _live_fn_receipts (key, fingerprint, result, expires) VALUES (?, ?, ?, ?)",
+            key,
+            fingerprint,
+            result,
+            now() + 86_400_000,
+          );
+        });
+        trace.rowsWritten = db.writes.length;
+        return { value: parsed.value, invalidatedTables: [...new Set(db.writes.map((w) => w.table.name))], commitSeq };
+      }
+      throw new LiveError("conflict", "Concurrent application updates, please retry.");
+    } finally {
+      measure();
+      this.inFlight--;
+    }
+  }
+}

@@ -6,9 +6,11 @@ import {
   verifyHmacToken,
   verifyJwt,
 } from "./auth";
-import { getCachedProjectConfig, getProjectConfig, invalidateProjectConfig } from "./config-store";
+import { buildRuntimeContext, getCachedProjectConfig, getProjectConfig, invalidateProjectConfig } from "./config-store";
+import { hostingRequest, isHostedOrigin, revokeHosting } from "./hosting";
 import { validateQueueName, validateWorkflowId } from "./hub-core";
 import { TIER_REQUESTS_PER_MINUTE } from "./limits";
+import { functionsDisabled, previewsDisabled } from "./hosted-budgets";
 import {
   listPossibleProjectHubs,
   projectHubObjectName,
@@ -26,7 +28,6 @@ import {
   WS_SUBPROTOCOL_PK_PREFIX,
   WS_SUBPROTOCOL_V1,
   type LiveEnv,
-  type LiveHubRuntimeContext,
   type LiveProjectConfig,
   type LiveUser,
 } from "./types";
@@ -366,21 +367,6 @@ function enforceProjectRateLimit(
   return null;
 }
 
-function buildRuntimeContext(project: LiveProjectConfig, hub: string): LiveHubRuntimeContext {
-  return {
-    projectId: project.id,
-    projectSlug: project.slug,
-    hub,
-    limits: project.limits,
-    authConfig: project.authConfig,
-    signingSecret: project.signingSecret,
-    webhookUrl: project.webhookUrl ?? null,
-    status: project.status,
-    isAnonymous: project.isAnonymous ?? false,
-    expiresAt: project.expiresAt ?? null,
-  };
-}
-
 function extractWsCredentials(request: Request, url: URL): {
   publishableKey: string | null;
   token: string | null;
@@ -598,6 +584,7 @@ const POST_DB_SCHEMA_MANIFEST_ROUTES = new Set([
 ]);
 
 const GET_SCHEMA_MANIFEST_ROUTES = new Set([
+  "/export",
   "/schema",
   "/schema/history",
   "/snapshots",
@@ -928,6 +915,7 @@ export async function handleWorkerFetch(
         throw new LiveError("unavailable", "LIVE_HUB Durable Object binding is not configured.", 503);
       }
       const hubs = listPossibleProjectHubs(maxShards);
+      await revokeHosting(env, projectId, "purge");
       let purgedHubs = 0;
       let closedSockets = 0;
       let deletedR2Objects = 0;
@@ -996,10 +984,17 @@ export async function handleWorkerFetch(
           ? Math.min(512, Math.floor(body.maxShards))
           : 1;
       const reason = typeof body.reason === "string" && body.reason.trim() ? body.reason.trim() : "Project suspended";
-      const suspend = body.suspend === true;
-      if (slug) {
-        invalidateProjectConfig(slug);
-      }
+      if (slug) invalidateProjectConfig(slug);
+      // Fence requests already authorized from another isolate's positive cache.
+      // A control lookup failure must not prevent the socket disconnect itself.
+      const latest = slug ? await getProjectConfig(slug, env, { fetchImpl, now, bypassCache: true }).catch(() => null) : null;
+      const current = latest?.id === projectId ? latest : null;
+      const suspend = body.suspend === true && (!current?.configVersion || current.status === "suspended");
+      const claim = body.claim === true;
+      const hostingOk = claim
+        ? current?.isAnonymous === false && await revokeHosting(env, projectId, "claim").then(() => true, () => false)
+        : !suspend || await revokeHosting(env, projectId, "suspend").then(() => true, () => false);
+      let disconnectedHubs = 0;
       if (!env.LIVE_HUB) {
         throw new LiveError("unavailable", "LIVE_HUB Durable Object binding is not configured.", 503);
       }
@@ -1014,22 +1009,31 @@ export async function handleWorkerFetch(
             const res = await stub.fetch(
               new Request("https://durango-live.internal/__live/disconnect", {
                 method: "POST",
-                headers: { "content-type": "application/json" },
+                headers: {
+                  "content-type": "application/json",
+                  ...(current ? { [INTERNAL_CONTEXT_HEADER]: JSON.stringify(buildRuntimeContext(current, hub)) } : {}),
+                },
                 body: JSON.stringify({ reason, suspend }),
               }),
             );
-            if (!res.ok) return 0;
-            const payload = (await res.json().catch(() => ({}))) as { closedSockets?: number };
-            return Number(payload.closedSockets ?? 0) || 0;
+            if (!res.ok) throw new Error("Hub disconnect failed");
+            const payload = await res.json() as { ok?: boolean; closedSockets?: number };
+            if (payload.ok !== true || typeof payload.closedSockets !== "number" ||
+                !Number.isSafeInteger(payload.closedSockets) || payload.closedSockets < 0) {
+              throw new Error("Invalid hub acknowledgment");
+            }
+            return payload.closedSockets;
           }),
         );
         for (const outcome of settled) {
           if (outcome.status === "fulfilled") {
+            disconnectedHubs++;
             closedSockets += outcome.value;
           }
         }
       }
-      return jsonWithCors({ ok: true, projectId, slug: slug ?? null, closedSockets, totalHubs: hubs.length }, 200);
+      const ok = hostingOk && disconnectedHubs === hubs.length && (!slug || !!current);
+      return jsonWithCors({ ok, projectId, slug: slug ?? null, closedSockets, totalHubs: hubs.length, disconnectedHubs }, ok ? 200 : 503);
     } catch (err) {
       if (err instanceof LiveError) {
         return jsonWithCors({ error: err.code, message: err.message }, err.status);
@@ -1061,6 +1065,7 @@ export async function handleWorkerFetch(
   const nowMs = now();
   // Check positive config cache BEFORE unknown-slug rate limit so shared-NAT/IPv6-subnet scans never block known cached projects
   let project: LiveProjectConfig | null = getCachedProjectConfig(route.slug, nowMs);
+  const cachedSandbox = project?.isAnonymous === true;
   if (!project) {
     const unknownCheck = checkUnknownSlugRateLimit(clientIp, nowMs);
     if (!unknownCheck.allowed) {
@@ -1091,7 +1096,9 @@ export async function handleWorkerFetch(
   }
 
   const origin = request.headers.get("origin");
-  const corsHeaders = buildCorsHeaders(origin, project.allowedOrigins);
+  const allowedOrigins = env.LIVE_HOSTING && await isHostedOrigin(project.id, origin)
+    ? [origin!] : project.allowedOrigins;
+  const corsHeaders = buildCorsHeaders(origin, allowedOrigins);
 
   if (project.status !== "active") {
     return jsonWithCors(
@@ -1115,18 +1122,36 @@ export async function handleWorkerFetch(
     }
   }
 
+  // Keep deletion, revocation and diagnostics available during an incident.
+  const runsCode = request.method === "POST" && ["/fn/deploy", "/fn/query", "/fn/mutation", "/fn/action"].includes(route.subpath);
+  if ((runsCode && functionsDisabled(env)) || (previewsDisabled(env, project) &&
+      (runsCode || (route.subpath.startsWith("/hosting/") && route.subpath !== "/hosting/delete")))) {
+    return jsonWithCors({ error: "unavailable", message: "Hosting or execution temporarily disabled." }, 503, corsHeaders);
+  }
+
   // CORS preflight
   if (request.method === "OPTIONS") {
-    if (!isOriginAllowed(origin, project.allowedOrigins)) {
+    if (!isOriginAllowed(origin, allowedOrigins)) {
       return jsonWithCors({ error: "forbidden", message: "Origin not allowed." }, 403);
     }
     return new Response(null, { status: 204, headers: corsHeaders });
   }
 
   // Enforce Origin allowlist for browser requests (native clients without Origin pass)
-  if (origin && !isOriginAllowed(origin, project.allowedOrigins)) {
+  if (origin && !isOriginAllowed(origin, allowedOrigins)) {
     return jsonWithCors({ error: "forbidden", message: "Origin not allowed." }, 403);
   }
+
+  // Anonymous signing keys are rotated at ownership transfer. Only a locally
+  // valid credential can trigger this extra lookup, never ordinary public reads.
+  const verifySandboxSigner = async (previous: LiveProjectConfig) => {
+    if (!cachedSandbox) return;
+    const current = await getProjectConfig(route.slug, env, { fetchImpl, now, bypassCache: true });
+    if (!current?.isAnonymous || current.id !== previous.id || current.status !== "active" ||
+        current.signingSecret !== previous.signingSecret || !(Date.parse(current.expiresAt ?? "") > now())) {
+      throw new LiveError("unauthorized", "Preview credentials expired.");
+    }
+  };
 
   // 4. WebSocket connection endpoint
   if (route.subpath === "/ws" && request.method === "GET") {
@@ -1162,6 +1187,7 @@ export async function handleWorkerFetch(
           { authConfig: project.authConfig, signingSecret: project.signingSecret },
           { nowSec: Math.floor(now() / 1000), fetchImpl },
         );
+        await verifySandboxSigner(project);
         user = verified.user;
         expiresAt = verified.expiresAt;
       } catch (err) {
@@ -1230,8 +1256,69 @@ export async function handleWorkerFetch(
     request.headers.get("x-durango-live-key")?.trim() ||
     null;
   const matchedServerKey = await verifyApiKey(serverKey, project.apiKeys, ["server", "admin"]);
+  const previewId = request.headers.get("x-andromedus-preview");
+  const hosting = route.subpath.startsWith("/hosting/");
+  const hostingUpload = hosting && route.subpath.startsWith("/hosting/upload/") && request.method === "PUT";
+  // A credential file can outlive a sandbox. Do not let a cached anonymous
+  // config authorize deploying into a project that has since been claimed.
+  // Immutable blob uploads cannot activate a release and are checked again
+  // at publish, so a large build does not require one control lookup per file.
+  if (previewId !== null && (!matchedServerKey || previewId !== project.id || !project.isAnonymous)) {
+    return jsonWithCors({ error: "conflict", message: "Preview identity changed or project claimed." }, 409, corsHeaders);
+  }
+  const verifyTarget = matchedServerKey && !hostingUpload && (cachedSandbox || previewId !== null || hosting || route.subpath === "/fn/deploy");
+  if (verifyTarget) {
+    // Throttle before control-plane I/O, including requests with a stale key.
+    const limited = enforceProjectRateLimit(project, now(), corsHeaders);
+    if (limited) return limited;
+    try {
+      const current = await getProjectConfig(route.slug, env, { fetchImpl, now, bypassCache: true });
+      if (!current || current.id !== project.id || ((cachedSandbox || previewId !== null) && !current.isAnonymous)) {
+        return jsonWithCors({ error: "conflict", message: "Project identity changed or preview claimed." }, 409, corsHeaders);
+      }
+      if (current.status !== "active" || !(await verifyApiKey(serverKey, current.apiKeys, ["server", "admin"]))) {
+        return jsonWithCors({ error: "forbidden", message: "Project access revoked." }, 403, corsHeaders);
+      }
+      if (current.isAnonymous && !(Date.parse(current.expiresAt ?? "") > now())) {
+        return jsonWithCors({ error: "project_expired", message: "Preview expired." }, 410, corsHeaders);
+      }
+      project = current;
+    } catch {
+      return jsonWithCors({ error: "unavailable", message: "Unable to verify deployment target." }, 503, corsHeaders);
+    }
+  }
 
   try {
+    // Only the router decides caller identity and visibility. Do not forward
+    // client-supplied identity headers or arbitrary routing fields to a hub.
+    if (request.method === "POST" && ["/fn/query", "/fn/mutation", "/fn/action"].includes(route.subpath)) {
+      let user: LiveUser | null = null;
+      if (!matchedServerKey) {
+        const pk = request.headers.get("x-andromedus-publishable-key") ?? request.headers.get("x-durango-publishable-key");
+        if (!(await verifyApiKey(pk, project.apiKeys, ["publishable"]))) {
+          throw new LiveError("unauthorized", "Missing or invalid publishable key.");
+        }
+        const token = extractBearerToken(request);
+        if (token) {
+          user = (await verifyJwt(token, { authConfig: project.authConfig, signingSecret: project.signingSecret },
+            { nowSec: Math.floor(now() / 1000), fetchImpl })).user;
+          await verifySandboxSigner(project);
+        } else if (project.authConfig.mode !== "open" && !project.authConfig.allowAnonymous) {
+          throw new LiveError("unauthorized", "Authentication token required for this project.");
+        }
+      }
+      const limited = !verifyTarget && enforceProjectRateLimit(project, now(), corsHeaders);
+      if (limited) return limited;
+      const body = await readOptionalJsonObject(request, maxJsonBytesForProject(project));
+      if ((body.hub && body.hub !== "global") || body.shardKey || url.searchParams.has("shardKey") ||
+          (url.searchParams.get("hub") ?? "global") !== "global") {
+        throw new LiveError("invalid", "Hosted functions run in the global hub. Remove hub and shardKey overrides.");
+      }
+      const res = await forwardRpc(env, project, "global", "POST", "/__live" + route.subpath,
+        { call: body, user, server: Boolean(matchedServerKey), baseUrl: projectBaseUrl(url, route, project) });
+      return attachCorsToResponse(res, corsHeaders);
+    }
+
     // POST /storage/upload (?token=... OR server API key; streams raw binary body to DO)
     if (route.subpath === "/storage/upload" && request.method === "POST") {
       const uploadToken = url.searchParams.get("token")?.trim() || null;
@@ -1251,6 +1338,7 @@ export async function handleWorkerFetch(
           hub?: string;
           maxBytes?: number;
         }>(uploadToken, project.signingSecret, now());
+        await verifySandboxSigner(project);
         if (
           claims.kind !== "upload" ||
           claims.projectId !== project.id ||
@@ -1320,6 +1408,7 @@ export async function handleWorkerFetch(
           storageId?: string;
           hub?: string;
         }>(downloadToken, project.signingSecret, now());
+        await verifySandboxSigner(project);
         const expectedHub = claims.hub ?? "global";
         if (
           claims.kind !== "download" ||
@@ -1388,6 +1477,7 @@ export async function handleWorkerFetch(
           workflowId?: string;
           stepName?: string;
         }>(callbackToken, project.signingSecret, now());
+        await verifySandboxSigner(project);
         if (
           claims.kind !== "workflow_callback" ||
           claims.projectId !== project.id ||
@@ -1441,12 +1531,33 @@ export async function handleWorkerFetch(
     );
   }
 
-  const serverRateLimited = enforceProjectRateLimit(project, now(), corsHeaders);
+  // The separate upload allowance covers 512 assets without exhausting the
+  // anonymous app's 300/minute API budget.
+  const serverRateLimited = !verifyTarget && enforceProjectRateLimit(
+    hostingUpload ? { ...project, id: "hosting:" + project.id, isAnonymous: false, tier: "free" } : project,
+    now(), corsHeaders,
+  );
   if (serverRateLimited) return serverRateLimited;
 
   const maxJsonBytes = maxJsonBytesForProject(project);
 
   try {
+    if (request.method === "POST" && route.subpath === "/fn/deploy") {
+      const payload = await readOptionalJsonObject(request, 2 * 1024 * 1024);
+      const res = await forwardRpc(env, project, "global", "POST", "/__live/fn/deploy", payload,
+        { [INTERNAL_SECRET_AUTHED_HEADER]: "1" });
+      return attachCorsToResponse(res, corsHeaders);
+    }
+    if (request.method === "GET" && ["/fn/logs", "/fn/manifest"].includes(route.subpath)) {
+      const res = await forwardRpc(env, project, "global", "GET", "/__live" + route.subpath + url.search, undefined,
+        { [INTERNAL_SECRET_AUTHED_HEADER]: "1" });
+      return attachCorsToResponse(res, corsHeaders);
+    }
+    if (hosting) {
+      const res = await hostingRequest(env, project, route.subpath, request);
+      return attachCorsToResponse(res, corsHeaders);
+    }
+
     // GET /stats
     if (route.subpath === "/stats" && request.method === "GET") {
       const hub = resolveHubName({

@@ -235,6 +235,8 @@ export interface AppManifestInfo {
 }
 
 export interface AppQueryPlan {
+  /** Internal take/first/page consumers only need a lookahead row. */
+  omitTotalCount?: boolean;
   index?: { name: string; clauses: readonly IndexRangeOp[] };
   filter?: FilterExpression;
   where?: Record<string, unknown>;
@@ -423,6 +425,7 @@ export interface DevStorage {
   appQuery(table: string, plan?: AppQueryPlan): AppQueryResult;
   appSqlQuery(sql: string, params?: readonly unknown[]): AppSqlQueryResult;
   appSqlMutate(sql: string, params?: readonly unknown[]): AppSqlMutateResult;
+  appRunRead<T>(fn: () => Promise<T>): Promise<T>;
   appRunInTransaction<T>(fn: () => Promise<T> | T): Promise<T>;
   appRecordChanges(changes: readonly RowChange[], opts?: AppRecordChangesOptions): AppRecordChangesResult;
   appGetChangeLogStatus(): AppChangeLogStatus;
@@ -3449,6 +3452,67 @@ class SqliteDevStorage implements DevStorage {
     }
 
     const sqlWhere = whereClauses.length > 0 ? ` WHERE ${whereClauses.join(" AND ")}` : "";
+    // Push bounded scans into SQLite whenever its binary ordering matches the
+    // JS fallback. Unconstrained TEXT (UTF-16 vs UTF-8), JSON, and residual
+    // filters still require the compatibility path below.
+    if (plan?.limit !== undefined && !plan.filter &&
+        !residualIndexClauses.length && !Object.keys(residualWhere).length) {
+      const limit = Math.floor(plan.limit);
+      const { primaryFields, tieBreakByIdAsc } = buildPrimarySortFields(plan.order?.field, indexFields);
+      const supported = primaryFields.every(field => {
+        if (field === "_id" || field === "_creationTime") return true;
+        const col = colMap.get(field);
+        if (!col || col.sqlType === "JSON") return false;
+        return col.sqlType !== "TEXT" ||
+          Object.hasOwn(plan.where ?? {}, field) ||
+          plan.index?.clauses.some(c => c.field === field && c.op === "eq");
+      });
+      if (supported && Number.isSafeInteger(limit + 1) && limit >= 0) {
+        const dir = plan.order?.direction === "desc" ? "desc" : "asc";
+        const cursor = decodeQueryCursor(plan.cursor);
+        const order = primaryFields.map(field => ({ field, dir }));
+        if (tieBreakByIdAsc) order.push({ field: "_id", dir: "asc" });
+        const tableSql = quoteSqlIdent(table);
+        const count = !plan.omitTotalCount || limit === 0
+          ? this.all<{ n: number }>(`SELECT COUNT(*) AS n FROM ${tableSql}${sqlWhere}`, ...params)[0]?.n
+          : undefined;
+        if (limit === 0) return { items: [], isDone: true, nextCursor: null, totalCount: count };
+        if (cursor.kind === "keyset") {
+          if (cursor.dir !== dir || cursor.fields.length !== primaryFields.length ||
+              !cursor.fields.every((field, i) => field === primaryFields[i])) {
+            throw new AndromedusError("invalid", "Pagination cursor does not match the query's sort order.");
+          }
+          // Build a lexicographic comparison with SQLite's NULL ordering and
+          // an ascending _id tie breaker, even on descending pages.
+          let seek = "0";
+          const bindings: unknown[] = [];
+          for (let i = order.length - 1; i >= 0; i--) {
+            const { field, dir } = order[i]!;
+            const col = quoteSqlIdent(field);
+            const raw = i === primaryFields.length ? cursor.id : cursor.values[i];
+            const value = serializeColumnValue(raw, colMap.get(field));
+            const after = value === null ? (dir === "desc" ? "0" : `${col} IS NOT NULL`)
+              : dir === "asc" ? `${col} > ?` : `(${col} < ? OR ${col} IS NULL)`;
+            seek = `(${after} OR (${col} IS ? AND ${seek}))`;
+            bindings.unshift(value);
+            if (value !== null) bindings.unshift(value);
+          }
+          whereClauses.push(seek);
+          params.push(...bindings);
+        }
+        const where = whereClauses.length ? ` WHERE ${whereClauses.join(" AND ")}` : "";
+        const by = order.map(o => `${quoteSqlIdent(o.field)} ${o.dir}`).join(", ");
+        const rows = this.all<Record<string, unknown>>(
+          `SELECT * FROM ${tableSql}${where} ORDER BY ${by} LIMIT ? OFFSET ?`,
+          ...params, limit + 1, cursor.kind === "offset" ? cursor.offset : 0,
+        );
+        const items = rows.slice(0, limit).map(row => deserializeSqlRow(row, tableSnap));
+        const isDone = rows.length <= limit;
+        return { items, isDone, totalCount: count,
+          nextCursor: isDone ? null : encodeKeysetQueryCursor(dir, primaryFields, items[items.length - 1]!),
+        };
+      }
+    }
     const rawRows = this.all<Record<string, unknown>>(
       `SELECT * FROM ${quoteSqlIdent(table)}${sqlWhere}`,
       ...params,
@@ -3517,6 +3581,21 @@ class SqliteDevStorage implements DevStorage {
       rows: [],
       mutatedTables: analyzed.tables,
     };
+  }
+
+  /** The dev database uses one connection. A read must never observe an
+   * uncommitted write while the mutation handler awaits a second operation. */
+  async appRunRead<T>(fn: () => Promise<T>): Promise<T> {
+    if (this.txLocal.getStore()) return fn();
+    const previous = this.txQueue;
+    let release!: () => void;
+    this.txQueue = new Promise<void>(resolve => { release = resolve; });
+    await previous;
+    try {
+      return await fn();
+    } finally {
+      release();
+    }
   }
 
   async appRunInTransaction<T>(fn: () => Promise<T> | T): Promise<T> {
@@ -5459,6 +5538,21 @@ class JsonDevStorage implements DevStorage {
       "Raw SQL mutations require SQLite storage (available on Bun and Node 22.5+).",
       { status: 503 },
     );
+  }
+
+  /** The dev database uses one connection. A read must never observe an
+   * uncommitted write while the mutation handler awaits a second operation. */
+  async appRunRead<T>(fn: () => Promise<T>): Promise<T> {
+    if (this.txLocal.getStore()) return fn();
+    const previous = this.txQueue;
+    let release!: () => void;
+    this.txQueue = new Promise<void>(resolve => { release = resolve; });
+    await previous;
+    try {
+      return await fn();
+    } finally {
+      release();
+    }
   }
 
   async appRunInTransaction<T>(fn: () => Promise<T> | T): Promise<T> {

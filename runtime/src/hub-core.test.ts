@@ -21,7 +21,7 @@ import {
   type StandaloneSocketAttachment,
 } from "./hub-core";
 import { resolveProjectLimits } from "./limits";
-import { LiveError, type LiveHubRuntimeContext, type LiveUser, type ServerLiveMessage, type WorkflowHandler } from "./types";
+import { INTERNAL_SECRET_AUTHED_HEADER, LiveError, type LiveHubRuntimeContext, type LiveUser, type ServerLiveMessage, type WorkflowHandler } from "./types";
 
 function createSqliteBackend(opts?: { omitExecBounded?: boolean }): LiveSql {
   const db = new Database(":memory:");
@@ -109,6 +109,8 @@ class MockSocket implements LiveSocketHandle {
 }
 
 function createHarness(opts?: {
+  functionLoader?: WorkerLoader;
+  refreshContext?: (prior: LiveHubRuntimeContext) => Promise<LiveHubRuntimeContext | null>;
   limits?: Partial<LiveHubRuntimeContext["limits"]>;
   signingSecret?: string;
   webhookUrl?: string | null;
@@ -152,6 +154,8 @@ function createHarness(opts?: {
 
   const core = new StandaloneLiveHubCore({
     sql: opts?.sql ?? createSqliteBackend(),
+    functionLoader: opts?.functionLoader,
+    refreshContext: opts?.refreshContext,
     sockets: { list: () => sockets },
     alarm: {
       set: async (ts) => {
@@ -346,6 +350,15 @@ describe("Tier limit enforcement", () => {
     await h.core.onMessage(wsCatchup, JSON.stringify({ type: "subscribe", topic: "ring", since: 3 }));
     const replayed = wsCatchup.messages().filter((m) => m.type === "event");
     expect(replayed.map((m) => (m.type === "event" ? m.seq : -1))).toEqual([4, 5]);
+
+    expect(wsCatchup.messages().map((msg) => msg.type)).toEqual(["event", "event", "subscribed"]);
+
+    // A fresh HTTP snapshot has sequence zero before the first write.
+    const fresh = createHarness();
+    fresh.core.invalidate(["__fn:dirty:tasks"]);
+    const first = new MockSocket(fresh.core.createAttachment(null, null));
+    await fresh.core.onMessage(first, JSON.stringify({ type: "subscribe", topic: "__fn:dirty:tasks", since: 0 }));
+    expect(first.messages().map((msg) => msg.type)).toEqual(["event", "subscribed"]);
 
     // maxPendingJobs = 2
     await h.core.scheduleJob({ name: "j1", payload: {}, runAt: h.getNow() + 10_000 });
@@ -774,6 +787,7 @@ describe("Abuse protection, quotas, SSRF blocking, and expiry self-destruct", ()
       nowStart,
       isAnonymous: true,
       expiresAt,
+      refreshContext: async (prior) => prior,
       deleteAll: async () => {
         deleteAllCalled += 1;
       },
@@ -789,13 +803,77 @@ describe("Abuse protection, quotas, SSRF blocking, and expiry self-destruct", ()
     // Alarm is scheduled at expiresAt (60s), earlier than the 120s job
     expect(h.getAlarmAt()).toBe(nowStart + 60_000);
 
-    // Advance past expiry and run alarm -> self-destructs cleanly
+    // Block work at expiry, then recheck after a short claim grace period.
     h.advance(61_000);
+    await h.core.runAlarm();
+    expect(deleteAllCalled).toBe(0);
+    expect(h.getAlarmAt()).toBe(nowStart + 120_000);
+    h.advance(60_000);
     const res = await h.core.runAlarm();
     expect(res).toEqual({ ran: 0, succeeded: 0, failed: 0 });
     expect(deleteAllCalled).toBe(1);
     expect(webhookCalls).toBe(0);
     expect(ws.closed).toBe(true);
+    expect(h.getAlarmAt()).toBeNull();
+  });
+
+  test("claiming an idle sandbox preserves the database, function environment and claimed identity at expiry", async () => {
+    const sql = createSqliteBackend();
+    const nowStart = 1_750_000_000_000;
+    const ttl = 72 * 60 * 60 * 1000;
+    const expiresAt = new Date(nowStart + ttl).toISOString();
+    const first = createHarness({ sql, nowStart, isAnonymous: true, expiresAt });
+    first.core.setRuntimeContext(first.core.getRuntimeContext());
+    first.core.stateSet("data", "saved");
+    sql.exec("INSERT INTO _live_fn_code VALUES (1, 'v1', 'handler', '{}')");
+    await first.core.ensureAnonymousExpiryAlarm();
+    expect(first.getAlarmAt()).toBe(nowStart + ttl);
+    // No RPC after the claim. A cold instance loads only the original metadata.
+    const cold = createHarness({
+      sql, nowStart: nowStart + ttl + 90_000,
+      refreshContext: async (prior) => ({
+        ...prior, isAnonymous: false, expiresAt: null, signingSecret: "rotated",
+      }),
+    });
+    expect(cold.core.getRuntimeContext().isAnonymous).toBe(true);
+    await cold.core.runAlarm();
+    expect(cold.getAlarmAt()).toBeNull();
+    const restarted = createHarness({ sql });
+    expect(restarted.core.getRuntimeContext()).toMatchObject({
+      isAnonymous: false, expiresAt: null, signingSecret: "rotated",
+    });
+    expect(restarted.core.stateGet("data")?.value).toBe("saved");
+    expect(sql.exec("SELECT release, source, vars FROM _live_fn_code")).toEqual([
+      { release: "v1", source: "handler", vars: "{}" },
+    ]);
+  });
+
+  test("expiry cannot purge on control failure, missing project, identity mismatch or a concurrent claim", async () => {
+    const nowStart = 1_750_000_000_000;
+    let attempt = 0;
+    let claim!: () => void;
+    const h = createHarness({
+      nowStart, isAnonymous: true, expiresAt: new Date(nowStart - 90_000).toISOString(),
+      refreshContext: async (prior) => {
+        switch (++attempt) {
+          case 1: throw new Error("unavailable");
+          case 2: return null;
+          case 3: return { ...prior, projectId: "different" };
+          default: claim(); return prior;
+        }
+      },
+    });
+    claim = () => h.core.setRuntimeContext({ ...h.core.getRuntimeContext(), isAnonymous: false, expiresAt: null });
+    h.core.stateSet("data", "saved");
+    for (let i = 0; i < 3; i++) {
+      await h.core.runAlarm();
+      expect(h.getAlarmAt()).toBeGreaterThan(h.getNow());
+      expect(h.core.stateGet("data")?.value).toBe("saved");
+      h.setNow(h.getAlarmAt()!);
+    }
+    await h.core.runAlarm();
+    expect(h.core.getRuntimeContext().isAnonymous).toBe(false);
+    expect(h.core.stateGet("data")?.value).toBe("saved");
     expect(h.getAlarmAt()).toBeNull();
   });
 
@@ -1709,5 +1787,188 @@ describe("Abuse protection, quotas, SSRF blocking, and expiry self-destruct", ()
     expect(searchRes.items).toHaveLength(1);
     expect(searchRes.items[0]!.extra).toBe("full-doc-payload");
     expect(searchH.core.getMonthlyEventsUsed()).toBe(beforeEvents + 2);
+  });
+});
+
+describe("Hosted handler lifetime and atomic notifications", () => {
+  test("a failed raw mutation or restore does not publish or partially replace hosted app data", async () => {
+    const sql = createSqliteBackend();
+    const { core, connect } = createHarness({ sql });
+    core.applySchema({
+      version: 1,
+      tables: [{ name: "Tasks", indexes: [], columns: [
+        { name: "title", sqlType: "TEXT", optional: false, nullable: false },
+      ] }],
+    });
+    sql.exec("INSERT INTO _live_fn_code VALUES (1, 'release', 'code', '{}')");
+    const ws = connect();
+    await core.onMessage(ws, JSON.stringify({ type: "subscribe", topic: "__fn:dirty:Tasks" }));
+    ws.clear();
+    core.dbMutate([{ sql: "INSERT INTO tasks (_id, _creationTime, title) VALUES ('id', 1, 'before')" }]);
+    expect(ws.messages()).toHaveLength(1);
+    const saved = core.createSnapshot();
+    core.dbMutate([{ sql: "UPDATE tasks SET title = 'after'" }]);
+    ws.clear();
+    // Allow the mutation itself and legacy notification but exhaust quota before
+    // the hosted event. The restore has an additional table notification too.
+    core.getLimits().monthlyEvents = core.getMonthlyEventsUsed() + 2;
+    expect(() => core.dbMutate([{ sql: "DELETE FROM tasks" }])).toThrow(/quota/i);
+    expect(() => core.restoreSnapshot(saved.id)).toThrow(/quota/i);
+    expect(sql.exec("SELECT title FROM Tasks")).toEqual([{ title: "after" }]);
+    expect(ws.messages()).toEqual([]);
+    core.getLimits().monthlyEvents += 10;
+    core.restoreSnapshot(saved.id);
+    expect(sql.exec("SELECT title FROM Tasks")).toEqual([{ title: "before" }]);
+    expect(ws.messages()).toHaveLength(1);
+  });
+
+
+  test("rejects a staged write after replacement, then publishes one revision scoped to subscribed tables", async () => {
+    let continueOld!: () => void;
+    let markStaged!: () => void;
+    const blocker = new Promise<void>((resolve) => { continueOld = resolve; });
+    const staged = new Promise<void>((resolve) => { markStaged = resolve; });
+    const sql = createSqliteBackend();
+    const loader = {
+      get: (_release: string, getCode: () => WorkerLoaderWorkerCode) => ({
+        getEntrypoint() {
+          const code = getCode();
+          expect(code.globalOutbound).toBeNull();
+          expect(code.env).toBeUndefined();
+          return {
+            describe: async () => JSON.stringify([["tasks:create", "mutation", "public"]]),
+            run: async (_input: unknown, database: (operation: string) => string) => {
+              for (const table of ["tasks", "other", "privateData"]) {
+                database(JSON.stringify({op: "insert", table, value: { title: "staged" }}));
+              }
+              markStaged();
+              await blocker;
+              return JSON.stringify({value:true});
+            }
+          };
+        }
+      }),
+    } as unknown as WorkerLoader;
+    const h = createHarness({ functionLoader: loader, sql });
+    const request = (route: string, body: unknown) => h.core.handleRpc(new Request("https://test.invalid/__live/fn/" + route, {
+      method: "POST", headers: { [INTERNAL_SECRET_AUTHED_HEADER]: "1" }, body: JSON.stringify(body),
+    }));
+    const deploy = (version: string) => request("deploy", {
+      version, bundle: version, manifest: {
+        version, queries: [], actions: [], mutations: [{path:"tasks:create", kind:"mutation", visibility:"public"}],
+      },
+      schema: { snapshot: { version: 1, tables: ["tasks", "other", "privateData"].map(name => ({
+        name, indexes: [], columns: [{ name: "title", sqlType: "TEXT", optional: false, nullable: false }],
+      })) } },
+    });
+    expect((await deploy("v1")).status).toBe(200);
+    const ws = h.connect();
+    for (const table of ["tasks", "other"]) {
+      await h.core.onMessage(ws, JSON.stringify({ type: "subscribe", topic: "__fn:dirty:" + table }));
+    }
+    ws.clear();
+    const run = () => request("mutation", {call: {path:"tasks:create"}, user:null, server:false});
+    const old = run();
+    await staged;
+    expect((await deploy("v2")).status).toBe(200);
+    continueOld();
+    expect((await old).status).toBe(409);
+    expect(sql.exec("SELECT * FROM tasks")).toEqual([]);
+    expect(ws.messages()).toEqual([]);
+    expect((await run()).status).toBe(200);
+    const events = ws.messages();
+    expect(events).toHaveLength(2);
+    for (const event of events) {
+      expect(event).toMatchObject({kind:"invalidate", payload:{commitSeq:3, tables:["tasks","other"]}});
+    }
+    expect(sql.exec("SELECT title FROM tasks")).toEqual([{title:"staged"}]);
+  });
+});
+
+test("preview snapshots preserve SQL row values and oversized vector searches fail explicitly", () => {
+  const sql = createSqliteBackend();
+  const h = createHarness({ sql });
+  h.core.applySchema({
+    version: 1, tables: [{
+      name: "articles",
+      columns: [{ name: "vec", sqlType: "JSON", optional: false, nullable: false }],
+      indexes: [],
+      vectorIndexes: [{ name: "by_vec", vectorField: "vec", dimensions: 2 }],
+    }],
+  });
+  h.core.dbMutate([{
+    sql: 'INSERT INTO "articles" ("_id","_creationTime","vec") VALUES (?,?,?)',
+    params: ["original", 1, "[0,1]"],
+  }]);
+  expect(h.core.exportApplication().tables).toEqual({
+    articles: [{ _id: "original", _creationTime: 1, vec: "[0,1]" }],
+  });
+  sql.exec(`WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 5000)
+    INSERT INTO articles (_id, _creationTime, vec) SELECT 'row' || n, n, '[1,0]' FROM seq`);
+  expect(() => h.core.exportApplication()).toThrow(/5000/);
+  expect(() => h.core.dbVectorSearch({ table: "articles", indexName: "by_vec", vector: [1,0], limit: 1 })).toThrow(/5000/);
+});
+
+describe("durable hosted budgets", () => {
+  const sandbox = { isAnonymous: true, expiresAt: new Date(1_750_000_000_000 + 3 * 86_400_000).toISOString() };
+  function seed(sql: LiveSql, now: number, meter: string, count: number, bytes = 0) {
+    sql.exec("INSERT OR REPLACE INTO _live_meta (key,value) VALUES (?,?)", "hosted_daily:" + meter,
+      JSON.stringify({ day: Math.floor(now / 86_400_000), count, bytes }));
+  }
+
+  test("deployment and failed execution limits precede isolate work and survive restart", async () => {
+    const sql = createSqliteBackend();
+    let runs = 0;
+    let descriptions = 0;
+    const functionLoader = {
+      get: () => ({
+        getEntrypoint: () => ({
+          describe: async () => {
+            descriptions++;
+            return JSON.stringify([["tasks:list", "query", "public"]]);
+          },
+          run: async () => {
+            runs++;
+            throw Error("guest failed");
+          },
+        }),
+      }),
+    } as unknown as WorkerLoader;
+    let h = createHarness({ ...sandbox, sql, functionLoader });
+    const request = (route: string, body: unknown) => h.core.handleRpc(new Request("https://test.invalid/__live/fn/" + route, {
+      method: "POST", headers: { [INTERNAL_SECRET_AUTHED_HEADER]: "1" }, body: JSON.stringify(body),
+    }));
+    const deploy = (version: string) => request("deploy", {
+      version, bundle: version, manifest: {
+        version, queries: [{ path: "tasks:list", kind: "query", visibility: "public" }], actions: [], mutations: [],
+      },
+    });
+    const run = () => request("query", { call: { path: "tasks:list" }, user: null, server: false });
+    seed(sql, h.getNow(), "deploys", 149);
+    expect((await deploy("v1")).status).toBe(200);
+    expect((await deploy("v2")).status).toBe(429);
+    expect(descriptions).toBe(1);
+    seed(sql, h.getNow(), "attempts", 4_999);
+    expect((await run()).status).toBe(400);
+    h = createHarness({ ...sandbox, sql, functionLoader });
+    expect((await run()).status).toBe(429);
+    expect(runs).toBe(1);
+    h.advance(86_400_000);
+    expect((await run()).status).toBe(400);
+    expect(runs).toBe(2);
+  });
+
+  test("storage streaming and buffered reads share a daily byte cap", async () => {
+    const sql = createSqliteBackend();
+    const h = createHarness({ ...sandbox, sql });
+    const { storageId } = await h.core.storageHandleSignedUpload({
+      bytes: new Uint8Array([1, 2]), isSecretAuthed: true, access: "public",
+    });
+    seed(sql, h.getNow(), "downloads", 0, 512 * 1024 ** 2 - 2);
+    const args = { storageId, isSecretAuthed: false };
+    expect((await h.core.storageGetFileStream(args)).metadata.sizeBytes).toBe(2);
+    await expect(h.core.storageGetFile(args)).rejects.toThrow(/daily storage download/i);
+    h.advance(86_400_000);
+    expect((await h.core.storageGetFile(args)).metadata.sizeBytes).toBe(2);
   });
 });

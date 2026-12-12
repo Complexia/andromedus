@@ -1,0 +1,578 @@
+import { previewShell, previewPolicy, reportLink, screenUpload, checkPreviewFiles } from "./preview-policy";
+import { sha256Hex, sha256HexBytes } from "./auth";
+import { DEFAULT_CONFIG_CACHE_TTL_MS, getProjectConfig } from "./config-store";
+import { LiveError, type LiveEnv, type LiveProjectConfig } from "./types";
+import { previewsDisabled, reserveRead, type DailyUsage } from "./hosted-budgets";
+
+// Hosting never accepts bucket keys, project IDs or hostnames from a manifest.
+// Each project owns one stable origin and one release writer. Only immutable,
+// verified blobs are shared between its active, rollback and pending releases.
+const MIB = 1024 * 1024;
+const MAX_FILE_BYTES = 4 * MIB;
+const MAX_TOTAL_BYTES = 10 * MIB;
+const MAX_FILES = 512;
+const UPLOAD_TTL = 15 * 60_000;
+const CLAIM_GRACE_MS = 60_000;
+const CONFIG_RETRY_MS = 5 * 60_000;
+const HASH = /^[0-9a-f]{64}$/;
+const UPLOAD = /^\/hosting\/upload\/([a-f0-9-]{36})\/([a-f0-9]{64})$/;
+const SITE = /^amd-[a-f0-9]{32}$/;
+const DOMAIN = ".durango.run";
+const BLOCKED = /(?:^|\/)(?:package(?:-lock)?\.json|bun\.lockb?|pnpm-lock\.yaml|node_modules|__andromedus)(?:\/|$)|\.(?:map|pem|key|p12|sqlite3?|db|env|local)$/i;
+
+type FileEntry = { path: string; sha256: string; size: number };
+// Only a fresh deployment made by the claimed owner can leave the shell.
+type Release = { id: string; spa: boolean; files: FileEntry[]; ownerPublished?: true };
+type Owner = Pick<LiveProjectConfig, "id" | "slug" | "expiresAt" | "isAnonymous"> & { tier?: LiveProjectConfig["tier"] };
+type State = {
+  owner: Owner;
+  active?: Release;
+  previous?: Release;
+  pending?: Release & { until: number; preview: boolean };
+  pausedAt?: number;
+  reservedUntil?: number;
+};
+
+export async function siteLabel(id: string): Promise<string> {
+  return "amd-" + (await sha256Hex("andromedus:hosting:v1:" + id)).slice(0, 32);
+}
+
+function origin(site: string): string {
+  return "https://" + site + DOMAIN;
+}
+
+export async function isHostedOrigin(id: string, value: string | null): Promise<boolean> {
+  if (!value || !/^https:\/\/amdp?-/.test(value)) return false;
+  const site = await siteLabel(id);
+  return value === origin(site) || value === origin(site.replace(/^amd-/, "amdp-"));
+}
+
+function validPath(path: string) {
+  return typeof path === "string" && path.length <= 240 && !/[\u0000-\u001f\u007f\\?#]/.test(path)
+    && path.split("/").every((p) => !!p && !p.startsWith("."))
+    && !BLOCKED.test(path);
+}
+
+function release(body: Record<string, unknown>): Release {
+  if (!Array.isArray(body.files) || !body.files.length || body.files.length > MAX_FILES) {
+    throw new LiveError("invalid", "Expected 1–512 static files.");
+  }
+  if (body.spa !== undefined && typeof body.spa !== "boolean") {
+    throw new LiveError("invalid", "spa must be a boolean.");
+  }
+  const paths = new Set<string>();
+  const sizes = new Map<string, number>();
+  let total = 0;
+  const files = body.files.map((entry) => {
+    const { path, sha256, size } = entry ?? {};
+    if (!validPath(path) || paths.has(path) || typeof sha256 !== "string" || !HASH.test(sha256)
+        || !Number.isSafeInteger(size) || size < 0 || (sizes.has(sha256) && sizes.get(sha256) !== size)) {
+      throw new LiveError("invalid", "Invalid or duplicate static file entry.");
+    }
+    total += size;
+    if (size > MAX_FILE_BYTES || total > MAX_TOTAL_BYTES) {
+      throw new LiveError("payload_too_large", "Static release exceeds 4 MiB/file or 10 MiB total.");
+    }
+    paths.add(path);
+    sizes.set(sha256, size);
+    return { path, sha256, size };
+  });
+  if (!files.some(f => f.path === "index.html" && f.size)) {
+    throw new LiveError("invalid", "A non-empty index.html is required.");
+  }
+  return { id: crypto.randomUUID(), files, spa: body.spa !== false };
+}
+
+function prefix(site: string) {
+  return "hosting/v1/" + site + "/";
+}
+
+async function readState(bucket: R2Bucket, site: string): Promise<State | null> {
+  const obj = await bucket.get(prefix(site) + "state.json");
+  return obj ? obj.json<State>() : null;
+}
+
+function expired(owner: Owner): boolean {
+  if (owner.isAnonymous && !owner.expiresAt) return true;
+  return !!owner.expiresAt && !(Date.parse(owner.expiresAt) > Date.now());
+}
+
+function result(site: string, owner: Owner, state: State | null, extra = {}) {
+  return Response.json({
+    url: origin(site),
+    release: state?.active?.id ?? null,
+    previous: state?.previous?.id ?? null,
+    expiresAt: owner.expiresAt ?? null,
+    ...extra,
+  }, { headers: { "cache-control": "no-store" } });
+}
+
+function writer(env: LiveEnv, site: string) {
+  const ns = env.LIVE_HOSTING;
+  if (!ns || !env.STORAGE_BUCKET) throw new LiveError("unavailable", "Hosting is not configured.");
+  return ns.get(ns.idFromName(site));
+}
+
+// Only the authenticated Worker constructs these internal headers. In particular,
+// the public read service never forwards an arbitrary request to the writer.
+export async function hostingRequest(env: LiveEnv, project: LiveProjectConfig, path: string, request: Request) {
+  const { id, slug, expiresAt, isAnonymous, tier } = project;
+  const site = await siteLabel(id);
+  const stub = writer(env, site);
+  if (request.method === "GET" && path === "/hosting/status") {
+    return result(site, project, await readState(env.STORAGE_BUCKET!, site));
+  }
+  if (!(request.method === "PUT" && UPLOAD.test(path))
+    && !(request.method === "POST" && /^\/hosting\/(reserve|prepare|publish|rollback|delete)$/.test(path))) {
+    throw new LiveError("not_found", "Unknown hosting endpoint.");
+  }
+  return stub.fetch(new Request("https://writer.internal" + path, {
+    method: request.method,
+    body: request.body,
+    headers: {
+      "x-owner": JSON.stringify({ id, slug, expiresAt, isAnonymous, tier }),
+      "x-preview": request.headers.has("x-andromedus-preview") ? "1" : "0",
+    },
+  }));
+}
+
+export async function revokeHosting(env: LiveEnv, id: string, op: "purge" | "suspend" | "claim") {
+  if (!env.LIVE_HOSTING) return;
+  const response = await writer(env, await siteLabel(id)).fetch(new Request("https://writer.internal/" + op, {
+    method: "POST", headers: { "x-owner": JSON.stringify({ id }) },
+  }));
+  if (!response.ok) throw new LiveError("unavailable", "Unable to revoke hosted application.");
+}
+
+async function bounded(request: Request, limit: number): Promise<Uint8Array> {
+  const reader = request.body?.getReader();
+  if (!reader) return new Uint8Array();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > limit) {
+      await reader.cancel().catch(() => {});
+      throw new LiveError("payload_too_large", "Hosting request too large.");
+    }
+    chunks.push(value);
+  }
+  const bytes = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return bytes;
+}
+
+// The anonymous shell and guest origins spend a shared budget in the same
+// durable writer. There are no per-region copies of the meter.
+async function chargeRead(env: LiveEnv, project: LiveProjectConfig, bytes: number, site: string): Promise<Response | null> {
+  const unavailable = () => new Response(null, { status: 503, headers: { "cache-control": "no-store" } });
+  if (previewsDisabled(env, project)) return unavailable();
+  const response = await writer(env, site).fetch(new Request("https://writer.internal/charge", {
+    method: "POST",
+    headers: {
+      "x-owner": JSON.stringify({ isAnonymous: project.isAnonymous, tier: project.tier }),
+      "x-bytes": String(bytes),
+    },
+  }));
+  if (response.status === 204) return null;
+  if (response.status === 429) {
+    const retry = 86_400 - Math.floor(Date.now() / 1_000) % 86_400;
+    return new Response(null, { status: 429, headers: { "cache-control": "no-store", "retry-after": String(retry) } });
+  }
+  return unavailable();
+}
+
+// A single writer per origin serializes checks, release changes and garbage
+// collection. Only state.json switches the live release.
+export class LiveHosting {
+  private readonly bucket: R2Bucket;
+
+  constructor(private readonly ctx: DurableObjectState, private readonly env: LiveEnv) {
+    this.bucket = env.STORAGE_BUCKET!;
+  }
+
+  async fetch(request: Request): Promise<Response> {
+    try {
+      const path = new URL(request.url).pathname;
+      const owner = JSON.parse(request.headers.get("x-owner")!) as Owner;
+      if (path === "/charge" && request.method === "POST") {
+        const bytes = Number(request.headers.get("x-bytes") ?? NaN);
+        return await this.ctx.blockConcurrencyWhile(async () => {
+          try {
+            const previous = await this.ctx.storage.get<DailyUsage>("readUsage");
+            const next = reserveRead(previous, owner, bytes, Date.now());
+            await this.ctx.storage.put("readUsage", next);
+            return new Response(null, { status: 204 });
+          } catch (err) {
+            return this.error(err);
+          }
+        });
+      }
+      const site = await siteLabel(owner.id);
+      const preview = request.headers.get("x-preview") === "1";
+      const upload = UPLOAD.exec(path);
+      // Never hold a lock while waiting for a client to stream their payload.
+      const bytes = await bounded(request, upload ? MAX_FILE_BYTES : 512 * 1024);
+      let body: Record<string, unknown> = {};
+      if (upload) {
+        if (await sha256HexBytes(bytes) !== upload[2]) throw new LiveError("invalid", "Upload digest mismatch.");
+      } else if (bytes.length) {
+        try { body = JSON.parse(new TextDecoder().decode(bytes)); }
+        catch { throw new LiveError("invalid", "Invalid hosting request."); }
+        if (!body || typeof body !== "object" || Array.isArray(body)) throw new LiveError("invalid", "Expected an object.");
+      }
+      return await this.ctx.blockConcurrencyWhile(async () => {
+        try {
+          return await this.write(site, owner, path, upload, bytes, body, preview);
+        } catch (err) {
+          // A rejected blockConcurrencyWhile resets the object and aborts other uploads.
+          return this.error(err);
+        }
+      });
+    } catch (err) {
+      return this.error(err);
+    }
+  }
+
+  private error(err: unknown) {
+    const e = err instanceof LiveError ? err : new LiveError("unavailable", "Hosting temporarily unavailable.");
+    return Response.json({ error: e.code, message: e.message }, { status: e.status });
+  }
+
+  // The upload origin can move between edge locations. Record its budget in
+  // the single project writer rather than relying on each location's limiter.
+  private async charge(bytes: number, owner: Owner) {
+    const now = Date.now();
+    let used = await this.ctx.storage.get<{ start: number; operations: number; bytes: number }>("usage");
+    if (!used || now - used.start >= 86_400_000) used = { start: now, operations: 0, bytes: 0 };
+    const factor = owner.isAnonymous ? 1 : owner.tier === "scale" ? 256 : owner.tier === "pro" ? 32 : 4;
+    if (used.operations >= factor * 12_000 || used.bytes + bytes > factor * 256 * MIB) {
+      throw new LiveError("limit_exceeded", "Hosting upload budget exhausted. Retry tomorrow.");
+    }
+    await this.ctx.storage.put("usage", { start: used.start, operations: used.operations + 1, bytes: used.bytes + bytes });
+  }
+
+  private async write(
+    site: string, owner: Owner, path: string, upload: RegExpExecArray | null, bytes: Uint8Array,
+    body: Record<string, unknown>, preview: boolean,
+  ): Promise<Response> {
+    if (path === "/purge") {
+      // Purging permanently fences an in-flight upload or a cached project key.
+      await this.ctx.storage.put("purged", true);
+      await this.ctx.storage.put("site", site);
+      await this.ctx.storage.setAlarm(Date.now() + 60_000);
+      await this.clear(site);
+      return result(site, owner, null);
+    }
+    if (await this.ctx.storage.get("purged")) throw new LiveError("not_found", "Project deleted.");
+    // A request can finish reading its body after the account transaction.
+    // Fence all pre-claim writers here, including deletes and delayed uploads.
+    if (path === "/claim") {
+      await this.ctx.storage.put("claimed", true);
+      const state = await readState(this.bucket, site);
+      if (state?.pending && state.owner.isAnonymous) {
+        await this.save(site, { ...state, pending: undefined });
+        await this.collect(site, { ...state, pending: undefined });
+      }
+      return result(site, owner, state);
+    }
+    if (owner.isAnonymous && await this.ctx.storage.get("claimed")) {
+      throw new LiveError("conflict", "Preview already claimed.");
+    }
+    if (path !== "/hosting/delete" && path !== "/suspend") {
+      // A previously authorized write can finish streaming after moderation.
+      // Fence it even if there was no site yet, or a delete cleared state.json.
+      const pausedUntil = await this.ctx.storage.get<number>("pausedUntil");
+      if (pausedUntil && pausedUntil > Date.now()) throw new LiveError("not_found", "Project suspended.");
+      await this.charge(bytes.length, owner);
+    }
+    const state = await readState(this.bucket, site);
+    if (state && state.owner.id !== owner.id) throw new LiveError("conflict", "Hosting identity changed.");
+    if (path === "/suspend") {
+      const pausedAt = Date.now();
+      await this.ctx.storage.put("pausedUntil", pausedAt + DEFAULT_CONFIG_CACHE_TTL_MS);
+      if (state) await this.save(site, { ...state, pausedAt, pending: undefined });
+      return result(site, owner, state);
+    }
+    if (expired(owner)) throw new LiveError("project_expired", "Project expired.");
+    if (path === "/hosting/delete") {
+      await this.clear(site);
+      return result(site, owner, null);
+    }
+    if (path === "/hosting/reserve") {
+      if (!state?.active && !state?.pending) {
+        await this.save(site, { owner, reservedUntil: Date.now() + UPLOAD_TTL });
+      }
+      return result(site, owner, state);
+    }
+    if (body.expectedRelease !== undefined && body.expectedRelease !== (state?.active?.id ?? null)) {
+      throw new LiveError("conflict", "The active release has changed.");
+    }
+    if (path === "/hosting/prepare") {
+      const next = release(body);
+      if (owner.isAnonymous) checkPreviewFiles(next.files);
+      else next.ownerPublished = true;
+      const pending = { ...next, until: Date.now() + UPLOAD_TTL, preview };
+      const updated: State = { ...state, owner, pending, pausedAt: undefined, reservedUntil: undefined };
+      // Replacing pending fences delayed writers. Keep at most two releases and
+      // one bounded upload, including when a previous client disappeared.
+      await this.save(site, updated);
+      const existing = await this.collect(site, updated);
+      return result(site, owner, updated, {
+        uploadId: next.id, missing: this.missing(next, existing),
+      });
+    }
+    if (path === "/hosting/rollback") {
+      if (!state?.previous) throw new LiveError("conflict", "No previous release.");
+      const updated: State = { owner, active: state.previous, previous: state.active };
+      await this.activate(site, updated);
+      return result(site, owner, updated);
+    }
+    const pending = state?.pending;
+    if (!upload && state?.active && state.active.id === body.uploadId) return result(site, owner, state);
+    if (!state || !pending || pending.id !== (upload ? upload[1] : body.uploadId)
+        || pending.until <= Date.now() || pending.preview !== preview || (preview && !owner.isAnonymous)) {
+      throw new LiveError("conflict", "Upload expired or superseded. Prepare a new release.");
+    }
+    if (upload) {
+      const hash = upload[2]!;
+      const file = pending.files.find(f => f.sha256 === hash);
+      if (!file || file.size !== bytes.length) throw new LiveError("invalid", "File does not match manifest.");
+      screenUpload(bytes, !pending.ownerPublished);
+      await this.bucket.put(prefix(site) + "blobs/" + hash, bytes, {
+        customMetadata: pending.ownerPublished ? { secretPolicy: "1" } : { previewPolicy: "1" },
+      });
+      return result(site, owner, state);
+    }
+    if (!pending.ownerPublished) checkPreviewFiles(pending.files);
+    const existing = await this.collect(site, state);
+    if (this.missing(pending, existing).length) throw new LiveError("conflict", "Release upload incomplete.");
+    const { files, id, spa, ownerPublished } = pending;
+    const updated: State = { owner, active: { files, id, spa, ownerPublished }, previous: state.active };
+    await this.activate(site, updated);
+    return result(site, owner, updated);
+  }
+
+  private async activate(site: string, updated: State) {
+    await this.save(site, updated);
+    try {
+      await this.collect(site, updated);
+    } catch {
+      // The pointer already committed. Retry unreferenced blob cleanup
+      // independently so a failed cleanup cannot trigger a second rollback.
+      await this.ctx.storage.setAlarm(Math.min(Date.now() + 60_000,
+        updated.owner.expiresAt ? Date.parse(updated.owner.expiresAt) : Infinity));
+    }
+  }
+
+  private missing(release: Release, existing: Map<string, number>) {
+    return [...new Set(release.files.filter(f => existing.get(f.sha256) !== f.size).map(f => f.sha256))];
+  }
+
+  private async save(site: string, state: State) {
+    await this.ctx.storage.put("site", site);
+    const at = Math.min(state.reservedUntil ?? state.pending?.until ?? Infinity, state.owner.expiresAt ? Date.parse(state.owner.expiresAt) : Infinity);
+    if (Number.isFinite(at)) await this.ctx.storage.setAlarm(Math.max(Date.now() + 1000, at));
+    // A reservation, manifest and activation can arrive within a second.
+    // R2 throttles rapid writes to the same key. Only retry the same content
+    // while still holding the project lock, never a newer release.
+    const key = prefix(site) + "state.json";
+    const content = JSON.stringify(state);
+    for (let attempt = 0; ; attempt++) {
+      try {
+        await this.bucket.put(key, content);
+        break;
+      } catch (error) {
+        if (attempt >= 2) throw error;
+        await new Promise(resolve => setTimeout(resolve, 1050 * (attempt + 1)));
+      }
+    }
+  }
+
+  private async collect(site: string, state: State | null) {
+    const root = prefix(site) + "blobs/";
+    const keep = new Set([state?.active, state?.previous, state?.pending].flatMap(r => r?.files.map(f => f.sha256) ?? []));
+    const found = new Map<string, number>();
+    const remove: string[] = [];
+    let cursor: string | undefined;
+    do {
+      // An unscreened legacy blob must be re-uploaded before it can be
+      // included in a release, even if its digest matches. A preview scan
+      // includes the secret check required for owner-published releases.
+      const page: R2Objects = await this.bucket.list({ prefix: root, cursor, limit: 1000,
+        ...(state?.pending && { include: ["customMetadata" as const] }) });
+      for (const obj of page.objects) {
+        const hash = obj.key.slice(root.length);
+        if (!keep.has(hash)) remove.push(obj.key);
+        else if (!state?.pending || obj.customMetadata?.previewPolicy === "1"
+          || (state.pending.ownerPublished && obj.customMetadata?.secretPolicy === "1")) {
+          found.set(hash, obj.size);
+        }
+      }
+      cursor = page.truncated ? page.cursor : undefined;
+    } while (cursor);
+    for (let i = 0; i < remove.length; i += 1000) await this.bucket.delete(remove.slice(i, i + 1000));
+    return found;
+  }
+
+  private async clear(site: string) {
+    await this.bucket.delete(prefix(site) + "state.json");
+    await this.collect(site, null);
+    await this.ctx.storage.deleteAlarm();
+    await this.ctx.storage.delete("site");
+  }
+
+  async alarm() {
+    await this.ctx.blockConcurrencyWhile(async () => {
+      const site = await this.ctx.storage.get<string>("site");
+      if (!site) return;
+      const state = await readState(this.bucket, site);
+      if (!state || await this.ctx.storage.get("purged")) return this.clear(site);
+      if (state.pending && state.pending.until <= Date.now()) delete state.pending;
+      if (!state.active && !state.pending && (state.reservedUntil ?? 0) <= Date.now()) return this.clear(site);
+      if (expired(state.owner)) {
+        // Serving stops immediately, but a claim started before expiry can still
+        // be committing. Only a fresh, matching sandbox may authorize deletion.
+        const current = await getProjectConfig(state.owner.slug, this.env, { bypassCache: true }).catch(() => null);
+        const expiresAt = Date.parse(current?.expiresAt ?? "");
+        if (!current || current.id !== state.owner.id || current.slug !== state.owner.slug ||
+            (current.isAnonymous ? !Number.isFinite(expiresAt) : !!current.expiresAt)) {
+          await this.ctx.storage.setAlarm(Date.now() + CONFIG_RETRY_MS);
+          return;
+        }
+        if (current.isAnonymous && expiresAt <= Date.now()) {
+          if (expiresAt + CLAIM_GRACE_MS <= Date.now()) return this.clear(site);
+          await this.ctx.storage.setAlarm(expiresAt + CLAIM_GRACE_MS);
+          return;
+        }
+        state.owner = { id: current.id, slug: current.slug, expiresAt: current.expiresAt, isAnonymous: current.isAnonymous };
+      }
+      await this.save(site, state);
+      await this.collect(site, state);
+    });
+  }
+}
+
+const MIME = new Map(Object.entries({
+  html: "text/html; charset=utf-8", css: "text/css; charset=utf-8",
+  js: "text/javascript; charset=utf-8", mjs: "text/javascript; charset=utf-8",
+  json: "application/json", webmanifest: "application/manifest+json",
+  wasm: "application/wasm", txt: "text/plain; charset=utf-8", xml: "application/xml",
+  svg: "image/svg+xml", ico: "image/x-icon", jpg: "image/jpeg", jpeg: "image/jpeg",
+  avif: "image/avif", png: "image/png", gif: "image/gif", webp: "image/webp",
+  woff: "font/woff", woff2: "font/woff2", ttf: "font/ttf", otf: "font/otf",
+  pdf: "application/pdf", mp4: "video/mp4", webm: "video/webm", mp3: "audio/mpeg",
+  ogg: "audio/ogg", wav: "audio/wav",
+}));
+
+// Public service entrypoint. A fresh pointer read gates *every* file including
+// immutable assets, so a deleted project never keeps serving from the edge cache.
+export async function serveHosted(request: Request, env: LiveEnv): Promise<Response> {
+  const url = new URL(request.url);
+  const headers = new Headers({
+    "cache-control": "no-store",
+    "content-type": "text/plain; charset=utf-8",
+    "x-content-type-options": "nosniff",
+    "referrer-policy": "no-referrer",
+    "x-robots-tag": "noindex, nofollow, noarchive",
+    "cross-origin-opener-policy": "same-origin-allow-popups",
+  });
+  const reply = (status: number, message: string) =>
+    new Response(request.method === "HEAD" ? null : message, { status, headers });
+  const notFound = () => reply(404, "Application or file not found.");
+  if (request.method !== "GET" && request.method !== "HEAD") return reply(405, "Method not allowed.");
+  if (request.headers.has("service-worker") || request.headers.get("sec-fetch-dest") === "serviceworker") {
+    return reply(403, "Service workers are disabled on shareable origins.");
+  }
+  const label = url.hostname.slice(0, -DOMAIN.length);
+  const site = label.replace(/^amdp-/, "amd-");
+  if (url.origin !== origin(label) || !SITE.test(site)) return notFound();
+  const guest = label !== site;
+  const bucket = env.STORAGE_BUCKET;
+  if (!bucket) return reply(503, "Hosting unavailable.");
+  try {
+    const state = await readState(bucket, site);
+    if (!state) return notFound();
+    // A suspension notification wins even if this location's positive cache is stale.
+    if (state.pausedAt && state.pausedAt + DEFAULT_CONFIG_CACHE_TTL_MS > Date.now()) return notFound();
+    const project = await getProjectConfig(state.owner.slug, env);
+    if (!project || project.id !== state.owner.id || project.status !== "active") return notFound();
+    if (expired(project)) return reply(410, "This preview has expired.");
+    const bill = (bytes: number) => chargeRead(env, project, request.method === "HEAD" ? 0 : bytes, site);
+    const text = async (status: number, message: string) =>
+      (await bill(new TextEncoder().encode(message).byteLength)) ?? reply(status, message);
+    let path: string;
+    try { path = decodeURIComponent(url.pathname.slice(1)); }
+    catch { return notFound(); }
+    const active = state.active;
+    if (!active) {
+      if (guest || (state.reservedUntil ?? state.pending?.until ?? 0) <= Date.now() || path) return notFound();
+      headers.set("content-type", "text/html; charset=utf-8");
+      headers.set("retry-after", "3");
+      return await text(202, '<!doctype html><meta charset="utf-8"><meta http-equiv="refresh" content="3"><title>Preparing preview</title><p>Preparing your preview…</p>');
+    }
+    headers.set("x-andromedus-release", active.id);
+    if (path === "__andromedus/report") {
+      const report = await reportLink(env, project.slug, active.id);
+      if (!report) return reply(503, "Reporting unavailable.");
+      // Reporting must still work after a site exhausts its serving budget.
+      headers.set("location", report);
+      return new Response(null, { status: 303, headers });
+    }
+    const restricted = project.isAnonymous || !active.ownerPublished;
+    if (guest && !restricted) return notFound();
+    if (restricted && !env.DURANGO_LIVE_CONTROL_SECRET?.trim()) return reply(503, "Preview unavailable.");
+    if (path === "__andromedus/release") return await text(200, active.id);
+    const directory = !path || path.endsWith("/");
+    if (directory) path += "index.html";
+    if (!validPath(path)) return notFound();
+    let file = active.files.find(f => f.path === path);
+    if (!file && (directory || !path.split("/").pop()?.includes("."))) {
+      if (!directory) file = active.files.find(f => f.path === path + "/index.html" || f.path === path + ".html");
+      if (!file && active.spa && request.headers.get("accept")?.includes("text/html")) {
+        file = active.files.find(f => f.path === "index.html");
+      }
+    }
+    if (!file) return notFound();
+    const key = prefix(site) + "blobs/" + file.sha256;
+    const mime = MIME.get(file.path.split(".").pop()!.toLowerCase()) ?? "application/octet-stream";
+    const html = mime.startsWith("text/html");
+    if (restricted) {
+      if (!guest) {
+        if (!html) return notFound();
+        const report = await reportLink(env, project.slug, active.id);
+        if (!report) return reply(503, "Preview unavailable.");
+        const child = origin(site.replace(/^amd-/, "amdp-"));
+        return await text(200, previewShell(headers, child, report));
+      }
+      // The only navigable entry is the platform shell. The frame and its
+      // same-origin resources have separate CSP and no platform credentials.
+      const dest = request.headers.get("sec-fetch-dest");
+      if (dest === "document" || (html && dest !== "iframe" && dest !== "empty")) {
+        return reply(403, "Open this preview through its original share link.");
+      }
+      previewPolicy(headers, origin(site), project.slug, env);
+    }
+    if (html) headers.set("link", '</__andromedus/report>; rel="help"; title="Report abuse"');
+    const denied = await bill(file.size);
+    if (denied) return denied;
+    headers.set("content-type", mime);
+    headers.set("content-length", String(file.size));
+    if (request.method === "HEAD") return new Response(null, { headers });
+    const object = await bucket.get(key);
+    if (!object) {
+      headers.delete("content-length");
+      headers.set("content-type", "text/plain");
+      return notFound();
+    }
+    return new Response(object.body, { headers });
+  } catch {
+    return reply(503, "Hosting temporarily unavailable.");
+  }
+}

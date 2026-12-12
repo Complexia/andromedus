@@ -108,6 +108,8 @@ export interface AndromedusClientOptions {
 }
 
 export interface SubscribeHandlers<T = unknown> {
+  /** Topic cursor read atomically with the initial query. Zero is a valid cursor. */
+  since?: number;
   onEvent?: EventListener<T>;
   onResync?: ResyncListener;
 }
@@ -174,7 +176,7 @@ function createDefaultBrowserLifecycle(): LiveLifecycleAdapter | null {
   };
 }
 
-function decodeJwtExpMs(token: string | null): number | null {
+function jwtPayload(token: string | null): { exp?: unknown; sub?: unknown } | null {
   if (!token) return null;
   const parts = token.split(".");
   if (parts.length !== 3 || !parts[1]) return null;
@@ -183,20 +185,22 @@ function decodeJwtExpMs(token: string | null): number | null {
     const padded = base64 + "=".repeat((4 - (base64.length % 4)) % 4);
     let jsonText: string;
     if (typeof globalThis.atob === "function") {
-      jsonText = globalThis.atob(padded);
+      jsonText = new TextDecoder().decode(Uint8Array.from(globalThis.atob(padded), c => c.charCodeAt(0)));
     } else if (typeof Buffer !== "undefined") {
       jsonText = Buffer.from(padded, "base64").toString("utf8");
     } else {
       return null;
     }
-    const payload = JSON.parse(jsonText) as { exp?: unknown };
-    if (typeof payload.exp === "number" && Number.isFinite(payload.exp) && payload.exp > 0) {
-      return payload.exp > 1e12 ? payload.exp : payload.exp * 1000;
-    }
+    return JSON.parse(jsonText);
   } catch {
     return null;
   }
-  return null;
+}
+
+function decodeJwtExpMs(token: string | null): number | null {
+  const exp = jwtPayload(token)?.exp;
+  if (typeof exp !== "number" || !Number.isFinite(exp) || exp <= 0) return null;
+  return exp > 1e12 ? exp : exp * 1000;
 }
 
 function normalizeServerErrorCode(code: string | undefined): LiveErrorCode {
@@ -397,7 +401,50 @@ function createSocketWithFallback(
   return { ws, headersSent: false };
 }
 
+let nextCacheScope = 0;
+
 export class AndromedusClient {
+  // Never place a credential (or even a hash of one) in a query key.
+  private cacheScope = ++nextCacheScope;
+  private readonly scopeListeners = new Set<() => void>();
+  private tokenEpoch = 0;
+  private pendingToken?: Promise<string | null>;
+  private hasResolvedToken: boolean;
+
+  readonly getCacheScope = (): number => this.cacheScope;
+
+  readonly onCacheScope = (listener: () => void): (() => void) => {
+    this.scopeListeners.add(listener);
+    return () => { this.scopeListeners.delete(listener); };
+  };
+
+  private replaceToken(token: string | null): void {
+    const changed = this.currentToken !== token && this.hasResolvedToken;
+    this.currentToken = token;
+    this.hasResolvedToken = true;
+    if (changed) {
+      this.cacheScope = ++nextCacheScope;
+      this.topicSeq.clear();
+      this.topicPeers.clear();
+      for (const listener of this.scopeListeners) listener();
+    }
+  }
+
+  private async readToken(): Promise<string | null> {
+    if (!this.getTokenFn) return this.currentToken;
+    const epoch = this.tokenEpoch;
+    const pending = this.pendingToken ??= Promise.resolve(this.getTokenFn()).then(t => t ?? null);
+    try {
+      const token = await pending;
+      if (epoch !== this.tokenEpoch) {
+        throw new AndromedusError("unauthorized", "Auth changed while resolving a credential.");
+      }
+      return token;
+    } finally {
+      if (this.pendingToken === pending) this.pendingToken = undefined;
+    }
+  }
+
   readonly url: string;
   readonly project?: string;
   readonly hub: string;
@@ -465,6 +512,7 @@ export class AndromedusClient {
     this.fetchImpl = options.fetch;
     this.currentToken = options.token ?? null;
     this.getTokenFn = options.getToken;
+    this.hasResolvedToken = Boolean(options.token) || !options.getToken;
     this.authTransport = options.authTransport ?? (options.headers ? "header" : "subprotocol");
     this.tokenRefreshLeadMs = options.tokenRefreshLeadMs ?? DEFAULT_TOKEN_REFRESH_LEAD_MS;
     this.idleCloseMs = options.idleCloseMs ?? DEFAULT_IDLE_CLOSE_MS;
@@ -522,6 +570,10 @@ export class AndromedusClient {
 
   /** Replace the dynamic token provider without tearing down an active connection. */
   setTokenProvider(getToken: TokenProvider | undefined): void {
+    if (getToken !== this.getTokenFn) {
+      this.tokenEpoch++;
+      this.pendingToken = undefined;
+    }
     this.getTokenFn = getToken;
   }
 
@@ -539,7 +591,7 @@ export class AndromedusClient {
     }
   }
 
-  disconnect(): void {
+  disconnect(options?: { discardSession?: boolean }): void {
     this.explicitlyConnected = false;
     this.pausedForBackground = false;
     this.connectGeneration += 1;
@@ -558,6 +610,17 @@ export class AndromedusClient {
     }
     this.rejectPendingAuth(new AndromedusError("unavailable", "Connection closed before auth completed."));
     this.setStatus("idle");
+    if (options?.discardSession) {
+      this.tokenEpoch++;
+      this.pendingToken = undefined;
+      this.getTokenFn = undefined;
+      this.currentToken = this.lastRefreshedToken = null;
+      this.setAuthState(INITIAL_AUTH_STATE);
+      this.cacheScope = ++nextCacheScope;
+      this.topicSeq.clear();
+      this.topicPeers.clear();
+      for (const listener of this.scopeListeners) listener();
+    }
   }
 
   // -------------------------------------------------------------------------
@@ -565,14 +628,20 @@ export class AndromedusClient {
   // -------------------------------------------------------------------------
 
   async setToken(token: string | null): Promise<LiveAuthState> {
-    this.currentToken = token;
+    this.tokenEpoch++;
+    this.pendingToken = undefined;
+    const hadToken = Boolean(this.currentToken);
+    this.replaceToken(token);
 
     if (!token) {
+      this.lastRefreshedToken = null;
+      this.needsPostOpenAuth = false;
+      this.rejectPendingAuth(new AndromedusError("unauthorized", "Signed out before authentication completed."));
       this.clearTokenRefreshTimer();
       const wasAuthenticated = this.authState.authenticated;
       this.setAuthState(INITIAL_AUTH_STATE);
 
-      if (wasAuthenticated && this.ws && (this.ws.readyState === WS_OPEN || this.ws.readyState === WS_CONNECTING)) {
+      if ((hadToken || wasAuthenticated) && this.ws && (this.ws.readyState === WS_OPEN || this.ws.readyState === WS_CONNECTING)) {
         // Reconnect anonymously so the server revokes privileged topic subscriptions.
         this.reconnectNow();
       }
@@ -602,7 +671,7 @@ export class AndromedusClient {
 
     const run = (async (): Promise<LiveAuthState> => {
       if (this.getTokenFn) {
-        const nextToken = await this.getTokenFn();
+        const nextToken = await this.readToken();
         this.lastRefreshedToken = this.currentToken;
         return this.setToken(nextToken ?? null);
       }
@@ -628,6 +697,15 @@ export class AndromedusClient {
 
   subscribe<T = unknown>(topic: string, handlers: SubscribeHandlers<T>): () => void {
     const wasActive = this.isTopicActive(topic);
+    const since = handlers.since;
+    if (since !== undefined && Number.isSafeInteger(since) && since >= 0) {
+      if (!wasActive) {
+        this.topicSeq.set(topic, since);
+      } else {
+        const observed = this.topicSeq.get(topic);
+        if (observed !== undefined && observed > since) handlers.onResync?.(topic, observed);
+      }
+    }
     const wrappedEvent = handlers.onEvent as EventListener | undefined;
 
     if (wrappedEvent) {
@@ -726,11 +804,12 @@ export class AndromedusClient {
     ref: Ref,
     args?: FunctionArgs<Ref>,
     opts?: { signal?: AbortSignal },
-  ): Promise<{ value: FunctionReturnType<Ref>; tables: string[]; reactivity?: QueryReactivitySpec }> {
+  ): Promise<{ value: FunctionReturnType<Ref>; tables: string[]; reactivity?: QueryReactivitySpec; tableSeq?: Record<string, number> }> {
     const res = await this.invokeFunction<FunctionReturnType<Ref>>("query", ref, args, opts);
     return {
       value: res.value,
       tables: res.tables ?? [],
+      ...(res.tableSeq ? { tableSeq: res.tableSeq } : {}),
       ...(res.reactivity !== undefined ? { reactivity: res.reactivity } : {}),
     };
   }
@@ -740,6 +819,29 @@ export class AndromedusClient {
     ...args: OptionalArgsTuple<FunctionArgs<Ref>>
   ): Promise<FunctionReturnType<Ref>> {
     const res = await this.invokeFunction<FunctionReturnType<Ref>>("mutation", ref, args[0]);
+    return res.value;
+  }
+
+  /** Local guard only. The server must independently verify the signed subject. */
+  hasTokenSubject(userId: string): boolean {
+    return !!userId && jwtPayload(this.currentToken)?.sub === userId;
+  }
+
+  /** Execute one queued write, failing closed if the session changed while offline. */
+  async queuedMutation<Ref extends FunctionReference<"mutation", "public", any, any>>(
+    ref: Ref,
+    args: FunctionArgs<Ref>,
+    expectedScope: number,
+    idempotencyKey?: string,
+    journal?: { userId: string; expiresAt: number },
+  ): Promise<FunctionReturnType<Ref>> {
+    if (expectedScope !== this.cacheScope) {
+      throw new AndromedusError("unauthorized", "Queued mutation belongs to a different session.");
+    }
+    const res = await this.invokeFunction<FunctionReturnType<Ref>>("mutation", ref, args, {
+      expectedScope, idempotencyKey, journal,
+      signal: journal ? AbortSignal.timeout(30_000) : undefined,
+    });
     return res.value;
   }
 
@@ -755,9 +857,10 @@ export class AndromedusClient {
     kind: "query" | "mutation" | "action",
     fnRefOrPath: FunctionReference<any, any, any, any> | string,
     args?: unknown,
-    opts?: { signal?: AbortSignal },
+    opts?: { signal?: AbortSignal; expectedScope?: number; idempotencyKey?: string; journal?: { userId: string; expiresAt: number } },
   ): Promise<{
     value: T;
+    tableSeq?: Record<string, number>;
     tables?: string[];
     invalidatedTables?: string[];
     reactivity?: QueryReactivitySpec;
@@ -776,8 +879,15 @@ export class AndromedusClient {
     const isExpired = expMs !== null && expMs <= Date.now();
     if ((!token || isExpired) && this.getTokenFn) {
       try {
-        token = (await this.getTokenFn()) ?? null;
-        this.currentToken = token;
+        const initialScope = this.cacheScope;
+        token = await this.readToken();
+        if (initialScope !== this.cacheScope && token !== this.currentToken) {
+          throw new AndromedusError("unauthorized", "Session changed during request.");
+        }
+        this.replaceToken(token);
+        if (opts?.expectedScope !== undefined && opts.expectedScope !== this.cacheScope) {
+          throw new AndromedusError("unauthorized", "Queued mutation belongs to a different session.");
+        }
       } catch (err) {
         throw err instanceof AndromedusError
           ? err
@@ -786,6 +896,13 @@ export class AndromedusClient {
               err instanceof Error ? err.message : "Failed to fetch auth token.",
               { cause: err },
             );
+      }
+    }
+
+    if (opts?.journal) {
+      if (Date.now() >= opts.journal.expiresAt) throw new AndromedusError("timeout", "Queued mutation expired.");
+      if (jwtPayload(token)?.sub !== opts.journal.userId) {
+        throw new AndromedusError("unauthorized", "Queued mutation belongs to a different account.");
       }
     }
 
@@ -812,6 +929,8 @@ export class AndromedusClient {
     const payload: Record<string, unknown> = {
       path,
       args: args ?? {},
+      ...(opts?.idempotencyKey ? { idempotencyKey: opts.idempotencyKey } : {}),
+      ...(opts?.journal ? { expectedSubject: opts.journal.userId } : {}),
     };
     if (this.hub && this.hub !== DEFAULT_HUB) {
       payload.hub = this.hub;
@@ -888,6 +1007,8 @@ export class AndromedusClient {
     return {
       value,
       ...(tables !== undefined ? { tables } : {}),
+      ...(obj?.tableSeq && typeof obj.tableSeq === "object"
+        ? { tableSeq: obj.tableSeq as Record<string, number> } : {}),
       ...(invalidatedTables !== undefined ? { invalidatedTables } : {}),
       ...(reactivity !== undefined ? { reactivity } : {}),
     };
@@ -1151,10 +1272,10 @@ export class AndromedusClient {
       let token = this.currentToken;
       if (this.getTokenFn) {
         try {
-          const fetched = await this.getTokenFn();
+          const fetched = await this.readToken();
           if (gen !== this.connectGeneration || !this.shouldBeConnected()) return;
           token = fetched ?? null;
-          this.currentToken = token;
+          this.replaceToken(token);
         } catch (err) {
           if (gen !== this.connectGeneration) return;
           const liveErr =
@@ -1355,8 +1476,15 @@ export class AndromedusClient {
       }
 
       case "subscribed": {
-        if (msg.seq > (this.topicSeq.get(msg.topic) ?? 0)) {
-          this.topicSeq.set(msg.topic, msg.seq);
+        const prior = this.topicSeq.get(msg.topic);
+        this.topicSeq.set(msg.topic, msg.seq);
+        // Older servers skip replay at zero. A reset, a missing replay, or a
+        // legacy query without a cursor needs one fresh read after subscribe.
+        if (prior !== msg.seq && (prior !== undefined ||
+          (msg.seq > 0 && /^__fn:(sub|table|dirty):/.test(msg.topic)))) {
+          for (const listener of this.resyncListeners.get(msg.topic) ?? []) {
+            listener(msg.topic, msg.seq);
+          }
         }
         this.topicPeers.set(msg.topic, msg.peers);
         for (const listener of this.presenceListeners.get(msg.topic) ?? []) {
@@ -1522,9 +1650,13 @@ export class AndromedusClientPool {
     await Promise.all([...this.clients.values()].map((c) => c.refreshAuth()));
   }
 
-  disconnectAll(): void {
+  disconnectAll(options?: { discardSession?: boolean }): void {
+    if (options?.discardSession) {
+      this.currentToken = null;
+      this.currentGetToken = undefined;
+    }
     for (const client of this.clients.values()) {
-      client.disconnect();
+      client.disconnect(options);
     }
     this.clients.clear();
   }

@@ -1,6 +1,10 @@
 #!/usr/bin/env node
+import { buildFrontend, callEdge, projectFetch, stageAssets, type AppTarget, type Release } from "./hosting.js";
+import { createApp } from "./starter.js";
 import { createHash, randomBytes } from "node:crypto";
 import {
+  watch,
+  chmodSync,
   existsSync,
   mkdirSync,
   readdirSync,
@@ -94,7 +98,7 @@ export {
 const DEFAULT_EDGE_URL = "https://api.andromedus.dev";
 const DEFAULT_CONTROL_URL = "https://andromedus.dev";
 const CONSOLE_URL = "https://andromedus.dev";
-const CLI_VERSION = "0.5.2";
+const CLI_VERSION = "0.6.0";
 suppressNodeSqliteExperimentalWarning();
 
 const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
@@ -105,6 +109,11 @@ const BOOLEAN_FLAGS = new Set([
   "json",
   "force",
   "cloud",
+  "app",
+  "allow-build",
+  "share",
+  "no-spa",
+  "local-only",
   "new",
   "no-env",
   "reset",
@@ -173,6 +182,7 @@ export interface PreviewRecord {
 }
 
 interface ClaimStatusResponse {
+  disconnectPending?: boolean;
   status?: string;
   project?: Partial<CloudSandboxProject>;
   projectSlug?: string;
@@ -406,7 +416,8 @@ function loadCachedCloudSandbox(cwd: string): CloudSandboxRecord | null {
 function saveCachedCloudSandbox(cwd: string, record: CloudSandboxRecord): string {
   ensureAndromedusGitignore(cwd);
   const path = cloudSandboxPath(cwd);
-  writeFileSync(path, `${JSON.stringify(record, null, 2)}\n`, "utf8");
+  writeFileSync(path, `${JSON.stringify(record, null, 2)}\n`, {mode: 0o600});
+  chmodSync(path, 0o600);
   return path;
 }
 
@@ -423,6 +434,17 @@ function previewDirPath(cwd: string, branchOrSlug: string): { slug: string; dir:
   return { slug, dir: join(previewsRootDir(cwd), slug) };
 }
 
+function checkPreviewBranch(cwd: string, branch: string) {
+  const { dir } = previewDirPath(cwd, branch);
+  const meta = join(dir, "preview.json");
+  if (!existsSync(meta) && (existsSync(join(dir, "env.json")) || existsSync(join(dir, "cloud.json")))) {
+    throw new Error("Unidentified preview state. Move the existing preview directory aside and recreate it before deploying.");
+  }
+  if (existsSync(meta) && JSON.parse(readFileSync(meta, "utf8")).branch !== branch) {
+    throw new Error("Preview name collision. Use the original branch name.");
+  }
+}
+
 function envStorePath(cwd: string, previewBranch?: string): { path: string; previewSlug: string | null } {
   if (previewBranch) {
     const { slug, dir } = previewDirPath(cwd, previewBranch);
@@ -431,31 +453,37 @@ function envStorePath(cwd: string, previewBranch?: string): { path: string; prev
   return { path: resolve(cwd, ".andromedus", "env.json"), previewSlug: null };
 }
 
-function readJsonEnvStore(filePath: string): Record<string, string> {
-  if (!existsSync(filePath)) return {};
+function readOptionalEnv(filePath: string): Record<string, string> | undefined {
+  let raw: string;
   try {
-    const parsed = JSON.parse(readFileSync(filePath, "utf8")) as unknown;
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
-    const out: Record<string, string> = {};
-    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
-      if (typeof v === "string") {
-        out[k] = v;
-      }
-    }
-    return out;
-  } catch {
-    return {};
+    raw = readFileSync(filePath, "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw new Error("Unable to read function variables in " + filePath);
   }
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed) &&
+        Object.entries(parsed).every(([key, value]) => ENV_KEY_RE.test(key) && typeof value === "string")) {
+      return Object.assign(Object.create(null), parsed);
+    }
+  } catch { /* Do not print parse errors with private contents. */ }
+  throw new Error("Invalid function variables in " + filePath + ". Expected a JSON object of string values.");
+}
+
+function readJsonEnvStore(filePath: string): Record<string, string> {
+  return readOptionalEnv(filePath) ?? Object.create(null);
 }
 
 function writeJsonEnvStore(cwd: string, filePath: string, vars: Record<string, string>): void {
   ensureAndromedusGitignore(cwd);
   mkdirSync(dirname(filePath), { recursive: true });
-  const sorted: Record<string, string> = {};
+  const sorted: Record<string, string> = Object.create(null);
   for (const key of Object.keys(vars).sort()) {
     sorted[key] = vars[key]!;
   }
-  writeFileSync(filePath, `${JSON.stringify(sorted, null, 2)}\n`, "utf8");
+  writeFileSync(filePath, `${JSON.stringify(sorted, null, 2)}\n`, { mode: 0o600 });
+  chmodSync(filePath, 0o600);
 }
 
 function loadProjectFunctionEnv(
@@ -571,29 +599,25 @@ function ensurePreviewMetadata(
   branch: string,
   cloudRecord?: CloudSandboxRecord | null,
 ): PreviewRecord {
+  checkPreviewBranch(cwd, branch);
   const { slug, dir } = previewDirPath(cwd, branch);
   ensureAndromedusGitignore(cwd);
   mkdirSync(dir, { recursive: true });
 
   const metaPath = join(dir, "preview.json");
-  let existing: Partial<PreviewRecord> | null = null;
-  if (existsSync(metaPath)) {
-    try {
-      existing = JSON.parse(readFileSync(metaPath, "utf8")) as Partial<PreviewRecord>;
-    } catch {
-      existing = null;
-    }
+  if (!existsSync(metaPath)) {
+    // Reserve this normalized name before writing any credentials or variables.
+    writeFileSync(metaPath, JSON.stringify({ branch }), { flag: "wx", mode: 0o600 });
   }
+  const existing = JSON.parse(readFileSync(metaPath, "utf8")) as Partial<PreviewRecord>;
+  if (existing.branch !== branch) throw new Error("Preview name collision.");
 
   const dbPath = join(dir, "dev.db");
   const envPath = join(dir, "env.json");
-  if (!existsSync(envPath)) {
-    writeFileSync(envPath, "{}\n", "utf8");
-  }
 
-  const existingCloud = cloudRecord !== undefined ? cloudRecord : loadPreviewCloudSandbox(cwd, slug);
+  const existingCloud = cloudRecord ?? loadPreviewCloudSandbox(cwd, slug);
   if (cloudRecord) {
-    writeFileSync(join(dir, "cloud.json"), `${JSON.stringify(cloudRecord, null, 2)}\n`, "utf8");
+    writeFileSync(join(dir, "cloud.json"), `${JSON.stringify(cloudRecord, null, 2)}\n`, { mode: 0o600 });
   }
 
   const record: PreviewRecord = {
@@ -674,7 +698,7 @@ function buildManifestFromLoaded(functionsDir: string, loaded: StageAndLoadResul
     }));
 
   const tables = loaded.schema ? Object.keys(loaded.schema.tables).sort() : [];
-  const version = `v${Date.now()}`;
+  const version = "v" + randomBytes(16).toString("hex");
 
   return {
     version,
@@ -1008,7 +1032,7 @@ function printHelp(stdout: (line: string) => void): void {
       "      [--db <path>] [--env-file <path>] [--no-env] [--reset] [--strict-port]",
       "  dev --cloud [--new] [--name <name>] [--env-file <path>] Provision a free temporary cloud sandbox + claim URL",
       "      [--control-url <url>] [--no-env]",
-      "  claim [token] [--control-url <url>]                    Inspect claim status for your cloud sandbox",
+      "  claim [token] [--preview <branch>] [--control-url <url>] Inspect status and display a private claim link",
       "",
       "Backend-as-code (Phase 2):",
       "  codegen [--dir <dir>] [--check]                        Generate typed _generated/{api,dataModel,server}.ts",
@@ -1029,9 +1053,17 @@ function printHelp(stdout: (line: string) => void): void {
       "                                                         Set a project or preview environment variable",
       "  env unset <KEY> [--preview <branch>]                   Remove a project or preview environment variable",
       "  export [--out <file>] [--preview <branch>]             Export tables, schema & KV snapshot as JSON",
+      "  introspect | connect postgres [--env DATABASE_URL]    Generate typed validators and reviewable outbox SQL",
+      "  mcp [--allow-build]                                   Serve project tools over stdio",
+      "  trace <id> [--preview <branch>]                       Inspect function execution metrics",
+      "  create <name>                                         Scaffold a Vite + React application",
+      "  preview [--branch <name>] [--out <dir>] [--seed <mutation>] [--from <branch>] Publish an isolated app",
+      "  dev --share [--branch <name>]                         Rebuild and refresh a hosted preview on file changes",
+      "  preview status|rollback [branch]                      Inspect or roll back the frontend release",
+      "  deploy --app [--claimed <branch>] [--out <dir>]         Publish an app. Set ANDROMEDUS_CLAIMED_KEY in the shell after claiming.",
       "  preview create [branch] [--cloud] [--control-url <url>] Create an isolated local or cloud preview branch",
       "  preview list                                           List preview environments",
-      "  preview delete <branch>                                Delete a preview environment",
+      "  preview delete <branch> [--local-only]                Remove a preview and its remote sandbox",
       "  deploy [--dir <dir>] [--preview <branch>] [--dry-run] [--expected-version <n>] [--allow-breaking]",
       "                                                         Validate, codegen, and deploy schema & manifest",
       "",
@@ -1365,6 +1397,7 @@ async function provisionCloudSandbox(
   controlUrl: string,
   sandboxName: string,
   fetchFn: FetchLike,
+  appAuth = false,
 ): Promise<CloudSandboxRecord> {
   type SandboxProvisionResponse = {
     project?: CloudSandboxProject;
@@ -1382,11 +1415,13 @@ async function provisionCloudSandbox(
   for (let attempt = 0; attempt < 3; attempt += 1) {
     const res = await fetchFn(`${controlUrl}/api/live/sandbox`, {
       method: "POST",
+      redirect: "error",
+      signal: AbortSignal.timeout(30000),
       headers: {
         "Content-Type": "application/json",
         Accept: "application/json",
       },
-      body: JSON.stringify(powProof ? { name: sandboxName, pow: powProof } : { name: sandboxName }),
+      body: JSON.stringify({name:sandboxName, pow:powProof, ...(appAuth && {appAuth:true})}),
     });
 
     const parsed = await safeParseJsonResponse<SandboxProvisionResponse>(res);
@@ -1446,15 +1481,17 @@ async function runCloudDevCommand(flags: Record<string, string | boolean>, io: C
       cached.controlUrl.replace(/\/+$/, "") === controlUrl &&
       (cached.status === "claimed" || !isTimestampExpired(cached.claim.expiresAt ?? cached.project.expiresAt))
     ) {
+      let alreadyClaimed = cached.status === "claimed";
       try {
         const checkRes = await fetchFn(`${controlUrl}/api/live/claim/${encodeURIComponent(cached.claim.token)}`, {
-          method: "GET",
+          method: "GET", redirect: "error", signal: AbortSignal.timeout(15000),
           headers: { Accept: "application/json" },
         });
         if (checkRes.ok) {
           const checkBody = await safeParseJsonResponse<ClaimStatusResponse>(checkRes);
-          const status = checkBody?.status ?? "claimable";
-          if (status === "claimable" || status === "claimed") {
+          const status = checkBody?.status;
+          if (status === "claimed") alreadyClaimed = true;
+          if (status === "claimable" && !alreadyClaimed) {
             record = {
               ...cached,
               status,
@@ -1475,6 +1512,9 @@ async function runCloudDevCommand(flags: Record<string, string | boolean>, io: C
         }
       } catch {
         // Network/check failure -> fall through to provision a fresh sandbox
+      }
+      if (alreadyClaimed) {
+        throw new Error("Sandbox already claimed. Create a new server key in the console for this project or use dev --cloud --new for a separate sandbox.");
       }
     }
   }
@@ -1572,7 +1612,9 @@ async function runClaimCommand(
     throw new Error("No `fetch` implementation available in this runtime.");
   }
 
-  const cached = loadCachedCloudSandbox(io.cwd);
+  const branch = flagString(flags, "preview");
+  const cached = branch ? requirePreview(io.cwd, branch, flags, true) : loadCachedCloudSandbox(io.cwd);
+  if (branch && tokenArg) throw new Error("Provide either a claim token or --preview <branch>.");
   const token = tokenArg?.trim() || cached?.claim.token;
   if (!token) {
     throw new Error(
@@ -1580,9 +1622,9 @@ async function runClaimCommand(
     );
   }
 
-  const controlUrl = resolveControlUrl(flags, io, cached?.controlUrl);
+  const controlUrl = branch ? cached!.controlUrl : resolveControlUrl(flags, io, cached?.controlUrl);
   const res = await fetchFn(`${controlUrl}/api/live/claim/${encodeURIComponent(token)}`, {
-    method: "GET",
+    method: "GET", redirect: "error", signal: AbortSignal.timeout(15000),
     headers: { Accept: "application/json" },
   });
   const body = await safeParseJsonResponse<ClaimStatusResponse>(res);
@@ -1611,7 +1653,7 @@ async function runClaimCommand(
 
   const status = body?.status ?? "claimable";
   const projectSlug = body?.project?.slug ?? body?.projectSlug ?? cached?.project.slug ?? null;
-  const expiresAt = body?.expiresAt ?? body?.claim?.expiresAt ?? body?.project?.expiresAt ?? cached?.claim.expiresAt ?? null;
+  const expiresAt = status === "claimed" ? null : body?.expiresAt ?? body?.claim?.expiresAt ?? body?.project?.expiresAt ?? cached?.claim.expiresAt ?? null;
   const claimedAt = body?.claimedAt ?? body?.project?.claimedAt ?? null;
   const claimUrl = body?.claim?.url ?? body?.claimUrl ?? body?.url ?? cached?.claim.url ?? `${controlUrl}/claim/${token}`;
 
@@ -1621,6 +1663,7 @@ async function runClaimCommand(
     projectSlug,
     expiresAt,
     claimedAt,
+    ...(body?.disconnectPending && { disconnectPending: true }),
     claimUrl,
     ...(body?.project ? { project: body.project } : {}),
   };
@@ -1632,7 +1675,13 @@ async function runClaimCommand(
     if (projectSlug) io.stdout(`Project:    ${projectSlug}`);
     if (expiresAt) io.stdout(`Expires at: ${expiresAt}`);
     if (claimedAt) io.stdout(`Claimed at: ${claimedAt}`);
-    io.stdout(`Claim URL:  ${claimUrl}`);
+    if (status === "claimable") io.stdout(`Claim URL:  ${claimUrl}`);
+    if (body?.disconnectPending) {
+      io.stdout("Project paused. Sign in as the owner to finish closing sandbox sessions: " + claimUrl);
+    } else if (status === "claimed") {
+      io.stdout("Create a new Server key in the project console. Check for and revoke any pre-claim credentials.");
+      if (branch) io.stdout(`Set ANDROMEDUS_CLAIMED_KEY in your shell, then run andromedus deploy --app --claimed ${JSON.stringify(branch)}.`);
+    }
   }
 
   return 0;
@@ -2127,7 +2176,7 @@ async function runLogsCommand(flags: Record<string, string | boolean>, io: CliIo
     const badge = errored ? "ERR" : "OK ";
     const dur = typeof entry.durationMs === "number" ? `${entry.durationMs}ms` : "-";
     const errSuffix = errored && entry.error ? ` — ${entry.error}` : "";
-    io.stdout(`${ts} [${badge}] ${entry.kind.padEnd(10)} ${entry.path} (${dur})${errSuffix}`);
+    io.stdout(`${ts} [${badge}] ${entry.kind.padEnd(10)} ${entry.path} (${dur})${errSuffix}${entry.traceId ? " · " + entry.traceId : ""}`);
   }
   return 0;
 }
@@ -2223,6 +2272,7 @@ async function runEnvCommand(
     }
     const vars = readJsonEnvStore(filePath);
     vars[key] = value;
+    if (previewBranch) ensurePreviewMetadata(io.cwd, previewBranch);
     writeJsonEnvStore(io.cwd, filePath, vars);
 
     if (asJson) {
@@ -2268,7 +2318,7 @@ async function runExportCommand(flags: Record<string, string | boolean>, io: Cli
     if (!fetchFn) return false;
     try {
       const server = createLiveServer({ url, project, secretKey, fetch: fetchFn });
-      const res = await fetchFn(`${server.baseUrl}/export`, {
+      const res = await projectFetch(fetchFn, previewBranch ? requirePreview(io.cwd, previewBranch, flags).project.id : undefined)(`${server.baseUrl}/export`, {
         method: "GET",
         headers: {
           Accept: "application/json",
@@ -2288,9 +2338,10 @@ async function runExportCommand(flags: Record<string, string | boolean>, io: Cli
 
   if (previewBranch) {
     const cloudPreview = loadPreviewCloudSandbox(io.cwd, previewBranch);
-    if (cloudPreview && !flagString(flags, "url")) {
+    if (cloudPreview) {
+      requirePreview(io.cwd, previewBranch, flags);
       const edgeUrl = (cloudPreview.project.edgeUrl || cloudPreview.project.endpointUrl || DEFAULT_EDGE_URL).replace(/\/+$/, "");
-      await tryFetchExport(edgeUrl, cloudPreview.project.slug, cloudPreview.credentials.secretKey);
+      if (!await tryFetchExport(edgeUrl, cloudPreview.project.slug, cloudPreview.credentials.secretKey)) throw new Error("Could not export cloud preview.");
     }
   } else if (cfg.project && cfg.secretKey) {
     await tryFetchExport(cfg.url, cfg.project, cfg.secretKey);
@@ -2339,6 +2390,189 @@ async function runExportCommand(flags: Record<string, string | boolean>, io: Cli
   return 0;
 }
 
+type Flags = Record<string, string | boolean>;
+
+function defaultBranch(io: CliIo) {
+  return detectGitBranch(io.cwd) ?? "default";
+}
+
+function publicPreview({ cloudSandbox, ...meta }: PreviewRecord) {
+  return { ...meta, ...(cloudSandbox && { cloudSandbox: { project: cloudSandbox.project } }) };
+}
+
+function requirePreview(cwd: string, branch: string, flags: Flags, allowExpired = false) {
+  const { dir } = previewDirPath(cwd, branch);
+  const record = loadPreviewCloudSandbox(cwd, branch);
+  if (!record?.credentials?.secretKey || !record.project.id || !record.claim?.token) {
+    throw new Error("Missing cloud preview for " + branch + ". Run andromedus preview --branch " + branch + " first.");
+  }
+  const meta = JSON.parse(readFileSync(join(dir, "preview.json"), "utf8"));
+  if (meta.branch !== branch) throw new Error("Preview name collision. Use the original branch " + meta.branch);
+  if (["project", "secret-key", "publishable-key", "secret", "url"].some(key => flags[key] !== undefined) ||
+      (flags["control-url"] !== undefined && String(flags["control-url"]).replace(/\/+$/, "") !== record.controlUrl)) {
+    throw new Error("A saved preview cannot be combined with target overrides.");
+  }
+  if (!allowExpired && isTimestampExpired(record.project.expiresAt)) {
+    throw new Error("Preview expired. Claim status and removal are available through claim --preview and preview delete.");
+  }
+  return record;
+}
+
+function previewTarget(record: CloudSandboxRecord): AppTarget {
+  return {
+    url: (record.project.edgeUrl || record.project.endpointUrl || DEFAULT_EDGE_URL).replace(/\/+$/, ""),
+    project: record.project.slug,
+    publishableKey: record.credentials.publishableKey,
+    secretKey: record.credentials.secretKey,
+    previewId: record.project.id,
+  };
+}
+
+// Only unclaimed previews may be sources. Their read is a single hub snapshot
+// and the destination gets one atomic write, or nothing if the batch is too big.
+async function forkData(source: AppTarget, fetchFn: FetchLike, destination: AndromedusServer) {
+  const origin = createLiveServer(source);
+  const snapshot = await callEdge<{tables: Record<string, Record<string, unknown>[]>}>(
+    projectFetch(fetchFn, source.previewId), origin.baseUrl, source.secretKey, "/export");
+  const quote = (s: string) => {
+    if (!/^[A-Za-z_]\w*$/.test(s)) throw new Error("Unsupported name in fork.");
+    return '"' + s + '"';
+  };
+  const statements = Object.entries(snapshot.tables).flatMap(([name, rows]) =>
+    rows.map(row => ({
+      sql: "INSERT INTO " + quote(name) + " (" + Object.keys(row).map(quote).join(",") + ") VALUES (" + Object.keys(row).map(() => "?").join(",") + ")",
+      params: Object.values(row),
+    })));
+  if (statements.length > 100 || Buffer.byteLength(JSON.stringify({statements})) > 32 * 1024) {
+    throw new Error("Fork exceeds the atomic preview limit of 100 rows or 32 KiB. Use a smaller seed.");
+  }
+  if (statements.length) await destination.db.mutate(statements);
+}
+
+async function provisionPreview(branch: string, name: string, flags: Flags, io: CliIo) {
+  const { dir } = previewDirPath(io.cwd, branch);
+  const control = resolveControlUrl(flags, io);
+  ensurePreviewMetadata(io.cwd, branch);
+  const lock = join(dir, "provisioning.lock");
+  writeFileSync(lock, String(process.pid), { flag: "wx" });
+  try {
+    if (existsSync(join(dir, "cloud.json"))) throw new Error("Preview was just created. Retry.");
+    const record = await provisionCloudSandbox(control, name.slice(0, 60), io.fetch ?? fetch, true);
+    ensurePreviewMetadata(io.cwd, branch, record);
+    return record;
+  } finally {
+    rmSync(lock, { force: true });
+  }
+}
+
+async function deployApp(flags: Flags, io: CliIo, asJson: boolean, anonymous: boolean) {
+  const cfg = resolveRuntimeConfig(flags, io);
+  const branch = anonymous ? flagString(flags, "branch") ?? defaultBranch(io) : flagString(flags, "preview");
+  const input = flagString(flags, "out");
+  if (flags["dry-run"]) throw new Error("Use deploy --dry-run to inspect backend changes.");
+  if (flags.branch && !anonymous) throw new Error("Use --preview <branch> with deploy --app.");
+  if (flags.seed && !branch) throw new Error("Only new isolated previews accept --seed.");
+  if (flags.from && !branch) throw new Error("--from requires a new preview.");
+  if (flags.from) requirePreview(io.cwd, String(flags.from), flags);
+  let record: CloudSandboxRecord | undefined;
+  let fresh = false;
+  if (branch) {
+    if (["project", "secret-key", "publishable-key", "secret", "url"].some(k => flags[k] !== undefined)) throw new Error("Preview targets cannot be overridden.");
+    const {dir, slug} = previewDirPath(io.cwd, branch);
+    if (existsSync(join(dir, "cloud.json")) || !anonymous) {
+      record = requirePreview(io.cwd, branch, flags);
+    } else {
+      record = await provisionPreview(branch, basename(io.cwd) + "-" + slug, flags, io);
+      fresh = true;
+    }
+  }
+  if ((flags.from || flags.seed) && !fresh) throw new Error("Forking or seeding requires a fresh preview.");
+  const target = record ? previewTarget(record) : {
+    url: cfg.url, project: cfg.project ?? "", secretKey: cfg.secretKey ?? "", publishableKey: cfg.publishableKey ?? "",
+  };
+  if (!target.project || !target.secretKey || !target.publishableKey) throw new Error("App deployment requires a project, secret key and publishable key.");
+  const fetchFn = projectFetch(io.fetch ?? fetch, target.previewId);
+  const server = createLiveServer({...target, fetch:fetchFn});
+  const initial = await callEdge<Release>(fetchFn, server.baseUrl, target.secretKey, "/hosting/reserve", {});
+  if (!asJson) io.stderr("Preparing " + initial.url);
+  const fnDir = resolveFunctionsDir(io.cwd, cfg.functionsDir);
+  if (fnDir) runCodegen(fnDir);
+  const expectedDeployment = fnDir ? (await server.manifest.get()).version : undefined;
+  const assets = await buildFrontend(io.cwd, target, input, [
+    target.secretKey, record?.credentials.signingSecret, record?.claim.token, cfg.secretKey, cfg.jwtSecret,
+  ].filter((s): s is string => !!s), flags.share === true, io.signal);
+  if (record) {
+    // Catch static exports still pointing at a production project. A public
+    // key is safe to publish, but changes which project's data visitors edit.
+    for (const bytes of assets.blobs.values()) {
+      const keys = bytes.toString("latin1").match(/\band_pub_[0-9a-f]{32}\b/g) ?? [];
+      if (keys.some(key => key !== target.publishableKey) ||
+          (cfg.publishableKey && cfg.publishableKey.length >= 12 &&
+           cfg.publishableKey !== target.publishableKey && bytes.includes(cfg.publishableKey))) {
+        throw new Error("Frontend contains a different project's publishable key. Rebuild with the preview settings.");
+      }
+    }
+  }
+  const publish = await stageAssets(fetchFn, server.baseUrl, target.secretKey, assets, !flags["no-spa"], initial.release);
+  if (fnDir) {
+    const options: Flags = { ...flags, ...(branch && {preview:branch}) };
+    delete options["control-url"];
+    const code = await runDeployCommand(options, {...io, stdout: io.stderr}, false, expectedDeployment);
+    if (code) throw new Error("Backend deployment failed. Frontend unchanged.");
+  }
+  if (fresh && flags.from) {
+    const source = previewTarget(requirePreview(io.cwd, String(flags.from), flags));
+    await forkData(source, io.fetch ?? fetch, server);
+  }
+  if (fresh && flagString(flags, "seed")) await server.fn.mutation(String(flags.seed), {});
+  const result = await publish();
+  if (!result.url || !result.release) throw new Error("No active release returned.");
+  const live = await (io.fetch ?? fetch)(result.url, {method:"HEAD", redirect:"error", signal:AbortSignal.timeout(15000)});
+  if (live.status !== 200 || live.headers.get("x-andromedus-release") !== result.release) {
+    throw new Error("Release accepted, but not confirmed at " + result.url + ". Check preview status before retrying.");
+  }
+  const output = {ok:true, ...result, branch, project:target.project, files:assets.files.length, fresh};
+  io.stdout(asJson ? JSON.stringify(output) : [
+    "Published " + result.url, "  Project: " + target.project,
+    ...(result.expiresAt ? ["  Expires: " + result.expiresAt] : []),
+    ...(branch ? ["  Keep this app: andromedus claim --preview " + JSON.stringify(branch)] : []),
+  ].join("\n"));
+  return 0;
+}
+
+async function watchPreview(flags: Flags, io: CliIo, asJson: boolean) {
+  if (flags.once) return deployApp(flags, io, asJson, true);
+  let pending = false;
+  let task: Promise<void> | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const refresh = () => {
+    pending = true;
+    if (task) return;
+    task = (async () => {
+      while (pending) {
+        pending = false;
+        try { await deployApp(flags, io, asJson, true); }
+        catch (e) { io.stderr("Preview build failed. " + String(e)); }
+      }
+    })().finally(() => { task = undefined; });
+  };
+  const watcher = watch(io.cwd, { recursive: true }, (_, file) => {
+    if (!file || file.split(/[\\/]/).some(part => part.startsWith(".") || ["node_modules","_generated","dist","build"].includes(part))) return;
+    clearTimeout(timer);
+    timer = setTimeout(refresh, 450);
+  });
+  try {
+    refresh();
+    await waitForShutdown(io.signal);
+  } finally {
+    watcher.close();
+    clearTimeout(timer);
+    pending = false;
+    await task;
+  }
+  return 0;
+}
+
 async function runPreviewCommand(
   sub: string | undefined,
   arg1: string | undefined,
@@ -2346,37 +2580,40 @@ async function runPreviewCommand(
   io: CliIo,
   asJson: boolean,
 ): Promise<number> {
+  if (!sub) return deployApp(flags, io, asJson, true);
+  if (sub === "status" || sub === "rollback") {
+    const record = requirePreview(io.cwd, arg1 ?? defaultBranch(io), flags);
+    const t = previewTarget(record);
+    const api = createLiveServer(t);
+    const status = await callEdge<Release>(projectFetch(io.fetch ?? fetch, t.previewId), api.baseUrl, t.secretKey, "/hosting/" + sub, sub === "rollback" ? {} : undefined);
+    io.stdout(asJson ? JSON.stringify(status) : status.url + " · " + (status.release ?? "unpublished"));
+    return 0;
+  }
   if (sub === "create") {
-    const rawBranch = arg1 ?? detectGitBranch(io.cwd);
+    const rawBranch = arg1?.trim() ?? detectGitBranch(io.cwd);
     if (!rawBranch) {
       throw new Error(
         "Missing branch name and could not detect git HEAD. Usage: andromedus preview create <branch> [--cloud]",
       );
     }
 
+    checkPreviewBranch(io.cwd, rawBranch);
     const useCloud = flags.cloud === true;
     const slug = sanitizeProjectSlug(rawBranch);
-    let cloudRecord: CloudSandboxRecord | null = null;
-
     if (useCloud) {
-      const fetchFn = io.fetch ?? globalThis.fetch;
-      if (!fetchFn) {
-        throw new Error("No `fetch` implementation available in this runtime.");
+      const { dir } = previewDirPath(io.cwd, rawBranch);
+      if (existsSync(join(dir, "cloud.json"))) {
+        requirePreview(io.cwd, rawBranch, flags, true);
+      } else {
+        const base = flagString(flags, "project") ?? loadConfigFile(io.cwd)?.config.project ?? basename(io.cwd);
+        await provisionPreview(rawBranch, base + "-" + slug, flags, io);
       }
-      const controlUrl = resolveControlUrl(flags, io);
-      const baseProject =
-        flagString(flags, "project") ??
-        loadConfigFile(io.cwd)?.config.project ??
-        basename(resolve(io.cwd)) ??
-        "andromedus";
-      const sandboxName = `${baseProject}-${slug}`;
-      cloudRecord = await provisionCloudSandbox(controlUrl, sandboxName, fetchFn);
     }
 
-    const record = ensurePreviewMetadata(io.cwd, rawBranch, cloudRecord);
+    const record = ensurePreviewMetadata(io.cwd, rawBranch);
 
     if (asJson) {
-      io.stdout(JSON.stringify({ ok: true, preview: record }, null, 2));
+      io.stdout(JSON.stringify({ ok: true, preview: flags.reveal ? record : publicPreview(record) }, null, 2));
       return 0;
     }
 
@@ -2394,10 +2631,10 @@ async function runPreviewCommand(
       lines.push(
         `  Cloud URL: ${edgeUrl}`,
         `  Project:   ${record.cloudSandbox.project.slug}`,
-        `  Claim URL: ${record.cloudSandbox.claim.url}`,
+        flags.reveal ? `  Claim URL: ${record.cloudSandbox.claim.url}` : `  Keep this app: andromedus claim --preview ${JSON.stringify(rawBranch)}`,
       );
     } else {
-      lines.push("", `Run locally with: andromedus dev --preview ${record.slug}`);
+      lines.push("", `Run locally with: andromedus dev --preview ${JSON.stringify(rawBranch)}`);
     }
     io.stdout(lines.join("\n"));
     return 0;
@@ -2436,7 +2673,7 @@ async function runPreviewCommand(
     }
 
     if (asJson) {
-      io.stdout(JSON.stringify({ ok: true, previews }, null, 2));
+      io.stdout(JSON.stringify({ ok: true, previews: previews.map(publicPreview) }, null, 2));
       return 0;
     }
 
@@ -2462,6 +2699,15 @@ async function runPreviewCommand(
     if (!existsSync(dir)) {
       throw new Error(`Preview ${JSON.stringify(slug)} does not exist.`);
     }
+    checkPreviewBranch(io.cwd, arg1);
+    if (!flags["local-only"] && existsSync(join(dir, "cloud.json"))) {
+      const record = requirePreview(io.cwd, arg1, flags, true);
+      const res = await (io.fetch ?? fetch)(record.controlUrl + "/api/live/sandbox", {
+        method: "DELETE", redirect: "error", signal: AbortSignal.timeout(30000), headers: { Authorization: "Bearer " + record.claim.token, "Content-Type": "application/json" },
+        body: JSON.stringify({ projectId: record.project.id }),
+      });
+      if (!res.ok) throw new Error("Remote deletion failed (" + res.status + "). Kept local credentials. Use --local-only to forget a claimed app.");
+    }
     rmSync(dir, { recursive: true, force: true });
     if (asJson) {
       io.stdout(JSON.stringify({ ok: true, branch: arg1, slug, deleted: true }, null, 2));
@@ -2471,10 +2717,10 @@ async function runPreviewCommand(
     return 0;
   }
 
-  throw new Error("Unknown preview subcommand. Use: create, list, or delete.");
+  throw new Error("Unknown preview subcommand. Use: create, list, status, rollback, or delete.");
 }
 
-async function runDeployCommand(flags: Record<string, string | boolean>, io: CliIo, asJson: boolean): Promise<number> {
+async function runDeployCommand(flags: Record<string, string | boolean>, io: CliIo, asJson: boolean, expectedDeployment?: string | null): Promise<number> {
   const cfg = resolveRuntimeConfig(flags, io);
   const dryRun = flags["dry-run"] === true;
   const previewBranch = flagString(flags, "preview");
@@ -2512,25 +2758,11 @@ async function runDeployCommand(flags: Record<string, string | boolean>, io: Cli
     return 1;
   }
 
-  let targetUrl = cfg.url;
-  let targetProject = cfg.project;
-  let targetSecretKey = cfg.secretKey;
-  let previewSlug: string | null = null;
-
-  if (previewBranch) {
-    previewSlug = sanitizeProjectSlug(previewBranch);
-    const cloudPreview = loadPreviewCloudSandbox(io.cwd, previewBranch);
-    if (cloudPreview) {
-      targetUrl = (
-        flagString(flags, "url") ??
-        cloudPreview.project.edgeUrl ??
-        cloudPreview.project.endpointUrl ??
-        DEFAULT_EDGE_URL
-      ).replace(/\/+$/, "");
-      targetProject = flagString(flags, "project") ?? cloudPreview.project.slug;
-      targetSecretKey = flagString(flags, "secret-key") ?? cloudPreview.credentials.secretKey;
-    }
-  }
+  const preview = previewBranch ? requirePreview(io.cwd, previewBranch, flags) : undefined;
+  const targetUrl = preview ? previewTarget(preview).url : cfg.url;
+  const targetProject = preview ? preview.project.slug : cfg.project;
+  const targetSecretKey = preview ? preview.credentials.secretKey : cfg.secretKey;
+  const previewSlug = previewBranch ? sanitizeProjectSlug(previewBranch) : null;
 
   const schemaSnapshot = local.loaded.schema ? local.loaded.schema.toSnapshot() : null;
   const counts = manifestCounts(local.manifest as unknown as Record<string, unknown>);
@@ -2593,13 +2825,11 @@ async function runDeployCommand(flags: Record<string, string | boolean>, io: Cli
     );
   }
 
-  const server = createLiveServer({
-    url: targetUrl,
-    project: targetProject,
-    secretKey: targetSecretKey,
-    fetch: io.fetch,
-  });
-
+  const scopedFetch = projectFetch(io.fetch ?? fetch, preview?.project.id);
+  const server = createLiveServer({ url: targetUrl, project: targetProject, secretKey: targetSecretKey, fetch: scopedFetch });
+  // Local-only development loads functions from disk. Hosted projects must receive executable code.
+  const localDev = !preview && /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?(\/|$)/.test(targetUrl);
+  const bundle = localDev ? undefined : await (await import("./bundle.js")).bundleFunctions(fnDir, local.manifest);
   const expectedVersion = parseExpectedVersionFlag(flags);
   const allowBreaking = flags["allow-breaking"] === true;
   const applyOpts: ApplySchemaOptions | undefined =
@@ -2611,20 +2841,27 @@ async function runDeployCommand(flags: Record<string, string | boolean>, io: Cli
       : undefined;
 
   let schemaResult: ApplySchemaResult | null = null;
-  if (local.loaded.schema) {
+  if (local.loaded.schema && !bundle) {
     schemaResult = await applySchemaCompatible(
       server,
       local.loaded.schema,
       targetSecretKey,
-      io.fetch,
+      scopedFetch,
       applyOpts,
     );
   }
 
-  const manifestResult = await server.manifest.set(
-    local.manifest as unknown as Record<string, unknown>,
-    local.manifest.version,
-  );
+  const manifest = { ...local.manifest, functionsDir: basename(fnDir) };
+  const manifestResult = bundle
+    ? await callEdge<{version: string; schemaResult?: ApplySchemaResult}>(scopedFetch, server.baseUrl, targetSecretKey, "/fn/deploy", {
+        bundle, manifest, version: manifest.version, expectedDeployment,
+        schema: schemaSnapshot ? { snapshot: { version: schemaSnapshot.version, tables: Object.values(schemaSnapshot.tables) }, ...applyOpts } : undefined,
+        env: readOptionalEnv(envStorePath(io.cwd, previewBranch ?? flagString(flags, "claimed")).path),
+      })
+    : await server.manifest.set(manifest, manifest.version);
+  if ("schemaResult" in manifestResult) schemaResult = manifestResult.schemaResult ?? null;
+  if (bundle && schemaSnapshot && !schemaResult) throw new Error("Missing schema deployment result.");
+  if (!manifestResult.version) throw new Error("Missing hosted function deployment version.");
 
   if (asJson) {
     io.stdout(
@@ -3058,6 +3295,88 @@ export async function runCli(argv: readonly string[], customIo?: Partial<CliIo>)
   }
 
   try {
+    for (const key of BOOLEAN_FLAGS) {
+      if (typeof flags[key] === "string") throw new Error("--" + key + " takes no value.");
+    }
+    if (cmd === "deploy") {
+      const accepted = new Set(["app", "dir", "preview", "claimed", "dry-run", "allow-breaking", "expected-version",
+        "url", "project", "secret-key", "publishable-key", "secret", "json", "out", "no-spa", "control-url"]);
+      for (const key of Object.keys(flags)) {
+        if (!accepted.has(key)) throw new Error("Unknown deploy flag --" + key);
+      }
+      for (const key of ["url", "dir", "project", "secret-key", "publishable-key", "secret", "expected-version", "control-url"]) {
+        if (flags[key] !== undefined && !flagString(flags,key)) throw new Error("--" + key + " requires a value.");
+      }
+      if ((flags.out || flags["no-spa"]) && !flags.app) throw new Error("Use deploy --app for frontend options.");
+    }
+    if (cmd === "deploy" && sub) throw new Error("Unexpected deploy argument. Use --preview <branch> or --claimed <branch>.");
+    if (flags.preview !== undefined && !flagString(flags, "preview")) throw new Error("--preview requires a branch name.");
+    for (const opt of ["from", "branch", "seed", "out"]) {
+      if (flags[opt] !== undefined && !flagString(flags, opt)) throw new Error("--" + opt + " requires a value.");
+    }
+    for (const opt of ["preview", "branch", "claimed", "from", "seed"]) {
+      if (typeof flags[opt] === "string") flags[opt] = String(flags[opt]).trim();
+    }
+    if (flags.preview) checkPreviewBranch(io.cwd, String(flags.preview));
+    if (cmd === "dev" && flags.cloud && flags.preview) throw new Error("Use preview --branch to provision an isolated app.");
+    if (flags.share && cmd !== "dev") throw new Error("Use dev --share to watch an app.");
+    if (flags.branch && !(cmd === "preview" && !sub) && !(cmd === "dev" && flags.share)) {
+      throw new Error("Use preview --branch <name> or pass the branch name after the preview subcommand.");
+    }
+    if (flags.preview && cmd === "preview") throw new Error("Use --branch to name a preview.");
+    if (flags.preview && !["deploy", "dev", "env", "export", "claim"].includes(cmd)) {
+      const preview = requirePreview(io.cwd, String(flags.preview), flags);
+      const t = previewTarget(preview);
+      Object.assign(flags, { url: t.url, project: t.project, "secret-key": t.secretKey, "publishable-key": t.publishableKey, secret:preview.credentials.signingSecret });
+      io.fetch = projectFetch(io.fetch ?? fetch, preview.project.id);
+    }
+    if (flags.claimed !== undefined) {
+      if (cmd !== "deploy" || flags.app !== true || flags.preview || !flagString(flags, "claimed")) throw new Error("Use deploy --app --claimed <branch>.");
+      const record = requirePreview(io.cwd, String(flags.claimed), flags, true);
+      // A saved sandbox proves neither identity nor permission to publish. Accept
+      // only an independently issued server credential from the caller's process.
+      const ownerKey = envString(baseIo.env, "ANDROMEDUS_CLAIMED_KEY");
+      if (!ownerKey || [record.credentials.secretKey, record.credentials.signingSecret, record.credentials.publishableKey, record.claim.token].includes(ownerKey)) {
+        throw new Error("Create a new Server key under API Keys in the project console and set ANDROMEDUS_CLAIMED_KEY in your shell or CI secret store.");
+      }
+      const target = previewTarget(record);
+      const control = (envString(baseIo.env, "ANDROMEDUS_CONTROL_URL") ?? DEFAULT_CONTROL_URL).replace(/\/+$/, "");
+      const edge = (envString(baseIo.env, "ANDROMEDUS_CLAIMED_EDGE_URL") ?? DEFAULT_EDGE_URL).replace(/\/+$/, "");
+      if (record.controlUrl !== control || target.url !== edge || !/^[a-z0-9-]{1,63}$/.test(target.project)) {
+        throw new Error("Saved preview differs from the trusted deployment hosts. For self-hosted projects, set ANDROMEDUS_CONTROL_URL and ANDROMEDUS_CLAIMED_EDGE_URL in your shell.");
+      }
+      const res = await (io.fetch ?? fetch)(control + "/api/live/claim/" + encodeURIComponent(record.claim.token), {
+        redirect:"error", signal:AbortSignal.timeout(15000),
+      });
+      const info = await safeParseJsonResponse<ClaimStatusResponse>(res);
+      if (!res.ok || info?.status !== "claimed" || info.project?.slug !== target.project) {
+        throw new Error("This project has not been claimed. Check claim --preview first.");
+      }
+      if (info.disconnectPending) {
+        throw new Error("Project paused. Open the claim link as the owner and retry closing sandbox sessions.");
+      }
+      Object.assign(flags, { url: edge, project:target.project, "secret-key":ownerKey, "publishable-key":target.publishableKey });
+    }
+    if (cmd === "mcp") return (await import("./mcp.js")).runMcp(io, runCli, flags["allow-build"] === true);
+    if (cmd === "trace") {
+      if (!sub || !/^[\w-]{1,128}$/.test(sub)) throw new Error("Usage: andromedus trace <id>");
+      const logs = (await requireServerClient(flags, io).fn.logs({traceId:sub})).filter(entry => entry.traceId === sub);
+      io.stdout(JSON.stringify({ok:true, logs}, null, 2));
+      return 0;
+    }
+    if (cmd === "introspect" || (cmd === "connect" && sub === "postgres")) {
+      return (await import("./introspect.js")).runIntrospect(flags, io, asJson);
+    }
+    if (cmd === "create") {
+      const dir = createApp(io.cwd, sub ?? "", CLI_VERSION);
+      io.stdout(asJson ? JSON.stringify({ok: true, dir}) : "Created " + dir + "\nRun: cd " + sub + " && bun install && bun run preview");
+      return 0;
+    }
+    if (cmd === "dev" && flags.share) {
+      if (flags.from || flags.seed) throw new Error("Initialize with preview --from or --seed before watching.");
+      if (flags.preview || flags.cloud) throw new Error("Use dev --share --branch <name> for a live app.");
+      return await watchPreview(flags, io, asJson);
+    }
     if (cmd === "dev") {
       if (flags.cloud === true) {
         return await runCloudDevCommand(flags, io, asJson);
@@ -3103,6 +3422,8 @@ export async function runCli(argv: readonly string[], customIo?: Partial<CliIo>)
     }
 
     if (cmd === "deploy") {
+      if (flags.branch || flags.from || flags.seed) throw new Error("Use preview --branch for isolated applications.");
+      if (flags.app && !flags["dry-run"]) return await deployApp(flags, io, asJson, false);
       return await runDeployCommand(flags, io, asJson);
     }
 

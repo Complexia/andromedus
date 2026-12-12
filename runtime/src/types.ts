@@ -46,6 +46,7 @@ export interface LiveProjectConfig {
   shardConfig: LiveProjectShardConfig;
   apiKeys: LiveProjectApiKey[];
   webhookUrl?: string | null;
+  configVersion?: number;
   isAnonymous?: boolean;
   expiresAt?: string | null;
 }
@@ -59,6 +60,7 @@ export interface LiveUser {
 }
 
 export interface LiveHubRuntimeContext {
+  tier?: LiveTier;
   projectId: string;
   projectSlug: string;
   hub: string;
@@ -67,12 +69,17 @@ export interface LiveHubRuntimeContext {
   signingSecret: string;
   webhookUrl?: string | null;
   status?: LiveProjectStatus;
+  configVersion?: number;
   isAnonymous?: boolean;
   expiresAt?: string | null;
 }
 
 export interface LiveEnv {
+  LIVE_DISABLE_ANONYMOUS_PREVIEWS?: string;
+  LIVE_DISABLE_HOSTED_FUNCTIONS?: string;
+  FUNCTION_LOADER?: WorkerLoader;
   LIVE_HUB: DurableObjectNamespace;
+  LIVE_HOSTING?: DurableObjectNamespace;
   STORAGE_BUCKET?: R2Bucket;
   DURANGO_CONTROL_PLANE_URL?: string;
   DURANGO_LIVE_CONTROL_SECRET?: string;

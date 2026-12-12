@@ -1,0 +1,423 @@
+import { describe, expect, test } from "bun:test";
+import { createHmac } from "node:crypto";
+import { sha256Hex } from "./auth";
+import { invalidateProjectConfig } from "./config-store";
+import { LiveHosting, revokeHosting, serveHosted } from "./hosting";
+import { handleWorkerFetch } from "./router";
+import type { LiveEnv } from "./types";
+
+async function fixture() {
+  const id = crypto.randomUUID();
+  const slug = "test-" + id;
+  const server = crypto.randomUUID();
+  const project = {
+    id, slug, isAnonymous: true, expiresAt: new Date(Date.now() + 120_000).toISOString(),
+    status: "active", allowedOrigins: [],
+    apiKeys: [
+      { id: "server", role: "server", keyHash: await sha256Hex(server) },
+      { id: "guest", role: "publishable", keyHash: await sha256Hex("guest") },
+    ],
+  };
+  const map = new Map<string, Uint8Array>();
+  const records = new Map<string, unknown>();
+  const reviewed = new Map<string, R2PutOptions["customMetadata"]>();
+  const ctx = {
+    blockConcurrencyWhile: (cb: () => Promise<unknown>) => cb(),
+    storage: {
+      get: (key: string) => records.get(key),
+      put: (key: string, value: unknown) => records.set(key, value),
+      delete: (key: string) => records.delete(key),
+      setAlarm: (at: number) => records.set("alarm", at),
+      deleteAlarm: () => records.delete("alarm"),
+    },
+  } as unknown as DurableObjectState;
+  const env = {
+    DURANGO_LIVE_STATIC_PROJECTS_JSON: JSON.stringify([project]),
+    DURANGO_LIVE_CONTROL_SECRET: crypto.randomUUID(),
+    LIVE_HOSTING: { idFromName: (name: string) => name, get: () => writer },
+    STORAGE_BUCKET: {
+      put(key: string, value: string | Uint8Array, options?: R2PutOptions) {
+        if (options?.customMetadata) reviewed.set(key, options.customMetadata);
+        map.set(key, typeof value === "string" ? new TextEncoder().encode(value) : value);
+      },
+      get(key: string) {
+        const bytes = map.get(key);
+        return bytes ? { body: bytes, json: () => JSON.parse(new TextDecoder().decode(bytes)) } : null;
+      },
+      list({ prefix }: { prefix: string }) {
+        return { objects: [...map].filter(([key]) => key.startsWith(prefix)).map(([key, data]) => ({ key, size: data.length, customMetadata: reviewed.get(key) ?? {} })) };
+      },
+      delete(keys: string | string[]) {
+        for (const key of [keys].flat()) map.delete(key);
+      },
+    },
+  } as unknown as LiveEnv;
+  const writer = new LiveHosting(ctx, env);
+
+  const call = (action: string, data?: unknown, key = server, preview = true) =>
+    handleWorkerFetch(new Request("https://edge.invalid/v1/projects/" + slug + "/hosting/" + action, {
+      method: data instanceof Uint8Array ? "PUT" : data === undefined ? "GET" : "POST",
+      body: data instanceof Uint8Array ? data : JSON.stringify(data),
+      headers: {
+        Authorization: "Bearer " + key,
+        ...(preview ? { "x-andromedus-preview": id } : {}),
+      },
+    }), env);
+  const json = async (action: string, data?: unknown) => {
+    const res = await call(action, data);
+    expect(res.status).toBe(200);
+    return res.json() as Promise<{ url: string; uploadId: string; release: string; previous: string; missing: string[] }>;
+  };
+  const { url } = await json("status");
+  const open = (path = "/", init?: RequestInit) => serveHosted(new Request(url + path, init), env);
+  const guest = url.replace("://amd-", "://amdp-");
+  const frame = (path = "/") => serveHosted(new Request(guest + path, {
+    headers: { "sec-fetch-dest": "iframe", accept: "text/html" },
+  }), env);
+  const stage = async (name: string) => {
+    const hash = await sha256Hex(name);
+    const bytes = new TextEncoder().encode(name);
+    const files = [{ path: "index.html", sha256: hash, size: bytes.length }];
+    const res = await json("prepare", { files });
+    const upload = (data = bytes) => call("upload/" + res.uploadId + "/" + hash, data);
+    const publish = () => call("publish", { uploadId: res.uploadId });
+    return { ...res, upload, publish, hash };
+  };
+  return { env, writer, project, map, records, url, call, json, open, stage, frame, guest, reviewed };
+}
+
+describe("shareable static hosting", () => {
+  test("claim fences delayed preview writes and cancels staged changes without removing the active release", async () => {
+    const { env, project, stage, open, call } = await fixture();
+    const active = await stage("active");
+    await active.upload();
+    await active.publish();
+    const staged = await stage("next");
+    await staged.upload();
+    await revokeHosting(env, project.id, "claim");
+    expect((await staged.publish()).status).toBe(409);
+    expect((await call("delete", {})).status).toBe(409);
+    expect((await open()).headers.get("x-andromedus-release")).toBe(active.uploadId);
+  });
+
+  test("server key, origin, path, count and release limits", async () => {
+    const { call, url, open } = await fixture();
+    expect(url).toMatch(/^https:\/\/amd-[a-f0-9]{32}\.durango\.run$/);
+    expect((await call("prepare", {}, "guest", false)).status).toBe(401);
+    const item = { path: "index.html", sha256: "a".repeat(64), size: 1 };
+    for (const path of ["../index.js", "/path", "a//b", "src/.env", ".git/config", "x.js.map", "key.pem",
+      "node_modules/main.js", "index.html", "__andromedus/release", "path?query"]) {
+      expect((await call("prepare", { files: [item, { ...item, path }] })).status).toBe(400);
+    }
+    expect((await call("prepare", { files: Array(513).fill(item) })).status).toBe(400);
+    expect((await call("prepare", { files: [{ ...item, size: 4 * 1024 ** 2 + 1 }] })).status).toBe(413);
+    expect((await call("prepare", { files: ["index.html", "a", "b"].map(path => ({ ...item, path, size: 4 * 1024 ** 2 })) })).status).toBe(413);
+    expect((await open()).status).toBe(404);
+  });
+
+  test("only the shell controls the warning and the release-specific signed report", async () => {
+    const { stage, open, frame, url, guest, env, project } = await fixture();
+    const active = await stage("<main>User code</main>");
+    await active.upload();
+    await active.publish();
+    const shell = await open("/page?context=private", { headers: { accept: "text/html" } });
+    const body = await shell.text();
+    expect(body).toContain("Unverified preview");
+    expect(body).toContain("Report abuse");
+    expect(body).toContain(guest);
+    expect(body).not.toContain("User code");
+    expect(body).not.toContain("context=private");
+    expect(shell.headers.get("content-security-policy")).toContain("frame-src " + guest);
+    expect(shell.headers.get("content-security-policy")).toContain("frame-ancestors 'none'");
+    const report = await open("/__andromedus/report");
+    expect(report.status).toBe(303);
+    const sig = createHmac("sha256", env.DURANGO_LIVE_CONTROL_SECRET!)
+      .update("andromedus-report:v1:" + project.slug + ":" + active.uploadId).digest("hex");
+    expect(report.headers.get("location")).toBe("https://andromedus.dev/api/live/report?project=" +
+      project.slug + "&release=" + active.uploadId + "&sig=" + sig);
+    expect(body).toContain("&amp;sig=" + sig);
+
+    const child = await frame();
+    const csp = child.headers.get("content-security-policy")!;
+    expect(csp).toContain("frame-ancestors " + url);
+    expect(csp).toContain("sandbox allow-scripts allow-same-origin allow-forms");
+    expect(csp).toContain("form-action 'none'");
+    expect(csp).toContain("worker-src 'none'");
+    const api = "api.andromedus.dev/v1/projects/" + project.slug + "/";
+    expect(csp).toContain("connect-src 'self' https://" + api + " wss://" + api + ";");
+    expect(csp).not.toMatch(/allow-(?:popups|downloads|top-navigation)/);
+    expect(child.headers.get("permissions-policy")).toContain("payment=()");
+    expect(await child.text()).toContain("User code");
+    for (const dest of ["document", "object", "embed", ""]) {
+      const response = await serveHosted(new Request(guest, { headers: { "sec-fetch-dest": dest } }), env);
+      expect(response.status).toBe(403);
+    }
+    delete env.DURANGO_LIVE_CONTROL_SECRET;
+    expect((await open()).status).toBe(503);
+    expect((await frame()).status).toBe(503);
+    expect((await open("/__andromedus/report")).status).toBe(503);
+  });
+
+  test("anonymous uploads screen static files and legacy blobs before publication", async () => {
+    const { stage, call, frame, reviewed } = await fixture();
+    const active = await stage("<form><input name='title'></form>");
+    await active.upload();
+    await active.publish();
+    const asset = { path: "index.html", sha256: active.hash, size: 1 };
+    expect((await call("prepare", { files: [asset, { ...asset, path: "installer.exe" }] })).status).toBe(403);
+    reviewed.clear();
+    const legacy = await stage("<form><input name='title'></form>");
+    expect(legacy.missing).toEqual([active.hash]);
+    expect((await legacy.publish()).status).toBe(409);
+    for (const contents of [
+      '<INPUT TYPE = "password">', "render({type:'password'})", '<input autocomplete="cc-number">',
+      '<meta http-equiv=refresh content="0">', '<form action="//example.invalid/">',
+      ["-----BEGIN", "PRIVATE", "KEY-----"].join(" "), "and_sec_" + "a".repeat(32), "and_jwt_local_" + "f".repeat(48),
+      "and_claim_" + "d".repeat(48), "dgo_" + "x-_A".repeat(11),
+    ]) {
+      const pending = await stage(contents);
+      expect((await pending.upload()).status).toBe(403);
+      expect((await pending.publish()).status).toBe(409);
+    }
+    expect(await (await frame()).text()).toContain("title");
+  });
+
+  test("a claim alone never changes release permissions, including after rollback", async () => {
+    const { env, project, stage, open, frame, call } = await fixture();
+    const preview = await stage("guest");
+    await preview.upload();
+    await preview.publish();
+    env.DURANGO_LIVE_STATIC_PROJECTS_JSON = JSON.stringify([{ ...project, isAnonymous: false, expiresAt: null }]);
+    invalidateProjectConfig(project.slug);
+    expect(await (await open()).text()).toContain("Unverified preview");
+    const leaked = new TextEncoder().encode("dgo_" + "a".repeat(43));
+    const digest = await sha256Hex(new TextDecoder().decode(leaked));
+    const pending = await call("prepare", { files: [{ path: "index.html", sha256: digest, size: leaked.length }] }, undefined, false);
+    const { uploadId: unsafe } = await pending.json() as { uploadId: string };
+    expect((await call("upload/" + unsafe + "/" + digest, leaked, undefined, false)).status).toBe(403);
+    const hash = await sha256Hex("owner");
+    const files = [{ path: "index.html", sha256: hash, size: 5 }];
+    const prepare = await call("prepare", { files }, undefined, false);
+    const { uploadId } = await prepare.json() as { uploadId: string };
+    const upload = await call("upload/" + uploadId + "/" + hash, new TextEncoder().encode("owner"), undefined, false);
+    expect(upload.status).toBe(200);
+    expect((await call("publish", { uploadId }, undefined, false)).status).toBe(200);
+    const direct = await open();
+    expect(await direct.text()).toBe("owner");
+    expect(direct.headers.get("link")).toContain("/__andromedus/report");
+    expect((await open("/__andromedus/report")).status).toBe(303);
+    expect((await frame()).status).toBe(404);
+    expect((await call("rollback", {}, undefined, false)).status).toBe(200);
+    expect(await (await open()).text()).toContain("Unverified preview");
+    expect(await (await frame()).text()).toBe("guest");
+  });
+
+  test("stale and partial uploads never replace a working site", async () => {
+    const { call, json, open, frame, stage, map } = await fixture();
+    await json("reserve", {});
+    expect((await open()).status).toBe(202);
+    const first = await stage("first");
+    expect((await first.upload(new Uint8Array([0]))).status).toBe(400);
+    expect((await first.publish()).status).toBe(409);
+    expect((await first.upload()).status).toBe(200);
+    expect((await first.publish()).status).toBe(200);
+    expect((await first.publish()).status).toBe(200);
+    expect((await call("prepare", { expectedRelease: null })).status).toBe(409);
+    const duplicate = await stage("first");
+    expect(duplicate.missing).toEqual([]);
+    const second = await stage("second");
+    expect((await duplicate.upload()).status).toBe(409);
+    expect((await duplicate.publish()).status).toBe(409);
+    expect((await second.publish()).status).toBe(409);
+    expect(await (await frame()).text()).toBe("first");
+    await second.upload();
+    await second.publish();
+    expect(await (await frame()).text()).toBe("second");
+    expect(await (await open("/__andromedus/release")).text()).toBe(second.uploadId);
+    const back = await json("rollback", { expectedRelease: second.uploadId });
+    expect(back.release).toBe(first.uploadId);
+    expect(await (await frame()).text()).toBe("first");
+    const last = await stage("last");
+    await last.upload();
+    await last.publish();
+    expect(map.size).toBe(3); // one pointer plus active & rollback
+    await json("delete", {});
+    expect(map.size).toBe(0);
+    expect((await open()).status).toBe(404);
+  });
+
+  test("SPA fallback only for navigations, no persistent service workers", async () => {
+    const { stage, open, frame } = await fixture();
+    const first = await stage("home");
+    await first.upload();
+    await first.publish();
+    for (const path of ["/workspace/a", "/workspace/b/"]) {
+      const page = await frame(path);
+      expect(await page.text()).toBe("home");
+      expect(page.headers.get("cache-control")).toBe("no-store");
+      expect(page.headers.get("cross-origin-opener-policy")).toBe("same-origin-allow-popups");
+    }
+    expect((await open("/missing.js", { headers: { accept: "text/html" } })).status).toBe(404);
+    expect((await open("/workspace/a")).status).toBe(404);
+    expect((await open("/", { headers: { "service-worker": "script" } })).status).toBe(403);
+    expect((await open("/", { method: "HEAD" })).body).toBeNull();
+  });
+
+  test("a claim fences preview writes even with a cached config, purge revokes all in-flight uploads", async () => {
+    const { env, project, stage, open, frame, map, call } = await fixture();
+    const active = await stage("home");
+    await active.upload();
+    await active.publish();
+    const pending = await stage("new");
+    await pending.upload();
+    env.DURANGO_LIVE_STATIC_PROJECTS_JSON = JSON.stringify([{ ...project, isAnonymous: false, expiresAt: null }]);
+    expect((await pending.publish()).status).toBe(409);
+    expect((await call("delete", {})).status).toBe(409);
+    expect(await (await frame()).text()).toBe("home");
+    await revokeHosting(env, project.id, "suspend");
+    expect((await open()).status).toBe(404);
+    expect((await frame()).status).toBe(404);
+    expect((await call("reserve", {}, undefined, false)).status).toBe(404);
+    await revokeHosting(env, project.id, "purge");
+    expect(map.size).toBe(0);
+    expect((await call("prepare", {}, undefined, false)).status).toBe(404);
+  });
+
+  test("anonymous upload limits persist across retries and never prevent revocation", async () => {
+    const { records, call, stage, open, frame } = await fixture();
+    const active = await stage("home");
+    await active.upload();
+    await active.publish();
+    records.set("usage", { start: Date.now(), bytes: 256 * 1024 ** 2, operations: 4 });
+    expect((await call("reserve", {})).status).toBe(429);
+    records.set("usage", { start: Date.now(), bytes: 1, operations: 12000 });
+    expect((await call("prepare", {})).status).toBe(429);
+    expect(await (await frame()).text()).toBe("home");
+    expect((await call("delete", {})).status).toBe(200);
+    expect((await open()).status).toBe(404);
+  });
+
+  test("expiry denies access during the claim grace period and retries uncertain ownership", async () => {
+    const { env, project, writer, stage, open, frame, map, records } = await fixture();
+    const active = await stage("claimed");
+    await active.upload();
+    await active.publish();
+    const expiredAt = Date.now() - 1000;
+    project.expiresAt = new Date(expiredAt).toISOString();
+    const key = [...map.keys()].find(key => key.endsWith("state.json"))!;
+    const read = () => JSON.parse(new TextDecoder().decode(map.get(key)!));
+    const state = read();
+    state.owner.expiresAt = project.expiresAt;
+    map.set(key, new TextEncoder().encode(JSON.stringify(state)));
+    env.DURANGO_LIVE_STATIC_PROJECTS_JSON = JSON.stringify([project]);
+    await writer.alarm();
+    expect(records.get("alarm")).toBe(expiredAt + 60_000);
+    expect((await open()).status).toBe(410);
+
+    project.expiresAt = new Date(0).toISOString();
+    for (const config of [
+      "[]", "{", JSON.stringify([{ ...project, id: crypto.randomUUID() }]),
+      JSON.stringify([{ ...project, expiresAt: null }]),
+    ]) {
+      env.DURANGO_LIVE_STATIC_PROJECTS_JSON = config;
+      records.delete("alarm");
+      await writer.alarm();
+      expect(records.get("alarm") as number).toBeGreaterThan(Date.now());
+      expect(read().active.id).toBe(active.uploadId);
+    }
+
+    env.DURANGO_LIVE_STATIC_PROJECTS_JSON = JSON.stringify([{ ...project, isAnonymous: false, expiresAt: null }]);
+    await writer.alarm();
+    expect(read().owner.isAnonymous).toBe(false);
+    expect(await (await frame()).text()).toBe("claimed");
+  });
+
+  test("expired unclaimed projects lose access and alarms collect pending uploads", async () => {
+    const { env, project, writer, stage, open, frame, map, records } = await fixture();
+    const active = await stage("home");
+    await active.upload();
+    await active.publish();
+    expect(await (await frame("/index.html")).text()).toBe("home");
+    const next = await stage("upload");
+    await next.upload();
+    expect(records.get("alarm")).toBe(Date.parse(project.expiresAt));
+    project.expiresAt = new Date(0).toISOString();
+    env.DURANGO_LIVE_STATIC_PROJECTS_JSON = JSON.stringify([project]);
+    invalidateProjectConfig(project.slug);
+    expect((await open()).status).toBe(410);
+    expect((await open("/index.html")).status).toBe(410);
+    expect((await open("/__andromedus/release")).status).toBe(410);
+    const entry = [...map.entries()].find(([key]) => key.endsWith("state.json"))!;
+    const state = JSON.parse(new TextDecoder().decode(entry[1]));
+    state.owner.expiresAt = project.expiresAt;
+    map.set(entry[0], new TextEncoder().encode(JSON.stringify(state)));
+    await writer.alarm();
+    expect(map.size).toBe(0);
+  });
+});
+
+describe("durable hosting budgets", () => {
+  test("shell, frame, release and HEAD share one daily budget while reports and deletion remain available", async () => {
+    const { records, stage, open, frame, call } = await fixture();
+    const active = await stage("home");
+    await active.upload();
+    await active.publish();
+    const day = Math.floor(Date.now() / 86_400_000);
+    records.set("readUsage", { day, count: 24_998, bytes: 0 });
+    expect((await open("/", { method: "HEAD" })).status).toBe(200);
+    expect(records.get("readUsage")).toEqual({ day, count: 24_999, bytes: 0 });
+    expect(await (await frame()).text()).toBe("home");
+    expect(records.get("readUsage")).toEqual({ day, count: 25_000, bytes: 4 });
+    for (const response of [await open(), await open("/__andromedus/release"), await frame()]) {
+      expect(response.status).toBe(429);
+      expect(Number(response.headers.get("retry-after"))).toBeGreaterThan(0);
+    }
+    expect((await open("/__andromedus/report")).status).toBe(303);
+    records.set("readUsage", { day, count: 1, bytes: 512 * 1024 ** 2 - 3 });
+    expect((await frame()).status).toBe(429);
+    records.set("readUsage", { day: day - 1, count: 25_000, bytes: 512 * 1024 ** 2 });
+    expect((await frame()).status).toBe(200);
+    expect(records.get("readUsage")).toEqual({ day, count: 1, bytes: 4 });
+    records.set("readUsage", { day, count: -1, bytes: 0 });
+    expect((await frame()).status).toBe(503);
+    expect((await call("delete", {})).status).toBe(200);
+  });
+
+  test("claiming a free account raises the ceilings but retains counters and limits", async () => {
+    const { env, project, records, stage, open, frame, call } = await fixture();
+    const active = await stage("home");
+    await active.upload();
+    await active.publish();
+    env.DURANGO_LIVE_STATIC_PROJECTS_JSON = JSON.stringify([{ ...project, tier: "free", isAnonymous: false, expiresAt: null }]);
+    invalidateProjectConfig(project.slug);
+    const day = Math.floor(Date.now() / 86_400_000);
+    records.set("readUsage", { day, count: 99_999, bytes: 0 });
+    expect((await open()).status).toBe(200);
+    expect((await frame()).status).toBe(429);
+    records.set("readUsage", { day, count: 1, bytes: 2_048 * 1024 ** 2 });
+    expect((await open()).status).toBe(429);
+    records.set("usage", { start: Date.now(), operations: 48_000, bytes: 0 });
+    expect((await call("reserve", {}, undefined, false)).status).toBe(429);
+  });
+
+  test("incident switches deny new work without preventing takedowns", async () => {
+    const { env, project, call, stage, open, frame } = await fixture();
+    const active = await stage("home");
+    await active.upload();
+    await active.publish();
+    const fn = (kind: string) => handleWorkerFetch(new Request(
+      "https://edge.invalid/v1/projects/" + project.slug + "/fn/" + kind,
+      { method: "POST", body: "{}" },
+    ), env);
+    env.LIVE_DISABLE_HOSTED_FUNCTIONS = "1";
+    for (const kind of ["deploy", "mutation", "query", "action"]) expect((await fn(kind)).status).toBe(503);
+    expect((await open()).status).toBe(200);
+    env.LIVE_DISABLE_HOSTED_FUNCTIONS = "false";
+    env.LIVE_DISABLE_ANONYMOUS_PREVIEWS = "true";
+    expect((await fn("deploy")).status).toBe(503);
+    expect((await call("reserve", {})).status).toBe(503);
+    expect((await open()).status).toBe(503);
+    expect((await frame()).status).toBe(503);
+    expect((await call("delete", {})).status).toBe(200);
+  });
+});

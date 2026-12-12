@@ -10,7 +10,7 @@ import {
   WEBHOOK_SIGNATURE_HEADER,
   WEBHOOK_TIMESTAMP_HEADER,
 } from "./auth";
-import { getCachedProjectConfig, getProjectConfig, invalidateProjectConfig } from "./config-store";
+import { buildRuntimeContext, getCachedProjectConfig, getProjectConfig, invalidateProjectConfig } from "./config-store";
 import {
   estimateSqlRowBytes,
   MAX_DB_QUERY_RESULT_BYTES,
@@ -23,6 +23,7 @@ import {
 import { handleWorkerFetch, resetProjectRateLimits } from "./router";
 import { resolveProjectLimits } from "./limits";
 import {
+  INTERNAL_CONTEXT_HEADER,
   INTERNAL_SUBPROTOCOL_HEADER,
   INTERNAL_USER_HEADER,
   LiveError,
@@ -609,6 +610,64 @@ describe("Worker entrypoint routing, auth, CORS, cache invalidation, and Server 
       maxShards: 16,
       maxStorageBytes: 50 * 1024 * 1024 * 1024,
     });
+  });
+
+  test("claim rejects cached sandbox credentials even without a preview header", async () => {
+    const mock = createMockLiveHubNamespace();
+    const { config, pubKey, serverKey } = await makeProjectConfig({
+      id: "proj_transfer", slug: "dev-transfer", isAnonymous: true, allowedOrigins: ["*"],
+      authConfig: { mode: "mixed", jwksUrl: null, issuer: null, audience: null, allowAnonymous: true },
+      expiresAt: new Date(Date.now() + 60_000).toISOString(),
+    });
+    const env: LiveEnv = { LIVE_HUB: mock.namespace, DURANGO_CONTROL_PLANE_URL: "https://control.invalid" };
+    let claimed = false;
+    const fetchImpl = (async () => Response.json(claimed
+      ? { ...config, isAnonymous: false, signingSecret: crypto.randomUUID(), expiresAt: null, apiKeys: [] }
+      : config)) as unknown as typeof fetch;
+    const base = "https://api.andromedus.dev/v1/projects/dev-transfer";
+    const stats = () => handleWorkerFetch(new Request(base + "/stats", {
+      headers: { authorization: "Bearer " + serverKey },
+    }), env, { fetchImpl });
+    expect((await stats()).status).toBe(200);
+    claimed = true;
+    expect((await stats()).status).toBe(409);
+    claimed = false;
+    await getProjectConfig(config.slug, env, { fetchImpl, bypassCache: true });
+    const jwt = await signHs256Jwt({ sub: "guest", exp: Math.floor(Date.now()/1000) + 300 }, config.signingSecret);
+    claimed = true;
+    const res = await handleWorkerFetch(new Request(base + "/ws", {
+      headers: { upgrade: "websocket", "sec-websocket-protocol":
+        [WS_SUBPROTOCOL_V1, WS_SUBPROTOCOL_PK_PREFIX + pubKey, WS_SUBPROTOCOL_AUTH_PREFIX + jwt].join(", ") },
+    }), env, { fetchImpl });
+    expect(res.status).toBe(401);
+    expect((await res.json() as { message: string }).message).toContain("Preview credentials expired");
+  });
+
+  test("hubs reject stale context after suspension and partial disconnect returns 503", async () => {
+    const mock = createMockLiveHubNamespace();
+    const { config } = await makeProjectConfig({ slug: "held-app", id: "proj_held" });
+    const core = mock.getInstance("proj:proj_held:hub:global").core;
+    const context = buildRuntimeContext(config, "global");
+    core.setRuntimeContext({ ...context, configVersion: 2, status: "suspended" });
+    const stale = await core.handleRpc(new Request("https://internal/__live/stats", {
+      headers: { [INTERNAL_CONTEXT_HEADER]: JSON.stringify({ ...context, configVersion: 1 }) },
+    }));
+    expect(stale.status).toBe(403);
+    expect(core.getRuntimeContext().status).toBe("suspended");
+    const env: LiveEnv = {
+      DURANGO_LIVE_CONTROL_SECRET: "cp_test",
+      LIVE_HUB: {
+        idFromName: (name: string) => name,
+        get: (id: string) => ({ fetch: async () => id.endsWith(":global")
+          ? Response.json({ ok: true, closedSockets: 1 }) : new Response(null, { status: 500 }) }),
+      } as unknown as LiveEnv["LIVE_HUB"],
+    };
+    const res = await handleWorkerFetch(new Request("https://api.andromedus.dev/v1/internal/projects/disconnect", {
+      method: "POST", headers: { "x-control-plane-secret": "cp_test" },
+      body: JSON.stringify({ projectId: config.id, maxShards: 2 }),
+    }), env);
+    expect(res.status).toBe(503);
+    expect(await res.json()).toMatchObject({ ok: false, disconnectedHubs: 1, closedSockets: 1 });
   });
 
   test("enforces anonymous sandbox expiry with 410 project_expired even while config is cached", async () => {
@@ -3927,6 +3986,7 @@ describe("Edge abuse hardening: bounded sharding, rate limits, sandbox storage c
     const { config: sandboxCfg, serverKey: sbServerKey } = await makeProjectConfig({
       id: "proj_wave6_sb",
       slug: "wave6-sb",
+      expiresAt: new Date(nowMs + 3_600_000).toISOString(),
       tier: "free",
       isAnonymous: true,
       limits: {

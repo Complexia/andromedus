@@ -1,3 +1,4 @@
+export { signInWithDurango } from "./app-auth.js";
 export {
   AndromedusClient,
   AndromedusClientPool,

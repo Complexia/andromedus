@@ -3,6 +3,7 @@ import {
   LiveError,
   type LiveApiKeyRole,
   type LiveEnv,
+  type LiveHubRuntimeContext,
   type LiveProjectApiKey,
   type LiveProjectAuthConfig,
   type LiveProjectConfig,
@@ -193,6 +194,7 @@ function normalizeProjectConfig(raw: Record<string, unknown>): LiveProjectConfig
     shardConfig,
     apiKeys,
     webhookUrl: typeof raw.webhookUrl === "string" && raw.webhookUrl.trim() ? raw.webhookUrl.trim() : null,
+    configVersion: typeof raw.updatedAt === "string" ? Date.parse(raw.updatedAt) || undefined : undefined,
     isAnonymous: typeof raw.isAnonymous === "boolean" ? raw.isAnonymous : false,
     expiresAt: typeof raw.expiresAt === "string" && raw.expiresAt.trim() ? raw.expiresAt.trim() : null,
   };
@@ -226,6 +228,23 @@ function lookupStaticProject(slug: string, rawJson: string | undefined): LivePro
     }
   }
   return null;
+}
+
+export function buildRuntimeContext(project: LiveProjectConfig, hub: string): LiveHubRuntimeContext {
+  return {
+    projectId: project.id,
+    projectSlug: project.slug,
+    tier: project.tier,
+    hub,
+    limits: project.limits,
+    authConfig: project.authConfig,
+    signingSecret: project.signingSecret,
+    webhookUrl: project.webhookUrl ?? null,
+    status: project.status,
+    configVersion: project.configVersion,
+    isAnonymous: project.isAnonymous ?? false,
+    expiresAt: project.expiresAt ?? null,
+  };
 }
 
 export async function getProjectConfig(
@@ -282,7 +301,7 @@ export async function getProjectConfig(
     res = await fetchImpl(targetUrl, {
       method: "GET",
       headers,
-      redirect: "error",
+      redirect: "manual",
       signal: AbortSignal.timeout(5_000),
     });
   } catch (err) {

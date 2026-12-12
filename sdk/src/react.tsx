@@ -1,5 +1,10 @@
+import { signInWithDurango, type DurangoSession } from "./app-auth.js";
+export type { DurangoSession } from "./app-auth.js";
+import { enqueueMutation, recoverMutations, queryPersistence, type QueryPersistence, type MutationPersistence } from "./react-offline.js";
+export type { QueryPersistence, MutationPersistence } from "./react-offline.js";
 import {
   QueryClientContext,
+  onlineManager,
   hashKey,
   type QueryKey,
   type UseQueryOptions,
@@ -58,6 +63,95 @@ const IDLE_AUTH_STATE: LiveAuthState = Object.freeze({
   user: null,
   expiresAt: null,
 });
+
+export interface DurangoSignInButtonProps {
+  project: string;
+  /** Supply session?.token ?? null to the provider for this project. */
+  onSession: (session: DurangoSession | null) => void;
+  className?: string;
+}
+
+/** User-initiated sign-in for a hosted app. Revokes local access on expiry, project switch or unmount. */
+export function DurangoSignInButton({ project, onSession, className }: DurangoSignInButtonProps) {
+  const callback = useRef(onSession);
+  callback.current = onSession;
+  const pending = useRef<AbortController | null>(null);
+  const active = useRef(false);
+  const [expiresAt, setExpiresAt] = useState<number | null>(null);
+  const [waiting, setWaiting] = useState(false);
+  const [message, setMessage] = useState("");
+
+  const clear = useCallback((expired = false) => {
+    active.current = false;
+    setExpiresAt(null);
+    setMessage(expired ? "Session expired. Sign in again." : "Signed out.");
+    callback.current(null);
+  }, []);
+
+  useEffect(() => {
+    setWaiting(false);
+    setExpiresAt(null);
+    setMessage("");
+    return () => {
+      pending.current?.abort();
+      pending.current = null;
+      if (active.current) callback.current(null);
+      active.current = false;
+    };
+  }, [project]);
+
+  useEffect(() => {
+    if (!expiresAt) return;
+    let timeout: ReturnType<typeof setTimeout>;
+    const check = () => {
+      clearTimeout(timeout);
+      if (!active.current) return;
+      const remaining = expiresAt - Date.now();
+      if (remaining <= 0) clear(true);
+      else timeout = setTimeout(check, Math.min(remaining, 2_147_483_647));
+    };
+    check();
+    document.addEventListener("visibilitychange", check);
+    window.addEventListener("pageshow", check);
+    return () => {
+      clearTimeout(timeout);
+      document.removeEventListener("visibilitychange", check);
+      window.removeEventListener("pageshow", check);
+    };
+  }, [expiresAt, clear]);
+
+  const click = async () => {
+    if (active.current) return clear();
+    if (pending.current) return pending.current.abort();
+    const controller = new AbortController();
+    pending.current = controller;
+    setWaiting(true);
+    setMessage("Complete sign-in in the Durango window.");
+    try {
+      const session = await signInWithDurango(project, controller.signal);
+      if (controller.signal.aborted) return;
+      active.current = true;
+      setExpiresAt(session.expiresAt);
+      setMessage("Signed in.");
+      callback.current(session);
+    } catch (err) {
+      if (pending.current === controller) setMessage(err instanceof Error ? err.message : "Sign-in failed.");
+    } finally {
+      if (pending.current === controller) {
+        pending.current = null;
+        setWaiting(false);
+      }
+    }
+  };
+  return (
+    <span>
+      <button type="button" className={className} onClick={click}>
+        {waiting ? "Cancel sign-in" : expiresAt ? "Sign out" : "Sign in with Durango"}
+      </button>
+      <span role="status" aria-live="polite">{message}</span>
+    </span>
+  );
+}
 
 interface LiveContextValue {
   getClient: (opts?: LiveRoutingOptions) => DurangoLiveClient;
@@ -176,18 +270,22 @@ export function DurangoLiveProvider(props: DurangoLiveProviderProps): ReactNode 
       firstTokenRenderRef.current = false;
       return;
     }
-    if (configToken !== undefined) {
-      void ownedPool.setToken(configToken).catch(() => {
-        // Errors are surfaced via client.onError listeners.
-      });
-    }
+    void ownedPool.setToken(configToken ?? null).catch(() => {
+      // Errors are surfaced via client.onError listeners.
+    });
   }, [ownedPool, configToken]);
 
-  // Clean up owned pool on unmount or endpoint change.
+  // React StrictMode remounts effects synchronously with the same pool.
+  // Discard credentials and queued requests only after a real teardown.
+  const mountedPool = useRef<DurangoLiveClientPool | null>(null);
   useEffect(() => {
     if (!ownedPool) return;
+    mountedPool.current = ownedPool;
     return () => {
-      ownedPool.disconnectAll();
+      mountedPool.current = null;
+      queueMicrotask(() => {
+        if (mountedPool.current !== ownedPool) ownedPool.disconnectAll({ discardSession: true });
+      });
     };
   }, [ownedPool]);
 
@@ -331,12 +429,79 @@ export interface UseLiveQueryOptions<
   ) => TQueryFnData | undefined;
 }
 
+interface LiveQueryMeta {
+  tables: string[];
+  reactivity?: QueryReactivitySpec;
+  tableSeq?: Record<string, number>;
+}
+
+// TanStack deduplicates the fetch across all observers. Keep its subscription metadata
+// with that same Query so a second observer still receives updates after the first leaves.
+const liveMeta = new WeakMap<object, LiveQueryMeta>();
+function useQueryMeta(qc: ReturnType<typeof useQueryClient>, key: QueryKey) {
+  const get = useCallback(() => {
+    const q = qc.getQueryCache().find({ queryKey: key });
+    return q ? liveMeta.get(q) : undefined;
+  }, [qc, key]);
+  const listen = useCallback((change: () => void) => {
+    const cache = qc.getQueryCache();
+    const query = cache.find({ queryKey: key });
+    return cache.subscribe(event => {
+      if (event.query === query && event.type === "updated" && event.action.type === "success") change();
+    });
+  }, [qc, key]);
+  return useSyncExternalStore(listen, get, get);
+}
+
+function startSeq(meta: LiveQueryMeta | undefined, topic: string) {
+  if (meta?.reactivity?.subscriptionTopic === topic) return meta.reactivity.startSeq;
+  if (topic.startsWith("__fn:dirty:")) return meta?.tableSeq?.[topic.slice("__fn:dirty:".length)];
+}
+
+// All notifications for one hosted transaction carry the same commit sequence.
+// Refresh each affected query once, in a single TanStack batch. Track per query,
+// since reconnect replay may contain only one table of a multi-table commit.
+const lastDirtyCommit = new WeakMap<object, number>();
+const handledByCache = new WeakMap<LiveEventMessage, WeakSet<object>>();
+function refreshHosted(
+  qc: ReturnType<typeof useQueryClient>,
+  scope: number,
+  msg: LiveEventMessage,
+): boolean {
+  if (msg.kind !== "invalidate" || !msg.topic.startsWith("__fn:dirty:")) return false;
+  const payload = msg.payload as { commitSeq?: number; tables?: unknown[] } | null;
+  const commit = payload?.commitSeq;
+  if (!payload || !Number.isSafeInteger(commit) || !Array.isArray(payload.tables)) return false;
+  let seen = handledByCache.get(msg);
+  if (seen?.has(qc)) return true;
+  if (!seen) handledByCache.set(msg, seen = new WeakSet());
+  seen.add(qc);
+  const tables = new Set(payload.tables);
+  tables.add(msg.topic.slice("__fn:dirty:".length));
+  const affected = new Set<object>();
+  for (const query of qc.getQueryCache().getAll()) {
+    if (query.queryKey[1] !== scope || lastDirtyCommit.get(query) === commit) continue;
+    const meta = liveMeta.get(query);
+    if (!meta?.tableSeq || !meta.tables.some(name => tables.has(name))) continue;
+    lastDirtyCommit.set(query, commit!);
+    affected.add(query);
+  }
+  if (affected.size) void qc.invalidateQueries({ predicate: query => affected.has(query) });
+  return true;
+}
+
+function useCacheScope(client: DurangoLiveClient) {
+  return useSyncExternalStore(client.onCacheScope, client.getCacheScope, client.getCacheScope);
+}
+
 export interface UseTypedLiveQueryOptions<TData = unknown>
   extends Omit<
       UseQueryOptions<TData, AndromedusError, TData, QueryKey>,
       "queryKey" | "queryFn"
     >,
     LiveHookOptions {
+  /** Persist only the last successful JSON result. Use a unique scope per user and tenant. */
+  persist?: QueryPersistence;
   /** Additional custom topics to subscribe to alongside auto-tracked tables and `__fn:reload`. */
   topics?: readonly string[];
 }
@@ -383,54 +548,25 @@ export function useLiveQuery(
 
   const client = useLiveClient({ hub, shardKey, client: explicitClient });
   const queryClient = useQueryClient();
-  const [trackedTables, setTrackedTables] = useState<string[]>([]);
-  const [reactivitySpec, setReactivitySpec] = useState<QueryReactivitySpec | null>(null);
-  const reactivitySpecRef = useRef<QueryReactivitySpec | null>(null);
-  reactivitySpecRef.current = reactivitySpec;
-
+  const scope = useCacheScope(client);
   const fnPath = isFnMode ? getFunctionPath(firstArg) : "";
   const isSkipped = isFnMode && secondArg === "skip";
   const fnArgs = isFnMode && !isSkipped ? (secondArg ?? {}) : undefined;
   const serializedArgs = isFnMode ? (isSkipped ? "__skip__" : stableSerialize(fnArgs)) : "";
 
-  const latestFnIdentityRef = useRef<{ fnPath: string; serializedArgs: string }>({
-    fnPath,
-    serializedArgs,
-  });
-  latestFnIdentityRef.current = { fnPath, serializedArgs };
-
-  const prevFnIdentityRef = useRef<{ fnPath: string; serializedArgs: string }>({
-    fnPath,
-    serializedArgs,
-  });
-  useEffect(() => {
-    const prev = prevFnIdentityRef.current;
-    if (prev.fnPath !== fnPath || prev.serializedArgs !== serializedArgs) {
-      if (prev.fnPath !== fnPath) {
-        setTrackedTables([]);
-      }
-      prevFnIdentityRef.current = { fnPath, serializedArgs };
-      reactivitySpecRef.current = null;
-      setReactivitySpec(null);
-    }
-  }, [fnPath, serializedArgs]);
-
   const fnQueryKey = useMemo<QueryKey>(
-    () => ["andromedus:fn", fnPath, serializedArgs],
-    [fnPath, serializedArgs],
+    () => ["andromedus:fn", scope, fnPath, serializedArgs],
+    [scope, fnPath, serializedArgs],
   );
 
-  const effectiveQueryKey: QueryKey = isFnMode ? fnQueryKey : legacyOptions!.queryKey;
+  const legacyHash = isFnMode ? "" : hashKey(legacyOptions!.queryKey);
+  const effectiveQueryKey: QueryKey = useMemo(() => isFnMode ? fnQueryKey : legacyOptions!.queryKey, [fnQueryKey, isFnMode, legacyHash]);
   const enabled = isFnMode
     ? !isSkipped && fnOptions?.enabled !== false
     : legacyOptions!.enabled !== false;
 
   const isFnModeRef = useRef(isFnMode);
   isFnModeRef.current = isFnMode;
-  const fnRefRef = useRef(isFnMode ? firstArg : null);
-  fnRefRef.current = isFnMode ? firstArg : null;
-  const fnArgsRef = useRef(fnArgs);
-  fnArgsRef.current = fnArgs;
   const onEventRef = useRef(legacyOptions?.onEvent);
   onEventRef.current = legacyOptions?.onEvent;
   const queryKeyRef = useRef(effectiveQueryKey);
@@ -445,53 +581,27 @@ export function useLiveQuery(
       shardKey: _shardKey,
       client: _client,
       topics: _topics,
+      persist,
       enabled: _enabled,
       ...restFnQueryOptions
     } = fnOptions ?? {};
 
+    const cache = enabled ? queryPersistence(client, persist, fnPath, serializedArgs) : undefined;
     resolvedQueryOptions = {
+      ...(cache ? { initialData: () => onlineManager.isOnline() ? undefined : cache.load(), initialDataUpdatedAt: 0 } : {}),
       ...restFnQueryOptions,
       queryKey: fnQueryKey,
       enabled,
       queryFn: async ({ signal }) => {
-        const expectedPath = latestFnIdentityRef.current.fnPath;
-        const expectedArgs = latestFnIdentityRef.current.serializedArgs;
-        const res = await client.queryWithMeta(fnRefRef.current!, fnArgsRef.current as any, {
-          signal,
+        if (client.getCacheScope() !== scope) throw new AndromedusError("unauthorized", "Session changed.");
+        const res = await client.queryWithMeta(firstArg, fnArgs as any, { signal }).catch(error => {
+          if (error?.status === 401 || error?.status === 403) cache?.clear();
+          throw error;
         });
-        if (
-          latestFnIdentityRef.current.fnPath === expectedPath &&
-          latestFnIdentityRef.current.serializedArgs === expectedArgs
-        ) {
-          const nextSpec = res.reactivity ?? null;
-          reactivitySpecRef.current = nextSpec;
-          setReactivitySpec((prev) => {
-            if (prev === nextSpec) return prev;
-            if (
-              prev &&
-              nextSpec &&
-              prev.subscriptionId === nextSpec.subscriptionId &&
-              prev.subscriptionTopic === nextSpec.subscriptionTopic &&
-              prev.mode === nextSpec.mode &&
-              prev.table === nextSpec.table &&
-              prev.limit === nextSpec.limit &&
-              prev.order?.field === nextSpec.order?.field &&
-              prev.order?.direction === nextSpec.order?.direction
-            ) {
-              return prev;
-            }
-            return nextSpec;
-          });
-          const nextTables = [...new Set(res.tables)].sort();
-          setTrackedTables((prev) => {
-            if (
-              prev.length === nextTables.length &&
-              prev.every((t, i) => t === nextTables[i])
-            ) {
-              return prev;
-            }
-            return nextTables;
-          });
+        if (!signal.aborted && client.getCacheScope() === scope) {
+          const q = queryClient.getQueryCache().find({ queryKey: fnQueryKey });
+          if (q) liveMeta.set(q, { reactivity: res.reactivity, tables: res.tables, tableSeq: res.tableSeq });
+          cache?.save(res.value);
         }
         return res.value;
       },
@@ -511,8 +621,14 @@ export function useLiveQuery(
   const query = useQuery<any, any, any, QueryKey>(resolvedQueryOptions);
   const liveStatus = useLiveStatus({ client });
 
+  const meta = useQueryMeta(queryClient, fnQueryKey);
+  const reactivitySpec = meta?.reactivity;
+  const reactivitySpecRef = useRef(reactivitySpec);
+  reactivitySpecRef.current = reactivitySpec;
+  const trackedTables = meta?.tables ?? [];
   const legacyTopic = legacyOptions?.topic;
   const extraTopicsKey = fnOptions?.topics ? fnOptions.topics.join("\0") : "";
+  const tableTopicPrefix = meta?.tableSeq ? "__fn:dirty:" : "__fn:table:";
   const trackedTablesKey = trackedTables.join("\0");
   const reactivityTopic = reactivitySpec?.subscriptionTopic ?? "";
 
@@ -523,7 +639,7 @@ export function useLiveQuery(
         topics.add(reactivityTopic);
       } else if (trackedTablesKey) {
         for (const table of trackedTablesKey.split("\0")) {
-          if (table) topics.add(`__fn:table:${table}`);
+          if (table) topics.add(tableTopicPrefix + table);
         }
       }
       if (extraTopicsKey) {
@@ -535,10 +651,11 @@ export function useLiveQuery(
     }
     if (!legacyTopic) return "";
     return typeof legacyTopic === "string" ? legacyTopic : legacyTopic.join("\0");
-  }, [isFnMode, reactivityTopic, trackedTablesKey, extraTopicsKey, legacyTopic]);
+  }, [isFnMode, reactivityTopic, tableTopicPrefix, trackedTablesKey, extraTopicsKey, legacyTopic]);
 
   const activeSubsRef = useRef<{
     client: DurangoLiveClient | null;
+    key?: QueryKey;
     subs: Map<string, () => void>;
   }>({ client: null, subs: new Map() });
 
@@ -558,7 +675,9 @@ export function useLiveQuery(
       return;
     }
 
-    if (state.client !== client) {
+    const subscribedKey = queryKeyRef.current;
+    if (state.client !== client || state.key !== subscribedKey) {
+      state.key = subscribedKey;
       clearAll();
       state.client = client;
     }
@@ -569,8 +688,11 @@ export function useLiveQuery(
     for (const t of desiredTopics) {
       if (state.subs.has(t)) continue;
       const unsub = client.subscribe(t, {
+        since: startSeq(meta, t),
         onEvent: (msg) => {
+          if (client.getCacheScope() !== scope || subscribedKey !== queryKeyRef.current) return;
           if (isFnModeRef.current) {
+            if (refreshHosted(queryClientRef.current, scope, msg)) return;
             const spec = reactivitySpecRef.current;
             const diffPayload = msg.payload;
             if (
@@ -612,6 +734,7 @@ export function useLiveQuery(
           void queryClientRef.current.invalidateQueries({ queryKey: queryKeyRef.current });
         },
         onResync: () => {
+          if (client.getCacheScope() !== scope || subscribedKey !== queryKeyRef.current) return;
           void queryClientRef.current.invalidateQueries({ queryKey: queryKeyRef.current });
         },
       });
@@ -624,7 +747,7 @@ export function useLiveQuery(
         state.subs.delete(t);
       }
     }
-  }, [client, enabled, topicKey]);
+  }, [client, enabled, topicKey, effectiveQueryKey, scope]);
 
   useEffect(() => {
     return () => {
@@ -639,17 +762,19 @@ export function useLiveQuery(
 }
 
 function buildFnQueryKey(
+  scope: number,
   fnRef: FunctionReference<"query", "public", any, any>,
   args?: unknown,
 ): QueryKey {
-  return ["andromedus:fn", getFunctionPath(fnRef), stableSerialize(args ?? {})];
+  return ["andromedus:fn", scope, getFunctionPath(fnRef), stableSerialize(args ?? {})];
 }
 
 function buildPaginatedQueryKey(
+  scope: number,
   fnRef: FunctionReference<"query", "public", any, any>,
   args?: Record<string, unknown>,
 ): QueryKey {
-  return ["andromedus:paginated", getFunctionPath(fnRef), stableSerialize(args ?? {})];
+  return ["andromedus:paginated", scope, getFunctionPath(fnRef), stableSerialize(args ?? {})];
 }
 
 interface ObservedRowDiff {
@@ -765,23 +890,6 @@ function normalizePaginatedPage<TItem>(value: PaginateResult<TItem>): PaginatedP
   };
 }
 
-function isSameReactivitySpec(
-  prev: QueryReactivitySpec | null,
-  nextSpec: QueryReactivitySpec | null,
-): boolean {
-  if (prev === nextSpec) return true;
-  if (!prev || !nextSpec) return false;
-  return (
-    prev.subscriptionId === nextSpec.subscriptionId &&
-    prev.subscriptionTopic === nextSpec.subscriptionTopic &&
-    prev.mode === nextSpec.mode &&
-    prev.table === nextSpec.table &&
-    prev.limit === nextSpec.limit &&
-    prev.order?.field === nextSpec.order?.field &&
-    prev.order?.direction === nextSpec.order?.direction
-  );
-}
-
 /**
  * Reactive cursor-paginated live query backed by TanStack Query + Andromedus row-level reactivity.
  *
@@ -819,17 +927,14 @@ export function useLivePaginatedQuery<
   const enabled = !isSkipped && options.enabled !== false;
   const initialNumItems = options.initialNumItems;
 
-  const [trackedTables, setTrackedTables] = useState<string[]>([]);
-  const [reactivitySpec, setReactivitySpec] = useState<QueryReactivitySpec | null>(null);
+  const scope = useCacheScope(client);
   const [isLoadingMore, setIsLoadingMore] = useState(false);
   const [loadMoreError, setLoadMoreError] = useState<AndromedusError | null>(null);
 
-  const reactivitySpecRef = useRef<QueryReactivitySpec | null>(null);
-  reactivitySpecRef.current = reactivitySpec;
   const loadingMoreRef = useRef(false);
   const pageLimitsRef = useRef<number[]>([initialNumItems]);
 
-  const identityKey = `${fnPath}\0${serializedBaseArgs}\0${initialNumItems}`;
+  const identityKey = `${scope}\0${fnPath}\0${serializedBaseArgs}\0${initialNumItems}`;
   const latestIdentityRef = useRef(identityKey);
   latestIdentityRef.current = identityKey;
 
@@ -837,13 +942,8 @@ export function useLivePaginatedQuery<
   useEffect(() => {
     const prev = prevIdentityRef.current;
     if (prev.identityKey !== identityKey) {
-      if (prev.fnPath !== fnPath) {
-        setTrackedTables([]);
-      }
       prevIdentityRef.current = { fnPath, identityKey };
       pageLimitsRef.current = [initialNumItems];
-      reactivitySpecRef.current = null;
-      setReactivitySpec(null);
       loadingMoreRef.current = false;
       setIsLoadingMore(false);
       setLoadMoreError(null);
@@ -851,8 +951,8 @@ export function useLivePaginatedQuery<
   }, [fnPath, identityKey, initialNumItems]);
 
   const queryKey = useMemo<QueryKey>(
-    () => ["andromedus:paginated", fnPath, serializedBaseArgs],
-    [fnPath, serializedBaseArgs],
+    () => ["andromedus:paginated", scope, fnPath, serializedBaseArgs],
+    [scope, fnPath, serializedBaseArgs],
   );
 
   const fnRefRef = useRef(fnRef);
@@ -874,28 +974,13 @@ export function useLivePaginatedQuery<
     };
   }, []);
 
-  const updateMetaFromFirstPage = useCallback(
-    (res: { tables: string[]; reactivity?: QueryReactivitySpec }, expectedIdentity: string) => {
-      if (latestIdentityRef.current !== expectedIdentity) return;
-      const nextSpec = res.reactivity ?? null;
-      reactivitySpecRef.current = nextSpec;
-      setReactivitySpec((prev) => (isSameReactivitySpec(prev, nextSpec) ? prev : nextSpec));
-      const nextTables = [...new Set(res.tables)].sort();
-      setTrackedTables((prev) => {
-        if (prev.length === nextTables.length && prev.every((t, i) => t === nextTables[i])) {
-          return prev;
-        }
-        return nextTables;
-      });
-    },
-    [],
-  );
-
   const query = useQuery<PaginatedPage<TItem>[], AndromedusError, PaginatedPage<TItem>[], QueryKey>({
     queryKey,
     enabled,
     queryFn: async ({ signal }) => {
-      const expectedIdentity = latestIdentityRef.current;
+      const expectedIdentity = identityKey;
+      if (client.getCacheScope() !== scope) throw new AndromedusError("unauthorized", "Session changed.");
+      let firstMeta: LiveQueryMeta | undefined;
       const limits =
         pageLimitsRef.current.length > 0
           ? [...pageLimitsRef.current]
@@ -905,17 +990,14 @@ export function useLivePaginatedQuery<
 
       for (let i = 0; i < limits.length; i++) {
         const limit = limits[i]!;
-        const res: {
-          value: PaginateResult<TItem>;
-          tables: string[];
-          reactivity?: QueryReactivitySpec;
-        } = await client.queryWithMeta(
-          fnRefRef.current,
-          { ...(baseArgsRef.current ?? {}), cursor, limit } as any,
+        if (signal.aborted || client.getCacheScope() !== scope) throw new AndromedusError("unavailable", "Query cancelled.");
+        const res: LiveQueryMeta & { value: PaginateResult<TItem> } = await client.queryWithMeta(
+          fnRef,
+          { ...(baseArgs ?? {}), cursor, limit } as any,
           { signal },
         );
         if (i === 0) {
-          updateMetaFromFirstPage(res, expectedIdentity);
+          firstMeta = { reactivity: res.reactivity, tables: res.tables, tableSeq: res.tableSeq };
         }
         const page: PaginatedPage<TItem> = normalizePaginatedPage(res.value);
         refreshedPages.push(page);
@@ -925,7 +1007,9 @@ export function useLivePaginatedQuery<
         cursor = page.nextCursor;
       }
 
-      if (latestIdentityRef.current === expectedIdentity) {
+      if (!signal.aborted && firstMeta && client.getCacheScope() === scope && latestIdentityRef.current === expectedIdentity) {
+        const q = queryClient.getQueryCache().find({ queryKey });
+        if (q) liveMeta.set(q, firstMeta);
         pageLimitsRef.current = limits.slice(0, Math.max(1, refreshedPages.length));
         if (mountedRef.current) {
           setLoadMoreError(null);
@@ -935,7 +1019,13 @@ export function useLivePaginatedQuery<
     },
   });
 
+  const meta = useQueryMeta(queryClient, queryKey);
+  const reactivitySpec = meta?.reactivity;
+  const reactivitySpecRef = useRef(reactivitySpec);
+  reactivitySpecRef.current = reactivitySpec;
+  const trackedTables = meta?.tables ?? [];
   const extraTopicsKey = options.topics ? options.topics.join("\0") : "";
+  const tableTopicPrefix = meta?.tableSeq ? "__fn:dirty:" : "__fn:table:";
   const trackedTablesKey = trackedTables.join("\0");
   const reactivityTopic = reactivitySpec?.subscriptionTopic ?? "";
 
@@ -945,7 +1035,7 @@ export function useLivePaginatedQuery<
       topics.add(reactivityTopic);
     } else if (trackedTablesKey) {
       for (const table of trackedTablesKey.split("\0")) {
-        if (table) topics.add(`__fn:table:${table}`);
+        if (table) topics.add(tableTopicPrefix + table);
       }
     }
     if (extraTopicsKey) {
@@ -954,10 +1044,11 @@ export function useLivePaginatedQuery<
       }
     }
     return [...topics].sort().join("\0");
-  }, [reactivityTopic, trackedTablesKey, extraTopicsKey]);
+  }, [reactivityTopic, tableTopicPrefix, trackedTablesKey, extraTopicsKey]);
 
   const activeSubsRef = useRef<{
     client: DurangoLiveClient | null;
+    key?: QueryKey;
     subs: Map<string, () => void>;
   }>({ client: null, subs: new Map() });
 
@@ -977,7 +1068,9 @@ export function useLivePaginatedQuery<
       return;
     }
 
-    if (state.client !== client) {
+    const subscribedKey = queryKeyRef.current;
+    if (state.client !== client || state.key !== subscribedKey) {
+      state.key = subscribedKey;
       clearAll();
       state.client = client;
     }
@@ -987,7 +1080,10 @@ export function useLivePaginatedQuery<
     for (const t of desiredTopics) {
       if (state.subs.has(t)) continue;
       const unsub = client.subscribe(t, {
+        since: startSeq(meta, t),
         onEvent: (msg) => {
+          if (client.getCacheScope() !== scope || subscribedKey !== queryKeyRef.current) return;
+          if (refreshHosted(queryClientRef.current, scope, msg)) return;
           const spec = reactivitySpecRef.current;
           const diffPayload = msg.payload;
           if (
@@ -1025,6 +1121,7 @@ export function useLivePaginatedQuery<
           void queryClientRef.current.invalidateQueries({ queryKey: queryKeyRef.current });
         },
         onResync: () => {
+          if (client.getCacheScope() !== scope || subscribedKey !== queryKeyRef.current) return;
           void queryClientRef.current.invalidateQueries({ queryKey: queryKeyRef.current });
         },
       });
@@ -1037,7 +1134,7 @@ export function useLivePaginatedQuery<
         state.subs.delete(t);
       }
     }
-  }, [client, enabled, topicKey]);
+  }, [client, enabled, topicKey, queryKey, scope]);
 
   useEffect(() => {
     return () => {
@@ -1058,7 +1155,8 @@ export function useLivePaginatedQuery<
       const lastPage = currentPages[currentPages.length - 1]!;
       if (lastPage.isDone || !lastPage.nextCursor) return;
 
-      const expectedIdentity = latestIdentityRef.current;
+      const expectedIdentity = identityKey;
+      if (latestIdentityRef.current !== expectedIdentity || client.getCacheScope() !== scope) return;
       loadingMoreRef.current = true;
       if (mountedRef.current) {
         setIsLoadingMore(true);
@@ -1072,7 +1170,14 @@ export function useLivePaginatedQuery<
           limit: numItems,
         } as any);
 
-        if (latestIdentityRef.current !== expectedIdentity) return;
+        if (latestIdentityRef.current !== expectedIdentity || client.getCacheScope() !== scope) return;
+        if (queryClientRef.current.getQueryData(queryKeyRef.current) !== currentPages) {
+          // A refetch or delta changed a page while fetching its successor.
+          // Rebuild the requested window from the new first page.
+          pageLimitsRef.current = [...pageLimitsRef.current, numItems];
+          await queryClientRef.current.invalidateQueries({ queryKey: queryKeyRef.current, exact: true });
+          return;
+        }
 
         const nextPage = normalizePaginatedPage(res.value as PaginateResult<TItem>);
         pageLimitsRef.current = [...pageLimitsRef.current, numItems];
@@ -1103,7 +1208,7 @@ export function useLivePaginatedQuery<
         }
       }
     },
-    [client, enabled],
+    [client, enabled, scope, identityKey],
   );
 
   const pages = query.data ?? [];
@@ -1142,6 +1247,8 @@ export function useLivePaginatedQuery<
 }
 
 export interface UseLiveMutationOptions<Args = any, Return = any> extends LiveHookOptions {
+  /** Opt into a transient FIFO, or provide a journal for authenticated hosted mutations. */
+  offline?: "queue" | MutationPersistence;
   optimisticUpdate?: OptimisticUpdateFn<Args>;
   onSuccess?: (data: Return, args: Args) => void | Promise<void>;
   onError?: (error: AndromedusError, args: Args) => void | Promise<void>;
@@ -1170,6 +1277,7 @@ export type LiveActionHandle<Args, Return> = LiveMutationHandle<Args, Return>;
 interface OptimisticSnapshotEntry {
   queryKey: QueryKey;
   previousValue: unknown;
+  optimisticValue?: unknown;
 }
 
 function useLiveCallable<Args, Return>(
@@ -1178,6 +1286,9 @@ function useLiveCallable<Args, Return>(
   options?: UseLiveMutationOptions<Args, Return>,
 ): LiveMutationHandle<Args, Return> {
   const client = useLiveClient(options);
+  const scope = useCacheScope(client);
+  const activeScope = useRef(scope);
+  activeScope.current = scope;
   const queryClient = useContext(QueryClientContext);
   const [isPending, setIsPending] = useState(false);
   const [error, setError] = useState<AndromedusError | null>(null);
@@ -1192,6 +1303,12 @@ function useLiveCallable<Args, Return>(
   }, []);
 
   const inflightRef = useRef(0);
+  useEffect(() => {
+    inflightRef.current = 0;
+    setData(undefined);
+    setError(null);
+    setIsPending(false);
+  }, [scope]);
   const fnRefRef = useRef(fnRef);
   fnRefRef.current = fnRef;
   const optionsRef = useRef(options);
@@ -1199,11 +1316,35 @@ function useLiveCallable<Args, Return>(
   const queryClientRef = useRef(queryClient);
   queryClientRef.current = queryClient;
 
+  const journal = kind === "mutation" && typeof options?.offline === "object" ? options.offline : undefined;
+  const journalPath = journal ? getFunctionPath(fnRef) : "";
+  useEffect(() => {
+    if (!journalPath) return;
+    const recover = () => {
+      const config = optionsRef.current?.offline;
+      if (typeof config !== "object" || client.getCacheScope() !== scope) return;
+      recoverMutations(client, scope,
+        fnRefRef.current as FunctionReference<"mutation", "public", Args, Return>,
+        { ...config, onReplayError(err, key) {
+          const current = optionsRef.current?.offline;
+          if (mountedRef.current && typeof current === "object" && current.scope === config.scope &&
+              current.userId === config.userId && activeScope.current === scope) {
+            setError(err);
+            current.onReplayError(err, key);
+          }
+        } },
+      );
+    };
+    recover();
+    return onlineManager.subscribe(online => { if (online) recover(); });
+  }, [journalPath, journal?.storage, journal?.userId, journal?.scope, journal?.maxAgeMs, client, scope]);
+
   const executeWithOptimistic = useCallback(
     async (
       optimisticOverride: OptimisticUpdateFn<Args> | undefined,
       ...args: OptionalArgsTuple<Args>
     ): Promise<Return> => {
+      if (client.getCacheScope() !== scope) throw new AndromedusError("unauthorized", "Session changed.");
       const argValue = args[0] as Args;
       const optimisticFn = optimisticOverride ?? optionsRef.current?.optimisticUpdate;
 
@@ -1236,8 +1377,16 @@ function useLiveCallable<Args, Return>(
 
       const rollbackSnapshots = () => {
         if (!qc) return;
-        for (const entry of snapshots.values()) {
-          qc.setQueryData(entry.queryKey, () => entry.previousValue);
+        for (const [keyHash, entry] of snapshots) {
+          // A new server response is authoritative. Concurrent deltas and other
+          // optimistic writes need a fresh read instead of a stale rollback.
+          if (serverUpdatedKeys.has(keyHash)) continue;
+          if (entry.previousValue === undefined || (serverDiffsByKey.get(keyHash)?.length ?? 0) > 0 ||
+              qc.getQueryData(entry.queryKey) !== entry.optimisticValue) {
+            void qc.resetQueries({ queryKey: entry.queryKey, exact: true });
+          } else {
+            qc.setQueryData(entry.queryKey, () => entry.previousValue);
+          }
         }
       };
 
@@ -1264,11 +1413,11 @@ function useLiveCallable<Args, Return>(
 
         const localStore: OptimisticLocalStore = {
           getQuery(qRef, qArgs) {
-            const key = buildFnQueryKey(qRef, qArgs);
+            const key = buildFnQueryKey(scope, qRef, qArgs);
             return qc.getQueryData(key);
           },
           setQuery(qRef, qArgs, value) {
-            const key = buildFnQueryKey(qRef, qArgs);
+            const key = buildFnQueryKey(scope, qRef, qArgs);
             const keyHash = hashKey(key);
             if (!snapshots.has(keyHash)) {
               snapshots.set(keyHash, {
@@ -1279,7 +1428,7 @@ function useLiveCallable<Args, Return>(
             }
             applyingOptimistic = true;
             try {
-              qc.setQueryData(key, () => value);
+              snapshots.get(keyHash)!.optimisticValue = qc.setQueryData(key, () => value);
             } finally {
               applyingOptimistic = false;
             }
@@ -1287,16 +1436,16 @@ function useLiveCallable<Args, Return>(
           getAllQueries(qRef) {
             const targetPath = getFunctionPath(qRef);
             const matches = qc.getQueriesData<any>({
-              queryKey: ["andromedus:fn", targetPath],
+              queryKey: ["andromedus:fn", scope, targetPath],
             });
             return matches.map(([key, value]) => ({
-              argsKey: typeof key[2] === "string" ? key[2] : "",
+              argsKey: typeof key[3] === "string" ? key[3] : "",
               queryKey: key,
               value,
             }));
           },
           updatePaginatedQuery(qRef, qArgs, updater) {
-            const key = buildPaginatedQueryKey(qRef, qArgs);
+            const key = buildPaginatedQueryKey(scope, qRef, qArgs);
             const keyHash = hashKey(key);
             const current = qc.getQueryData<PaginatedPage<any>[]>(key);
             if (!snapshots.has(keyHash)) {
@@ -1314,7 +1463,7 @@ function useLiveCallable<Args, Return>(
             const nextPages = updater(clonedPages);
             applyingOptimistic = true;
             try {
-              qc.setQueryData(key, () => nextPages);
+              snapshots.get(keyHash)!.optimisticValue = qc.setQueryData(key, () => nextPages);
             } finally {
               applyingOptimistic = false;
             }
@@ -1336,9 +1485,15 @@ function useLiveCallable<Args, Return>(
         setError(null);
       }
 
+      let committed = false;
       try {
+        const offline = optionsRef.current?.offline;
         const result =
-          kind === "mutation"
+          kind === "mutation" && offline
+            ? await enqueueMutation(client, scope,
+                fnRefRef.current as FunctionReference<"mutation", "public", Args, Return>, argValue,
+                offline === "queue" ? undefined : offline)
+            : kind === "mutation"
             ? await client.mutation(
                 fnRefRef.current as FunctionReference<"mutation", "public", Args, Return>,
                 ...(args as any),
@@ -1348,6 +1503,7 @@ function useLiveCallable<Args, Return>(
                 ...(args as any),
               );
 
+        committed = true;
         cleanupListeners();
         if (qc && snapshots.size > 0) {
           for (const [keyHash, entry] of snapshots.entries()) {
@@ -1397,6 +1553,7 @@ function useLiveCallable<Args, Return>(
           }
         }
 
+        if (client.getCacheScope() !== scope || activeScope.current !== scope) return result;
         inflightRef.current = Math.max(0, inflightRef.current - 1);
         if (mountedRef.current) {
           setData(result);
@@ -1407,6 +1564,7 @@ function useLiveCallable<Args, Return>(
         return result;
       } catch (err) {
         cleanupListeners();
+        if (committed) throw err;
         rollbackSnapshots();
 
         const liveErr =
@@ -1417,6 +1575,7 @@ function useLiveCallable<Args, Return>(
                 err instanceof Error ? err.message : String(err),
                 { cause: err },
               );
+        if (client.getCacheScope() !== scope || activeScope.current !== scope) throw liveErr;
         inflightRef.current = Math.max(0, inflightRef.current - 1);
         if (mountedRef.current) {
           setError(liveErr);
@@ -1427,7 +1586,7 @@ function useLiveCallable<Args, Return>(
         throw liveErr;
       }
     },
-    [client, kind],
+    [client, kind, scope],
   );
 
   const reset = useCallback(() => {

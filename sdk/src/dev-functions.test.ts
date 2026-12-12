@@ -480,6 +480,28 @@ describe("BackendRuntime (transpilation, transactions, visibility, HTTP, crons, 
         runtime.runMutation("notes:secretCleanup", { noteId: "n1" }, { allowInternal: false }),
       ).rejects.toThrow(/internal/i);
 
+      const a = await runtime.runQuery("notes:listNotes", {}, { user: { id: "a" } });
+      const b = await runtime.runQuery("notes:listNotes", {}, { user: { id: "b" } });
+      expect(a.reactivity.subscriptionTopic).not.toBe(b.reactivity.subscriptionTopic);
+      runtime.reactivity.unregister(a.reactivity.subscriptionId);
+      runtime.reactivity.unregister(b.reactivity.subscriptionId);
+      let begin!: () => void;
+      let finish!: () => void;
+      const inserted = new Promise<void>(resolve => { begin = resolve; });
+      const barrier = new Promise<void>(resolve => { finish = resolve; });
+      const rollingBack = storage.appRunInTransaction(async () => {
+        storage.appInsert("notes", { body: "never committed", author: "a" });
+        begin();
+        await barrier;
+        throw new Error("abort");
+      }).catch(() => undefined);
+      await inserted;
+      const read = runtime.runQuery("notes:listNotes", {});
+      await new Promise(resolve => setTimeout(resolve, 1));
+      finish();
+      await rollingBack;
+      expect((await read).value).toEqual([]);
+
       // Thrown mutation rolls back DB AND emits ZERO live publishes / invalidations / scheduled jobs
       const user = { id: "usr_1", name: "Ada" };
       await expect(

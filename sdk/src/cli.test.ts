@@ -53,7 +53,7 @@ describe("andromedus CLI", () => {
       const h = createTestIo(dir);
       expect(await runCli(["--help"], h.io)).toBe(0);
       const helpText = h.out.join("\n");
-      expect(helpText).toContain("andromedus v0.5.2");
+      expect(helpText).toContain("andromedus v0.6.0");
       expect(helpText).toContain("dev --cloud");
       expect(helpText).toContain("claim [token]");
       expect(helpText).toContain("codegen [--dir <dir>] [--check]");
@@ -69,7 +69,7 @@ describe("andromedus CLI", () => {
 
       const v = createTestIo(dir);
       expect(await runCli(["-v"], v.io)).toBe(0);
-      expect(v.out).toEqual(["0.5.2"]);
+      expect(v.out).toEqual(["0.6.0"]);
 
       const c = createTestIo(dir);
       expect(await runCli(["console"], c.io)).toBe(0);
@@ -375,6 +375,10 @@ describe("andromedus CLI", () => {
       const claimParsed2 = JSON.parse(claim2.out.join("\n"));
       expect(claimParsed2.status).toBe("claimed");
       expect(claimParsed2.token).toBe("clm_tok_2");
+      const afterClaim = createTestIo(dir);
+      expect(await runCli(["dev", "--cloud", "--json"], { ...afterClaim.io, fetch: mockFetch })).toBe(1);
+      expect(afterClaim.out.join(" ")).not.toContain("dl_sec_sb_2");
+      expect(provisionCount).toBe(2);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -866,7 +870,8 @@ describe("andromedus CLI — Phase 2 backend-as-code commands", () => {
       const p2 = JSON.parse(c2.out.join("\n")).preview;
       expect(p2.slug).toBe("pr-42");
       expect(p2.cloud).toBe(true);
-      expect(p2.cloudSandbox.claim.url).toBe("https://andromedus.dev/claim/clm_prev_42");
+      expect(p2.cloudSandbox.claim).toBeUndefined();
+      expect(p2.cloudSandbox.credentials).toBeUndefined();
       expect(existsSync(join(dir, ".andromedus", "previews", "pr-42", "cloud.json"))).toBe(true);
 
       // 3. List both previews
@@ -877,7 +882,12 @@ describe("andromedus CLI — Phase 2 backend-as-code commands", () => {
 
       // 4. Delete one preview
       const delIo = createTestIo(dir);
-      expect(await runCli(["preview", "delete", "pr/42", "--json"], delIo.io)).toBe(0);
+      expect(await runCli(["preview", "delete", "pr/42", "--json"], {...delIo.io, fetch: async (input, init) => {
+        expect(String(input)).toEndWith("/api/live/sandbox");
+        expect(init?.method).toBe("DELETE");
+        expect(new Headers(init?.headers).get("Authorization")).toBe("Bearer clm_prev_42");
+        return Response.json({ok:true});
+      }})).toBe(0);
       expect(existsSync(join(dir, ".andromedus", "previews", "pr-42"))).toBe(false);
     } finally {
       rmSync(dir, { recursive: true, force: true });
@@ -1172,9 +1182,11 @@ export const greeting = query({
             { status: 200, headers: { "content-type": "application/json" } },
           );
         }
-        if (url.endsWith("/manifest")) {
+        if (url.endsWith("/fn/deploy")) {
+          expect(new Headers(init?.headers).get("x-andromedus-preview")).toBe("p_c1");
+          expect(JSON.parse(String(init?.body)).bundle).toContain("tasks:list");
           return new Response(
-            JSON.stringify({ version: "v1", updatedAt: Date.now(), manifest: {} }),
+            JSON.stringify({ version: "v1", schemaResult: {version:1, appliedStatements:[], tables:["tasks"]} }),
             { status: 200, headers: { "content-type": "application/json" } },
           );
         }
@@ -1198,8 +1210,8 @@ export const greeting = query({
       const deployRes = JSON.parse(deployCloudPrev.out.join("\n"));
       expect(deployRes.ok).toBe(true);
       expect(deployRes.target.project).toBe("base-app-pr-7");
-      expect(deployedUrls).toContain("POST https://api.andromedus.dev/v1/projects/base-app-pr-7/schema/apply");
-      expect(deployedUrls).toContain("POST https://api.andromedus.dev/v1/projects/base-app-pr-7/manifest");
+      expect(deployedUrls).not.toContain("POST https://api.andromedus.dev/v1/projects/base-app-pr-7/schema/apply");
+      expect(deployedUrls).toContain("POST https://api.andromedus.dev/v1/projects/base-app-pr-7/fn/deploy");
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -1404,9 +1416,10 @@ export const greeting = query({
             { status: 200, headers: { "content-type": "application/json" } },
           );
         }
-        if (url.endsWith("/manifest") && method === "POST") {
+        if (url.endsWith("/fn/deploy") && method === "POST") {
+          applyBodies.push(JSON.parse(String(init?.body)).schema);
           return new Response(
-            JSON.stringify({ version: "v3", updatedAt: Date.now(), manifest: {} }),
+            JSON.stringify({ version: "v3", schemaResult: {version:3, appliedStatements:[], tables:["tasks"]} }),
             { status: 200, headers: { "content-type": "application/json" } },
           );
         }

@@ -1,7 +1,7 @@
 // Local Andromedus Phase 2 backend function runtime, TypeScript transpiler/stager,
 // transactional mutation engine, HTTP router dispatcher, cron runner, and hot-reload watcher.
 
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   existsSync,
   mkdirSync,
@@ -235,6 +235,10 @@ export interface BackendRuntimeOptions {
   fetch?: FetchLike;
   moduleAliases?: Record<string, string>;
   debounceMs?: number;
+}
+
+export function queryPrincipal(user: LiveUser | null): string {
+  return user ? createHash("sha256").update(canonicalizeArgsKey(user)).digest("hex") : "anonymous";
 }
 
 export interface FunctionCallOptions {
@@ -1324,7 +1328,7 @@ function createTableQueryBuilder<TDoc extends Record<string, unknown>>(
         }
         return items;
       }
-      const res = storage.appQuery(table, { ...initialPlan, limit: n });
+      const res = storage.appQuery(table, { ...initialPlan, limit: n, omitTotalCount: true });
       const items = res.items as TDoc[];
       if (recordedReads) {
         const order = resolveOrder();
@@ -1353,7 +1357,7 @@ function createTableQueryBuilder<TDoc extends Record<string, unknown>>(
         }
         return row;
       }
-      const res = storage.appQuery(table, { ...initialPlan, limit: 1 });
+      const res = storage.appQuery(table, { ...initialPlan, limit: 1, omitTotalCount: true });
       const row = (res.items[0] as TDoc | undefined) ?? null;
       if (recordedReads) {
         const order = resolveOrder();
@@ -1495,6 +1499,7 @@ function createTableQueryBuilder<TDoc extends Record<string, unknown>>(
       const res = storage.appQuery(table, {
         ...initialPlan,
         limit: opts.limit,
+        omitTotalCount: true,
         cursor,
       });
       const page: PaginateResult<TDoc> = {
@@ -2339,18 +2344,22 @@ export class BackendRuntime {
         env: { ...this.env },
       };
 
-      const rawResult = await fn.handler(ctx, args);
-      const value = (await validateReturn(fn.returnsValidator as any, rawResult)) as T;
+      const { value, reactivity } = await this.storage.appRunRead(async () => {
+        const result = await fn!.handler(ctx, args);
+        const value = (await validateReturn(fn!.returnsValidator as any, result)) as T;
+        const principal = fn!.visibility === "internal" ? "internal" : queryPrincipal(user);
+        const registration = inferReactivityRegistration(
+          cleanPath,
+          canonicalizeArgsKey([principal, args]),
+          recordedReads,
+          value,
+        );
+        const reactivity = this.reactivity.register({ ...registration, principal });
+        reactivity.startSeq = this.storage.latestSeq("global", reactivity.subscriptionTopic);
+        return { value, reactivity };
+      });
       const durationMs = Date.now() - start;
       const tables = [...readTables].sort();
-
-      const registration = inferReactivityRegistration(
-        cleanPath,
-        canonicalizeArgsKey(args),
-        recordedReads,
-        value,
-      );
-      const reactivity = this.reactivity.register(registration);
 
       this.recordLog({
         kind: "query",

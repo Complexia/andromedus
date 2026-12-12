@@ -13,6 +13,22 @@ Andromedus delivers typed backend-as-code functions (`schema.ts`, queries, trans
 | [`sdk/`](./sdk) | [`andromedus`](https://www.npmjs.com/package/andromedus) | Universal TypeScript SDK (core client, React / TanStack Query hooks, Expo / React Native client, Server SDK, schema & validator DSL, Standard Schema v1 support, codegen, local SQLite dev server with hot reload) + `andromedus` CLI. |
 | [`runtime/`](./runtime) | Edge Worker | Multi-tenant Cloudflare Worker + SQLite-backed Hibernatable Durable Objects runtime serving `api.andromedus.dev` (self-hostable). |
 
+## Share a working app
+
+```sh
+bunx andromedus create taskboard
+cd taskboard
+bun install
+bun run preview
+```
+
+Open the returned public link in two tabs and add a task. Both tabs update. The frontend,
+hosted functions and data survive closing your laptop. Anonymous previews last 72 hours.
+Anyone with the link can edit this demo. Keep credentials and claim URLs private.
+
+See [preview commands and limits](./sdk/README.md#share-a-working-app) for existing projects,
+branch forks, deployment, sign-in and rollback.
+
 ## Zero-Account Quick Start
 
 Start building immediately with **no signup, no login, and no credit card**:
@@ -159,7 +175,7 @@ bunx andromedus logs [--errors] [--limit 50]    # View function execution logs
 bunx andromedus env set|get|list|unset          # Manage .andromedus/env.json & preview env
 bunx andromedus export [--out backup.json]      # Export tables, schema & KV snapshot
 bunx andromedus preview create|list|delete      # Isolated local or --cloud preview branches
-bunx andromedus deploy [--dry-run] [--preview] [--expected-version <n>] [--allow-breaking]
+bunx andromedus deploy [--dry-run] [--preview <branch>] [--expected-version <n>] [--allow-breaking]
 bunx andromedus cdc sql [--outbox|--wal|--full] # Generate Postgres outbox triggers or WAL publication SQL
 bunx andromedus cdc status                      # Inspect live CDC cursors & reactivity engine stats
 bunx andromedus snapshot create|list|restore    # Create, list, or restore point-in-time DB snapshots
