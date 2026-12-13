@@ -49,6 +49,16 @@ test("first-party auth binds the app and forwards only the matching route and sc
   expect(res.status).toBe(200);
   expect(res.headers.getSetCookie()).toEqual([cookie + "; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=300"]);
   expect(calls).toBe(1);
+  for (const action of ["security", "passkey-register", "passkey-options", "mfa-verify", "password", "verify-magic"]) {
+    const forwarded = await hostedAuth(req(origin, origin, action), env, async url => {
+      expect(url.endsWith("/" + action)).toBe(true);
+      return Response.json({});
+    });
+    expect(forwarded.status).toBe(200);
+  }
+  for (const action of ["passkey-any", "mfa-reset", "magic-preview", "challenge", "github", "sign-up/email"]) {
+    expect((await hostedAuth(req(origin, origin, action), env, send)).status).toBe(403);
+  }
   const redirect = async () => Response.json({}, { status: 302 });
   expect((await hostedAuth(req(), env, redirect)).status).toBe(502);
 });

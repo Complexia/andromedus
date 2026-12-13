@@ -434,8 +434,9 @@ Build scripts run with your user permissions. Review the output before sharing a
 ## Andromedus Auth
 
 Andromedus Auth gives each app its own users. A developer signs in to the console with Durango.
-People using the app can join as guests, use an email code or sign in with Google. They do not
-need a Durango account. The same email address in two projects has two independent user IDs.
+People using the app can join as guests or sign in with an email address, social account or
+passkey. They can use your app without a Durango account. The same email address in two
+projects has two independent user IDs.
 
 ### Choose a starter
 
@@ -456,13 +457,14 @@ Use `andromedus dev --cloud` with the Vite frontend at `http://localhost:5173` f
 
 ### Set up a project
 
-1. In **Authentication**, turn on **Guest sessions**, **Email codes**, **Google**, or a combination.
-   Select HS256 or Mixed and leave the custom issuer and audience blank.
-2. If the console offers managed Google sign-in, turn on **Google** and save. Andromedus handles
-   Google Cloud setup. Visitors confirm your app and site address in an Andromedus Auth window
-   before choosing a Google account. Gmail and Google Workspace users can sign in directly.
-   For other mailboxes, Andromedus sends a one-time email check before linking the Google
-   account, including when standalone email sign-in is off.
+1. In **Authentication**, choose your sign-in methods. Select HS256 or Mixed and leave the
+   custom issuer and audience blank. Enable email codes, email and password, or a social
+   provider if new visitors should be able to create registered accounts.
+2. To offer managed Google, GitHub, Apple or Microsoft sign-in, switch on an available provider
+   and save. Visitors confirm the app and site address in an Andromedus Auth window before
+   continuing. No developer credentials are needed. GitHub requires a verified primary email.
+   Apple supports private relay addresses. Microsoft and Google accounts outside Gmail or
+   Google Workspace require a first-use mailbox check, even when standalone email sign-in is off.
 3. Hosted apps use their own origin. For an external frontend, add its exact HTTPS origin to
    **Allowed CORS Origins**. Local development can use an explicit loopback origin including its port.
    A wildcard for realtime traffic never enables sign-in. Allow connections without an identity
@@ -477,6 +479,31 @@ redirect URI shown in **Authentication** (`https://andromedus.dev/api/live/app-a
 then enter the client ID and secret in the console and save. Keep the secret out of frontend code
 and build variables. Replacing the client or switching to Andromedus signs Google users out.
 Their app accounts remain.
+
+### Account access and email
+
+- **Email codes** distinguish registration from login. Codes expire in five minutes and allow
+  five attempts. A password requires 12–128 characters. Password signup and recovery both
+  require an email code. Recovery ends the account’s other sessions.
+- **Magic links** work only for an active, verified account. A link expires in ten minutes and
+  works once in the same browser and origin. Mount the provider at the root of your site.
+  The confirmation returns there and the SDK clears the sign-in fragment before exchanging it.
+- **Passkeys** are registered from a recent sign-in via **Security** in `<UserButton />`.
+  Registration and login require a browser that supports WebAuthn, a secure site and user
+  verification. A passkey for a development site won’t work on your production origin.
+- **Two-step verification** lets a user add an authenticator and save ten single-use recovery
+  codes. A second factor then applies to every sign-in, including recovery and social providers.
+  Turning off new enrollments preserves protection for people who already enrolled.
+
+The console supports a sign-in logo, an accent colour and three fixed email layouts. A shared
+FutureMail sender is available by default. Pro and Scale projects can connect a verified
+FutureMail domain. Create a mailbox, disable link tracking and use a send-only API key restricted
+to that exact mailbox and domain. Save the address and key under **Email sender**. Keep it out
+of frontend code. Removing the sender or moving to Free restores the platform sender.
+
+Every email request opens a Cloudflare Turnstile check. Call these methods from a user gesture.
+Address, network, project and platform limits also apply. An accepted request deliberately does
+not disclose whether an address is registered or whether mail was sent.
 
 ### React
 
@@ -511,12 +538,21 @@ function Account() {
 
 Use `auth="guest"` to start a guest session automatically when there is no existing session.
 In managed mode, the form offers the methods enabled for the current origin. A guest-only app
-starts a guest session automatically in either mode. For a custom UI, `useUser()` returns
-`methods`, `isSignedIn`, `error`, `signInAsGuest()`, `sendCode(email)`, `verifyCode(email, code)`,
-`signInWithGoogle()`, `cancelGoogle()`, `signOut()` and `retry()`. Call Google sign-in from a
-click handler so the browser can open the popup. If `verificationEmail` is set after the popup,
-ask the user for the six-digit code and call `verifyCode(verificationEmail, code)`. The built-in
-`SignIn` form handles this step automatically.
+starts a guest session automatically in either mode. The built-in form handles each step. For a
+custom UI, inspect `methods`, `isSignedIn` and `error` from `useUser()`, and handle `signOut()`,
+`retry()` and `cancelSignIn()`. Start popup flows directly from a click handler.
+
+| Flow | Methods on `useUser()` |
+| --- | --- |
+| Guest | `signInAsGuest()` |
+| Social | `signInWithSocial("github")` or `signInWithGoogle()`, `signInWithGitHub()`, `signInWithApple()`, `signInWithMicrosoft()` |
+| Social mailbox check | When `verificationEmail` is set, offer `sendCode(verificationEmail, "social")` and then `verifyCode(verificationEmail, code, "social")` |
+| Email | `sendCode(email, purpose)` then `verifyCode(email, code, purpose)` with `"signup"` or `"email"` |
+| Magic link | `sendMagicLink(email)` |
+| Password | `signInWithPassword(email)` opens the password window. For registration or recovery, use `sendCode(email, purpose)` then `signInWithPassword(email, purpose, code)` with `"password-signup"` or `"reset"` |
+| Passkey | `signInWithPasskey()`, `addPasskey()` and `removePasskey(id)` |
+| Second factor | When `requiresMfa` is true, call `verifyMfa(code)` with an authenticator or recovery code |
+| Security settings | `getSecurity()`, `startMfa()`, `enrollMfa(ticket, code)` and `disableMfa(code)` |
 
 For a browser app without React, import `createAppAuth` from `andromedus`. Call
 `const auth = createAppAuth({ project, publishableKey, mode: "managed" })`, start with
@@ -546,7 +582,8 @@ export const mine = query({
 For writes, set `createdBy` from `user.id` and check ownership before updating or deleting a row.
 A managed guest has a stable ID for that browser session and `isAnonymous: true`.
 A registered account has `isAnonymous: false` and a verified email. `provider` identifies
-`guest`, `email` or `google`. These fields are optional for external tokens.
+`guest`, `email`, `magic`, `password`, `passkey`, `google`, `github`, `apple` or `microsoft`.
+These fields are optional for external tokens.
 Signing in from a guest session opens a separate registered identity. Guest-owned app rows
 are never transferred automatically. The same verified email and Google sign-in within a project
 can resolve to the same registered account.

@@ -8,7 +8,7 @@ import type { LiveEnv } from "./types";
 // arbitrary URL or pass site cookies through the static asset handler.
 export async function hostedAuth(request: Request, env: LiveEnv, send: (url: string, init: RequestInit) => Promise<Response> = fetch) {
   const url = new URL(request.url);
-  const match = /^\/__andromedus\/auth\/([a-z0-9-]{2,48})\/(session|guest|send-code|verify-code|exchange|sign-out)$/.exec(url.pathname);
+  const match = /^\/__andromedus\/auth\/([a-z0-9-]{2,48})\/(session|guest|send-code|verify-code|exchange|sign-out|verify-magic|password|security|mfa-(?:start|enroll|disable|verify)|passkey-(?:start|register|delete|options|login))$/.exec(url.pathname);
   const reject = (status: number) => new Response(null, { status, headers: { "cache-control": "no-store" } });
   if (request.method !== "POST" || !match || url.origin !== request.headers.get("origin") ||
       request.headers.get("content-type") !== "application/json") return reject(403);

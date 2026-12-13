@@ -1,7 +1,7 @@
 import { AppAuthProvider } from "./managed-react.js";
 import type { AppAuthMode } from "./managed-auth.js";
 export { useUser, SignIn, UserButton } from "./managed-react.js";
-export { createAppAuth, type AppAuthClient, type AppAuthMode, type AppAuthOptions, type AppAuthState, type AppSession, type AppUser, type SignInMethods } from "./managed-auth.js";
+export { createAppAuth, type AppAuthClient, type AppAuthMode, type AppAuthOptions, type AppAuthState, type AppSession, type AppUser, type SignInMethods, type AuthBranding, type SignInMethod, type SocialProvider, type MailPurpose, type AccountSecurity, type AuthenticatorSetup } from "./managed-auth.js";
 import { signInWithDurango, type DurangoSession } from "./app-auth.js";
 export type { DurangoSession } from "./app-auth.js";
 import { enqueueMutation, recoverMutations, queryPersistence, type QueryPersistence, type MutationPersistence } from "./react-offline.js";

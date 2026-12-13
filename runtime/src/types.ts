@@ -15,8 +15,14 @@ export interface LiveProjectLimits {
   maxStorageBytes: number;
 }
 
+export const managedProviders = ["guest", "email", "google", "github", "apple", "microsoft", "magic", "password", "passkey"] as const;
+export type ManagedProvider = typeof managedProviders[number];
+export function isManagedProvider(value: unknown): value is ManagedProvider {
+  return typeof value === "string" && managedProviders.some(method => method === value);
+}
+
 export interface LiveProjectAuthConfig {
-  managed?: { guest: boolean; email: boolean; google: boolean };
+  managed?: { guest: boolean; email: boolean; google: boolean } & Partial<Record<ManagedProvider, boolean>>;
   mode: LiveAuthMode;
   jwksUrl?: string | null;
   issuer?: string | null;
@@ -58,7 +64,7 @@ export interface LiveUser {
   id: string;
   /** Present on Andromedus Auth identities, including persistent guests. */
   isAnonymous?: boolean;
-  provider?: "guest" | "email" | "google";
+  provider?: ManagedProvider;
   email?: string | null;
   name?: string | null;
   image?: string | null;

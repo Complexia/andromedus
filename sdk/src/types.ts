@@ -84,7 +84,7 @@ export interface LiveUser {
   id: string;
   /** Present on Andromedus Auth identities, including persistent guests. */
   isAnonymous?: boolean;
-  provider?: "guest" | "email" | "google";
+  provider?: "guest" | "email" | "google" | "github" | "apple" | "microsoft" | "password" | "magic" | "passkey";
   email?: string | null;
   name?: string | null;
   image?: string | null;

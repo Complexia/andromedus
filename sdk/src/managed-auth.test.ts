@@ -45,7 +45,7 @@ test("managed mode opens sign-in, starts guests on guest-only previews and prese
   expect(responses).toHaveLength(0);
 });
 
-test("code delivery trims inputs, invalid codes preserve the guest, sign-out never starts another guest", async () => {
+test("code delivery requires a bound challenge, invalid codes preserve the guest, sign-out never starts another guest", async () => {
   const requests: unknown[] = [];
   const replies = [json(grant("guest")), Response.json({ ok: true }), Response.json({ error: "Wrong code" }, { status: 400 }),
     json(grant("account", "email")), json(null)];
@@ -55,15 +55,36 @@ test("code delivery trims inputs, invalid codes preserve the guest, sign-out nev
   } });
   const email = "visitor@example.com";
   await client.restore();
-  await client.sendCode(" " + email);
+  const prior = Object.getOwnPropertyDescriptor(globalThis, "window");
+  const target = new EventTarget();
+  let state = "";
+  const popup = { close() {}, closed: false, location: { replace(url: string) {
+    const params = new URL(url).searchParams;
+    state = params.get("state")!;
+    expect(params.get("purpose")).toBe("email");
+    expect(params.get("target")).toMatch(/^[a-f0-9]{64}$/);
+    expect(decodeURIComponent(url)).not.toContain(email);
+    target.dispatchEvent(Object.assign(new Event("message"), {
+      origin: "https://andromedus.dev", source: popup, data: { type: "andromedus:challenge", state, code: "solved" },
+    }));
+  } } };
+  Object.defineProperty(globalThis, "window", { value: Object.assign(target, {
+    location: new URL("https://app.example"), open: () => popup,
+  }), configurable: true });
+  try { await client.sendCode(" " + email); }
+  finally {
+    if (prior) Object.defineProperty(globalThis, "window", prior);
+    else Reflect.deleteProperty(globalThis, "window");
+  }
   await expect(client.verifyCode(email, "999999")).rejects.toThrow("Wrong code");
   expect(await client.getToken()).toBe("guest");
   expect((await client.verifyCode(email, " 123456 "))?.user.provider).toBe("email");
   await client.signOut();
   expect(await client.getToken()).toBeNull();
   expect(requests).toEqual([
-    ["session", {}], ["send-code", { email }], ["verify-code", { email, otp: "999999" }],
-    ["verify-code", { email, otp: "123456" }], ["sign-out", {}],
+    ["session", {}], ["send-code", { email, purpose: "email", turnstile: "solved", state }],
+    ["verify-code", { email, purpose: "email", otp: "999999" }],
+    ["verify-code", { email, purpose: "email", otp: "123456" }], ["sign-out", {}],
   ]);
 });
 
@@ -119,7 +140,7 @@ test("hosted requests stay first-party and Google accepts only the bound popup, 
   };
   const mock: AppAuthOptions["fetch"] = async (input, init) => {
     calls.push(String(input));
-    expect(JSON.parse(String(init?.body))).toEqual({ code: exchange });
+    expect(JSON.parse(String(init?.body))).toEqual({ code: exchange, provider: "google" });
     return json(grant("new"));
   };
   Object.defineProperty(globalThis, "window", { value: Object.assign(target, {
@@ -168,6 +189,134 @@ test("hosted requests stay first-party and Google accepts only the bound popup, 
     const second = client.signInWithGoogle();
     client.cancelGoogle();
     await expect(second).rejects.toThrow("cancelled");
+  } finally {
+    if (prior) Object.defineProperty(globalThis, "window", prior);
+    else Reflect.deleteProperty(globalThis, "window");
+  }
+});
+
+test("social and password popups bind provider, address and code, then require the server's MFA ticket", async () => {
+  const prior = Object.getOwnPropertyDescriptor(globalThis, "window");
+  const target = new EventTarget();
+  const issuer = "https://andromedus.dev";
+  const code = "1".repeat(64);
+  const confirmation: unknown[] = [];
+  const popup = {
+    close() {}, closed: false,
+    postMessage(details: unknown, origin: string) { confirmation.push({ details, origin }); },
+  };
+  let page = new URL("about:blank");
+  Object.defineProperty(globalThis, "window", { value: Object.assign(target, {
+    location: new URL("https://app.example"), open(href: string) { page = new URL(href); return popup; },
+  }), configurable: true });
+  const send = (type: string, origin = issuer) => target.dispatchEvent(Object.assign(new Event("message"), {
+    source: popup, origin, data: { type: "andromedus:" + type, project: app.project, state: page.searchParams.get("state"), code },
+  }));
+  try {
+    for (const provider of ["apple", "github", "microsoft", "password"] as const) {
+      const settings = { ...methods, [provider]: true, mfa: true };
+      const calls: string[] = [];
+      const client = createAppAuth({ ...app, fetch: async (input, init) => {
+        const action = String(input).split("/").pop()!;
+        calls.push(action);
+        const body = JSON.parse(String(init?.body));
+        if (action === "session") return json(null, settings);
+        if (action === "exchange") {
+          expect(body).toEqual({ code, provider });
+          return Response.json({ session: null, methods: settings, mfa: { ticket: "one-use" } });
+        }
+        expect(action).toBe("mfa-verify");
+        expect(body).toEqual({ ticket: "one-use", factor: "123456" });
+        return json(grant("verified", "email"), settings);
+      } });
+      const login = provider === "password" ? client.signInWithPassword("A@example.com", "reset", "111222")
+        : client.signInWithSocial(provider);
+      expect(page.pathname).toBe("/api/live/app-auth/demo/" + (provider === "password" ? "credential" : provider));
+      if (provider === "password") {
+        expect(page.href).not.toContain("example.com");
+        expect(page.href).not.toContain("111222");
+        send("password:ready", "https://other.example");
+        expect(confirmation).toHaveLength(0);
+        send("password:ready");
+        expect(confirmation).toEqual([{ origin: issuer, details: {
+          type: "andromedus:password:confirm", project: "demo", key: app.publishableKey,
+          state: page.searchParams.get("state"), email: "a@example.com", otp: "111222",
+        } }]);
+      }
+      send("google");
+      expect(calls).toHaveLength(0);
+      send(provider);
+      expect(await login).toBeNull();
+      expect(client.getSnapshot().requiresMfa).toBe(true);
+      expect(client.getSnapshot().session).toBeNull();
+      await client.restore();
+      expect(client.getSnapshot().requiresMfa).toBe(true);
+      expect((await client.verifyMfa(" 123456 "))?.token).toBe("verified");
+      expect(client.getSnapshot().requiresMfa).toBe(false);
+      expect(calls).toEqual(["exchange", "session", "mfa-verify"]);
+    }
+  } finally {
+    if (prior) Object.defineProperty(globalThis, "window", prior);
+    else Reflect.deleteProperty(globalThis, "window");
+  }
+});
+
+test("magic links require the requesting browser, clear the fragment before exchange and forget the local proof", async () => {
+  const prior = Object.getOwnPropertyDescriptor(globalThis, "window");
+  const target = new EventTarget();
+  const location = new URL("https://app.example/");
+  const storage = new Map<string, string>();
+  const localStorage = {
+    getItem: (key: string) => storage.get(key) ?? null,
+    setItem: (key: string, value: string) => storage.set(key, value),
+    removeItem: (key: string) => storage.delete(key),
+  };
+  const history = { replaceState(_state: unknown, _title: string, url: string) { location.href = new URL(url, location).href; } };
+  const token = "b".repeat(64);
+  const popup = { close() {}, closed: false, location: { replace(href: string) {
+    const page = new URL(href);
+    expect(page.searchParams.get("purpose")).toBe("magic");
+    expect(page.searchParams.get("target")).toMatch(/^[a-f0-9]{64}$/);
+    expect(page.href).not.toContain("example.com");
+    target.dispatchEvent(Object.assign(new Event("message"), {
+      source: popup, origin: page.origin,
+      data: { type: "andromedus:challenge", state: page.searchParams.get("state"), code: "widget" },
+    }));
+  } } };
+  Object.defineProperty(globalThis, "window", { value: Object.assign(target, {
+    location, history, localStorage, open: () => popup,
+  }), configurable: true });
+  try {
+    const calls: string[] = [];
+    let sent = "";
+    const client = createAppAuth({ ...app, fetch: async (input, init) => {
+      const action = String(input).split("/").pop()!;
+      calls.push(action);
+      expect(location.hash).toBe("");
+      const body = JSON.parse(String(init?.body));
+      if (action === "session") return json(null);
+      if (action === "send-code") {
+        expect(body).toMatchObject({ purpose: "magic", email: "a@example.com", turnstile: "widget" });
+        expect(body.verifier).toBeUndefined();
+        sent = body.verifierHash;
+        return Response.json({ ok: true });
+      }
+      expect(action).toBe("verify-magic");
+      expect(body.token).toBe(token);
+      const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(body.verifier)));
+      expect(Array.from(hash, v => v.toString(16).padStart(2, "0")).join("")).toBe(sent);
+      return json(grant("from-link", "email"));
+    } });
+    location.hash = "#amd_magic=" + token;
+    await expect(client.restore()).rejects.toThrow("browser that requested it");
+    expect(calls).toEqual(["session"]);
+    await client.sendMagicLink("A@example.com");
+    expect(storage.size).toBe(1);
+    expect([...storage.values()][0]).not.toContain("example.com");
+    location.hash = "#amd_magic=" + token;
+    expect((await client.restore())?.token).toBe("from-link");
+    expect(storage.size).toBe(0);
+    expect(calls).toEqual(["session", "send-code", "verify-magic"]);
   } finally {
     if (prior) Object.defineProperty(globalThis, "window", prior);
     else Reflect.deleteProperty(globalThis, "window");

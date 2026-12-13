@@ -28,9 +28,10 @@ Anyone with the link can edit this demo. Keep credentials and claim URLs private
 
 The starter gives each browser a guest identity. Run `bunx andromedus create taskboard --auth managed`
 to offer email codes after claiming and publishing, or `--auth none` for a public board without
-guest tracking. Where managed Google sign-in is available, turn on **Google** in
-**Authentication** and save. No Google Cloud project is required for your app. Manage accounts
-in **Users**. [Andromedus Auth](./sdk/README.md#andromedus-auth) works independently
+guest tracking. In **Authentication**, choose the available social providers, email codes,
+passwords, magic links, passkeys and two-step verification. Managed Google sign-in needs no
+Google Cloud project of your own. Magic links work for existing verified accounts only.
+Manage accounts in **Users**. [Andromedus Auth](./sdk/README.md#andromedus-auth) works independently
 of the developer's Durango account.
 
 See [preview commands and limits](./sdk/README.md#share-a-working-app) for existing projects,

@@ -505,6 +505,16 @@ test("managed accounts require the project, issuer, short expiry and enabled pro
   const result = await verifyJwt(token, config, { nowSec: 1001 });
   expect(result.user.isAnonymous).toBe(true);
   expect(result.user.provider).toBe("guest");
+  for (const provider of ["github", "apple", "microsoft", "magic", "password", "passkey"] as const) {
+    const jwt = await signHs256Jwt({ ...claims, provider, isAnonymous: false }, managedSigningSecret);
+    await expect(verifyJwt(jwt, config, { nowSec: 1001 })).rejects.toThrow();
+    const enabled = { ...config, authConfig: { ...config.authConfig, managed: { ...managed, [provider]: true } } };
+    expect((await verifyJwt(jwt, enabled, { nowSec: 1001 })).user.provider).toBe(provider);
+  }
+  for (const provider of ["mfa", "constructor", "__proto__"]) {
+    const jwt = await signHs256Jwt({ ...claims, provider, isAnonymous: false }, managedSigningSecret);
+    await expect(verifyJwt(jwt, config, { nowSec: 1001 })).rejects.toThrow();
+  }
   expect(result.user.id).toBe(claims.sub);
   for (const change of [
     { aud: "foreign" }, { iss: "external" }, { iat: 1002 }, { exp: 1301 }, { exp: undefined },

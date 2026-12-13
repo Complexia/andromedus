@@ -1837,7 +1837,11 @@ test("Google can ask for email confirmation with standalone email sign-in off", 
   const fetch: ClientFetchLike = async (input, init) => {
     const action = String(input).split("/").at(-1)!;
     if (action === "session") return Response.json({ methods, session: null });
-    if (action === "exchange") return Response.json({ methods, session: null, verification: { email, challenge } });
+    if (action === "exchange") return Response.json({ methods, session: null, verification: { email, challenge, provider: "google" } });
+    if (action === "send-code") {
+      expect(JSON.parse(String(init?.body))).toMatchObject({ email, challenge, purpose: "social", turnstile: "widget-proof" });
+      return Response.json({ ok: true });
+    }
     if (action !== "verify-code") throw new Error("Unexpected action " + action);
     submitted = JSON.parse(String(init?.body));
     return Response.json({ methods, session: {
@@ -1845,8 +1849,16 @@ test("Google can ask for email confirmation with standalone email sign-in off", 
       user: { id: "member", name: "Taylor", email, provider: "google", isAnonymous: false, image: null },
     } });
   };
-  const popup = { closed: false, close() { this.closed = true; } };
+  const popup = { closed: false, close() { this.closed = true; }, location: { replace(href: string) {
+    const state = new URL(href).searchParams.get("state");
+    activeDom!.dispatchEvent(new activeDom!.MessageEvent("message", {
+      origin: "https://andromedus.dev", source: popup as any,
+      data: { type: "andromedus:challenge", state, code: "widget-proof" },
+    }));
+  } } };
   window.open = ((href: string) => {
+    popup.closed = false;
+    if (href === "about:blank") return popup;
     const state = new URL(href).searchParams.get("state");
     queueMicrotask(() => {
       activeDom!.dispatchEvent(new activeDom!.MessageEvent("message", {
@@ -1870,6 +1882,12 @@ test("Google can ask for email confirmation with standalone email sign-in off", 
   expect(container.textContent).toContain("Confirm your email");
   expect(container.textContent).toContain(email);
   expect(container.innerHTML).not.toContain(challenge);
+  expect(container.querySelector("input")).toBeNull();
+  await act(async () => {
+    container.querySelector("button")!.click();
+    await new Promise(resolve => setTimeout(resolve, 15));
+  });
+  expect(container.textContent).toContain("Check your inbox");
   const field = container.querySelector("input")!;
   await act(async () => {
     const set = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(field), "value")!.set!;
@@ -1879,7 +1897,7 @@ test("Google can ask for email confirmation with standalone email sign-in off", 
   await act(async () => {
     container.querySelector("form")!.dispatchEvent(new window.Event("submit", { bubbles: true, cancelable: true }));
   });
-  expect(submitted).toEqual({ email, otp: "123456", googleChallenge: challenge });
+  expect(submitted).toEqual({ email, otp: "123456", purpose: "social", challenge });
   expect(container.textContent).toContain("Taylor");
   expect(container.textContent).not.toContain("Confirm your email");
 });

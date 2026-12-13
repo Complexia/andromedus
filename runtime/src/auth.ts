@@ -1,5 +1,6 @@
 import {
   LiveError,
+  isManagedProvider,
   type LiveApiKeyRole,
   type LiveProjectApiKey,
   type LiveProjectAuthConfig,
@@ -771,7 +772,7 @@ export async function verifyJwt(
     !config.projectId || payload.aud !== config.projectId || payload.iss !== "https://andromedus.dev/auth" ||
     !/^amu_[a-f0-9]{40}$/.test(payload.sub) || !expiresAt ||
     typeof payload.iat !== "number" || payload.iat > nowSec + clockSkewSec || expiresAt > (payload.iat + 300) * 1000 ||
-    (provider !== "guest" && provider !== "email" && provider !== "google") ||
+    !isManagedProvider(provider) ||
     !config.authConfig.managed?.[provider] || payload.isAnonymous !== (provider === "guest")
   )) throw new LiveError("unauthorized", "Invalid or disabled Andromedus Auth identity.");
 

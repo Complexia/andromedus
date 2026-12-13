@@ -1,14 +1,24 @@
+import { authPopup, randomProof, digest, magicReturn, passkey, type SocialProvider } from "./auth-browser.js";
+export type { SocialProvider } from "./auth-browser.js";
 import type { ClientFetchLike } from "./client.js";
 import { AndromedusError } from "./types.js";
 
 export type AppAuthMode = "guest" | "managed";
-export type SignInMethods = { guest: boolean; email: boolean; google: boolean };
+export type SignInMethod = SocialProvider | "guest" | "email" | "magic" | "password" | "passkey";
+export type SignInMethods = { guest: boolean; email: boolean; google: boolean } &
+  Partial<Record<SignInMethod | "mfa", boolean>>;
+export type MailPurpose = "email" | "signup" | "social" | "password-signup" | "reset" | "magic";
+export type AuthBranding = { accent?: string; logo?: string; template?: "standard" | "minimal" | "dark" };
+export type AccountSecurity = { mfa: boolean; recoveryRemaining: number; passkeys: { id: string; createdAt: string }[] };
+export type AuthenticatorSetup = { ticket: string; qr: string; secret: string };
+export const hasAccountSignIn = (methods: SignInMethods | null) =>
+  !!methods && Object.entries(methods).some(([name, on]) => on && name !== "guest" && name !== "mfa");
 export type AppUser = {
   id: string;
   name: string | null;
   email: string | null;
   image: string | null;
-  provider: keyof SignInMethods;
+  provider: SignInMethod;
   isAnonymous: boolean;
 };
 export type AppSession = { token: string; expiresAt: number; user: AppUser };
@@ -25,56 +35,23 @@ export interface AppAuthOptions {
 export type AppAuthState = {
   session: AppSession | null;
   methods: SignInMethods | null;
-  /** A Google account with an external mailbox needs a one-time email check. */
+  branding?: AuthBranding;
+  requiresMfa?: boolean;
+  verificationProvider?: SocialProvider;
+  /** A social identity may need a one-time mailbox ownership check. */
   verificationEmail: string | null;
   isLoading: boolean;
   error: Error | null;
 };
 
-type GoogleVerification = { email: string; challenge: string };
+type SocialVerification = { email: string; challenge: string; provider: SocialProvider };
+type Reply = { methods: SignInMethods; session: AppSession | null; branding?: AuthBranding;
+  verification?: SocialVerification; mfa?: { ticket: string } };
 const initial: AppAuthState = { session: null, methods: null, verificationEmail: null, isLoading: true, error: null };
 // Refresh before the live client's one-minute WebSocket refresh timer.
 // Near a project/session deadline, do not keep requesting the same grant.
 const leadMs = 75_000;
 const asError = (value: unknown) => value instanceof Error ? value : new Error("Sign-in failed.");
-
-function googlePopup(url: URL, project: string, signal: AbortSignal) {
-  return new Promise<string>((resolve, reject) => {
-    const state = Array.from(crypto.getRandomValues(new Uint8Array(32)), x => x.toString(16).padStart(2, "0")).join("");
-    url.searchParams.set("state", state);
-    url.searchParams.set("origin", window.location.origin);
-    const popup = window.open(url.href, "_blank", "popup,width=500,height=660");
-    if (!popup) return reject(new Error("Allow popups to sign in with Google."));
-    const deadline = Date.now() + 300_000;
-    const done = () => {
-      clearInterval(interval);
-      window.removeEventListener("message", receive);
-      signal.removeEventListener("abort", cancel);
-      try { popup.close(); } catch { /* Cross-origin window. */ }
-    };
-    const cancel = () => { done(); reject(new Error("Google sign-in was cancelled or timed out.")); };
-    const receive = (event: MessageEvent) => {
-      if (event.origin !== url.origin || event.source !== popup || event.data?.state !== state) return;
-      if (event.data.type === "andromedus:google:error") {
-        done();
-        reject(new Error("Google sign-in failed or was cancelled. Try again."));
-        return;
-      }
-      if (event.data.type === "andromedus:google:ready" && event.data.project === project) {
-        popup.postMessage({ type: "andromedus:google:confirm", state, project }, url.origin);
-        return;
-      }
-      if (event.data.type !== "andromedus:google" ||
-          typeof event.data.code !== "string" || !/^[a-f0-9]{64}$/.test(event.data.code)) return;
-      if (Date.now() >= deadline) return cancel();
-      done();
-      resolve(event.data.code);
-    };
-    const interval = setInterval(() => { if (popup.closed || Date.now() >= deadline) cancel(); }, 750);
-    window.addEventListener("message", receive);
-    signal.addEventListener("abort", cancel, { once: true });
-  });
-}
 
 /**
  * A browser session for one app. Only the short-lived grant lives in JS.
@@ -94,7 +71,9 @@ export function createAppAuth(options: AppAuthOptions) {
   let timer: ReturnType<typeof setTimeout> | undefined;
   let channel: BroadcastChannel | undefined;
   let popup: AbortController | undefined;
-  let verification: GoogleVerification | undefined;
+  let verification: SocialVerification | undefined;
+  let secondFactor: string | undefined;
+  const magicKey = channelName + ":magic";
   let pending: Promise<AppSession | null> | undefined;
   let tail: Promise<unknown> = Promise.resolve();
   let active = false;
@@ -119,7 +98,7 @@ export function createAppAuth(options: AppAuthOptions) {
     for (const listener of listeners) listener();
   }
 
-  async function request(action: string, body = {}) {
+  async function fetchJSON<T>(action: string, body = {}): Promise<T> {
     const hosted = !options.authOrigin && typeof window !== "undefined" && window.location.hostname.endsWith(".durango.run");
     const url = hosted ? window.location.origin + "/__andromedus/auth/" + options.project + "/" : control.origin + path;
     const controller = new AbortController();
@@ -130,19 +109,23 @@ export function createAppAuth(options: AppAuthOptions) {
         headers: { "content-type": "application/json", "x-andromedus-publishable-key": options.publishableKey },
         signal: controller.signal, body: JSON.stringify(body),
       });
-      const data = await response.json().catch(() => null) as
-        | { methods: SignInMethods; session: AppSession | null; error?: string; ok?: boolean; verification?: GoogleVerification } | null;
+      const data = await response.json().catch(() => null) as (T & { error?: string }) | null;
       if (!response.ok) throw new AndromedusError(
         response.status === 429 ? "limit_exceeded" : response.status >= 500 ? "unavailable" : "unauthorized",
         data?.error || "Sign-in failed. Check the app’s authentication settings.", { status: response.status },
       );
-      if (!data || (action === "send-code" ? data.ok !== true :
-          !data.methods || (data.session !== null && (!data.session?.user?.id || !data.session.token ||
-            !Number.isFinite(data.session.expiresAt) || data.session.expiresAt <= Date.now())))) {
-        throw new Error("Invalid Andromedus Auth response.");
-      }
+      if (!data || typeof data !== "object") throw new Error("Invalid Andromedus Auth response.");
       return data;
     } finally { clearTimeout(timeout); }
+  }
+
+  async function request(action: string, body = {}) {
+    const data = await fetchJSON<Reply>(action, body);
+    if (!data.methods || (data.session !== null && (!data.session?.user?.id || !data.session.token ||
+        !Number.isFinite(data.session.expiresAt) || data.session.expiresAt <= Date.now()))) {
+      throw new Error("Invalid Andromedus Auth response.");
+    }
+    return data;
   }
 
   // Serialize cookie changes locally and, where supported, across tabs.
@@ -155,25 +138,31 @@ export function createAppAuth(options: AppAuthOptions) {
       try {
         let data = await request(action, body);
         if (startGuest && !data.session && data.methods.guest &&
-            (options.mode === "guest" || (!data.methods.google && !data.methods.email))) {
+            (options.mode === "guest" || !hasAccountSignIn(data.methods))) {
           data = await request("guest");
         }
         if (version === revision) {
-          if (action === "exchange" && data.verification) {
-            if (!data.methods.google || !data.verification.email || !data.verification.challenge) {
-              throw new Error("Invalid Google verification response.");
-            }
-            verification = data.verification;
-            update({ ...current, methods: data.methods, verificationEmail: verification.email, isLoading: false, error: null });
-            return null;
-          }
-          if (action !== "session" || !data.methods.google || data.session?.user.id !== current.session?.user.id) {
+          const unchanged = action === "session" && data.session?.user.id === current.session?.user.id;
+          if (!unchanged) {
             verification = undefined;
+            secondFactor = undefined;
           }
+          if (action === "exchange" && data.verification) {
+            const check = data.verification;
+            if (!data.methods[check.provider] || !check.email || !check.challenge) throw new Error("Invalid email confirmation.");
+            verification = check;
+          }
+          if (data.mfa) {
+            if (!data.mfa.ticket || data.session) throw new Error("Invalid second factor request.");
+            secondFactor = data.mfa.ticket;
+          }
+          const incomplete = !!(data.mfa || data.verification);
           update({
-            session: data.session, methods: data.methods, verificationEmail: verification?.email ?? null,
-            isLoading: false, error: null,
+            session: incomplete ? current.session : data.session, methods: data.methods, branding: data.branding,
+            verificationEmail: verification?.email ?? null, verificationProvider: verification?.provider,
+            requiresMfa: !!secondFactor, isLoading: false, error: null,
           });
+          if (incomplete) return null;
           if (action !== "session") channel?.postMessage("changed");
         }
         return current.session;
@@ -181,6 +170,10 @@ export function createAppAuth(options: AppAuthOptions) {
         if (version === revision) {
           const expired = !current.session || current.session.expiresAt <= Date.now();
           const rejected = action === "session" && err instanceof AndromedusError && [401, 403].includes(err.status);
+          if (action === "mfa-verify") {
+            secondFactor = undefined;
+            update({ ...current, requiresMfa: false });
+          }
           if (action === "session") {
             update({ ...current, session: expired || rejected ? null : current.session, isLoading: false, error: asError(err) });
           }
@@ -198,7 +191,21 @@ export function createAppAuth(options: AppAuthOptions) {
 
   function restore(startGuest = false) {
     if (!pending) {
-      pending = run("session", {}, startGuest).finally(() => { pending = undefined; });
+      const link = magicReturn(magicKey);
+      const start = async () => {
+        if (link === undefined) return run("session", {}, startGuest);
+        try {
+          if (!link) throw new Error("Open the link in the browser that requested it.");
+          const session = await run("verify-magic", link);
+          forgetMagic();
+          return session;
+        } catch (err) {
+          await run("session");
+          update({ ...current, error: asError(err) });
+          throw err;
+        }
+      };
+      pending = start().finally(() => { pending = undefined; });
     }
     return pending;
   }
@@ -230,6 +237,86 @@ export function createAppAuth(options: AppAuthOptions) {
     };
   }
 
+  function forgetMagic() {
+    try { window.localStorage.removeItem(magicKey); } catch { /* Browser storage disabled. */ }
+  }
+
+  function cancelSignIn() {
+    popup?.abort();
+    if (verification || secondFactor) {
+      verification = undefined;
+      secondFactor = undefined;
+      update({ ...current, verificationEmail: null, verificationProvider: undefined, requiresMfa: false });
+    }
+  }
+
+  async function interactive<T>(work: (signal: AbortSignal) => Promise<T>) {
+    popup?.abort();
+    const controller = popup = new AbortController();
+    try { return await work(controller.signal); }
+    finally { if (popup === controller) popup = undefined; }
+  }
+
+  function signInWithSocial(provider: SocialProvider) {
+    return interactive(async signal => {
+      const { code } = await authPopup(new URL(path + provider, control), options.project, signal, provider);
+      if (signal.aborted) return null;
+      return run("exchange", { code, provider });
+    });
+  }
+
+  function signInWithPassword(email: string, purpose: "password" | "password-signup" | "reset" = "password", otp?: string) {
+    return interactive(async signal => {
+      const url = new URL(path + "credential", control);
+      url.searchParams.set("purpose", purpose);
+      const { code } = await authPopup(url, options.project, signal, "password", {
+        email: email.trim().toLowerCase(), key: options.publishableKey, otp: otp?.trim(),
+      });
+      if (signal.aborted) return null;
+      return run("exchange", { code, provider: "password" });
+    });
+  }
+
+  async function sendCode(address: string, purpose: MailPurpose = verification ? "social" : "email") {
+    const email = address.trim().toLowerCase();
+    const challenge = verification?.email === email && purpose === "social" ? verification.challenge : undefined;
+    const url = new URL(path + "challenge", control);
+    url.searchParams.set("purpose", purpose);
+    await interactive(async signal => {
+      const { code: turnstile, state } = await authPopup(url, options.project, signal, "challenge", { email });
+      if (signal.aborted) throw new Error("Request cancelled.");
+      const verifier = purpose === "magic" ? randomProof() : undefined;
+      if (verifier) {
+        // Check storage permission before sending an unusable link.
+        try { window.localStorage.setItem(magicKey + ":test", "1"); window.localStorage.removeItem(magicKey + ":test"); }
+        catch { throw new Error("Allow site storage to sign in with a link."); }
+      }
+      const result = await fetchJSON<{ ok: true }>("send-code", {
+        email, purpose, challenge, turnstile, state, verifierHash: verifier ? await digest(verifier) : undefined,
+      });
+      if (!result.ok) throw new Error("Email request failed.");
+      if (verifier && !signal.aborted) {
+        window.localStorage.setItem(magicKey, JSON.stringify({ verifier, expiresAt: Date.now() + 600_000 }));
+      }
+    });
+  }
+
+  function signInWithPasskey() {
+    return interactive(async signal => {
+      const { options, ticket } = await fetchJSON<{ options: PublicKeyCredentialRequestOptionsJSON; ticket: string }>("passkey-options");
+      const response = await passkey("login", options, signal);
+      return signal.aborted ? null : run("passkey-login", { ticket, response });
+    });
+  }
+
+  function addPasskey() {
+    return interactive(async signal => {
+      const { options, ticket } = await fetchJSON<{ options: PublicKeyCredentialCreationOptionsJSON; ticket: string }>("passkey-start");
+      const response = await passkey("register", options, signal);
+      if (!signal.aborted) await fetchJSON("passkey-register", { ticket, response });
+    });
+  }
+
   return {
     connect,
     getSnapshot: () => current,
@@ -244,32 +331,32 @@ export function createAppAuth(options: AppAuthOptions) {
       return current.session?.token ?? null;
     },
     signInAsGuest: () => run("guest"),
-    async sendCode(email: string) {
-      await request("send-code", { email: email.trim() });
-    },
-    verifyCode: (email: string, otp: string) => run("verify-code", {
-      email: email.trim(), otp: otp.trim(),
-      ...(verification?.email === email.trim().toLowerCase() && { googleChallenge: verification.challenge }),
-    }),
-    async signInWithGoogle() {
-      popup?.abort();
-      const controller = popup = new AbortController();
-      try {
-        const code = await googlePopup(new URL(path + "google", control), options.project, controller.signal);
-        return await run("exchange", { code });
-      } finally {
-        if (popup === controller) popup = undefined;
-      }
-    },
-    cancelGoogle() {
-      popup?.abort();
-      if (verification) {
-        verification = undefined;
-        update({ ...current, verificationEmail: null });
-      }
-    },
+    sendCode,
+    sendMagicLink: (email: string) => sendCode(email, "magic"),
+    verifyCode: (email: string, otp: string, purpose: "signup" | "email" | "social" = verification ? "social" : "email") =>
+      run("verify-code", {
+        email: email.trim().toLowerCase(), otp: otp.trim(), purpose,
+        ...(purpose === "social" && verification?.email === email.trim().toLowerCase() && { challenge: verification.challenge }),
+      }),
+    signInWithPassword,
+    signInWithSocial,
+    signInWithGoogle: () => signInWithSocial("google"),
+    signInWithGitHub: () => signInWithSocial("github"),
+    signInWithApple: () => signInWithSocial("apple"),
+    signInWithMicrosoft: () => signInWithSocial("microsoft"),
+    cancelGoogle: cancelSignIn,
+    cancelSignIn,
+    signInWithPasskey,
+    addPasskey,
+    removePasskey: (id: string) => fetchJSON<{ ok: true }>("passkey-delete", { id }),
+    getSecurity: () => fetchJSON<AccountSecurity>("security"),
+    startMfa: () => fetchJSON<AuthenticatorSetup>("mfa-start"),
+    enrollMfa: (ticket: string, factor: string) => fetchJSON<{ codes: string[] }>("mfa-enroll", { ticket, factor: factor.trim() }),
+    disableMfa: (factor: string) => fetchJSON<{ ok: true }>("mfa-disable", { factor: factor.trim() }),
+    verifyMfa: (factor: string) => run("mfa-verify", { ticket: secondFactor, factor: factor.trim() }),
     signOut() {
-      popup?.abort();
+      cancelSignIn();
+      forgetMagic();
       return run("sign-out");
     },
   };

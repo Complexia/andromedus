@@ -110,7 +110,7 @@ function App() {
   return <>
     <div className="account">
       <UserButton />
-      {user.isAnonymous && (methods?.email || methods?.google) &&
+      {user.isAnonymous && methods && Object.entries(methods).some(([method, on]) => on && method !== "guest" && method !== "mfa") &&
         <button className="login" onClick={() => setShowLogin(!showLogin)}>{showLogin ? "Close" : "Sign in"}</button>}
     </div>
     {showLogin && <SignIn className="signin" />}

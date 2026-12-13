@@ -1,6 +1,7 @@
 import { isValidTier, resolveProjectLimits, SANDBOX_MAX_STORAGE_BYTES } from "./limits";
 import {
   LiveError,
+  managedProviders,
   type LiveApiKeyRole,
   type LiveEnv,
   type LiveHubRuntimeContext,
@@ -155,6 +156,8 @@ function normalizeProjectConfig(raw: Record<string, unknown>): LiveProjectConfig
       guest: managed.guest === true,
       email: !isAnonymous && managed.email === true,
       google: !isAnonymous && managed.google === true,
+      ...(!isAnonymous && Object.fromEntries(managedProviders
+        .filter(method => managed[method] === true).map(method => [method, true]))),
     } }),
     mode,
     jwksUrl: typeof rawAuth.jwksUrl === "string" ? rawAuth.jwksUrl : null,
