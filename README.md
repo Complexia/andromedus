@@ -15,6 +15,9 @@ Andromedus delivers typed backend-as-code functions (`schema.ts`, queries, trans
 
 ## Share a working app
 
+For server rendering, webhooks or public video, follow the
+[Durango Cloud Worker quickstart](./sdk/README.md#deploy-a-worker-with-public-media).
+
 ```sh
 bunx andromedus create taskboard
 cd taskboard

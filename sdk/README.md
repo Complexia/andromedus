@@ -6,6 +6,9 @@ Works across **browsers, Next.js, TanStack Start, Expo / React Native, Node.js, 
 
 ## Share a working app
 
+Static previews support up to 512 files, 4 MiB each and 10 MiB total.
+For larger public media or server routes, [deploy a Worker with public media](#deploy-a-worker-with-public-media).
+
 ```sh
 bunx andromedus create taskboard
 cd taskboard
@@ -69,6 +72,42 @@ claimed. Use `--local-only` on delete to forget local credentials without deleti
   a separate runtime. The CLI rejects unsupported bundles.
 - For configured projects, `andromedus deploy` updates the backend and `andromedus deploy --app`
   includes the frontend. Build only trusted projects. The CLI loads backend modules locally.
+
+## Deploy a Worker with public media
+
+For server rendering, webhooks or a large public video on `.durango.run`, use a
+Durango Cloud Worker with an Andromedus backend. Keep customer uploads in
+private Andromedus storage. Anything under `public/` should be safe to share.
+
+1. Commit `orion.runtime.json` at the app root with `{"runtime":"artifact","type":"worker"}`.
+2. Have `bun run build` produce a Worker module at `dist/worker/index.js` and
+   static files under `dist/client/`. Use the Cloudflare Vite plugin or emit
+   `dist/worker/wrangler.json` alongside the module with this configuration.
+
+   ```json
+   {
+     "name": "movie-demo",
+     "main": "index.js",
+     "compatibility_date": "2026-03-01",
+     "assets": { "directory": "../client", "binding": "ASSETS" }
+   }
+   ```
+
+3. Commit `public/demo.mp4` and copy it unchanged to `dist/client/demo.mp4`.
+   Use `<video controls preload="metadata" src="/demo.mp4"></video>`.
+   Durango moves large public assets to R2 automatically and serves byte ranges
+   at the original URL. No upload script, video route or bucket credentials are needed.
+4. Store the Andromedus server key in the Durango Cloud vault. Keep it out of
+   client code. Deploy the committed app with `durango-code deploy --no-env-sync --json`.
+   Check that a GET with `Range: bytes=0-1023` on the returned URL plus
+   `/demo.mp4` returns HTTP 206 and the correct `Content-Range`.
+
+The sandbox accepts 2,000 source files and 10 MiB after large public files
+are replaced with markers. Prepare large media locally. Keep the emitted path
+and bytes unchanged. Automatic delivery supports up to 64 offloaded files and
+256 MiB per release within the plan allowance. It requires assets-first routing
+without `_headers` or `_redirects`. Use an app's `FILES` binding for custom
+access checks. A Dockerfile alone selects a different runtime.
 
 ## Zero-Account Quick Start
 
