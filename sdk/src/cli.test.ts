@@ -25,6 +25,25 @@ function createTestIo(
 }
 
 describe("andromedus CLI", () => {
+  test("create starts with guests, supports managed sign-in, and offers a public opt-out", async () => {
+    const cwd = mkdtempSync(join(tmpdir(), "andromedus-create-"));
+    try {
+      for (const mode of ["guest", "managed", "none"]) {
+        const { io } = createTestIo(cwd);
+        const flags = mode === "guest" ? [] : ["--auth", mode];
+        expect(await runCli(["create", mode, ...flags], io)).toBe(0);
+        const read = (name: string) => readFileSync(join(cwd, mode, name), "utf8");
+        expect(JSON.parse(read("andromedus.json"))).toEqual({ auth: mode });
+        expect(read("app.jsx").includes("useUser")).toBe(mode !== "none");
+        expect(read("app.jsx")).not.toContain("DurangoSignIn");
+        if (mode !== "none") expect(read("app.jsx")).toContain(`auth={local ? undefined : "${mode}"}`);
+        expect(read("andromedus/tasks.ts")).toContain("ctx.auth.getUser()");
+      }
+      expect(await runCli(["create", "unknown", "--auth", "bad"], createTestIo(cwd).io)).toBe(1);
+      expect(existsSync(join(cwd, "unknown"))).toBe(false);
+    } finally { rmSync(cwd, { recursive: true, force: true }); }
+  });
+
   test("parses positional arguments and boolean/value flags accurately", () => {
     const parsed = parseArgs([
       "publish",
@@ -53,7 +72,7 @@ describe("andromedus CLI", () => {
       const h = createTestIo(dir);
       expect(await runCli(["--help"], h.io)).toBe(0);
       const helpText = h.out.join("\n");
-      expect(helpText).toContain("andromedus v0.6.0");
+      expect(helpText).toContain("andromedus v0.7.0");
       expect(helpText).toContain("dev --cloud");
       expect(helpText).toContain("claim [token]");
       expect(helpText).toContain("codegen [--dir <dir>] [--check]");
@@ -69,7 +88,7 @@ describe("andromedus CLI", () => {
 
       const v = createTestIo(dir);
       expect(await runCli(["-v"], v.io)).toBe(0);
-      expect(v.out).toEqual(["0.6.0"]);
+      expect(v.out).toEqual(["0.7.0"]);
 
       const c = createTestIo(dir);
       expect(await runCli(["console"], c.io)).toBe(0);

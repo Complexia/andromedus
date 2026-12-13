@@ -1185,7 +1185,7 @@ export async function handleWorkerFetch(
       try {
         const verified = await verifyJwt(
           token,
-          { authConfig: project.authConfig, signingSecret: project.signingSecret },
+          { projectId: project.id, authConfig: project.authConfig, signingSecret: project.signingSecret, managedSigningSecret: project.managedSigningSecret },
           { nowSec: Math.floor(now() / 1000), fetchImpl },
         );
         await verifySandboxSigner(project);
@@ -1231,7 +1231,11 @@ export async function handleWorkerFetch(
       }
     }
     forwardHeaders.set(INTERNAL_CONTEXT_HEADER, JSON.stringify(buildRuntimeContext(project, resolvedHub)));
-    forwardHeaders.set(INTERNAL_USER_HEADER, JSON.stringify({ user, expiresAt }));
+    // Header values are bytes. Escape UTF-16 code units in profile names
+    // and claims, including surrogate pairs, for JSON.parse on the hub.
+    const serialized = JSON.stringify({ user, expiresAt }).replace(/[^\x20-\x7e]/g,
+      ch => "\\u" + ch.charCodeAt(0).toString(16).padStart(4, "0"));
+    forwardHeaders.set(INTERNAL_USER_HEADER, serialized);
     if (offeredV1Subprotocol) {
       forwardHeaders.set(INTERNAL_SUBPROTOCOL_HEADER, WS_SUBPROTOCOL_V1);
     }
@@ -1301,7 +1305,7 @@ export async function handleWorkerFetch(
         }
         const token = extractBearerToken(request);
         if (token) {
-          user = (await verifyJwt(token, { authConfig: project.authConfig, signingSecret: project.signingSecret },
+          user = (await verifyJwt(token, { projectId: project.id, authConfig: project.authConfig, signingSecret: project.signingSecret, managedSigningSecret: project.managedSigningSecret },
             { nowSec: Math.floor(now() / 1000), fetchImpl })).user;
           await verifySandboxSigner(project);
         } else if (project.authConfig.mode !== "open" && !project.authConfig.allowAnonymous) {

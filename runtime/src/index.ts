@@ -1,4 +1,5 @@
 import { WorkerEntrypoint } from "cloudflare:workers";
+import { hostedAuth } from "./app-auth";
 import { serveHosted } from "./hosting";
 import { handleWorkerFetch } from "./router";
 import type { LiveEnv } from "./types";
@@ -6,6 +7,10 @@ import type { LiveEnv } from "./types";
 export { LiveHosting } from "./hosting";
 
 export class HostingService extends WorkerEntrypoint<LiveEnv> {
+  authenticate(request: Request): Promise<Response> {
+    return hostedAuth(request, this.env);
+  }
+
   override fetch(request: Request): Promise<Response> {
     return serveHosted(request, this.env);
   }

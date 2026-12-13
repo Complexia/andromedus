@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { buildFrontend, callEdge, projectFetch, stageAssets, type AppTarget, type Release } from "./hosting.js";
-import { createApp } from "./starter.js";
+import { createApp, type StarterAuth } from "./starter.js";
 import { createHash, randomBytes } from "node:crypto";
 import {
   watch,
@@ -98,7 +98,7 @@ export {
 const DEFAULT_EDGE_URL = "https://api.andromedus.dev";
 const DEFAULT_CONTROL_URL = "https://andromedus.dev";
 const CONSOLE_URL = "https://andromedus.dev";
-const CLI_VERSION = "0.6.0";
+const CLI_VERSION = "0.7.0";
 suppressNodeSqliteExperimentalWarning();
 
 const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
@@ -133,6 +133,7 @@ const BOOLEAN_FLAGS = new Set([
 ]);
 
 export interface AndromedusConfigFile {
+  auth?: StarterAuth;
   url?: string;
   project?: string;
   functionsDir?: string;
@@ -372,6 +373,16 @@ function loadConfigFile(cwd: string): { path: string; config: AndromedusConfigFi
   } catch {
     return null;
   }
+}
+
+function starterAuth(value: unknown): StarterAuth {
+  if (value === "guest" || value === "managed" || value === "none") return value;
+  throw new Error("Use guest, managed or none for the Andromedus auth setting.");
+}
+
+function configuredAuth(cwd: string) {
+  const value = loadConfigFile(cwd)?.config.auth;
+  return value === undefined ? undefined : starterAuth(value);
 }
 
 function writeConfigFile(cwd: string, patch: AndromedusConfigFile, onlyIfMissing: boolean): { path: string; written: boolean } {
@@ -1056,7 +1067,7 @@ function printHelp(stdout: (line: string) => void): void {
       "  introspect | connect postgres [--env DATABASE_URL]    Generate typed validators and reviewable outbox SQL",
       "  mcp [--allow-build]                                   Serve project tools over stdio",
       "  trace <id> [--preview <branch>]                       Inspect function execution metrics",
-      "  create <name>                                         Scaffold a Vite + React application",
+      "  create <name> [--auth guest|managed|none]              Scaffold a Vite + React app (default: guest)",
       "  preview [--branch <name>] [--name <app>] [--out <dir>] [--seed <mutation>] [--from <branch>] Publish an isolated app",
       "  dev --share [--branch <name>]                         Rebuild and refresh a hosted preview on file changes",
       "  preview status|rollback [branch]                      Inspect or roll back the frontend release",
@@ -1397,7 +1408,8 @@ async function provisionCloudSandbox(
   controlUrl: string,
   sandboxName: string,
   fetchFn: FetchLike,
-  appAuth = false,
+  auth?: StarterAuth | "durango",
+  origin?: string,
 ): Promise<CloudSandboxRecord> {
   type SandboxProvisionResponse = {
     project?: CloudSandboxProject;
@@ -1421,7 +1433,11 @@ async function provisionCloudSandbox(
         "Content-Type": "application/json",
         Accept: "application/json",
       },
-      body: JSON.stringify({name:sandboxName, pow:powProof, ...(appAuth && {appAuth:true})}),
+      body: JSON.stringify({
+        name: sandboxName, pow: powProof, origin,
+        ...(auth === "durango" && { appAuth: true }),
+        ...((auth === "managed" || auth === "guest") && { managedAuth: auth }),
+      }),
     });
 
     const parsed = await safeParseJsonResponse<SandboxProvisionResponse>(res);
@@ -1521,7 +1537,9 @@ async function runCloudDevCommand(flags: Record<string, string | boolean>, io: C
 
   if (!record) {
     const sandboxName = customName ?? (basename(resolve(io.cwd)) || "andromedus-sandbox");
-    record = await provisionCloudSandbox(controlUrl, sandboxName, fetchFn);
+    const auth = configuredAuth(io.cwd);
+    record = await provisionCloudSandbox(controlUrl, sandboxName, fetchFn, auth,
+      auth === "guest" || auth === "managed" ? "http://localhost:5173" : undefined);
     saveCachedCloudSandbox(io.cwd, record);
   }
 
@@ -2457,7 +2475,9 @@ async function provisionPreview(branch: string, name: string, flags: Flags, io: 
   writeFileSync(lock, String(process.pid), { flag: "wx" });
   try {
     if (existsSync(join(dir, "cloud.json"))) throw new Error("Preview was just created. Retry.");
-    const record = await provisionCloudSandbox(control, name.slice(0, 60), io.fetch ?? fetch, true);
+    // Projects created before the auth option retain their hosted login.
+    const auth = configuredAuth(io.cwd) ?? "durango";
+    const record = await provisionCloudSandbox(control, name.slice(0, 60), io.fetch ?? fetch, auth);
     ensurePreviewMetadata(io.cwd, branch, record);
     return record;
   } finally {
@@ -3369,7 +3389,8 @@ export async function runCli(argv: readonly string[], customIo?: Partial<CliIo>)
       return (await import("./introspect.js")).runIntrospect(flags, io, asJson);
     }
     if (cmd === "create") {
-      const dir = createApp(io.cwd, sub ?? "", CLI_VERSION);
+      const auth = starterAuth(flags.auth ?? "guest");
+      const dir = createApp(io.cwd, sub ?? "", CLI_VERSION, auth);
       io.stdout(asJson ? JSON.stringify({ok: true, dir}) : "Created " + dir + "\nRun: cd " + sub + " && bun install && bun run preview");
       return 0;
     }

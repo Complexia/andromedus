@@ -64,6 +64,21 @@ Set `LIVE_DISABLE_ANONYMOUS_PREVIEWS=true` to pause anonymous site access, publi
 
 These ceilings bound individual project usage. Rejected traffic, site metadata lookups, reporting and activity across many projects can still incur costs. Use edge traffic controls and provider spend alerts alongside these limits.
 
+## Managed app identities
+
+A project can enable `authConfig.managed` with boolean `guest`, `email` and `google` fields.
+Use HS256 or Mixed mode with no custom issuer or audience. The private project configuration
+supplies a separate `managedSigningSecret` for this project. Keep it out of client configuration
+and customer-issued JWTs. HTTP, WebSocket and in-band refresh all verify the managed issuer,
+project UUID audience, provider and five-minute lifetime locally. Subjects of the form
+`amu_<40 lowercase hex digits>` are reserved for managed accounts.
+
+For hosted apps the front door calls `HostingService.authenticate` with a same-origin JSON POST
+under `/__andromedus/auth/<slug>/`. The service validates the project's hostname, binds the
+refresh cookie to that app and origin, and calls the fixed Andromedus sign-in endpoint.
+The static asset service remains read-only. Anonymous projects and restricted frames can
+only receive guest identities. See the [browser SDK guide](../sdk/README.md#andromedus-auth).
+
 ## Preview safety and ownership
 
 Route both `amd-<hash>.durango.run` (public URL) and `amdp-<hash>.durango.run`

@@ -143,3 +143,4 @@ export {
   type WorkflowStepStatus,
   type WorkflowStepTrace,
 } from "./types.js";
+export { createAppAuth, type AppAuthClient, type AppAuthMode, type AppAuthOptions, type AppAuthState, type AppSession, type AppUser, type SignInMethods } from "./managed-auth.js";

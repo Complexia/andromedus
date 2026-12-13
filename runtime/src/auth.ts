@@ -644,7 +644,7 @@ export interface VerifiedJwtResult {
 
 export async function verifyJwt(
   token: string,
-  config: { authConfig: LiveProjectAuthConfig; signingSecret: string },
+  config: { authConfig: LiveProjectAuthConfig; signingSecret: string; projectId?: string; managedSigningSecret?: string },
   opts?: { nowSec?: number; fetchImpl?: typeof fetch; clockSkewSec?: number },
 ): Promise<VerifiedJwtResult> {
   if (typeof token !== "string" || token.trim().length === 0) {
@@ -690,12 +690,18 @@ export async function verifyJwt(
   const nowSec = opts?.nowSec ?? Math.floor(Date.now() / 1000);
   const clockSkewSec = opts?.clockSkewSec ?? 0;
 
+  // Neither customer-issued tokens nor external issuers can claim a
+  // managed identity. The control plane supplies a separate project key.
+  const managed = (typeof payload.sub === "string" && /^amu_[a-f0-9]{40}$/.test(payload.sub)) ||
+    payload.iss === "https://andromedus.dev/auth";
+  if (managed && alg !== "HS256") throw new LiveError("unauthorized", "Invalid Andromedus Auth signature.");
   let signatureValid = false;
   if (alg === "HS256") {
-    if (!config.signingSecret) {
+    const secret = managed ? config.managedSigningSecret : config.signingSecret;
+    if (!secret) {
       throw new LiveError("unauthorized", "HS256 signing secret is not configured for this project.");
     }
-    const expected = await computeHmacSha256(config.signingSecret, signingInput);
+    const expected = await computeHmacSha256(secret, signingInput);
     signatureValid = timingSafeEqual(expected, signatureBytes);
   } else {
     const jwksUrl = config.authConfig.jwksUrl?.trim();
@@ -759,8 +765,22 @@ export async function verifyJwt(
     throw new LiveError("unauthorized", "JWT is missing a valid sub claim.");
   }
 
+  const provider = payload.provider;
+  if (managed && (
+    alg !== "HS256" || (mode !== "hs256" && mode !== "mixed") ||
+    !config.projectId || payload.aud !== config.projectId || payload.iss !== "https://andromedus.dev/auth" ||
+    !/^amu_[a-f0-9]{40}$/.test(payload.sub) || !expiresAt ||
+    typeof payload.iat !== "number" || payload.iat > nowSec + clockSkewSec || expiresAt > (payload.iat + 300) * 1000 ||
+    (provider !== "guest" && provider !== "email" && provider !== "google") ||
+    !config.authConfig.managed?.[provider] || payload.isAnonymous !== (provider === "guest")
+  )) throw new LiveError("unauthorized", "Invalid or disabled Andromedus Auth identity.");
+
   const user: LiveUser = {
     id: payload.sub,
+    ...(managed && {
+      provider: provider as LiveUser["provider"],
+      isAnonymous: provider === "guest",
+    }),
     email: typeof payload.email === "string" ? payload.email : null,
     name: typeof payload.name === "string" ? payload.name : null,
     image:

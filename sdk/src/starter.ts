@@ -2,9 +2,12 @@ import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { scaffoldBackendProject } from "./codegen.js";
 
-export function createApp(cwd: string, name: string, version: string) {
+export type StarterAuth = "none" | "guest" | "managed";
+
+export function createApp(cwd: string, name: string, version: string, auth: StarterAuth = "guest") {
   if (!/^[a-z][a-z0-9-]{0,58}$/.test(name))
     throw new Error("Choose a lowercase app name, e.g. andromedus create taskboard");
+  const displayName = name.split("-").filter(Boolean).map(word => word[0]!.toUpperCase() + word.slice(1)).join(" ");
   const dir = resolve(cwd, name);
   if (existsSync(dir)) throw new Error("Destination already exists: " + name);
   mkdirSync(dir);
@@ -29,6 +32,7 @@ export function createApp(cwd: string, name: string, version: string) {
       2,
     ) + "\n",
   );
+  write("andromedus.json", JSON.stringify({ auth }, null, 2) + "\n");
   write(".gitignore", "node_modules/\n.env*\n.andromedus/\ndist/\n");
   write(
     "vite.config.js",
@@ -46,7 +50,7 @@ export function createApp(cwd: string, name: string, version: string) {
     `import React, { useState } from "react";
 import { createRoot } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { AndromedusProvider, useLiveMutation, useLiveQuery } from "andromedus/react";
+import { AndromedusProvider, useLiveMutation, useLiveQuery${auth === "none" ? "" : ", SignIn, UserButton, useUser"} } from "andromedus/react";
 import { api } from "./andromedus/_generated/api";
 import "./style.css";
 
@@ -86,12 +90,41 @@ function Board() {
   </>;
 }
 
-createRoot(document.getElementById("root")).render(
+${auth === "none" ? "" : `// Local emulation uses the shared board without contacting the managed service.
+const local = import.meta.env.DEV && /^https?:\\/\\/(localhost|127\\.0\\.0\\.1)(:|\\/|$)/.test(import.meta.env.VITE_ANDROMEDUS_URL);
+
+function App() {
+  const { user, methods, isLoading } = useUser();
+  const [showLogin, setShowLogin] = useState(false);
+  if (isLoading) return <p role="status">Checking session…</p>;
+  if (!user) return (
+    <div className="welcome">
+      <div className="board-icon" aria-hidden="true">
+        <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round">
+          <path d="m3 6 2 2 4-5M3 16l2 2 4-5M13 6h8m-8 10h8" />
+        </svg>
+      </div>
+      <SignIn title="Join ${displayName}" />
+    </div>
+  );
+  return <>
+    <div className="account">
+      <UserButton />
+      {user.isAnonymous && (methods?.email || methods?.google) &&
+        <button className="login" onClick={() => setShowLogin(!showLogin)}>{showLogin ? "Close" : "Sign in"}</button>}
+    </div>
+    {showLogin && <SignIn className="signin" />}
+    <Board />
+  </>;
+}
+
+`}createRoot(document.getElementById("root")).render(
   <QueryClientProvider client={new QueryClient()}>
     <AndromedusProvider url={import.meta.env.VITE_ANDROMEDUS_URL}
       project={import.meta.env.VITE_ANDROMEDUS_PROJECT}
-      publishableKey={import.meta.env.VITE_ANDROMEDUS_PUBLISHABLE_KEY}>
-      <Board />
+      publishableKey={import.meta.env.VITE_ANDROMEDUS_PUBLISHABLE_KEY}${auth === "none" ? "" : `
+      auth={local ? undefined : "${auth}"}`}>
+      ${auth === "none" ? "<Board />" : "{local ? <Board /> : <App />}"}
     </AndromedusProvider>
   </QueryClientProvider>
 );
@@ -101,7 +134,13 @@ createRoot(document.getElementById("root")).render(
     "style.css",
     `*{box-sizing:border-box}body{margin:0;font:16px/1.5 system-ui;color:#192932;background:#f8f8f4}
 main{max-width:620px;margin:12vh auto;padding:24px}
-header{display:flex;justify-content:space-between;font:13px monospace;color:#226254}
+${auth === "none" ? "" : `.welcome,.signin{border:1px solid #d3ded6;border-radius:20px;background:#fff;padding:clamp(20px,5vw,36px);box-shadow:0 12px 40px #173d3209}
+.welcome{max-width:434px;margin:auto}
+.board-icon{display:grid;place-items:center;width:48px;height:48px;margin-bottom:20px;color:#155646;background:#deefe6;border-radius:14px}
+.signin{margin:0 auto 32px}
+.account{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:26px}
+.login{font-size:14px;padding:6px 14px}
+`}header{display:flex;justify-content:space-between;font:13px monospace;color:#226254}
 h1{font-size:clamp(40px,7vw,62px);margin:36px 0 0;letter-spacing:-.065em}
 p{color:#54635e;margin:4px 0 32px}p[role=alert]{color:#a02a22}
 form,label{display:flex;gap:14px;align-items:center;padding:17px 0;border-bottom:1px solid #d3ded6}

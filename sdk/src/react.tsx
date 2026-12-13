@@ -1,3 +1,7 @@
+import { AppAuthProvider } from "./managed-react.js";
+import type { AppAuthMode } from "./managed-auth.js";
+export { useUser, SignIn, UserButton } from "./managed-react.js";
+export { createAppAuth, type AppAuthClient, type AppAuthMode, type AppAuthOptions, type AppAuthState, type AppSession, type AppUser, type SignInMethods } from "./managed-auth.js";
 import { signInWithDurango, type DurangoSession } from "./app-auth.js";
 export type { DurangoSession } from "./app-auth.js";
 import { enqueueMutation, recoverMutations, queryPersistence, type QueryPersistence, type MutationPersistence } from "./react-offline.js";
@@ -180,6 +184,8 @@ export type DurangoLiveProviderProps =
   | (DurangoLiveClientOptions & {
       client?: undefined;
       pool?: undefined;
+      auth?: AppAuthMode;
+      authOrigin?: string;
       children: ReactNode;
     });
 
@@ -191,6 +197,24 @@ export type DurangoLiveProviderProps =
  * changing `token` updates auth in-band without dropping the WebSocket.
  */
 export function DurangoLiveProvider(props: DurangoLiveProviderProps): ReactNode {
+  if ("auth" in props && props.auth) {
+    const { auth, authOrigin, project, publishableKey, ...config } = props;
+    if (!project || !publishableKey || config.getToken || config.token != null) {
+      throw new Error("Managed auth needs a project and publishable key without an external token provider.");
+    }
+    return (
+      <AppAuthProvider project={project} publishableKey={publishableKey} mode={auth} authOrigin={authOrigin} fetch={config.fetch}>
+        {(session, client) => (
+          <LiveProvider {...config} key={project + ":" + (session?.user.id ?? "signed-out")} project={project} publishableKey={publishableKey}
+            token={session?.token ?? null} getToken={client.getToken} />
+        )}
+      </AppAuthProvider>
+    );
+  }
+  return <LiveProvider {...props} />;
+}
+
+function LiveProvider(props: DurangoLiveProviderProps): ReactNode {
   const { children } = props;
 
   const isExternalClient = "client" in props && props.client !== undefined;

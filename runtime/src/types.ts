@@ -16,6 +16,7 @@ export interface LiveProjectLimits {
 }
 
 export interface LiveProjectAuthConfig {
+  managed?: { guest: boolean; email: boolean; google: boolean };
   mode: LiveAuthMode;
   jwksUrl?: string | null;
   issuer?: string | null;
@@ -44,6 +45,7 @@ export interface LiveProjectConfig {
   allowedOrigins: string[];
   authConfig: LiveProjectAuthConfig;
   signingSecret: string;
+  managedSigningSecret?: string;
   shardConfig: LiveProjectShardConfig;
   apiKeys: LiveProjectApiKey[];
   webhookUrl?: string | null;
@@ -54,6 +56,9 @@ export interface LiveProjectConfig {
 
 export interface LiveUser {
   id: string;
+  /** Present on Andromedus Auth identities, including persistent guests. */
+  isAnonymous?: boolean;
+  provider?: "guest" | "email" | "google";
   email?: string | null;
   name?: string | null;
   image?: string | null;
@@ -68,6 +73,7 @@ export interface LiveHubRuntimeContext {
   limits: LiveProjectLimits;
   authConfig: LiveProjectAuthConfig;
   signingSecret: string;
+  managedSigningSecret?: string;
   webhookUrl?: string | null;
   status?: LiveProjectStatus;
   configVersion?: number;

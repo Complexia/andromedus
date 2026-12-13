@@ -487,3 +487,30 @@ describe("API key verification, CORS origins, and HMAC webhooks", () => {
     expect(await sha256HexBytes(slice)).toBe(await sha256Hex("hello-world"));
   });
 });
+
+test("managed accounts require the project, issuer, short expiry and enabled provider", async () => {
+  const signingSecret = crypto.randomUUID();
+  const managedSigningSecret = crypto.randomUUID();
+  const projectId = crypto.randomUUID();
+  const managed = { guest: true, google: true, email: false };
+  const config = { projectId, signingSecret, managedSigningSecret, authConfig: { mode: "mixed" as const, managed, allowAnonymous: true } };
+  const claims = {
+    sub: "amu_" + "a".repeat(40), aud: projectId, iss: "https://andromedus.dev/auth", provider: "guest",
+    isAnonymous: true, iat: 1000, exp: 1300,
+  };
+  const token = await signHs256Jwt(claims, managedSigningSecret);
+  const custom = await signHs256Jwt(claims, signingSecret);
+  await expect(verifyJwt(custom, config, { nowSec: 1001 })).rejects.toThrow();
+  await expect(verifyJwt(custom, { ...config, managedSigningSecret: undefined }, { nowSec: 1001 })).rejects.toThrow();
+  const result = await verifyJwt(token, config, { nowSec: 1001 });
+  expect(result.user.isAnonymous).toBe(true);
+  expect(result.user.provider).toBe("guest");
+  expect(result.user.id).toBe(claims.sub);
+  for (const change of [
+    { aud: "foreign" }, { iss: "external" }, { iat: 1002 }, { exp: 1301 }, { exp: undefined },
+    { provider: "email", isAnonymous: false }, { isAnonymous: false }, { sub: "arbitrary" },
+  ]) {
+    await expect(verifyJwt(await signHs256Jwt({ ...claims, ...change }, managedSigningSecret), config, { nowSec: 1001 })).rejects.toThrow();
+  }
+  await expect(verifyJwt(token, { ...config, managedSigningSecret: crypto.randomUUID() }, { nowSec: 1001 })).rejects.toThrow();
+});

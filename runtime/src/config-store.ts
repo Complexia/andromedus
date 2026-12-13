@@ -149,7 +149,13 @@ function normalizeProjectConfig(raw: Record<string, unknown>): LiveProjectConfig
     rawAuth.mode === "jwks" || rawAuth.mode === "hs256" || rawAuth.mode === "mixed" || rawAuth.mode === "open"
       ? rawAuth.mode
       : "open";
+  const managed = rawAuth.managed as Record<string, unknown> | undefined;
   const authConfig: LiveProjectAuthConfig = {
+    ...(managed && { managed: {
+      guest: managed.guest === true,
+      email: !isAnonymous && managed.email === true,
+      google: !isAnonymous && managed.google === true,
+    } }),
     mode,
     jwksUrl: typeof rawAuth.jwksUrl === "string" ? rawAuth.jwksUrl : null,
     issuer: typeof rawAuth.issuer === "string" ? rawAuth.issuer : null,
@@ -190,6 +196,7 @@ function normalizeProjectConfig(raw: Record<string, unknown>): LiveProjectConfig
     limits,
     allowedOrigins,
     authConfig,
+    ...(managed && typeof raw.managedSigningSecret === "string" && { managedSigningSecret: raw.managedSigningSecret }),
     signingSecret: typeof raw.signingSecret === "string" ? raw.signingSecret : "",
     shardConfig,
     apiKeys,
@@ -241,6 +248,7 @@ export function buildRuntimeContext(project: LiveProjectConfig, hub: string): Li
     limits: project.limits,
     authConfig: project.authConfig,
     signingSecret: project.signingSecret,
+    ...(project.managedSigningSecret && { managedSigningSecret: project.managedSigningSecret }),
     webhookUrl: project.webhookUrl ?? null,
     status: project.status,
     configVersion: project.configVersion,

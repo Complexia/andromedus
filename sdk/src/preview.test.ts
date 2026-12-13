@@ -10,9 +10,10 @@ afterEach(() => {
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 
-function fixture() {
+function fixture(mode?: "managed" | "guest" | "none") {
   const cwd = mkdtempSync(join(tmpdir(), "andromedus-preview-"));
   dirs.push(cwd);
+  if (mode) writeFileSync(join(cwd, "andromedus.json"), JSON.stringify({ auth: mode }));
   const dist = join(cwd, "dist");
   mkdirSync(dist);
   writeFileSync(join(dist, "index.html"), "Hello");
@@ -39,7 +40,9 @@ function fixture() {
             return Response.json({}, { status: state.deleted ? 200 : 503 });
           }
           state.name = JSON.parse(String(init?.body)).name;
-          expect(JSON.parse(String(init?.body)).appAuth).toBe(true);
+          const body = JSON.parse(String(init?.body));
+          expect(body.appAuth).toBe(mode ? undefined : true);
+          expect(body.managedAuth).toBe(mode === "none" ? undefined : mode);
           return Response.json(
             {
               project: {
@@ -80,6 +83,20 @@ function fixture() {
     });
   return { cwd, env, run, calls, output, state, dist, file: join(cwd, ".andromedus/previews/feat-x/cloud.json") };
 }
+
+test("preview provisions the sign-in option selected during create", async () => {
+  for (const mode of ["managed", "guest", "none"] as const) {
+    const { run } = fixture(mode);
+    expect(await run("preview", "--branch", "demo", "--out", "dist")).toBe(0);
+  }
+});
+
+test("a malformed auth setting cannot silently provision a public preview", async () => {
+  const { cwd, run, calls } = fixture();
+  writeFileSync(join(cwd, "andromedus.json"), JSON.stringify({ auth: "unknown" }));
+  expect(await run("preview", "--branch", "demo", "--out", "dist")).toBe(1);
+  expect(calls).toEqual([]);
+});
 
 test("an explicit app name is independent of the local preview branch", async () => {
   const { run, state } = fixture();

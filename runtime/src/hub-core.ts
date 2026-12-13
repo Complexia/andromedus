@@ -2431,8 +2431,10 @@ export class StandaloneLiveHubCore {
         const verified = await verifyJwt(
           msg.token,
           {
+            projectId: this.context.projectId,
             authConfig: this.context.authConfig,
             signingSecret: this.context.signingSecret,
+            managedSigningSecret: this.context.managedSigningSecret,
           },
           {
             nowSec: Math.floor(this.now() / 1000),

@@ -13,7 +13,7 @@ bun install
 bunx andromedus preview --branch demo
 ```
 
-The demo is a public, editable board. In an existing Vite, Next.js static export or prerendered
+The demo is a shared, editable board. [Guest sessions](#andromedus-auth) start automatically. In an existing Vite, Next.js static export or prerendered
 TanStack Start project, run just the last command. The CLI reserves a URL before building,
 stages changed assets, deploys the schema and hosted functions, publishes the static release
 and checks the public release ID. Anonymous apps expire after 72 hours. Keep the private
@@ -105,7 +105,7 @@ Optional peer dependencies (only install what your runtime uses):
 | Import | Target |
 |---|---|
 | `andromedus` | Isomorphic core `AndromedusClient`, `createAndromedusClient`, `createLiveClient`, wire & domain types |
-| `andromedus/react` | `AndromedusProvider`, `useLiveQuery`, `useLivePaginatedQuery`, `useLiveMutation` (with `OptimisticLocalStore`), `useLiveAction`, `usePresence`, `useLiveEvent`, `useLiveStatus`, `useLiveAuth`, `anyApi` |
+| `andromedus/react` | `AndromedusProvider`, `SignIn`, `UserButton`, `useUser`, `useLiveQuery`, `useLivePaginatedQuery`, `useLiveMutation` (with `OptimisticLocalStore`), `useLiveAction`, `usePresence`, `useLiveEvent`, `useLiveStatus`, `useLiveAuth`, `anyApi` |
 | `andromedus/react-native` | `createReactNativeLiveClient`, `createReactNativeAndromedusClient`, `createReactNativeLifecycle` (`AppState` + `NetInfo`) |
 | `andromedus/server` | `AndromedusServer`, `createLiveServer` (`fn`, `schema`, `db`, `storage`, `snapshots`, `cdc`, `reactivity`, `workflows`, `queues`, `scheduler`, `state`), `createClientToken` (HS256 JWT), `verifyWebhookSignature`, plus function builders (`query`, `mutation`, `action`, `httpRouter`, `cronJobs`, `defineQueue`, `defineWorkflow`) |
 | `andromedus/schema` | `defineSchema`, `defineTable`, SQLite/Postgres SQL compiler, forward migration differ (`diffSchemas`), `validateSchemaCompatibility` |
@@ -431,7 +431,143 @@ deployment state. It passes public `ANDROMEDUS_URL`, `ANDROMEDUS_PROJECT`, and
 `ANDROMEDUS_PUBLISHABLE_KEY` values with framework prefixes such as `VITE_` or `NEXT_PUBLIC_`.
 Build scripts run with your user permissions. Review the output before sharing a project.
 
-## Hosted app sign-in
+## Andromedus Auth
+
+Andromedus Auth gives each app its own users. A developer signs in to the console with Durango.
+People using the app can join as guests, use an email code or sign in with Google. They do not
+need a Durango account. The same email address in two projects has two independent user IDs.
+
+### Choose a starter
+
+| Command | Visitor experience |
+| --- | --- |
+| `bunx andromedus create taskboard` | Creates a guest session automatically. This is also `--auth guest`. |
+| `bunx andromedus create taskboard --auth managed` | Starts with guests on previews. Offers email codes and guests after claim and owner publication. |
+| `bunx andromedus create taskboard --auth none` | Public board with no managed session or account UI. |
+
+These options are available in CLI 0.7+. The starter stores the selection in `andromedus.json`.
+The CLI applies it when provisioning a new project. Configure existing projects in **Authentication**.
+Changing the local file does not update a deployed app or its project settings.
+
+A preview runs in an isolated frame with guest access only. Claiming rotates the project credentials.
+Publish a fresh owner build with `andromedus deploy --app --claimed demo` to enable registered sign-in
+on a hosted app. The local SQLite emulator runs the starter offline without managed auth.
+Use `andromedus dev --cloud` with the Vite frontend at `http://localhost:5173` for a cloud guest sandbox.
+
+### Set up a project
+
+1. In **Authentication**, turn on **Guest sessions**, **Email codes**, **Google**, or a combination.
+   Select HS256 or Mixed and leave the custom issuer and audience blank.
+2. If the console offers managed Google sign-in, turn on **Google** and save. Andromedus handles
+   Google Cloud setup. Visitors confirm your app and site address in an Andromedus Auth window
+   before choosing a Google account. Gmail and Google Workspace users can sign in directly.
+   For other mailboxes, Andromedus sends a one-time email check before linking the Google
+   account, including when standalone email sign-in is off.
+3. Hosted apps use their own origin. For an external frontend, add its exact HTTPS origin to
+   **Allowed CORS Origins**. Local development can use an explicit loopback origin including its port.
+   A wildcard for realtime traffic never enables sign-in. Allow connections without an identity
+   only if the backend supports public access.
+4. In **Users**, search by email, name or ID, inspect sessions and first and last activity, revoke
+   sessions, disable access, re-enable a user or delete an account. The directory counts managed
+   identities. The live activity section also includes connections authenticated by other providers.
+
+For your own Google consent branding, or when the managed client is unavailable, choose
+**Use your own Google client**. Create a web OAuth client in Google Cloud, register the exact
+redirect URI shown in **Authentication** (`https://andromedus.dev/api/live/app-auth/<slug>/callback/google`),
+then enter the client ID and secret in the console and save. Keep the secret out of frontend code
+and build variables. Replacing the client or switching to Andromedus signs Google users out.
+Their app accounts remain.
+
+### React
+
+Use the project's **publishable** key. The provider restores the browser session and refreshes the
+short-lived access token for HTTP and WebSockets. Put query hooks under a TanStack `QueryClientProvider`.
+
+```tsx
+import { AndromedusProvider, SignIn, UserButton, useUser } from "andromedus/react";
+
+export function App({ project, publishableKey }: { project: string; publishableKey: string }) {
+  return (
+    <AndromedusProvider url="https://api.andromedus.dev" project={project}
+      publishableKey={publishableKey} auth="managed">
+      <Account />
+    </AndromedusProvider>
+  );
+}
+
+function Account() {
+  const { user, isLoading } = useUser();
+  if (isLoading) return <p>Checking session…</p>;
+  if (!user) return <SignIn />;
+  return (
+    <main>
+      <UserButton />
+      {user.isAnonymous && <SignIn title="Sign in to your account" />}
+      <p>Welcome, {user.name || user.email || "guest"}</p>
+    </main>
+  );
+}
+```
+
+Use `auth="guest"` to start a guest session automatically when there is no existing session.
+In managed mode, the form offers the methods enabled for the current origin. A guest-only app
+starts a guest session automatically in either mode. For a custom UI, `useUser()` returns
+`methods`, `isSignedIn`, `error`, `signInAsGuest()`, `sendCode(email)`, `verifyCode(email, code)`,
+`signInWithGoogle()`, `cancelGoogle()`, `signOut()` and `retry()`. Call Google sign-in from a
+click handler so the browser can open the popup. If `verificationEmail` is set after the popup,
+ask the user for the six-digit code and call `verifyCode(verificationEmail, code)`. The built-in
+`SignIn` form handles this step automatically.
+
+For a browser app without React, import `createAppAuth` from `andromedus`. Call
+`const auth = createAppAuth({ project, publishableKey, mode: "managed" })`, start with
+`const disconnect = auth.connect()`, and observe `auth.getSnapshot()` with `auth.subscribe(listener)`.
+The same sign-in methods are available on the client. Use `getToken: auth.getToken` on your realtime
+client and close or replace that client when the user ID changes. Call the subscription cleanup
+function and `disconnect()` on teardown.
+
+### Authorize requests in functions
+
+The starter board is intentionally shared. Anyone with access to the board can edit every task.
+For private data, derive the owner from the server-verified identity in each function.
+
+```ts
+import { query } from "./_generated/server";
+
+export const mine = query({
+  args: {},
+  handler: async (ctx) => {
+    const user = ctx.auth.getUser();
+    if (!user || user.isAnonymous !== false) throw new Error("Sign in to see your tasks.");
+    return ctx.db.query("tasks").where({ createdBy: user.id }).collect();
+  },
+});
+```
+
+For writes, set `createdBy` from `user.id` and check ownership before updating or deleting a row.
+A managed guest has a stable ID for that browser session and `isAnonymous: true`.
+A registered account has `isAnonymous: false` and a verified email. `provider` identifies
+`guest`, `email` or `google`. These fields are optional for external tokens.
+Signing in from a guest session opens a separate registered identity. Guest-owned app rows
+are never transferred automatically. The same verified email and Google sign-in within a project
+can resolve to the same registered account.
+
+### Session behavior
+
+The SDK keeps the access token in memory. It lasts at most five minutes. The browser holds an
+HTTP-only refresh cookie scoped to the project and origin. Sessions roll for 30 days with activity.
+Hosted apps use first-party cookies. An external site needs browser support for cross-site
+partitioned cookies to retain a session. Clearing cookies or signing out loses a guest's identity.
+A guest can start a new session, so require registered accounts for actions that need durable access controls.
+
+Revoking sessions, disabling an account or turning off a provider prevents session refresh.
+Previously issued access tokens can still work for up to five minutes. Re-enabling access requires
+a fresh sign-in. Deleting an account leaves application records in place. Use the app's own
+data retention policy to handle those records.
+
+## Legacy Durango sign-in
+
+Existing projects configured for Sign in with Durango can keep using `DurangoSignInButton`.
+Its user IDs are separate from managed app accounts. Use this flow only for an existing integration.
 
 Claim the project and publish an owner deployment first. App sign-in is unavailable
 inside the anonymous preview frame. Mount the button on the app's authorized hosted origin. Keep it mounted while

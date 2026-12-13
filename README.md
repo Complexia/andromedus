@@ -26,6 +26,13 @@ Open the returned public link in two tabs and add a task. Both tabs update. The 
 hosted functions and data survive closing your laptop. Anonymous previews last 72 hours.
 Anyone with the link can edit this demo. Keep credentials and claim URLs private.
 
+The starter gives each browser a guest identity. Run `bunx andromedus create taskboard --auth managed`
+to offer email codes after claiming and publishing, or `--auth none` for a public board without
+guest tracking. Where managed Google sign-in is available, turn on **Google** in
+**Authentication** and save. No Google Cloud project is required for your app. Manage accounts
+in **Users**. [Andromedus Auth](./sdk/README.md#andromedus-auth) works independently
+of the developer's Durango account.
+
 See [preview commands and limits](./sdk/README.md#share-a-working-app) for existing projects,
 branch forks, deployment, sign-in and rollback.
 

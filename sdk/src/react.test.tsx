@@ -1,13 +1,14 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { onlineManager, QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { Window } from "happy-dom";
-import { act, useState } from "react";
+import { act, StrictMode, useState } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
 import {
   AndromedusProvider,
   AndromedusClient,
   DurangoSignInButton,
+  useUser, SignIn, UserButton,
   DurangoLiveProvider,
   anyApi,
   makeFunctionReference,
@@ -1778,4 +1779,107 @@ test("persisted hosted mutations resume by subject, reuse receipts and surface c
   } finally {
     onlineManager.setOnline(true);
   }
+});
+
+test("managed sign-in is idle during SSR and restores the browser account only once in StrictMode", async () => {
+  const calls: string[] = [];
+  const methods = { guest: true, email: true, google: false };
+  const fetch: ClientFetchLike = async (input) => {
+    const action = String(input).split("/").at(-1)!;
+    calls.push(action);
+    const session = action === "sign-out" ? null : {
+      token: "test-grant", expiresAt: Date.now() + 300000,
+      user: { id: "account", name: "Emery", email: "emery@example.com", provider: "email", isAnonymous: false, image: null },
+    };
+    return Response.json({ methods, session });
+  };
+  function Profile() {
+    const { user } = useUser();
+    return user ? <UserButton /> : <SignIn />;
+  }
+  const app = (
+    <StrictMode>
+      <AndromedusProvider url="https://edge.example" project="board" publishableKey="public" auth="managed" fetch={fetch}>
+        <Profile />
+      </AndromedusProvider>
+    </StrictMode>
+  );
+  expect(renderToStaticMarkup(app)).toContain("Checking session");
+  expect(calls).toHaveLength(0);
+  const container = setupDom();
+  activeRoot = createRoot(container);
+  await act(async () => { activeRoot!.render(app); });
+  expect(container.textContent).toContain("Emery");
+  expect(container.innerHTML).not.toContain("test-grant");
+  expect(calls).toEqual(["session"]);
+  await act(async () => { container.querySelector("button")!.click(); });
+  expect(calls).toEqual(["session", "sign-out"]);
+  expect(container.textContent).toContain("Email me a code");
+  expect(container.textContent).toContain("Continue as guest");
+  expect(container.textContent).not.toContain("Google");
+  expect(container.textContent).not.toContain("Emery");
+  expect(MockReactWebSocket.instances).toHaveLength(0);
+});
+
+test("managed auth rejects a second identity source", () => {
+  expect(() => renderToStaticMarkup(
+    <AndromedusProvider url="https://edge.example" project="board" publishableKey="public"
+      auth="managed" getToken={() => "external"}><SignIn /></AndromedusProvider>,
+  )).toThrow("without an external token provider");
+});
+
+test("Google can ask for email confirmation with standalone email sign-in off", async () => {
+  const container = setupDom();
+  const methods = { guest: false, email: false, google: true };
+  const email = "member@example.com";
+  const challenge = "opaque-google-challenge";
+  let submitted: unknown;
+  const fetch: ClientFetchLike = async (input, init) => {
+    const action = String(input).split("/").at(-1)!;
+    if (action === "session") return Response.json({ methods, session: null });
+    if (action === "exchange") return Response.json({ methods, session: null, verification: { email, challenge } });
+    if (action !== "verify-code") throw new Error("Unexpected action " + action);
+    submitted = JSON.parse(String(init?.body));
+    return Response.json({ methods, session: {
+      token: "grant", expiresAt: Date.now() + 300000,
+      user: { id: "member", name: "Taylor", email, provider: "google", isAnonymous: false, image: null },
+    } });
+  };
+  const popup = { closed: false, close() { this.closed = true; } };
+  window.open = ((href: string) => {
+    const state = new URL(href).searchParams.get("state");
+    queueMicrotask(() => {
+      activeDom!.dispatchEvent(new activeDom!.MessageEvent("message", {
+        origin: "https://andromedus.dev", source: popup as any,
+        data: { type: "andromedus:google", state, code: "d".repeat(64) },
+      }));
+    });
+    return popup;
+  }) as unknown as typeof window.open;
+  activeRoot = createRoot(container);
+  await act(async () => {
+    activeRoot!.render(
+      <AndromedusProvider url="https://edge.example" project="board" publishableKey="public" auth="managed" fetch={fetch}>
+        <SignIn /><UserButton />
+      </AndromedusProvider>,
+    );
+  });
+  expect(container.textContent).toContain("Continue with Google");
+  expect(container.querySelector("input")).toBeNull();
+  await act(async () => { container.querySelector("button")!.click(); });
+  expect(container.textContent).toContain("Confirm your email");
+  expect(container.textContent).toContain(email);
+  expect(container.innerHTML).not.toContain(challenge);
+  const field = container.querySelector("input")!;
+  await act(async () => {
+    const set = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(field), "value")!.set!;
+    set.call(field, "123456");
+    field.dispatchEvent(new window.Event("input", { bubbles: true }));
+  });
+  await act(async () => {
+    container.querySelector("form")!.dispatchEvent(new window.Event("submit", { bubbles: true, cancelable: true }));
+  });
+  expect(submitted).toEqual({ email, otp: "123456", googleChallenge: challenge });
+  expect(container.textContent).toContain("Taylor");
+  expect(container.textContent).not.toContain("Confirm your email");
 });
