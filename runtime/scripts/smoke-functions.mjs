@@ -21,6 +21,8 @@ const pk = randomUUID();
 const hash = (token) => createHash("sha256").update(token).digest("hex");
 const config = {
   id: "project1",
+  limits: { maxShards: 4 },
+  webhookUrl: "https://trial.example/queue",
   slug,
   allowedOrigins: ["https://frontend.example"],
   authConfig: { mode: "mixed", allowAnonymous: true },
@@ -37,10 +39,26 @@ const source = await build({
   format: "esm",
   external: ["cloudflare:workers"],
 });
+// A local operator grants exactly one handler permission on its current release.
+const effects = [];
+const handoffs=[];
 const mf = new Miniflare(
   convertV4MiniflareOptions({
     modules: true,
-    script: source.outputFiles[0].text,
+    script: source.outputFiles[0].text.replace("provider: provider(env)", `provider: (sql,req,now) => provider({...env,LIVE_GRANTS:JSON.stringify([{
+      project:"project1",path:"workers:process",payer:"test",models:["test"],email:true,
+      dailyCents:2,subjectCents:2,maxCents:1,release:req.release
+    }])})(sql,req,now)`),
+    outboundService: async request => {
+      if (request.url!=="https://trial.example/queue") return new Response(null,{status:403});
+      handoffs.push(await request.json());
+      return new Response(null,{status:204});
+    },
+    serviceBindings: { LIVE_PROVIDER: async request => {
+      const {operation,input} = await request.json();
+      effects.push(operation === "ai" ? input.prompt : input.text);
+      return Response.json({value:operation === "ai" ? "summary of " + input.prompt : "sent"});
+    } },
     compatibilityDate: "2026-08-01",
     bindings: {
       DURANGO_LIVE_STATIC_PROJECTS_JSON: JSON.stringify([config, { ...config, id: "project2", slug: "sibling" }]),
@@ -108,6 +126,55 @@ try {
       await ctx.db.insert("tasks", item);
       await ctx.db.insert("tasks", item);
     });
+  `,
+  );
+  writeFileSync(
+    join(functionsDir, "http.ts"),
+    `
+    import { httpRouter } from "andromedus/functions";
+    const router = httpRouter();
+    router.route({path:"/stripe", method:"POST", handler:async (ctx, req) => {
+      const raw = await req.text();
+      const key = await crypto.subtle.importKey("raw",new TextEncoder().encode(ctx.env.PRIVATE),
+        {name:"HMAC",hash:"SHA-256"},false,["verify"]);
+      const sig = Uint8Array.from(atob(req.headers.get("stripe-signature")), c => c.charCodeAt(0));
+      if (!await crypto.subtle.verify("HMAC",key,sig,new TextEncoder().encode(raw))) return new Response("denied",{status:403});
+      const {id} = JSON.parse(raw);
+      await ctx.queues.send("documents", {id});
+      return Response.json({accepted:true},{status:202});
+    }});
+    export default router;
+  `,
+  );
+  writeFileSync(
+    join(functionsDir, "crons.ts"),
+    `
+    import { cronJobs } from "andromedus/functions";
+    const crons = cronJobs();
+    crons.daily("cleanup",{hourUTC:3,minuteUTC:0},"workers:cleanup");
+    export default crons;
+  `,
+  );
+  writeFileSync(
+    join(functionsDir, "workers.ts"),
+    `
+    import { defineQueue, defineWorkflow, internalMutation, action } from "./_generated/server";
+    export const upload = action(async ctx => (await ctx.storage.store("document")).storageId);
+    export const cleanup = internalMutation(async ctx => {
+      for (const item of await ctx.db.query("tasks").where({done:true}).take(20)) await ctx.db.delete("tasks",item._id);
+    });
+    export const documents = defineQueue({name:"documents", handler:async(ctx,msg) => {
+      await ctx.workflows.create("process",{params:msg.body});
+    }});
+    export const process = defineWorkflow({name:"process", handler:async(ctx,{id}) => {
+      const summary = await ctx.step.do("summary",async () => {
+        const file = await ctx.storage.get(id);
+        return ctx.ai.generate({model:"test",prompt:new TextDecoder().decode(file.bytes),idempotencyKey:id});
+      });
+      await ctx.step.sleep("pause",10);
+      await ctx.step.sendToShard("index",{shardKey:"tenant-A",queue:"search",body:{id}});
+      return ctx.step.do("notify", () => ctx.email.send({to:"trial@example.invalid",subject:"Ready",text:summary,idempotencyKey:id}));
+    }});
   `,
   );
   const secret = randomUUID();
@@ -232,6 +299,25 @@ try {
   assert.equal(a.value, b.value);
   await request("mutation", { ...create, args: { ...args, title: "changed" } }, pub, 409);
   const list = await request("query", { path: "tasks:list", args: { roomId: "r" } });
+  const group = await client.querySnapshot(
+    { list: anyApi.tasks.list, count: anyApi.other.count },
+    { list: { roomId: "r" }, count: {} },
+  );
+  assert.equal(group.list.length, group.count);
+  await request(
+    "query",
+    { path: "@snapshot", args: { calls: [{ name: "forbidden", path: "other:secret" }] } },
+    pub,
+    400,
+  );
+  assert.equal(
+    await client.mutationWithId(create.idempotencyKey, anyApi.tasks.create, args).then(() => true),
+    true,
+  );
+  // Authenticated and anonymous receipts have separate scopes. Remove the authenticated copy.
+  const copy = await client.mutationWithId(create.idempotencyKey, anyApi.tasks.create, args);
+  assert.notEqual(copy, a.value);
+  await client.mutation(anyApi.tasks.remove, { id: copy });
   assert.equal(list.value.length, 1);
   assert.equal(list.value[0].done, false);
   assert(list.tableSeq.tasks > 0);
@@ -257,6 +343,36 @@ try {
   assert.equal((await request("query", { path: "other:count" })).value, 1);
   assert((await request("manifest", undefined, auth)).queries.length > 0);
   assert((await request("logs", undefined, auth)).logs.length > 0);
+  const uploaded = await request("action", { path: "workers:upload" });
+  const raw = JSON.stringify({ id: uploaded.value });
+  const webhook = (body) =>
+    mf.dispatchFetch(api + "/v1/projects/" + slug + "/http/stripe", {
+      method: "POST",
+      headers: { "stripe-signature": createHmac("sha256", secret).update(raw).digest("base64") },
+      body,
+    });
+  assert.equal((await webhook(raw + " ")).status, 403);
+  const accepted = await webhook(raw);
+  assert.equal(accepted.status, 202, await accepted.text());
+  for (let i = 0; i < 50; i++) {
+    if (effects.length === 2 && handoffs.length) break;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  const background = (await request("logs", undefined, auth)).logs.filter((x) =>
+    ["queue", "workflow"].includes(x.kind),
+  );
+  assert.deepEqual(effects, ["document", "summary of document"], JSON.stringify(background));
+  assert.equal(background.filter((x) => x.kind === "queue" && x.status === "success").length, 1);
+  assert.equal(handoffs.length, 1);
+  assert.match(handoffs[0].hub, /^shard-[0-3]$/);
+  assert.equal(handoffs[0].queue, "search");
+  assert.equal(handoffs[0].messages[0].body.body.id, uploaded.value);
+  assert.equal(handoffs[0].messages[0].body.key.length, 64);
+  const traceId = accepted.headers.get("x-andromedus-trace");
+  assert(traceId);
+  const related = await server.fn.logs({traceId,linked:true});
+  assert.deepEqual(new Set(related.map(log=>log.kind)),new Set(["httpRouter","queue","workflow"]));
+  assert.equal(related.filter(log=>log.kind==="httpRouter").length,1);
   const noStoreVersion = randomUUID();
   const withoutStore = {
     ...deployment,
@@ -268,6 +384,14 @@ try {
   await request("deploy", { ...withoutStore, env: null }, auth, 400);
   await request("deploy", withoutStore, auth);
   assert.equal(await server.fn.query("other:secret"), secret);
+  const versions = await request("release", undefined, auth);
+  assert.equal(versions.previous.compatible, true);
+  assert.deepEqual(versions.keys, ["PRIVATE"]);
+  await request("rollback", { expectedRelease: randomUUID() }, auth, 409);
+  const reverted = await request("rollback", { expectedRelease: versions.release }, auth);
+  assert.equal(reverted.version, deployment.version);
+  await request("rollback", { expectedRelease: versions.release }, auth, 409);
+  await request("rollback", { expectedRelease: reverted.release }, auth);
   // Competing publishers have both finished staging against the same version.
   const next = randomUUID();
   const updated = {
@@ -278,6 +402,7 @@ try {
     env: {},
   };
   await request("deploy", updated, auth);
+  assert.equal((await request("release", undefined, auth)).previous, null);
   const competingVersion = randomUUID();
   await request(
     "deploy",

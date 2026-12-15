@@ -1,6 +1,8 @@
 // This module is bundled with the application, never run in the platform Worker.
 // Database access is a per-invocation RPC capability, revoked when the handler settles.
+import { hostedServices, runHandler } from "./hosted-handlers.js";
 import {
+  readSnapshot,
   createIndexRangeBuilder,
   createSearchQueryBuilder,
   createFilterBuilder,
@@ -174,10 +176,10 @@ function storageContext(storage: Database, kind: FunctionKind) {
 }
 
 export async function runHosted(
-  handlers: Map<string, RegisteredFunction>,
+  handlers: Map<string, RegisteredFunction | import("./functions.js").HttpRouter | import("./functions.js").RegisteredWorkflow | import("./functions.js").RegisteredQueue>,
   schema: SchemaDefinition<any> | null,
   input: {
-    kind: FunctionKind;
+    kind: FunctionKind | "httpRouter" | "queue" | "workflow";
     path: string;
     args: unknown;
     user: LiveUser | null;
@@ -194,7 +196,7 @@ export async function runHosted(
       return input.user;
     },
   };
-  async function execute(kind: FunctionKind, path: string, args: unknown, depth: number): Promise<unknown> {
+  async function execute(kind: typeof input.kind, path: string, args: unknown, depth: number): Promise<unknown> {
     if (depth > 8) throw new Error("Nested function limit exceeded.");
     const fn = handlers.get(path);
     if (!fn || fn.kind !== kind || (depth === 0 && !input.server && fn.visibility !== "public")) {
@@ -204,8 +206,10 @@ export async function runHosted(
       (target: FunctionKind) =>
       (ref: Parameters<typeof getFunctionPath>[0], values: unknown = {}) =>
         execute(target, getFunctionPath(ref), values, depth + 1);
+    const special = kind === "httpRouter" || kind === "queue" || kind === "workflow";
+    const services = kind === "query" ? {} : hostedServices(storage);
     const ctx =
-      kind === "action"
+      kind === "action" || special
         ? {
             auth,
             env: input.env,
@@ -217,10 +221,16 @@ export async function runHosted(
             },
           }
         : { auth, env: input.env, db: databaseContext(database, schema, kind === "mutation") };
+    const context = { ...ctx, ...services, storage: storageContext(storage, special ? "action" : kind) };
+    if (fn.kind === "queue" || fn.kind === "workflow" || fn.kind === "httpRouter")
+      return runHandler(fn, context, args as Document, storage);
     const parsed = await validateArgs(fn.argsValidator as any, args);
-    const value = await fn.handler({ ...ctx, storage: storageContext(storage, kind) }, parsed);
+    const value = await fn.handler(context, parsed);
     return validateReturn(fn.returnsValidator as any, value);
   }
-  const value = await execute(input.kind, input.path, input.args, 0);
+  const value =
+    input.kind === "query" && input.path === "@snapshot"
+      ? await readSnapshot(input.args, (path, args) => execute("query", path, args, 0))
+      : await execute(input.kind, input.path, input.args, 0);
   return JSON.stringify({ value: value ?? null });
 }

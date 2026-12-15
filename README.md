@@ -15,7 +15,11 @@ Andromedus delivers typed backend-as-code functions (`schema.ts`, queries, trans
 
 ## Share a working app
 
-For server rendering, webhooks or public video, follow the
+For the unreleased source build, see [Hosted applications and recovery](./sdk/HOSTED.md).
+It covers signed webhook handlers, scheduled work, ordered workflow steps, grouped reads,
+provider permissions and the local Mossbell trial.
+
+For server rendering, unrestricted HTTP response formats or public video, follow the
 [Durango Cloud Worker quickstart](./sdk/README.md#deploy-a-worker-with-public-media).
 
 ```sh

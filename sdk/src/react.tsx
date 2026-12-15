@@ -35,7 +35,7 @@ import {
   type PresenceHandle,
 } from "./client.js";
 import {
-  getFunctionPath,
+  getFunctionPath, snapshotQuery, type SnapshotRefs, type SnapshotArgs, type SnapshotResult,
   isFunctionReference,
   type FunctionArgs,
   type FunctionReference,
@@ -518,6 +518,14 @@ function useCacheScope(client: DurangoLiveClient) {
   return useSyncExternalStore(client.onCacheScope, client.getCacheScope, client.getCacheScope);
 }
 
+/** One request, read set, and cache entry for a coherent group of public queries. */
+export function useLiveSnapshot<R extends SnapshotRefs>(
+  refs:R, args: SnapshotArgs<R>, options?:UseTypedLiveQueryOptions<SnapshotResult<R>>,
+) {
+  const [ref,input] = snapshotQuery(refs,args);
+  return useLiveQuery(ref,input,options);
+}
+
 export interface UseTypedLiveQueryOptions<TData = unknown>
   extends Omit<
       UseQueryOptions<TData, AndromedusError, TData, QueryKey>,
@@ -583,6 +591,7 @@ export function useLiveQuery(
     [scope, fnPath, serializedArgs],
   );
 
+  const subscription = useMemo(() => isFnMode ? globalThis.crypto?.randomUUID?.() : undefined, [isFnMode, fnQueryKey]);
   const legacyHash = isFnMode ? "" : hashKey(legacyOptions!.queryKey);
   const effectiveQueryKey: QueryKey = useMemo(() => isFnMode ? fnQueryKey : legacyOptions!.queryKey, [fnQueryKey, isFnMode, legacyHash]);
   const enabled = isFnMode
@@ -618,7 +627,7 @@ export function useLiveQuery(
       enabled,
       queryFn: async ({ signal }) => {
         if (client.getCacheScope() !== scope) throw new AndromedusError("unauthorized", "Session changed.");
-        const res = await client.queryWithMeta(firstArg, fnArgs as any, { signal }).catch(error => {
+        const res = await client.queryWithMeta(firstArg, fnArgs as any, { signal, subscription }).catch(error => {
           if (error?.status === 401 || error?.status === 403) cache?.clear();
           throw error;
         });

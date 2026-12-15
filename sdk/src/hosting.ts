@@ -15,6 +15,8 @@ export interface Release {
   url: string;
   release: string | null;
   previous: string | null;
+  backendVersion?: string;
+  previousBackendVersion?: string;
   expiresAt: string | null;
 }
 
@@ -129,6 +131,10 @@ export async function stageAssets(fetchFn: FetchLike, baseUrl: string, key: stri
       await callEdge(fetchFn, baseUrl, key, "/hosting/upload/" + encodeURIComponent(prepare.uploadId) + "/" + hash, bytes);
     }
   }));
-  return () => callEdge<Release>(fetchFn, baseUrl, key, "/hosting/publish", { uploadId: prepare.uploadId });
+  return (backendVersion?: string) =>
+    callEdge<Release>(fetchFn, baseUrl, key, "/hosting/publish", {
+      uploadId: prepare.uploadId,
+      backendVersion,
+    });
 }
 

@@ -91,6 +91,9 @@ export interface LiveEnv {
   LIVE_DISABLE_ANONYMOUS_PREVIEWS?: string;
   LIVE_DISABLE_HOSTED_FUNCTIONS?: string;
   FUNCTION_LOADER?: WorkerLoader;
+  LIVE_PROVIDER?: Fetcher;
+  LIVE_GRANTS?: string;
+  LIVE_PROVIDER_ACCOUNTS?: string;
   LIVE_HUB: DurableObjectNamespace;
   LIVE_HOSTING?: DurableObjectNamespace;
   STORAGE_BUCKET?: R2Bucket;
@@ -327,7 +330,7 @@ export type WorkflowStatus =
   | "errored"
   | "terminated";
 
-export type WorkflowStepKind = "do" | "sleep" | "sleepUntil" | "waitForEvent" | "external";
+export type WorkflowStepKind = "shard" | "do" | "sleep" | "sleepUntil" | "waitForEvent" | "external";
 export type WorkflowStepStatus =
   | "running"
   | "retrying"

@@ -599,6 +599,7 @@ const GET_SCHEMA_MANIFEST_ROUTES = new Set([
 ]);
 
 const INTERNAL_DASHBOARD_GET_EXACT = new Set([
+  "/fn/release",
   "/obs/analytics",
   "/stats",
   "/schema",
@@ -617,6 +618,7 @@ const INTERNAL_DASHBOARD_GET_EXACT = new Set([
 ]);
 
 const INTERNAL_DASHBOARD_POST_EXACT = new Set([
+  "/fn/rollback", "/fn/query", "/fn/mutation", "/fn/action", "/jobs/retry",
   "/schema/apply",
   "/manifest",
   "/snapshots/create",
@@ -791,6 +793,12 @@ async function handleInternalProjectProxy(
     );
   }
 
+  if (subpath.startsWith("/fn/") && request.method === "POST") {
+    if (functionsDisabled(env) || previewsDisabled(env, project))
+      return jsonWithCors({ error: "unavailable", message: "Hosted execution disabled." }, 503);
+    const limited = enforceProjectRateLimit(project, Date.now(), new Headers());
+    if (limited) return limited;
+  }
   const secretHeaders = { [INTERNAL_SECRET_AUTHED_HEADER]: "1" };
 
   try {
@@ -810,6 +818,15 @@ async function handleInternalProjectProxy(
       const explicitShardKey =
         url.searchParams.get("shardKey") ?? (typeof body.shardKey === "string" ? body.shardKey : undefined);
       const hub = resolveInternalDashboardHub(subpath, url, body, project);
+      if (["/fn/query", "/fn/mutation", "/fn/action"].includes(subpath)) {
+        if (hub !== "global") throw new LiveError("invalid", "Select the global hub.");
+        return await forwardRpc(env, project, hub, "POST", "/__live" + subpath, {
+          call: { path: body.path, args: body.args, expectedVersion: body.expectedVersion },
+          user: null,
+          server: false,
+          baseUrl: url.origin + "/v1/projects/" + encodeURIComponent(project.slug),
+        });
+      }
       const payload =
         /^\/storage\/files\/[^/]+\/url$/.test(subpath) && typeof body.baseUrl !== "string"
           ? { ...body, baseUrl: `${url.origin}/v1/projects/${encodeURIComponent(project.slug)}` }
@@ -1124,7 +1141,11 @@ export async function handleWorkerFetch(
   }
 
   // Keep deletion, revocation and diagnostics available during an incident.
-  const runsCode = request.method === "POST" && ["/fn/deploy", "/fn/query", "/fn/mutation", "/fn/action"].includes(route.subpath);
+  const httpRoute = route.subpath.startsWith("/http/");
+  const runsCode =
+    httpRoute ||
+    (request.method === "POST" &&
+      ["/fn/deploy", "/fn/rollback", "/fn/query", "/fn/mutation", "/fn/action"].includes(route.subpath));
   if ((runsCode && functionsDisabled(env)) || (previewsDisabled(env, project) &&
       (runsCode || (route.subpath.startsWith("/hosting/") && route.subpath !== "/hosting/delete")))) {
     return jsonWithCors({ error: "unavailable", message: "Hosting or execution temporarily disabled." }, 503, corsHeaders);
@@ -1271,7 +1292,14 @@ export async function handleWorkerFetch(
   if (previewId !== null && (!matchedServerKey || previewId !== project.id || !project.isAnonymous)) {
     return jsonWithCors({ error: "conflict", message: "Preview identity changed or project claimed." }, 409, corsHeaders);
   }
-  const verifyTarget = matchedServerKey && !hostingUpload && (cachedSandbox || previewId !== null || hosting || route.subpath === "/fn/deploy");
+  const verifyTarget =
+    matchedServerKey &&
+    !hostingUpload &&
+    (cachedSandbox ||
+      previewId !== null ||
+      hosting ||
+      route.subpath === "/fn/deploy" ||
+      route.subpath === "/fn/rollback");
   if (verifyTarget) {
     // Throttle before control-plane I/O, including requests with a stale key.
     const limited = enforceProjectRateLimit(project, now(), corsHeaders);
@@ -1294,6 +1322,32 @@ export async function handleWorkerFetch(
   }
 
   try {
+    // Unauthenticated webhook surface. Never forward cookies, API keys, JWTs,
+    // platform headers, or tenant-supplied active content on the API origin.
+    if (httpRoute && ["POST","GET","PUT","PATCH","DELETE"].includes(request.method)) {
+      const limited = enforceProjectRateLimit(project, now(), corsHeaders);
+      if (limited) return limited;
+      const headers: Record<string,string> = {};
+      for (const key of ["content-type","stripe-signature","webhook-id","webhook-timestamp","webhook-signature","x-hub-signature-256"]) {
+        const value = request.headers.get(key);
+        if (value) headers[key] = value;
+      }
+      const args = { method:request.method, headers, url:url.origin + route.subpath.slice(5) + url.search,
+        body: request.method === "GET" ? undefined : await readBoundedText(request, project.limits.maxPayloadBytes) };
+      const res = await forwardRpc(env, project, "global", "POST", "/__live/fn/httpRouter",
+        { call:{path:"@http", args}, user:null, server:false, baseUrl:projectBaseUrl(url, route, project) });
+      if (!res.ok) return attachCorsToResponse(res, corsHeaders);
+      const {value,traceId} = await res.json<{value:{status:number;body:string;type?:string};traceId:string}>();
+      if (!value || !Number.isInteger(value.status) || value.status < 200 || value.status > 599 || typeof value.body !== "string")
+        throw new LiveError("invalid","Invalid HTTP handler response.");
+      return attachCorsToResponse(new Response([204,205,304].includes(value.status) ? null : value.body, {
+        status:value.status, headers:{
+          "content-type": /^application\/json(?:;|$)/i.test(value.type ?? "") ? "application/json" : "text/plain; charset=utf-8",
+          "cache-control":"no-store", "x-content-type-options":"nosniff", "content-security-policy":"default-src 'none'; sandbox",
+          "x-andromedus-trace":traceId,
+        },
+      }), corsHeaders);
+    }
     // Only the router decides caller identity and visibility. Do not forward
     // client-supplied identity headers or arbitrary routing fields to a hub.
     if (request.method === "POST" && ["/fn/query", "/fn/mutation", "/fn/action"].includes(route.subpath)) {
@@ -1547,15 +1601,23 @@ export async function handleWorkerFetch(
   const maxJsonBytes = maxJsonBytesForProject(project);
 
   try {
-    if (request.method === "POST" && route.subpath === "/fn/deploy") {
+    if (request.method === "POST" && ["/fn/deploy", "/fn/rollback"].includes(route.subpath)) {
       const payload = await readOptionalJsonObject(request, 2 * 1024 * 1024);
-      const res = await forwardRpc(env, project, "global", "POST", "/__live/fn/deploy", payload,
-        { [INTERNAL_SECRET_AUTHED_HEADER]: "1" });
+      const res = await forwardRpc(env, project, "global", "POST", "/__live" + route.subpath, payload, {
+        [INTERNAL_SECRET_AUTHED_HEADER]: "1",
+      });
       return attachCorsToResponse(res, corsHeaders);
     }
-    if (request.method === "GET" && ["/fn/logs", "/fn/manifest"].includes(route.subpath)) {
-      const res = await forwardRpc(env, project, "global", "GET", "/__live" + route.subpath + url.search, undefined,
-        { [INTERNAL_SECRET_AUTHED_HEADER]: "1" });
+    if (request.method === "GET" && ["/fn/logs", "/fn/manifest", "/fn/release"].includes(route.subpath)) {
+      const res = await forwardRpc(
+        env,
+        project,
+        "global",
+        "GET",
+        "/__live" + route.subpath + url.search,
+        undefined,
+        { [INTERNAL_SECRET_AUTHED_HEADER]: "1" },
+      );
       return attachCorsToResponse(res, corsHeaders);
     }
     if (hosting) {

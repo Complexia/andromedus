@@ -205,3 +205,42 @@ test("claim needs a separate owner key and never trusts project-provided credent
   expect(output.join(" ")).not.toContain(key);
   expect(readFileSync(file, "utf8")).not.toContain(key);
 });
+
+test("named environments use independent secret stores and never fall back to the default project", async () => {
+  const { cwd, run, env, output, calls } = fixture();
+  env.MAIL_TOKEN = crypto.randomUUID();
+  expect(await run("env", "set", "MAIL", "--from-env", "MAIL_TOKEN", "--environment", "dev")).toBe(0);
+  expect(output.join(" ")).not.toContain(env.MAIL_TOKEN);
+  expect(statSync(join(cwd, ".andromedus/env.dev.json")).mode & 0o777).toEqual(0o600);
+  expect(await run("env", "list", "--environment", "prod")).toBe(0);
+  expect(JSON.parse(output.at(-1)!).keys).toEqual([]);
+  expect(await run("doctor", "--environment", "prod")).toBe(1);
+  expect(JSON.parse(output.at(-1)!)).toMatchObject({ ok: false, code: "check_credentials" });
+  expect(await run("deploy", "--environment", "dev", "--preview", "branch")).toBe(1);
+  expect(calls).toEqual([]);
+});
+
+test("a paired rollback refuses mismatched releases before sending a write", async () => {
+  const { cwd, env } = fixture();
+  let writes = 0;
+  let result = "";
+  expect(
+    await runCli(["release", "rollback", "--app", "--confirm", "active", "--json"], {
+      cwd,
+      env,
+      stdout: (s) => {
+        result = s;
+      },
+      fetch: async (url, init) => {
+        if (init?.method !== "GET") writes++;
+        return Response.json(
+          String(url).endsWith("/fn/release")
+            ? { version: "current", release: "active", previous: { version: "last", compatible: true } }
+            : { previous: "previous", backendVersion: "current", previousBackendVersion: "unrelated" },
+        );
+      },
+    }),
+  ).toBe(1);
+  expect(JSON.parse(result).message).toContain("not paired");
+  expect(writes).toBe(0);
+});

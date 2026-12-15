@@ -17,7 +17,7 @@ import {
   useLiveEvent,
   useLiveMutation,
   useLivePaginatedQuery,
-  useLiveQuery,
+  useLiveQuery, useLiveSnapshot,
   useLiveStatus,
   usePresence,
   type ClientFetchLike,
@@ -1900,4 +1900,74 @@ test("Google can ask for email confirmation with standalone email sign-in off", 
   expect(submitted).toEqual({ email, otp: "123456", purpose: "social", challenge });
   expect(container.textContent).toContain("Taylor");
   expect(container.textContent).not.toContain("Confirm your email");
+});
+
+test("one snapshot observer replaces balance, history and summary together on replay", async () => {
+  const container = setupDom();
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
+  const seen = new Set<string>();
+  let revision = 0;
+  const client = new AndromedusClient({
+    url: "https://api.andromedus.dev",
+    project: "demo",
+    WebSocket: MockReactWebSocket,
+    pingIntervalMs: 0,
+    idleCloseMs: 0,
+    fetch: async (_, init) => {
+      const payload = JSON.parse(String(init?.body));
+      expect(payload.path).toBe("@snapshot");
+      expect(payload.args.calls.map((c: { path: string }) => c.path)).toEqual([
+        "app:balance",
+        "app:history",
+        "app:summary",
+      ]);
+      revision++;
+      return Response.json({
+        value: { balance: revision, history: [revision], summary: revision },
+        tables: ["accounts", "entries"],
+        tableSeq: { accounts: revision, entries: revision },
+      });
+    },
+  });
+  function View() {
+    const { data } = useLiveSnapshot(
+      {
+        balance: anyApi.app.balance,
+        history: makeFunctionReference<"query", {}, number[]>("app:history"),
+        summary: anyApi.app.summary,
+      },
+      { balance: {}, history: {}, summary: {} },
+      { client },
+    );
+    if (data) seen.add([data.balance, data.history[0], data.summary].join("/"));
+    return null;
+  }
+  activeRoot = createRoot(container);
+  await act(async () => {
+    activeRoot!.render(
+      <QueryClientProvider client={qc}>
+        <View />
+      </QueryClientProvider>,
+    );
+    await flushUpdates();
+  });
+  const ws = MockReactWebSocket.instances[0]!;
+  await act(async () => {
+    ws.simulateOpen();
+    await flushUpdates();
+  });
+  await act(async () => {
+    ws.simulateServerMessage({
+      type: "event",
+      topic: "__fn:dirty:entries",
+      seq: 2,
+      kind: "invalidate",
+      event: "invalidate",
+      payload: { commitSeq: 42, tables: ["accounts", "entries"] },
+      ts: Date.now(),
+    });
+    await flushUpdates();
+  });
+  await act(flushUpdates);
+  expect([...seen]).toEqual(["1/1/1", "2/2/2"]);
 });

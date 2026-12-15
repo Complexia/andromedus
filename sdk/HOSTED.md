@@ -1,0 +1,230 @@
+# Hosted applications and recovery
+
+This guide describes the 15 December 2026 source tree. Use matching builds of the SDK,
+CLI and Worker. The published 0.7.0 package predates these additions. No release is
+required to run the local trials below.
+
+## From a blank folder to a claimed application
+
+With a matching CLI on PATH, use a fresh branch and synthetic data.
+
+```sh
+andromedus create mossbell --auth guest --json
+cd mossbell
+npm install
+npx andromedus preview --branch trial --json
+npx andromedus doctor --preview trial --json
+npx andromedus trace "$TRACE_ID" --linked --preview trial --json
+npx andromedus claim --preview trial
+```
+
+Share only the preview URL. Keep claim output private. The owner follows the link
+and signs in. Check claim status again before supplying a new owner Server key through
+`ANDROMEDUS_CLAIMED_KEY`. Claim rotates server and signing credentials. Redeploy
+trusted source after claim. Review all preview data, variables and pending work first.
+
+```sh
+npx andromedus deploy --claimed trial --json
+npx andromedus doctor --claimed trial --json
+npx andromedus release inspect --app --claimed trial --json
+```
+
+Check the command exit status and JSON `ok` field. Doctor reports `healthy`, findings,
+suggested next actions and up to ten failing trace IDs from the latest 100 function logs.
+Use `--linked` to correlate parent trace IDs and enqueued work IDs in the latest
+500 hub calls. Reused application IDs can join unrelated calls. The read-only MCP tool `diagnose_preview` reports preview health without credentials.
+Missing traces can reflect retention. Use the same project for subsequent trace lookups.
+
+New starters set `deployApp: true` in `andromedus.json`. Use `deploy --backend` for
+functions alone, `deploy --app` for a combined release on older projects, and
+`deploy --dry-run` for a backend preview. Set `auth` to `guest`, `managed` or `none`.
+Guest and managed starters require managed guest sessions. Managed apps also require
+email after claim. Anonymous previews provision only guest access for these modes.
+Choosing none skips the auth requirement. It does not change project permissions.
+Storage uses available project storage by default. Declare `"storage": "r2"` to
+refuse activation without an R2 bucket. Existing project settings and provider
+credentials remain under operator control.
+
+Use distinct projects and credentials for development and production.
+For example, set `ANDROMEDUS_DEV_PROJECT`, `ANDROMEDUS_DEV_SECRET_KEY` and
+`ANDROMEDUS_DEV_PUBLISHABLE_KEY` in the shell. Set `ANDROMEDUS_DEV_URL` for a
+self-hosted edge. Replace DEV with PROD for production. Ensure these resolve to
+different projects. The CLI does not create them or enforce distinct slugs.
+
+```sh
+npx andromedus env set WEBHOOK_SECRET --from-env TEST_SIGNING_SECRET --environment dev
+npx andromedus deploy --environment dev --json
+npx andromedus doctor --environment dev --json
+```
+
+The CLI writes variable files with mode 0600. Keep the entire `.andromedus/`
+directory private. These are local plaintext files. The dev and prod stores use
+`env.dev.json` and `env.prod.json`. Each preview has a separate file and a claimed
+deploy uses its branch file. Deployment replaces hosted values if a file exists,
+including an empty object. Otherwise hosted values persist. Hosted variables live
+in private project SQLite and are visible to all deployed application code.
+Asset scanning is best effort. Build only trusted code and never expose secrets
+through frontend variables.
+
+## Hosted handlers
+
+See [the runnable SaaS example](../runtime/scripts/smoke-functions.mjs) for a
+complete bundle. Export a default `httpRouter()` from `http.ts` and a default
+`cronJobs()` from `crons.ts`. Use named queue and workflow exports.
+
+```ts
+export const documents = defineQueue({
+  name: "documents",
+  handler: async (ctx, message) => {
+    await ctx.workflows.create("process", { params: message.body })
+  }
+})
+export const process = defineWorkflow({
+  name: "process",
+  handler: async (ctx, { id }) => {
+    const summary = await ctx.step.do("summarize", async () => {
+      const file = await ctx.storage.get(id)
+      if (!file) throw new Error("Missing document")
+      return ctx.ai.generate({
+        model: "approved-model", prompt: new TextDecoder().decode(file.bytes),
+        idempotencyKey: id
+      })
+    })
+    await ctx.step.sleep("pause", 1000)
+    return ctx.step.do("notify", () => ctx.email.send({
+      to: "trial@example.invalid", subject: "Ready", text: summary, idempotencyKey: id
+    }))
+  }
+})
+```
+
+- Public routes use `/v1/projects/<slug>/http/<route>` and GET, POST, PUT, PATCH
+  or DELETE. Verify the raw UTF-8 text, timestamp and replay ID before accepting a
+  webhook. The example uses a test HMAC and a Stripe-style header. Real providers
+  have their own signature formats. Only content-type, stripe-signature, webhook-id,
+  webhook-timestamp, webhook-signature and x-hub-signature-256 pass through.
+  No session is inferred. Responses are text or JSON with platform-controlled headers.
+- Cron targets must be deployed mutations or actions. Recurring schedules require
+  an owner project. Use `crons.daily("cleanup", {hourUTC: 3, minuteUTC: 0}, "workers:cleanup")`.
+  The runtime replaces up to 32 schedules on deployment. Use
+  `ctx.scheduler.runAfter(1000, internal.workers.cleanup, {})` for a one-shot job.
+- Await every intent. Use `ctx.queues.send("documents", {id})` and
+  `ctx.workflows.create("process", {params: {id}})`. Hosted consumers receive one
+  message at a time. Failed deliveries are retried subject to queue settings.
+  Look for `fn.documents` and `fn.process` on the global hub. Pre-claim work uses
+  `preview-fn.` and cannot run as owner work. Pending work resolves current handlers.
+  Keep handler names, argument formats and recorded step meanings compatible.
+- Use unique deterministic step names, sequential awaits and JSON results. Each
+  new step checkpoints before replay from the beginning. Keep side effects inside
+  steps. Up to 64 steps support do, sleep, sleepUntil and shard handoff. Uncaught
+  failures can end the workflow. Event waits, custom step retries, dispatchExternal,
+  arbitrary fetch, queue batching, hot state and multipart operations are outside
+  this hosted subset. Background handlers should use storage IDs, not signed links.
+- A workflow can call
+  `await ctx.step.sendToShard("index", {queue:"search", shardKey:"tenant-A", body:{id}})`.
+  This requires a claimed project with multiple shards and a configured signed queue
+  webhook. The selected shard acknowledges enqueue. Its consumer receives
+  `{key, instance, step, shardKey, body}` in the message body. Persist `key` with the
+  consumer's local writes to deduplicate retries. A remote enqueue can survive a
+  lost reply or failed local checkpoint. Reconcile failures with a compensating step.
+  There is no cross-hub commit or implied completion of remote work.
+
+## Consistency, retries and recovery
+
+Keep related tables in the global hub. For a single coherent screen use one
+`useLiveSnapshot` from `andromedus/react` or `client.querySnapshot` for a one-shot read.
+
+```ts
+const { data } = useLiveSnapshot(
+  { balance: api.accounts.balance, history: api.accounts.history, summary: api.accounts.summary },
+  { balance: { id }, history: { id }, summary: { id } }
+)
+```
+
+Up to 16 queries share one read set, replay positions and cache entry. A conflicting
+read retries the group. Separate hooks, external storage and other hubs have independent
+timelines. A cached snapshot can be stale during reconnect. Refetch when replay expires.
+Apply optimistic changes to the whole view if multiple fields must change together.
+
+Persist a random operation ID **before** sending
+`client.mutationWithId(operationId, api.tasks.create, args)`. Reuse the same ID,
+verified identity, path and arguments after a dropped response, including across tabs.
+Within 24 hours a matching receipt returns the committed result. Different arguments
+or paths conflict. Unauthenticated callers share one scope. Reconcile with application
+data after expiry or restore before resubmitting. The explicit-ID method does not
+create a persistent local journal by itself.
+
+The hub commits row writes, change log, invalidations, receipt and local scheduling
+intents together. A failed transaction schedules nothing. Alarm registration follows
+commit and a cold start repairs missing alarms. Database conflicts can retry up to
+three times. A deploy during execution can return conflict. Retry a mutation with
+the same ID. External calls, file writes and remote enqueue can survive failure.
+Use durable deduplication for external effects even when sending a provider key.
+
+## Release inspection
+
+The CLI prepares frontend assets before activating the schema, backend code,
+environment and schedules together in SQLite. The frontend then switches separately.
+The frontend can still be old after activation, a seed failure or a network error.
+Use backward-compatible schemas, inspect both versions and retry from trusted source.
+
+```sh
+npx andromedus release inspect --app --environment dev --json
+# Only after checking both releases and approving the change
+npx andromedus release rollback --app --environment dev --confirm "$ACTIVE_BACKEND_RELEASE"
+```
+
+Use `backend.release` from inspection. One previous backend is retained across
+distinct versions with unchanged variables and ownership class. Rollback checks
+the table definitions and revalidates the bundle and bindings. It cannot prove
+application-level compatibility. Paired rollback checks both recorded backend
+versions and switches the backend first. If the frontend switch fails, inspect
+both again. Without `--app`, only the backend changes. Data, files, in-flight
+effects and queued work are preserved. Take separate data snapshots when needed.
+Reissue provider grants for the new release.
+
+## Provider configuration for operators
+
+No provider calls are enabled by default. Anonymous deployments, queries and
+mutations cannot call providers. The parent Worker accepts `LIVE_GRANTS` as JSON.
+
+```json
+[{"project":"project-id","release":"opaque-release-id","path":"workers:process",
+  "payer":"approved-account","models":["approved-model"],"email":true,
+  "dailyCents":100,"subjectCents":20,"maxCents":5}]
+```
+
+Each attempt reserves maxCents before dispatch against UTC daily project and
+subject counters, including failed attempts. Use the same project and subject
+limits on all grants for a project. Background calls share the null subject.
+A release loses access on redeploy. The operator must verify payer consent,
+enforce hard service quotas and choose conservative upper bounds. Reservations
+measure an upper-bound allowance. They do not settle invoices.
+
+Supply either a trusted `LIVE_PROVIDER` service binding or the Worker **secret**
+`LIVE_PROVIDER_ACCOUNTS` with a JSON array of project and payer records.
+The service binding takes precedence. It receives POST /ai or /email with project,
+release, path, subject, operation, input, payer and maxCents and returns
+`{"value":"..."}`. Enforce pricing, recipient policy and deduplication in the adapter.
+
+For direct accounts match `project` and `payer`. Set `durango` with key, model and
+ceilingCents or `futuremail` with key, verified from, recipients array and
+ceilingCents. Use dedicated capped credentials. The built-in clients pin destinations,
+disable redirects and send a stable idempotency header. The chat request caps output
+at 512 tokens. Recheck the configured worst-case charge before enabling a model.
+Provider acceptance of the header and actual costs require separate verification.
+App code never receives account credentials.
+
+## Reproduce locally
+
+Install dependencies in sdk and runtime with Bun. From the source root run
+
+```sh
+(cd sdk && bun run build)
+(cd runtime && node scripts/smoke-functions.mjs && node scripts/mossbell.mjs)
+```
+
+The first trial uses local workerd, a test provider and a local queue receiver.
+The second installs starter dependencies, builds with Vite, simulates provisioning
+and claim and exercises preview, diagnostics, owner redeploy and paired rollback.
+Neither trial calls live billing, publishes packages or changes a live project.

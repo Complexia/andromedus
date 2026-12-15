@@ -5,23 +5,29 @@ import type { BackendManifest } from "./dev-functions.js";
 
 /** Build the hosted entrypoint in the user's project. No env values or source maps are embedded. */
 export async function bundleFunctions(functionsDir: string, manifest: BackendManifest): Promise<string> {
-  if (manifest.httpRoutes.length || manifest.crons.length || manifest.queues.length || manifest.workflows.length) {
-    throw new Error(
-      "Hosted bundles currently support queries, mutations and actions only. HTTP routes, crons, queues and workflows cannot be deployed as handlers yet.",
-    );
-  }
   const { build } = await import("esbuild");
-  const { modules, schemaFile } = discoverFunctionFiles(functionsDir);
-  const entries = [...manifest.queries, ...manifest.mutations, ...manifest.actions];
+  const { modules, schemaFile, httpFile } = discoverFunctionFiles(functionsDir);
+  const entries = [
+    ...manifest.queries,
+    ...manifest.mutations,
+    ...manifest.actions,
+    ...manifest.queues,
+    ...manifest.workflows,
+  ];
   const imports: string[] = [];
   const registry: string[] = [];
   const quote = JSON.stringify;
   for (const entry of entries) {
-    const module = modules.find((m) => m.modulePath === entry.module);
-    if (!module) throw new Error(`Function module missing: ${entry.module}`);
+    const [modulePath, exportName] = entry.path.split(":");
+    const module = modules.find((m) => m.modulePath === modulePath);
+    if (!module) throw new Error(`Function module missing: ${modulePath}`);
     const alias = "handler" + registry.length;
-    imports.push(`import { ${quote(entry.name)} as ${alias} } from ${quote("./" + module.relPath)};`);
+    imports.push(`import { ${quote(exportName)} as ${alias} } from ${quote("./" + module.relPath)};`);
     registry.push(`[${quote(entry.path)}, ${alias}]`);
+  }
+  if (httpFile && manifest.httpRoutes.length) {
+    imports.push(`import router from ${quote("./" + httpFile)};`);
+    registry.push('["@http", router]');
   }
   const extension = import.meta.url.endsWith(".ts") ? ".ts" : ".js";
   const sdkFile = (file: string) => fileURLToPath(new URL("./" + file + extension, import.meta.url));

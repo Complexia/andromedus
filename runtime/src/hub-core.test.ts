@@ -2035,3 +2035,216 @@ describe("durable hosted budgets", () => {
     expect((await h.core.storageGetFile(args)).metadata.sizeBytes).toBe(2);
   });
 });
+
+test("hosted schedules commit with writes and receipts, survive restart and a lost ACK, and abort on quota", async () => {
+  const sql = createSqliteBackend();
+  let deliveries = 0;
+  const functionLoader = {
+    get: () => ({
+      getEntrypoint: () => ({
+        describe: async () =>
+          JSON.stringify([
+            ["app:add", "mutation", "public"],
+            ["app:send", "action", "internal"],
+          ]),
+        run: async (
+          input: { kind: string },
+          db: (s: string) => string,
+          service: (s: string) => Promise<string>,
+        ) => {
+          if (input.kind === "action") {
+            deliveries++;
+            return '{"value":true}';
+          }
+          db(JSON.stringify({ op: "insert", table: "tasks", value: { title: "once" } }));
+          const job = await service(JSON.stringify({ op: "schedule", name: "app:send", runAt: 1, args: {} }));
+          return JSON.stringify({ value: JSON.parse(job).id });
+        },
+      }),
+    }),
+  } as unknown as WorkerLoader;
+  let h = createHarness({ sql, functionLoader });
+  const call = (route: string, body: unknown) =>
+    h.core.handleRpc(
+      new Request("https://test.invalid/__live/fn/" + route, {
+        method: "POST",
+        headers: { [INTERNAL_SECRET_AUTHED_HEADER]: "1" },
+        body: JSON.stringify(body),
+      }),
+    );
+  const deploy = await call("deploy", {
+    version: "v",
+    bundle: "bundle",
+    manifest: {
+      queries: [],
+      mutations: [{ kind: "mutation", visibility: "public", path: "app:add" }],
+      actions: [{ kind: "action", visibility: "internal", path: "app:send" }],
+    },
+    schema: {
+      snapshot: {
+        version: 1,
+        tables: [
+          {
+            name: "tasks",
+            indexes: [],
+            columns: [{ name: "title", sqlType: "TEXT", optional: false, nullable: false }],
+          },
+        ],
+      },
+    },
+  });
+  expect(deploy.status).toBe(200);
+  const write = () =>
+    call("mutation", { call: { path: "app:add", idempotencyKey: "edit-1" }, user: { id: "alice" } });
+  const quota = h.core.getLimits().maxPendingJobs;
+  h.core.getLimits().maxPendingJobs = 0;
+  expect((await write()).status).toBe(429);
+  expect(sql.exec("SELECT * FROM tasks")).toEqual([]);
+  expect(h.core.listJobs()).toEqual([]);
+  h.core.getLimits().maxPendingJobs = quota;
+  await write(); // Drop the response before the device can acknowledge it.
+  expect(h.getAlarmAt()).toBe(h.getNow());
+  h = createHarness({ sql, functionLoader });
+  const replay = await (await write()).json<{ value: string; deduplicated: boolean }>();
+  expect(replay.deduplicated).toBe(true);
+  expect(h.core.listJobs().map((j) => j.id)).toEqual([replay.value]);
+  expect(sql.exec("SELECT title FROM tasks")).toEqual([{ title: "once" }]);
+  await h.core.runAlarm();
+  expect(deliveries).toBe(1);
+  expect(h.core.getJob(replay.value)?.status).toBe("completed");
+  h.advance(86400001);
+  expect((await write()).status).toBe(200);
+  expect(sql.exec("SELECT title FROM tasks")).toHaveLength(2);
+});
+
+test("console explains validated reads and retries only failed jobs", async () => {
+  const h = createHarness();
+  h.core.applySchema({ version: 1, tables: [{ name: "tasks", indexes: [], columns: [] }] });
+  const plan = await h.core.runObsAction({
+    mode: "sql_plan",
+    sql: "SELECT * FROM tasks WHERE _id=?",
+    params: ["42"],
+  });
+  expect(JSON.stringify(plan.result)).toContain("SEARCH");
+  await expect(h.core.runObsAction({ mode: "sql_plan", sql: "DELETE FROM tasks" })).rejects.toThrow();
+  await expect(
+    h.core.runObsAction({ mode: "sql_plan", sql: "SELECT * FROM _live_fn_code" }),
+  ).rejects.toThrow();
+  const { id } = await h.core.scheduleJob({ name: "fail", maxAttempts: 1 });
+  await h.core.runAlarm();
+  const retry = () =>
+    h.core.handleRpc(
+      new Request("https://test.invalid/__live/jobs/retry", {
+        method: "POST",
+        headers: { [INTERNAL_SECRET_AUTHED_HEADER]: "1" },
+        body: JSON.stringify({ id }),
+      }),
+    );
+  expect((await retry()).status).toBe(200);
+  expect((await retry()).status).toBe(409);
+  expect(h.core.getJob(id)?.status).toBe("scheduled");
+});
+
+test("nightly cleanup fires at the UTC boundary and the next deployment removes it", async () => {
+  const calls: string[] = [];
+  const functionLoader = {
+    get: () => ({
+      getEntrypoint: () => ({
+        describe: async () => JSON.stringify([["tasks:cleanup", "mutation", "internal"]]),
+        run: async (input: { path: string }) => {
+          calls.push(input.path);
+          return '{"value":null}';
+        },
+      }),
+    }),
+  } as unknown as WorkerLoader;
+  const nowStart = Date.UTC(2026, 11, 15, 2, 59, 59);
+  const h = createHarness({ functionLoader, nowStart });
+  const deploy = (version: string, crons: unknown[], bindings?: unknown) =>
+    h.core.handleRpc(
+      new Request("https://test.invalid/__live/fn/deploy", {
+        method: "POST",
+        headers: { [INTERNAL_SECRET_AUTHED_HEADER]: "1" },
+        body: JSON.stringify({
+          version,
+          bundle: "code",
+          manifest: {
+            queries: [],
+            actions: [],
+            crons,
+            bindings,
+            mutations: [{ kind: "mutation", visibility: "internal", path: "tasks:cleanup" }],
+          },
+        }),
+      }),
+    );
+  const schedule = {
+    name: "nightly",
+    functionPath: "tasks:cleanup",
+    args: {},
+    schedule: { type: "cron", expression: "0 3 * * *" },
+  };
+  expect((await deploy("1", [schedule])).status).toBe(200);
+  expect((await deploy("bad", [], { storage: "r2" })).ok).toBe(false);
+  expect((await deploy("bad", [], { auth: "guest" })).ok).toBe(false);
+  expect(h.core.getManifest().version).toBe("1");
+  expect(h.getAlarmAt()).toBe(nowStart + 1000);
+  await h.core.runAlarm();
+  expect(calls).toEqual([]);
+  h.advance(1000);
+  await h.core.runAlarm();
+  expect(calls).toEqual(["tasks:cleanup"]);
+  expect(h.getAlarmAt()).toBe(h.getNow() + 24 * 60 * 60 * 1000);
+  expect((await deploy("2", [])).status).toBe(200);
+  expect(h.core.listJobs()).toEqual([]);
+  h.core.setRuntimeContext({ ...h.core.getRuntimeContext(), isAnonymous: true });
+  expect((await deploy("3", [schedule])).ok).toBe(false);
+  expect(h.core.listJobs()).toEqual([]);
+});
+
+test("preview intents stay isolated from owner handlers across claim", async () => {
+  const h = createHarness({ isAnonymous: true });
+  await expect(h.core.queueSend({ queue: "fn.worker", body: {} })).rejects.toThrow(/access level/);
+  await expect(h.core.workflowCreate({ name: "fn.process" })).rejects.toThrow(/access level/);
+  await expect(h.core.scheduleJob({ id: "hosted-job:1", name: "work" })).rejects.toThrow(/Reserved/);
+  const { id } = await h.core.workflowCreate({ name: "preview-fn.process" });
+  h.core.setRuntimeContext({ ...h.core.getRuntimeContext(), isAnonymous: false });
+  await h.core.runAlarm();
+  expect(h.core.workflowGet(id)?.error).toContain("access level");
+});
+
+test("a write between snapshot reads retries the entire group before returning a revision", async () => {
+  let attempts = 0;
+  const tables = ["balance", "history", "summary"];
+  const functionLoader = {
+    get: () => ({
+      getEntrypoint: () => ({
+        describe: async () => "[]",
+        run: async (_input: unknown, db: (s: string) => string) => {
+          const count = (table: string) => JSON.parse(db(JSON.stringify({ op: "count", table })));
+          const balance = count("balance");
+          if (++attempts === 1) {
+            h.core.dbMutate(tables.map(table => ({
+              sql: 'INSERT INTO "' + table + '" ("_id", "_creationTime") VALUES (?,?)',
+              params: ["same-edit", 1],
+            })));
+          }
+          return JSON.stringify({ value: [balance, count("history"), count("summary")] });
+        },
+      }),
+    }),
+  } as unknown as WorkerLoader;
+  const h = createHarness({ functionLoader });
+  const call = (route: string, body: unknown) => h.core.handleRpc(
+    new Request("https://test.invalid/__live/fn/" + route, {
+      method: "POST", headers: { [INTERNAL_SECRET_AUTHED_HEADER]: "1" }, body: JSON.stringify(body),
+    }),
+  );
+  expect((await call("deploy", {
+    version: "v", bundle: "code", manifest: { queries: [], mutations: [], actions: [] },
+    schema: { snapshot: { version: 1, tables: tables.map(name => ({ name, indexes: [], columns: [] })) } },
+  })).status).toBe(200);
+  const result = await call("query", { call: { path: "@snapshot" }, user: null });
+  expect(await result.json()).toMatchObject({ value: [1, 1, 1], tables });
+  expect(attempts).toBe(2);
+});

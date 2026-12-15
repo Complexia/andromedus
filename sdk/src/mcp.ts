@@ -15,6 +15,7 @@ const NAME = /^[a-z][a-z0-9-]{0,58}$/;
 const TRACE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,95}$/;
 
 const tools: { name: string; description: string; build: boolean; args: Record<string, RegExp> }[] = [
+  { name: "diagnose_preview", description:"Inspect release health and recent failure trace IDs without reading app data.",build:false,args:{branch:BRANCH} },
   { name: "inspect_database", description: "Preview schema version and per-table counts only.", build: false, args: { branch: BRANCH } },
   { name: "get_errors", description: "Last 20 preview failures with timing and trace IDs. Excludes private payloads.", build: false, args: { branch: BRANCH } },
   { name: "trace_request", description: "Look up execution timings and query counters by preview trace ID.", build: false, args: { branch: BRANCH, id: TRACE } },
@@ -70,6 +71,14 @@ async function call(name: string, args: Record<string, string>, run: Invoke) {
     };
   };
   switch (name) {
+    case "diagnose_preview": {
+      const result = await run(["doctor","--preview",args.branch!]);
+      const sample = object(result.sample) ? result.sample : {};
+      return {healthy:result.healthy===true, schemaVersion:count(result.schemaVersion),
+        findings:Array.isArray(result.findings) ? result.findings.map(identifier).filter(Boolean) : [],
+        calls:count(sample.calls),failures:count(sample.failures),
+        traces:Array.isArray(sample.traceIds) ? sample.traceIds.map(identifier).filter(Boolean).slice(0,10) : []};
+    }
     case "inspect_database": return inspect(args.branch!);
     case "get_errors": return { logs: logs(await run(["logs", "--errors", "--limit", "20", "--preview", args.branch!])) };
     case "trace_request": return { logs: logs(await run(["trace", args.id!, "--preview", args.branch!])) };

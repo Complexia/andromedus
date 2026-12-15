@@ -28,7 +28,7 @@ import {
   createFilterBuilder,
   createIndexRangeBuilder,
   createSearchQueryBuilder,
-  getFunctionPath,
+  getFunctionPath, readSnapshot,
   isCronRegistry,
   isHttpRouter,
   isRegisteredFunction,
@@ -2265,6 +2265,8 @@ export class BackendRuntime {
       workflows: this.liveBridge.workflows,
       storage: this.buildStorageActionCtx(),
       env: { ...this.env },
+      ai: { async generate() { throw new Error("No local AI provider configured."); } },
+      email: { async send() { throw new Error("No local email provider configured."); } },
       fetch: fetchFn,
       runQuery: async (ref: FunctionReference<any, any, any, any>, args?: any) => {
         const path = getFunctionPath(ref);
@@ -2328,7 +2330,22 @@ export class BackendRuntime {
 
     try {
       const cleanPath = getFunctionPath(path);
-      fn = this.lookupFunction(cleanPath, "query", opts.allowInternal ?? false);
+      fn =
+        cleanPath === "@snapshot"
+          ? ({
+              kind: "query",
+              visibility: "public",
+              handler: (ctx: QueryCtx<any>, input: unknown) =>
+                readSnapshot(input, async (target, params) => {
+                  const child = this.lookupFunction(target, "query", opts.allowInternal ?? false);
+                  const result = await child.handler(
+                    ctx,
+                    await validateArgs(child.argsValidator as any, params),
+                  );
+                  return validateReturn(child.returnsValidator as any, result);
+                }),
+            } as RegisteredFunction<any, any, any, any>)
+          : this.lookupFunction(cleanPath, "query", opts.allowInternal ?? false);
       const args = await validateArgs(fn.argsValidator as any, rawArgs);
 
       const storageCtx = this.buildStorageActionCtx();
@@ -2806,6 +2823,9 @@ export class BackendRuntime {
     const fetchFn = this.fetchImpl;
 
     return {
+      async sendToShard() {
+        throw new Error("Shard handoff requires a hosted project with multiple shards and a signed queue webhook.");
+      },
       async do<T>(name: string, fn: () => Promise<T> | T): Promise<T> {
         const existing = devStorage.workflowGetStep(hub, instanceId, name);
         if (existing?.status === "completed") {

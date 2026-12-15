@@ -1,3 +1,4 @@
+import { linkedCalls } from "./trace-links";
 import {
   LEGACY_WEBHOOK_SIGNATURE_HEADER,
   LEGACY_WEBHOOK_TIMESTAMP_HEADER,
@@ -963,6 +964,16 @@ function buildSafeStorageDownloadHeaders(metadata: StorageFileMetadata): Headers
 
 export interface StandaloneHubCoreDeps {
   functionLoader?: WorkerLoader;
+  shard?: (
+    project: LiveHubRuntimeContext,
+    instance: string,
+    step: string,
+    queue: string,
+    shardKey: string,
+    body: unknown,
+  ) => Promise<{ id: string; hub: string; key: string }>;
+  provider?: ReturnType<typeof import("./capabilities").provider>;
+  disabled?: (project: LiveHubRuntimeContext) => boolean;
   refreshContext?: (prior: LiveHubRuntimeContext) => Promise<LiveHubRuntimeContext | null>;
   sql: LiveSql;
   sockets: LiveSocketPool;
@@ -1262,6 +1273,7 @@ export interface ObsImpersonationContext {
 }
 
 export type ObsRunActionMode =
+  | "sql_plan"
   | "sql_query"
   | "sql_mutate"
   | "search"
@@ -1340,7 +1352,7 @@ export class StandaloneLiveHubCore {
     this.storageBucket = deps.storageBucket;
     this.refreshContext = deps.refreshContext;
     this.now = deps.now ?? (() => Date.now());
-    this.fetchImpl = deps.fetchImpl ?? fetch;
+    this.fetchImpl = deps.fetchImpl ?? fetch.bind(globalThis);
     this.jobHandlers = deps.jobHandlers ?? new Map();
     this.queueHandlers = deps.queueHandlers ?? new Map();
     this.workflowHandlers = deps.workflowHandlers ?? new Map();
@@ -1349,15 +1361,45 @@ export class StandaloneLiveHubCore {
     this.hosted = new HostedFunctions({
       sql: this.sql,
       loader: deps.functionLoader,
+      anonymous: () => !!this.context.isAnonymous,
+      provider: async (request) => {
+        if (this.context.isAnonymous || !deps.provider) throw new LiveError("forbidden","No grant.");
+        return deps.provider(this.sql, request, this.now());
+      },
+      shard: (instance, {name, queue, shardKey, body}) => {
+        if (!deps.shard || this.context.hub!=="global" || this.context.isAnonymous ||
+            typeof queue !== "string" || /^(preview-)?fn\./.test(queue) ||
+            typeof shardKey !== "string" || !shardKey.trim() || shardKey.length>256 ||
+            typeof name !== "string" || this.getWorkflowRow(instance)?.status !== "running")
+          throw new LiveError("invalid","Invalid shard handoff.");
+        validateStepName(name);
+        validateQueueName(queue);
+        return deps.shard(this.context,instance,name,queue,shardKey,body);
+      },
+      stage: (request, saves, trace) => this.stageHosted(request, saves, trace),
+      checkpoint: (id, pending, startedAt) => this.checkpoint(id, pending, startedAt),
+      syncAlarm: () => this.syncAlarm(),
       charge: (kind) => chargeHub(this.sql, this.context, kind, this.now()),
       projectId: () => this.context.projectId,
       storage: (request, baseUrl, user) => this.functionStorage(request, baseUrl, user),
       manifest: () => this.getManifest().manifest,
       applySchema: (schema) => this.applySchema(schema as Parameters<typeof this.applySchema>[0]),
-      setManifest: (manifest, version) => this.setManifest(manifest, version),
+      setManifest: (manifest, version) => {
+        const requirements = manifest.bindings as {auth?:string;storage?:string} | undefined;
+        const bindings = this.hostedBindings();
+        if ((requirements?.auth === "guest" || requirements?.auth === "managed") && !bindings.guest)
+          throw new LiveError("invalid","Enable managed guest sessions for this project before deploying.");
+        if (requirements?.auth === "managed" && !this.context.isAnonymous && !bindings.email)
+          throw new LiveError("invalid","Enable managed email sign-in for this project before deploying.");
+        if (requirements?.storage === "r2" && bindings.storage !== "r2")
+          throw new LiveError("invalid","This application requires the STORAGE_BUCKET binding.");
+        this.setManifest(manifest, version);
+        this.installSchedules(manifest);
+      },
       maxPayload: () => this.context.limits.maxPayloadBytes,
       now: this.now,
       assertActive: () => {
+        if (deps.disabled?.(this.context)) throw new LiveError("unavailable", "Execution disabled.");
         if (this.isProjectExpired()) throw new LiveError("project_expired", "Project expired.");
         if (this.context.status === "suspended") throw new LiveError("project_suspended", "Project suspended.");
       },
@@ -1620,6 +1662,8 @@ export class StandaloneLiveHubCore {
         "_live_app_schema",
         "_live_app_manifest",
         "_live_fn_code",
+        "_live_fn_spend",
+        "_live_fn_history",
         "_live_fn_receipts",
         "_live_change_log",
         "_live_cdc_cursors",
@@ -3032,9 +3076,229 @@ export class StandaloneLiveHubCore {
   // Durable Alarm & Webhook dispatch helper
   // -------------------------------------------------------------------------
 
+  private scheduledTarget(path: string) {
+    const manifest = this.getManifest().manifest;
+    for (const kind of ["mutation", "action"]) {
+      const handlers = manifest?.[kind + "s"];
+      if (Array.isArray(handlers) && handlers.some((h) => h.path === path)) return { kind, path };
+    }
+    throw new LiveError("invalid", "Schedule a deployed mutation or action.");
+  }
+
+  // Preview work cannot be reinterpreted as owner work by a later deployment.
+  private get workerPrefix() {
+    return this.context.isAnonymous ? "preview-fn." : "fn.";
+  }
+
+  private checkWorkerName(name: string) {
+    if (/^(preview-)?fn\./.test(name) && !name.startsWith(this.workerPrefix))
+      throw new LiveError("forbidden", "Work belongs to a different project access level.");
+  }
+
+  private backgroundTarget(key: "queues" | "workflows", name: string) {
+    const list = this.getManifest().manifest?.[key];
+    const entry = Array.isArray(list) && list.find((h) => h.name === name);
+    if (!entry) throw new LiveError("invalid", "Missing hosted " + key + " handler.");
+    return entry as { path: string; maxRetries?: number };
+  }
+
+  private hostedBindings() {
+    const methods = this.context.authConfig.managed;
+    const signed = !!this.context.managedSigningSecret;
+    return {
+      guest: signed && methods?.guest === true,
+      email: signed && methods?.email === true && !this.context.isAnonymous,
+      storage: this.storageBucket ? "r2" : "sqlite",
+    };
+  }
+
+  private installSchedules(manifest: Record<string, unknown>) {
+    for (const key of ["queues", "workflows"]) {
+      const items = manifest[key];
+      if (Array.isArray(items))
+        for (const item of items) {
+          (key === "queues" ? validateQueueName : validateWorkflowName)(this.workerPrefix + item.name);
+        }
+    }
+    const crons = manifest.crons ?? [];
+    if (!Array.isArray(crons) || crons.length > 32)
+      throw new LiveError("invalid", "Invalid schedules (maximum 32).");
+    const names = new Set<string>();
+    for (const { name, functionPath, schedule, args } of crons) {
+      if (
+        !name ||
+        typeof name !== "string" ||
+        names.has(name) ||
+        !schedule ||
+        (schedule.type === "interval"
+          ? !Number.isSafeInteger(schedule.intervalMs) || schedule.intervalMs < MIN_EVERY_INTERVAL_MS
+          : typeof schedule.expression !== "string" || !schedule.expression.trim())
+      ) {
+        throw new LiveError("invalid", "Invalid or duplicate cron.");
+      }
+      names.add(name);
+      this.scheduledTarget(functionPath);
+      this.insertJob({
+        id: "hosted-cron:" + name,
+        name: functionPath,
+        payload: { args },
+        ...(schedule.type === "interval"
+          ? { intervalMs: schedule.intervalMs }
+          : { cron: schedule.expression }),
+      });
+    }
+  }
+
+  private stageHosted(request: Record<string, unknown>, saves: Array<() => void>, trace: FunctionTrace) {
+    const { name, op, args, runAt, body } = request;
+    const options = (request.options ?? {}) as Record<string, unknown>;
+    if (
+      typeof name !== "string" ||
+      options.shardKey !== undefined ||
+      (options.hub && options.hub !== "global")
+    )
+      throw new LiveError("invalid", "Hosted work must stay in the global hub.");
+    const id = crypto.randomUUID();
+    const now = this.now();
+    if (op === "schedule") {
+      if (
+        !Number.isSafeInteger(runAt) ||
+        Object.keys(options).some((k) => !["maxAttempts", "backoffMs"].includes(k))
+      )
+        throw new LiveError("invalid", "Invalid hosted schedule options.");
+      this.scheduledTarget(name);
+      const job = {
+        id: "hosted-job:" + id,
+        name,
+        runAt: runAt as number,
+        maxAttempts: clampInt(options.maxAttempts as number, 3, 1, 10),
+        backoffMs: clampInt(options.backoffMs as number, 1000, 100, 600000),
+      };
+      saves.push(() =>
+        this.insertJob({
+          ...job,
+          payload: { args, parent: trace.traceId, preview: !!this.context.isAnonymous },
+        }),
+      );
+      return {
+        ...job,
+        payload: args,
+        status: "scheduled",
+        attempts: 0,
+        intervalMs: null,
+        cron: null,
+        lastError: null,
+        createdAt: now,
+        updatedAt: now,
+      };
+    }
+    if (op === "enqueue") {
+      const entry = this.backgroundTarget("queues", name);
+      if (Object.keys(options).some((k) => k !== "delaySeconds"))
+        throw new LiveError("invalid", "Unsupported queue options.");
+      saves.push(() =>
+        this.insertQueueMessage(
+          this.workerPrefix + name,
+          body,
+          {
+            maxRetries: entry.maxRetries,
+            delaySeconds: options.delaySeconds as number,
+          },
+          now,
+          id,
+        ),
+      );
+      return { id, deduplicated: false };
+    }
+    this.backgroundTarget("workflows", name);
+    if (Object.keys(options).some((k) => !["params", "id"].includes(k)))
+      throw new LiveError("invalid", "Unsupported workflow options.");
+    const workflowId = options.id === undefined ? id : validateWorkflowId(options.id as string);
+    saves.push(() =>
+      this.insertWorkflow({ name: this.workerPrefix + name, id: workflowId, params: options.params }),
+    );
+    return {
+      id: workflowId,
+      name,
+      status: "queued",
+      error: null,
+      wakeAt: now,
+      waitingEventType: null,
+      waitingStepName: null,
+      waitingTimeoutAt: null,
+      createdAt: now,
+      updatedAt: now,
+      completedAt: null,
+    };
+  }
+
+  private checkpoint(id: string, step: Record<string, unknown>, startedAt: number) {
+    const { name, kind, value } = step;
+    validateStepName(name as string);
+    const now = this.now();
+    if (
+      this.getWorkflowRow(id)?.status !== "running" ||
+      (kind !== "do" && kind !== "sleep" && kind !== "shard") ||
+      (kind === "sleep" && !Number.isSafeInteger(value)) ||
+      this.sql.exec("SELECT 1 FROM live_workflow_steps WHERE instance_id=? LIMIT 1 OFFSET 63", id).length
+    )
+      throw new LiveError("invalid", "Inactive workflow or invalid step (maximum 64).");
+    this.sql.exec(
+      "UPDATE live_workflow_instances SET status='sleeping',wake_at=? WHERE id=?",
+      kind === "sleep" ? value : now,
+      id,
+    );
+    this.sql.exec(
+      `INSERT INTO live_workflow_steps
+      (instance_id,step_name,kind,status,attempts,output,started_at,completed_at,duration_ms)
+      VALUES (?,?,?,'completed',1,?,?,?,?)`,
+      id,
+      name,
+      kind,
+      JSON.stringify(kind === "sleep" ? null : (value ?? null)),
+      startedAt,
+      now,
+      Math.max(0, now - startedAt),
+    );
+  }
+
+  private async runBackground(
+    kind: string,
+    path: string,
+    args: unknown,
+    workloadId: string,
+    parentTraceId?: string,
+  ) {
+    const start = this.measureStart();
+    const detail: FunctionTrace = {
+      traceId: crypto.randomUUID(),
+      parentTraceId,
+      workloadId,
+      readTables: [],
+      writtenTables: [],
+      sqlStatements: 0,
+      rowsRead: 0,
+      rowsWritten: 0,
+      retries: 0,
+      storageCalls: 0,
+    };
+    let ok = false;
+    try {
+      const result = await this.hosted.invoke(kind, { path, args }, null, true, "", detail);
+      ok = true;
+      return result.value;
+    } finally {
+      this.recordExecLog({ kind, target: path, ok, detail, durationMs: this.measureDurationMs(start) });
+    }
+  }
+
   async syncAlarm(): Promise<number | null> {
     const candidates: number[] = [];
 
+    const lease = this.sql.exec<{ts:number}>(`SELECT MIN(ts) AS ts FROM (
+      SELECT MIN(updated_at) AS ts FROM _live_jobs WHERE status='running'
+      UNION ALL SELECT MIN(updated_at) FROM live_workflow_instances WHERE status='running' AND (name GLOB 'fn.*' OR name GLOB 'preview-fn.*'))`)[0];
+    if (typeof lease?.ts === "number") candidates.push(lease.ts + STALE_RUNNING_MS);
     const jobRow = this.sql.exec<{ next_run: number | null }>(
       `SELECT MIN(run_at) AS next_run FROM _live_jobs WHERE status = 'scheduled'`,
     )[0];
@@ -3138,7 +3402,15 @@ export class StandaloneLiveHubCore {
     };
   }
 
-  async scheduleJob(input: {
+  async scheduleJob(input: Parameters<StandaloneLiveHubCore["insertJob"]>[0]): Promise<ScheduledJob> {
+    if (typeof input.id === "string" && /^hosted-(job|cron):/.test(input.id))
+      throw new LiveError("invalid", "Reserved hosted job id.");
+    const result = this.insertJob(input);
+    await this.syncAlarm();
+    return result;
+  }
+
+  private insertJob(input: {
     id?: string;
     name: string;
     payload?: unknown;
@@ -3149,7 +3421,7 @@ export class StandaloneLiveHubCore {
     maxAttempts?: number;
     backoffMs?: number;
     webhookUrl?: string | null;
-  }): Promise<ScheduledJob> {
+  }): ScheduledJob {
     validateJobName(input.name);
     const serialized = serializeJsonPayload(input.payload ?? null, "payload", this.context.limits.maxPayloadBytes);
     const webhookUrl = validateWebhookUrl(input.webhookUrl);
@@ -3237,7 +3509,6 @@ export class StandaloneLiveHubCore {
       now,
     );
 
-    await this.syncAlarm();
     return this.getJob(id)!;
   }
 
@@ -3337,6 +3608,8 @@ export class StandaloneLiveHubCore {
       now - STALE_RUNNING_MS,
     );
 
+    this.sql.exec(`UPDATE live_workflow_instances SET status='queued', wake_at=?
+      WHERE status='running' AND (name GLOB 'fn.*' OR name GLOB 'preview-fn.*') AND updated_at<=?`,now,now-STALE_RUNNING_MS);
     const due = this.sql.exec<JobRow>(
       `SELECT * FROM _live_jobs WHERE status = 'scheduled' AND run_at <= ? ORDER BY run_at ASC LIMIT ?`,
       now,
@@ -3370,19 +3643,26 @@ export class StandaloneLiveHubCore {
           break;
         }
       }
-      this.sql.exec(
-        `UPDATE _live_jobs SET status = 'running', attempts = ?, updated_at = ? WHERE id = ? AND status = 'scheduled'`,
-        attempt,
-        startTs,
-        row.id,
+      // An earlier job may have yielded to a deploy, cancellation or reschedule.
+      const claimed = this.sql.exec(
+        `UPDATE _live_jobs SET status = 'running', attempts = ?, updated_at = ?
+         WHERE id = ? AND status = 'scheduled' AND run_at = ? AND updated_at = ? RETURNING id`,
+        attempt, startTs, row.id, row.run_at, row.updated_at,
       );
+      if (!claimed.length) continue;
       ran += 1;
       const job = this.rowToJob({ ...row, status: "running", attempts: attempt, updated_at: startTs });
       const localHandler = this.jobHandlers.get(job.name);
       const targetWebhook = job.webhookUrl ?? this.context.webhookUrl ?? null;
 
       try {
-        if (localHandler) {
+        if (row.id.startsWith("hosted-cron:") || row.id.startsWith("hosted-job:")) {
+          const { args, parent, preview } = job.payload as {args: unknown; parent?: string; preview?: boolean};
+          if (!!preview !== !!this.context.isAnonymous)
+            throw new LiveError("forbidden", "Job belongs to a different project access level.");
+          const target = this.scheduledTarget(job.name);
+          await this.runBackground(target.kind, target.path, args, row.id, parent);
+        } else if (localHandler) {
           await localHandler(job.payload, job, attempt);
         } else if (targetWebhook) {
           const res = await this.dispatchSignedWebhook(targetWebhook, "job.execute", {
@@ -3407,7 +3687,7 @@ export class StandaloneLiveHubCore {
         succeeded += 1;
         const finishTs = this.now();
         const current = this.getJob(job.id);
-        if (!current || current.status === "canceled") continue;
+        if (!current || current.status !== "running") continue;
 
         const nextRecurringAt = this.nextRecurringTime(job, finishTs);
         if (nextRecurringAt !== null) {
@@ -3429,7 +3709,7 @@ export class StandaloneLiveHubCore {
         const finishTs = this.now();
         const message = err instanceof Error ? err.message : String(err);
         const current = this.getJob(job.id);
-        if (!current || current.status === "canceled") continue;
+        if (!current || current.status !== "running") continue;
 
         if (attempt < job.maxAttempts) {
           const delay = Math.min(MAX_BACKOFF_MS, job.backoffMs * 2 ** (attempt - 1));
@@ -3494,6 +3774,7 @@ export class StandaloneLiveHubCore {
     body: unknown,
     opts: { delaySeconds?: number; idempotencyKey?: string; maxRetries?: number; webhookUrl?: string | null },
     now: number,
+    requestedId?: string,
   ): { id: string; deduplicated: boolean } {
     const serialized = serializeJsonPayload(body, "body", this.context.limits.maxPayloadBytes);
     const webhookUrl = validateWebhookUrl(opts.webhookUrl);
@@ -3538,7 +3819,7 @@ export class StandaloneLiveHubCore {
     this.consumeMonthlyEvents(1);
     this.assertDatabaseStorageBudget(textEncoder.encode(serialized).byteLength);
 
-    const id = crypto.randomUUID();
+    const id = requestedId ?? crypto.randomUUID();
     this.sql.exec(
       `INSERT INTO live_queue_messages
         (id, queue, body, status, attempts, max_retries, available_at, locked_until, idempotency_key, webhook_url, last_error, created_at, updated_at)
@@ -3565,6 +3846,7 @@ export class StandaloneLiveHubCore {
     webhookUrl?: string | null;
   }): Promise<{ id: string; deduplicated: boolean }> {
     validateQueueName(input.queue);
+    this.checkWorkerName(input.queue);
     const now = this.now();
     const res = this.insertQueueMessage(input.queue, input.body, input, now);
     if (!res.deduplicated) {
@@ -3580,6 +3862,7 @@ export class StandaloneLiveHubCore {
     webhookUrl?: string | null;
   }): Promise<{ ids: string[]; deduplicated: number }> {
     validateQueueName(input.queue);
+    this.checkWorkerName(input.queue);
     if (!Array.isArray(input.items)) {
       throw new LiveError("invalid", "sendBatch items must be an array.");
     }
@@ -3783,7 +4066,8 @@ export class StandaloneLiveHubCore {
 
     for (const { queue: queueName } of dueQueues) {
       const def = this.queueHandlers.get(queueName);
-      const batchSize = def?.batchSize ?? DEFAULT_QUEUE_BATCH_SIZE;
+      const hosted = /^(preview-)?fn\./.test(queueName);
+      const batchSize = hosted ? 1 : def?.batchSize ?? DEFAULT_QUEUE_BATCH_SIZE;
       const visibilityTimeoutMs = def?.visibilityTimeoutMs ?? DEFAULT_QUEUE_VISIBILITY_TIMEOUT_MS;
       const retryDelaySeconds = def?.retryDelaySeconds ?? DEFAULT_QUEUE_RETRY_DELAY_SECONDS;
       const backoff: BackoffStrategy = def?.backoff ?? "exponential";
@@ -3877,7 +4161,14 @@ export class StandaloneLiveHubCore {
       const targetWebhook = claimed.find((r) => r.webhook_url)?.webhook_url ?? this.context.webhookUrl ?? null;
 
       try {
-        if (def) {
+        if (hosted) {
+          this.checkWorkerName(queueName);
+          const entry = this.backgroundTarget("queues", queueName.slice(this.workerPrefix.length));
+          const message = messages[0]!;
+          await this.runBackground("queue", entry.path, {
+            id: message.id, attempts: message.attempts, timestamp: +message.timestamp, body: message.body,
+          }, message.id);
+        } else if (def) {
           await def.handler(batch);
         } else if (targetWebhook) {
           const res = await this.dispatchSignedWebhook(targetWebhook, "queue.batch", {
@@ -4034,45 +4325,51 @@ export class StandaloneLiveHubCore {
     }
   }
 
+  private insertWorkflow(input: { id?: string; name: string; params?: unknown }) {
+    validateWorkflowName(input.name);
+    const id = input.id ? validateWorkflowId(input.id) : crypto.randomUUID();
+    const serializedParams = serializeJsonPayload(input.params ?? null, "params", this.context.limits.maxPayloadBytes);
+    const existing = this.getWorkflowRow(id);
+    if (existing) {
+      throw new LiveError("conflict", `Workflow instance ${JSON.stringify(id)} already exists.`, 409);
+    }
+    const maxActiveWorkflows = Math.max(10, this.context.limits.maxPendingJobs);
+    const activeCount =
+      this.sql.exec<{ c: number }>(
+        `SELECT COUNT(*) AS c FROM live_workflow_instances WHERE status IN ('queued', 'running', 'sleeping', 'waiting', 'paused')`,
+      )[0]?.c ?? 0;
+    if (activeCount >= maxActiveWorkflows) {
+      throw new LiveError(
+        "limit_exceeded",
+        `Too many active workflow instances in this hub (max ${maxActiveWorkflows}).`,
+        429,
+      );
+    }
+    this.consumeMonthlyEvents(1);
+    this.assertDatabaseStorageBudget(textEncoder.encode(serializedParams).byteLength);
+    const now = this.now();
+    this.sql.exec(
+      `INSERT INTO live_workflow_instances
+        (id, name, status, params, output, error, wake_at, waiting_event_type, waiting_step_name, waiting_timeout_at, created_at, updated_at, completed_at)
+       VALUES (?, ?, 'queued', ?, NULL, NULL, ?, NULL, NULL, NULL, ?, ?, NULL)`,
+      id,
+      input.name,
+      serializedParams,
+      now,
+      now,
+      now,
+    );
+    return id;
+  }
+
   async workflowCreate(input: { id?: string; name: string; params?: unknown }): Promise<WorkflowInstanceStatus> {
     const fallbackTarget = typeof input?.name === "string" ? input.name : "workflow";
     return this.runWithExecLogAsync(
       "workflow_create",
       fallbackTarget,
       async () => {
-        validateWorkflowName(input.name);
-        const id = input.id ? validateWorkflowId(input.id) : crypto.randomUUID();
-        const serializedParams = serializeJsonPayload(input.params ?? null, "params", this.context.limits.maxPayloadBytes);
-        const existing = this.getWorkflowRow(id);
-        if (existing) {
-          throw new LiveError("conflict", `Workflow instance ${JSON.stringify(id)} already exists.`, 409);
-        }
-        const maxActiveWorkflows = Math.max(10, this.context.limits.maxPendingJobs);
-        const activeCount =
-          this.sql.exec<{ c: number }>(
-            `SELECT COUNT(*) AS c FROM live_workflow_instances WHERE status IN ('queued', 'running', 'sleeping', 'waiting', 'paused')`,
-          )[0]?.c ?? 0;
-        if (activeCount >= maxActiveWorkflows) {
-          throw new LiveError(
-            "limit_exceeded",
-            `Too many active workflow instances in this hub (max ${maxActiveWorkflows}).`,
-            429,
-          );
-        }
-        this.consumeMonthlyEvents(1);
-        this.assertDatabaseStorageBudget(textEncoder.encode(serializedParams).byteLength);
-        const now = this.now();
-        this.sql.exec(
-          `INSERT INTO live_workflow_instances
-            (id, name, status, params, output, error, wake_at, waiting_event_type, waiting_step_name, waiting_timeout_at, created_at, updated_at, completed_at)
-           VALUES (?, ?, 'queued', ?, NULL, NULL, ?, NULL, NULL, NULL, ?, ?, NULL)`,
-          id,
-          input.name,
-          serializedParams,
-          now,
-          now,
-          now,
-        );
+        this.checkWorkerName(input.name);
+        const id = this.insertWorkflow(input);
         await this.syncAlarm();
         const status = this.rowToWorkflowStatus(this.getWorkflowRow(id)!);
         this.notifyWorkflowStatus(status);
@@ -4402,7 +4699,24 @@ export class StandaloneLiveHubCore {
       row.id,
     );
 
-    const handler = this.workflowHandlers.get(row.name);
+    const handler = /^(preview-)?fn\./.test(row.name)
+      ? async () => {
+          this.checkWorkerName(row.name);
+          const entry = this.backgroundTarget("workflows", row.name.slice(this.workerPrefix.length));
+          const value = (await this.runBackground(
+            "workflow",
+            entry.path,
+            { id: row.id, params: safeParseJson(row.params, null) },
+            row.id,
+          )) as { pending?: { kind: string; value: number }; output?: unknown };
+          if (value.pending)
+            throw new WorkflowSuspendSignal(
+              "sleep",
+              value.pending.kind === "sleep" ? value.pending.value : this.now(),
+            );
+          return value.output;
+        }
+      : this.workflowHandlers.get(row.name);
     if (!handler) {
       const errMsg = `No handler registered for workflow ${JSON.stringify(row.name)}.`;
       const failTs = this.now();
@@ -7414,6 +7728,7 @@ export class StandaloneLiveHubCore {
 
     // A metadata-only deployment must never keep executing an older bundle.
     this.sql.exec("DELETE FROM _live_fn_code");
+    this.sql.exec("DELETE FROM _live_jobs WHERE id GLOB 'hosted-cron:*'");
     return {
       version: resolvedVersion,
       updatedAt,
@@ -7518,7 +7833,7 @@ export class StandaloneLiveHubCore {
     return rows;
   }
 
-  dbQuery(sql: string, params?: unknown[]): { rows: Record<string, unknown>[]; tables: string[] } {
+  dbQuery(sql: string, params?: unknown[], explain = false): { rows: Record<string, unknown>[]; tables: string[] } {
     const fallbackTarget = typeof sql === "string" ? sql.trim().slice(0, 80) : "sql";
     return this.runWithExecLog(
       "db_query",
@@ -7528,7 +7843,7 @@ export class StandaloneLiveHubCore {
         const normalizedParams = this.normalizeSqlParams(params);
         this.assertSqlParamsSafeForQuery(validated.hasReplaceCall, normalizedParams);
         try {
-          const rows = this.execUserSqlBounded(validated.sql, normalizedParams, MAX_DB_QUERY_ROWS);
+          const rows = this.execUserSqlBounded((explain ? "EXPLAIN QUERY PLAN " : "") + validated.sql, normalizedParams, MAX_DB_QUERY_ROWS);
           return { rows, tables: validated.tables };
         } catch (err) {
           if (err instanceof LiveError) throw err;
@@ -8718,7 +9033,7 @@ export class StandaloneLiveHubCore {
     }
     const mode = body.mode;
     const validModes: ObsRunActionMode[] = [
-      "sql_query",
+      "sql_query", "sql_plan",
       "sql_mutate",
       "search",
       "vector_search",
@@ -8742,12 +9057,12 @@ export class StandaloneLiveHubCore {
     try {
       let result: unknown;
 
-      if (mode === "sql_query") {
+      if (mode === "sql_query" || mode === "sql_plan") {
         if (typeof body.sql !== "string" || !body.sql.trim()) {
           throw new LiveError("invalid", "sql_query mode requires a non-empty sql string.");
         }
         const params = Array.isArray(body.params) ? body.params : undefined;
-        result = this.dbQuery(body.sql, params);
+        result = this.dbQuery(body.sql, params,mode === "sql_plan");
       } else if (mode === "sql_mutate") {
         let statements = body.statements;
         if (!Array.isArray(statements) && typeof body.sql === "string" && body.sql.trim()) {
@@ -9258,7 +9573,7 @@ export class StandaloneLiveHubCore {
       this.assertSameAccess(access);
       if (pathname.startsWith("/__live/fn/")) {
         const kind = pathname.slice("/__live/fn/".length);
-        if (request.method === "POST" && ["query", "mutation", "action"].includes(kind)) {
+        if (request.method === "POST" && ["query", "mutation", "action", "httpRouter"].includes(kind)) {
           const { call, user, server, baseUrl } = await this.readJsonBody<{
             call: Record<string, unknown>; user: LiveUser | null; server: boolean; baseUrl: string;
           }>(request);
@@ -9286,6 +9601,12 @@ export class StandaloneLiveHubCore {
         if (request.headers.get(INTERNAL_SECRET_AUTHED_HEADER) !== "1") {
           throw new LiveError("unauthorized", "Server key required.");
         }
+        if (request.method === "GET" && kind === "release")
+          return jsonResponse({ ...this.hosted.inspect(), bindings: this.hostedBindings() });
+        if (request.method === "POST" && kind === "rollback") {
+          const { expectedRelease } = await this.readJsonBody<{ expectedRelease: string }>(request);
+          return jsonResponse(await this.hosted.rollback(expectedRelease));
+        }
         if (request.method === "POST" && kind === "deploy") {
           const bytes = await this.readBoundedBytes(request, 2 * 1024 * 1024);
           return jsonResponse(await this.hosted.deploy(JSON.parse(textDecoder.decode(bytes))));
@@ -9295,10 +9616,14 @@ export class StandaloneLiveHubCore {
           const limit = Math.max(1, Math.min(500, Math.floor(Number(url.searchParams.get("limit")) || 100)));
           const logs = this.sql.exec(`SELECT id, ts, kind, target AS path, duration_ms AS durationMs, detail_json,
               CASE WHEN ok THEN 'success' ELSE 'error' END AS status
-            FROM _live_exec_logs WHERE kind IN ('query','mutation','action') ORDER BY id DESC LIMIT 500`);
+            FROM _live_exec_logs WHERE kind IN ('query','mutation','action','httpRouter','queue','workflow') ORDER BY id DESC LIMIT 500`);
           const entries: Record<string, unknown>[] = logs.map(({ detail_json, ...entry }) =>
             ({ ...entry, ...safeParseJson<Record<string, unknown>>(String(detail_json), {}) }));
-          return jsonResponse({ logs: entries.filter((row) => ["kind", "path", "status", "traceId"].every((key) =>
+          const trace = url.searchParams.get("traceId");
+          const linked = trace && url.searchParams.get("linked") === "true";
+          const sample = linked ? linkedCalls(entries, trace) : entries;
+          const fields = linked ? ["kind","path","status"] : ["kind","path","status","traceId"];
+          return jsonResponse({ logs: sample.filter((row) => fields.every((key) =>
               !url.searchParams.has(key) || url.searchParams.get(key) === row[key]) &&
               Number(row.ts) >= (Number(url.searchParams.get("since")) || 0)).slice(0, limit) });
         }
@@ -9384,6 +9709,14 @@ export class StandaloneLiveHubCore {
         }>(request);
         const job = await this.scheduleJob(body);
         return jsonResponse({ job });
+      }
+      if (pathname === "/__live/jobs/retry" && request.method === "POST") {
+        if (request.headers.get(INTERNAL_SECRET_AUTHED_HEADER) !== "1")
+          throw new LiveError("forbidden", "Owner required.");
+        const { id } = await this.readJsonBody<{ id: string }>(request);
+        const job = this.getJob(id);
+        if (job?.status !== "failed") throw new LiveError("conflict", "Only failed jobs can be retried.");
+        return jsonResponse(await this.scheduleJob({ ...job, runAt: this.now() }));
       }
       if (pathname === "/__live/jobs/cancel" && request.method === "POST") {
         const body = await this.readJsonBody<{ id: string }>(request);

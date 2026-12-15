@@ -191,6 +191,7 @@ export interface AndromedusWorkflowsClient {
 }
 
 export interface FunctionLogsFilter extends LiveRoutingOptions {
+  linked?: boolean;
   traceId?: string;
   path?: string;
   kind?: string;
@@ -968,7 +969,8 @@ export class AndromedusServer {
           routing,
           {
             traceId: filter?.traceId,
-          path: filter?.path,
+            linked: filter?.linked ? "true" : undefined,
+            path: filter?.path,
             kind: filter?.kind,
             level: filter?.level,
             status: filter?.status,

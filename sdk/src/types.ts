@@ -396,7 +396,7 @@ export type WorkflowStatus =
   | "errored"
   | "terminated";
 
-export type WorkflowStepKind = "do" | "sleep" | "sleepUntil" | "waitForEvent" | "external";
+export type WorkflowStepKind = "shard" | "do" | "sleep" | "sleepUntil" | "waitForEvent" | "external";
 
 export type WorkflowStepStatus =
   | "running"

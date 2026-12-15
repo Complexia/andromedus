@@ -67,11 +67,12 @@ claimed. Use `--local-only` on delete to forget local credentials without deleti
 - Backend code, schema and environment activate together. Frontend publication is a separate
   step. Use backward-compatible schema changes and check status after failures. Rolling the
   frontend back preserves backend changes and user data.
-- Hosted handlers support queries, mutations and actions on the global hub. They have no
-  arbitrary outbound network access. Custom HTTP, cron, queue and workflow handlers require
-  a separate runtime. The CLI rejects unsupported bundles.
-- For configured projects, `andromedus deploy` updates the backend and `andromedus deploy --app`
-  includes the frontend. Build only trusted projects. The CLI loads backend modules locally.
+- The [source build](./HOSTED.md) adds global-hub HTTP handlers, cron, queue consumers,
+  workflow steps, grouped query snapshots and provider grants. These require matching
+  SDK and runtime builds. The guest has no general network access.
+- New starters set `deployApp: true` so `andromedus deploy` includes the frontend.
+  Choose `--backend` to skip it or `--app` to include it on older projects. Build only
+  trusted projects. The CLI loads backend modules locally.
 
 ## Deploy a Worker with public media
 

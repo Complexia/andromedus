@@ -1,3 +1,4 @@
+import type { CapabilityRequest } from "./capabilities";
 import { sha256Hex } from "./auth";
 import { FunctionDatabase, type SearchOperations } from "./function-db";
 import type { LiveSql } from "./hub-core";
@@ -8,6 +9,12 @@ type Input = Record<string, unknown>;
 type Handler = [string, string, string];
 export interface FunctionTrace {
   traceId: string;
+  release?: string;
+  parentTraceId?: string;
+  enqueuedIds?: string[];
+  subscription?: string;
+  workloadId?: string;
+  providerCalls?: number;
   readTables: string[];
   writtenTables: string[];
   sqlStatements: number;
@@ -31,6 +38,7 @@ interface Dependencies {
   storage: (request: Input, baseUrl: string, user: LiveUser | null) => Promise<unknown>;
   loader?: WorkerLoader;
   projectId: () => string;
+  anonymous: () => boolean;
   manifest: () => Input | null;
   applySchema: (schema: unknown) => unknown;
   setManifest: (manifest: Input, version: string) => void;
@@ -43,6 +51,11 @@ interface Dependencies {
   read: (query: string, params: unknown[]) => Input[];
   commit: (db: FunctionDatabase, save: () => void) => number;
   latestSeq: (topic: string) => number;
+  shard: (instance: string, request: Input) => Promise<{ id: string; hub: string; key: string }>;
+  stage: (request: Input, save: Array<() => void>, trace: FunctionTrace) => unknown;
+  checkpoint: (id: string, pending: Input, startedAt: number) => void;
+  syncAlarm: () => Promise<unknown>;
+  provider?: (request: CapabilityRequest) => Promise<string>;
   queueReload: () => () => void;
 }
 
@@ -78,6 +91,24 @@ function handlers(manifest: Input): Handler[] {
       result.push([entry.path, kind, entry.visibility]);
     }
   }
+  for (const [key, kind] of [
+    ["queues", "queue"],
+    ["workflows", "workflow"],
+  ] as const) {
+    const entries = manifest[key] ?? [];
+    if (!Array.isArray(entries)) throw new LiveError("invalid", "Malformed background handlers.");
+    const names = new Set<string>();
+    for (const { path, name } of entries) {
+      bounded(name, 96, "handler name");
+      bounded(path, 256, "handler path");
+      if (names.has(name) || paths.has(path)) throw new LiveError("invalid", "Duplicate background handler.");
+      paths.add(path);
+      names.add(name);
+      result.push([path, kind, "internal"]);
+    }
+  }
+  if (Array.isArray(manifest.httpRoutes) && manifest.httpRoutes.length)
+    result.push(["@http", "httpRouter", "public"]);
   return result;
 }
 
@@ -122,6 +153,13 @@ export class HostedFunctions {
   }
 
   init() {
+    this.deps.sql.exec(`CREATE TABLE IF NOT EXISTS _live_fn_history (
+      id INTEGER PRIMARY KEY CHECK(id=1), active TEXT, anonymous INTEGER, previous TEXT, manifest TEXT, source TEXT, schema_json TEXT
+    )`);
+    this.deps.sql.exec(
+      "CREATE TABLE IF NOT EXISTS _live_fn_spend (subject TEXT PRIMARY KEY, day INTEGER, cents INTEGER)",
+    );
+    this.deps.sql.exec("CREATE INDEX IF NOT EXISTS _live_fn_spend_day ON _live_fn_spend(day)");
     this.deps.sql.exec(`CREATE TABLE IF NOT EXISTS _live_fn_code (
       id INTEGER PRIMARY KEY CHECK (id = 1), release TEXT NOT NULL, source TEXT NOT NULL, vars TEXT NOT NULL
     )`);
@@ -151,6 +189,58 @@ export class HostedFunctions {
         };
       })
       .getEntrypoint() as unknown as Isolate;
+  }
+
+  private schema() {
+    const raw =
+      this.deps.sql.exec<{ snapshot_json: string }>(
+        "SELECT snapshot_json FROM _live_app_schema WHERE id=1",
+      )[0]?.snapshot_json ?? "";
+    return raw ? JSON.stringify(JSON.parse(raw).tables) : "";
+  }
+
+  inspect() {
+    const { sql } = this.deps;
+    const active = sql.exec<{ release: string; vars: string }>(
+      "SELECT release,vars FROM _live_fn_code WHERE id=1",
+    )[0];
+    const history = sql.exec<{ previous: string; manifest: string; schema_json: string }>(
+      "SELECT previous,manifest,schema_json FROM _live_fn_history WHERE active=? AND anonymous=?",
+      active?.release ?? "",
+      Number(this.deps.anonymous()),
+    )[0];
+    const manifest = this.deps.manifest();
+    const describe = (m: Input | null) =>
+      m ? handlers(m).map(([path, kind, visibility]) => ({ path, kind, visibility })) : [];
+    return {
+      release: active?.release ?? null,
+      version: manifest?.version ?? null,
+      keys: Object.keys(JSON.parse(active?.vars ?? "{}")).sort(),
+      handlers: active ? describe(manifest) : [],
+      previous: history?.previous
+        ? {
+            version: history.previous,
+            compatible: history.schema_json === this.schema(),
+            handlers: describe(JSON.parse(history.manifest)),
+          }
+        : null,
+    };
+  }
+
+  async rollback(expected: unknown) {
+    const state = this.inspect();
+    if (!expected || expected !== state.release || !state.previous?.compatible)
+      throw new LiveError("conflict", "Release changed or no compatible previous backend.");
+    const old = this.deps.sql.exec<{ manifest: string; source: string }>(
+      "SELECT manifest,source FROM _live_fn_history WHERE active=?",
+      expected,
+    )[0]!;
+    return this.deploy({
+      bundle: old.source,
+      manifest: JSON.parse(old.manifest),
+      version: state.previous.version,
+      expectedDeployment: state.version,
+    });
   }
 
   async deploy(input: Input) {
@@ -200,6 +290,17 @@ export class HostedFunctions {
           throw new LiveError("conflict", "Application deployment changed. Refresh before publishing.");
         }
       }
+      const oldSchema = this.schema();
+      const prior = this.deps.sql.exec<{
+        version: string;
+        manifest_json: string;
+        vars: string;
+        source: string;
+      }>(
+        `SELECT m.version,m.manifest_json,c.vars,c.source FROM _live_fn_code c JOIN _live_fn_history h ON h.active=c.release
+         JOIN _live_app_manifest m ON m.id=c.id WHERE h.anonymous=?`,
+        Number(this.deps.anonymous()),
+      )[0];
       const schemaResult =
         input.schema === undefined || input.schema === null ? null : this.deps.applySchema(input.schema);
       // setManifest invalidates the previous executable. Read its environment
@@ -214,13 +315,19 @@ export class HostedFunctions {
         bundle,
         activeVars,
       );
+      // Never resurrect old secrets or run pre-claim code with owner credentials.
+      const keep = prior && prior.vars === activeVars && prior.version !== version;
+      this.deps.sql.exec("INSERT OR REPLACE INTO _live_fn_history VALUES (1,?,?,?,?,?,?)",
+        release, Number(this.deps.anonymous()), keep ? prior.version : null, keep ? prior.manifest_json : null,
+        keep ? prior.source : null, keep ? oldSchema : null);
       const broadcast = this.deps.queueReload();
       this.deps.budget(0);
       return { schemaResult, broadcast };
     });
     this.changed(true);
     broadcast();
-    return { ok: true, version, schemaResult };
+    await this.deps.syncAlarm();
+    return { ok: true, version, release, schemaResult };
   }
 
   async invoke(
@@ -239,12 +346,23 @@ export class HostedFunctions {
     const path = body.path;
     bounded(path, 256, "function path");
     const manifest = this.deps.manifest();
+    if (body.expectedVersion !== undefined && body.expectedVersion !== manifest?.version)
+      throw new LiveError("conflict", "Deployment changed. Reload functions.");
     const entry = manifest && handlers(manifest).find(([name, type]) => name === path && type === kind);
-    if (!entry || (!server && entry[2] !== "public")) throw new LiveError("not_found", "Function not found.");
+    if (!(kind === "query" && path === "@snapshot") && (!entry || (!server && entry[2] !== "public")))
+      throw new LiveError("not_found", "Function not found.");
     const current = sql.exec<{ release: string; vars: string }>(
       "SELECT release, vars FROM _live_fn_code WHERE id = 1",
     )[0];
     if (!current) throw new LiveError("not_found", "No executable deployment found.");
+    trace.release = current.release;
+    trace.providerCalls = 0;
+    if (
+      kind === "query" &&
+      typeof body.subscription === "string" &&
+      /^[a-f0-9-]{36}$/.test(body.subscription)
+    )
+      trace.subscription = body.subscription;
     const args = body.args ?? {};
     const maxPayload = this.deps.maxPayload();
     bounded(JSON.stringify(args), maxPayload, "arguments");
@@ -305,6 +423,10 @@ export class HostedFunctions {
           this.deps.search,
         ));
         const revision = this.revision;
+        const intents: Array<() => void> = [];
+        const enqueued: string[] = [];
+        let checkpoints = 0;
+        let stepStart: { name: string; kind: string; time: number } | undefined;
         let active = true;
         let failed = false;
         let storageWrite = false;
@@ -325,14 +447,76 @@ export class HostedFunctions {
                 }
               },
               async (request) => {
-                if (!active || failed || ++trace.storageCalls > 8) throw new Error("Storage capability exhausted.");
+                if (!active || failed) throw new Error("Storage capability exhausted.");
                 try {
                   check();
                   bounded(request, 384 * 1024, "storage request");
                   const operation = JSON.parse(request);
                   const op = operation?.op;
+                  if (op === "checkpoint" ? ++checkpoints > 65 : ++trace.storageCalls > 8)
+                    throw new Error("Capability exhausted.");
+                  if (op === "ai" || op === "email") {
+                    if (kind === "query" || kind === "mutation" || !this.deps.provider)
+                      throw new Error("Denied.");
+                    if (
+                      !sql.exec(
+                        "SELECT 1 FROM _live_fn_history WHERE active=? AND anonymous=0",
+                        current.release,
+                      ).length
+                    )
+                      throw new Error("Owner deployment required.");
+                    storageWrite = true;
+                    trace.providerCalls = (trace.providerCalls ?? 0) + 1;
+                    return JSON.stringify(
+                      await this.deps.provider({
+                        project: this.deps.projectId(),
+                        release: current.release,
+                        path,
+                        subject: user?.id ?? null,
+                        operation: op,
+                        input: operation.input,
+                      }),
+                    );
+                  }
+                  if (op === "shard") {
+                    if (kind !== "workflow" || this.deps.anonymous()) throw new Error("Denied.");
+                    storageWrite = true;
+                    const message = await this.deps.shard(String((args as Input).id), operation);
+                    enqueued.push(message.id);
+                    return JSON.stringify(message);
+                  }
+                  if (op === "checkpoint") {
+                    if (kind !== "workflow") throw new Error("Denied.");
+                    const row = sql.exec<{ kind: string; output: string }>(
+                      "SELECT kind,output FROM live_workflow_steps WHERE instance_id=? AND step_name=? AND status='completed'",
+                      (args as Input).id,
+                      operation.name,
+                    )[0];
+                    if (!row) {
+                      if (stepStart) throw new Error("Only one new step can run at a time.");
+                      stepStart = { name: operation.name, kind: operation.kind, time: now() };
+                    }
+                    if (row && row.kind !== operation.kind) throw new Error("Step changed.");
+                    return JSON.stringify(
+                      row ? { done: true, value: JSON.parse(row.output ?? "null") } : { done: false },
+                    );
+                  }
+                  if (["schedule", "enqueue", "start"].includes(op)) {
+                    if (kind === "query") throw new Error("Denied.");
+                    if (
+                      !sql.exec(
+                        "SELECT 1 FROM _live_fn_history WHERE active=? AND anonymous=?",
+                        current.release,
+                        Number(this.deps.anonymous()),
+                      ).length
+                    )
+                      throw new Error("Redeploy after claim to schedule work.");
+                    const intent = this.deps.stage(operation, intents, trace) as { id: string };
+                    enqueued.push(intent.id);
+                    return JSON.stringify(intent);
+                  }
                   if (op === "store" || op === "delete") {
-                    if (kind !== "action") throw new Error("Storage writes require an action.");
+                    if (kind === "query" || kind === "mutation") throw new Error("Storage writes require an action.");
                     storageWrite = true;
                   }
                   if (op === "generateUploadUrl" && kind === "query")
@@ -364,7 +548,7 @@ export class HostedFunctions {
         if (replay) return replay;
         if (revision !== this.revision && db.reads.size) {
           if (storageWrite)
-            throw new LiveError("conflict", "Database changed during action. Storage writes may have completed.");
+            throw new LiveError("conflict", "Database changed during action. External effects may have completed.");
           continue;
         }
         bounded(result, maxPayload, "function result");
@@ -378,6 +562,13 @@ export class HostedFunctions {
           return { value: parsed.value, tables, tableSeq };
         }
         const commitSeq = this.deps.commit(db, () => {
+          for (const save of intents) save();
+          if (kind === "workflow" && parsed.value?.pending) {
+            const pending = parsed.value.pending;
+            if (!stepStart || pending.name !== stepStart.name || pending.kind !== stepStart.kind)
+              throw new LiveError("invalid", "Missing workflow checkpoint.");
+            this.deps.checkpoint(String((args as Input).id), pending, stepStart.time);
+          }
           if (!key) return;
           sql.exec(
             "DELETE FROM _live_fn_receipts WHERE key IN (SELECT key FROM _live_fn_receipts WHERE expires <= ? LIMIT 100)",
@@ -392,6 +583,10 @@ export class HostedFunctions {
           );
         });
         trace.rowsWritten = db.writes.length;
+        if (enqueued.length) trace.enqueuedIds = enqueued;
+        if (intents.length) {
+          await this.deps.syncAlarm();
+        }
         return { value: parsed.value, invalidatedTables: [...new Set(db.writes.map((w) => w.table.name))], commitSeq };
       }
       throw new LiveError("conflict", "Concurrent application updates, please retry.");

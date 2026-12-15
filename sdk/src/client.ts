@@ -1,5 +1,5 @@
 import {
-  getFunctionPath,
+  getFunctionPath, snapshotQuery, type SnapshotRefs, type SnapshotArgs, type SnapshotResult,
   type FunctionArgs,
   type FunctionReference,
   type FunctionReturnType,
@@ -800,10 +800,26 @@ export class AndromedusClient {
     return res.value;
   }
 
+  async querySnapshot<R extends SnapshotRefs>(refs: R, args: SnapshotArgs<R>): Promise<SnapshotResult<R>> {
+    const [ref, input] = snapshotQuery(refs, args);
+    return (await this.queryWithMeta(ref, input)).value;
+  }
+
+  /** Supply the same operation ID and arguments again after a lost response. */
+  async mutationWithId<Ref extends FunctionReference<"mutation", "public", any, any>>(
+    id: string,
+    ref: Ref,
+    args: FunctionArgs<Ref>,
+  ): Promise<FunctionReturnType<Ref>> {
+    if (!id.trim()) throw new AndromedusError("invalid", "A stable operation ID is required.");
+    return (await this.invokeFunction<FunctionReturnType<Ref>>("mutation", ref, args, { idempotencyKey: id }))
+      .value;
+  }
+
   async queryWithMeta<Ref extends FunctionReference<"query", "public", any, any>>(
     ref: Ref,
     args?: FunctionArgs<Ref>,
-    opts?: { signal?: AbortSignal },
+    opts?: { signal?: AbortSignal; subscription?: string },
   ): Promise<{ value: FunctionReturnType<Ref>; tables: string[]; reactivity?: QueryReactivitySpec; tableSeq?: Record<string, number> }> {
     const res = await this.invokeFunction<FunctionReturnType<Ref>>("query", ref, args, opts);
     return {
@@ -857,7 +873,7 @@ export class AndromedusClient {
     kind: "query" | "mutation" | "action",
     fnRefOrPath: FunctionReference<any, any, any, any> | string,
     args?: unknown,
-    opts?: { signal?: AbortSignal; expectedScope?: number; idempotencyKey?: string; journal?: { userId: string; expiresAt: number } },
+    opts?: { signal?: AbortSignal; subscription?:string; expectedScope?: number; idempotencyKey?: string; journal?: { userId: string; expiresAt: number } },
   ): Promise<{
     value: T;
     tableSeq?: Record<string, number>;
@@ -929,6 +945,7 @@ export class AndromedusClient {
     const payload: Record<string, unknown> = {
       path,
       args: args ?? {},
+      ...(opts?.subscription ? { subscription: opts.subscription } : {}),
       ...(opts?.idempotencyKey ? { idempotencyKey: opts.idempotencyKey } : {}),
       ...(opts?.journal ? { expectedSubject: opts.journal.userId } : {}),
     };

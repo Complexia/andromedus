@@ -22,7 +22,7 @@ const BLOCKED = /(?:^|\/)(?:package(?:-lock)?\.json|bun\.lockb?|pnpm-lock\.yaml|
 
 type FileEntry = { path: string; sha256: string; size: number };
 // Only a fresh deployment made by the claimed owner can leave the shell.
-type Release = { id: string; spa: boolean; files: FileEntry[]; ownerPublished?: true };
+type Release = { backendVersion?: string; id: string; spa: boolean; files: FileEntry[]; ownerPublished?: true };
 type Owner = Pick<LiveProjectConfig, "id" | "slug" | "expiresAt" | "isAnonymous" | "hostedLabel"> & { tier?: LiveProjectConfig["tier"] };
 type State = {
   owner: Owner;
@@ -103,6 +103,8 @@ function result(site: string, owner: Owner, state: State | null, extra = {}) {
     url: origin(owner.hostedLabel || site),
     release: state?.active?.id ?? null,
     previous: state?.previous?.id ?? null,
+    backendVersion: state?.active?.backendVersion,
+    previousBackendVersion: state?.previous?.backendVersion,
     expiresAt: owner.expiresAt ?? null,
     ...extra,
   }, { headers: { "cache-control": "no-store" } });
@@ -355,7 +357,14 @@ export class LiveHosting {
     const existing = await this.collect(site, state);
     if (this.missing(pending, existing).length) throw new LiveError("conflict", "Release upload incomplete.");
     const { files, id, spa, ownerPublished } = pending;
-    const updated: State = { owner, active: { files, id, spa, ownerPublished }, previous: state.active };
+    const backendVersion = body.backendVersion;
+    if (backendVersion !== undefined && (typeof backendVersion !== "string" || backendVersion.length > 128))
+      throw new LiveError("invalid", "Invalid backend version.");
+    const updated: State = {
+      owner,
+      active: { files, id, spa, ownerPublished, backendVersion },
+      previous: state.active,
+    };
     await this.activate(site, updated);
     return result(site, owner, updated);
   }

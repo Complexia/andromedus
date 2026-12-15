@@ -43,7 +43,9 @@ Use a high-entropy `idempotencyKey` on a mutation for a 24-hour receipt scoped t
 
 The runtime caps bundles at 768 KiB, variables at 64 KiB and concurrent calls at 16 per hub. Each attempt gets 50 ms of isolate CPU time and a five-second response deadline. Database access is limited to 100 calls, four searches and 4 MiB of aggregate RPC data per attempt. Project payload, storage and event quotas also apply. Paginate long queries with non-null scalar sort keys. Search and post-filter expressions cannot be combined with pagination.
 
-The guest receives no platform bindings and outbound networking is disabled. Use signed upload URLs for large files. Actions can also read, store or delete files directly up to 256 KiB per inline transfer. Storage writes occur separately from database commits, can survive a failed action, and disable automatic conflict retries. A call has at most eight storage operations. Raw SQL, multipart storage, hot state, custom realtime messages, HTTP handlers, scheduled jobs, queues and workflows remain outside the hosted handler API.
+The guest receives no platform bindings and outbound networking is disabled. Use signed upload URLs for large files. Actions can also read, store or delete files directly up to 256 KiB per inline transfer. Storage writes occur separately from database commits, can survive a failed action, and disable automatic conflict retries. A call has at most eight shared storage, scheduling and integration operations. Raw SQL, multipart storage, hot state and custom realtime messages remain outside the hosted handler API.
+
+The [source build guide](../sdk/HOSTED.md) covers HTTP routes, workflow steps, the signed queue bridge, release rollback and opt-in provider bindings. Reserve the `fn.` and `preview-fn.` queue and workflow namespaces and `hosted-job:` and `hosted-cron:` job ID prefixes. Check for collisions before upgrading. The hub creates private `_live_fn_history` and `_live_fn_spend` tables on initialization. No operator SQL is required. Allow storage for one previous bundle and daily reservations.
 
 ### Daily budgets and incident controls
 

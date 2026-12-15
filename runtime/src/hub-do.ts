@@ -1,3 +1,6 @@
+import { enqueueShard } from "./workflow-shard";
+import { provider } from "./capabilities";
+import { functionsDisabled, previewsDisabled } from "./hosted-budgets";
 import { DurableObject } from "cloudflare:workers";
 import { buildRuntimeContext, getProjectConfig } from "./config-store";
 import {
@@ -94,6 +97,9 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
       },
       storageBucket: env.STORAGE_BUCKET,
       functionLoader: env.FUNCTION_LOADER,
+      provider: provider(env),
+      shard: (project,...args) => enqueueShard(env,project.projectSlug,project.projectId,...args),
+      disabled: project => functionsDisabled(env) || previewsDisabled(env,project),
       refreshContext: async ({ projectSlug, hub }) => {
         const project = await getProjectConfig(projectSlug, env, { bypassCache: true });
         return project && buildRuntimeContext(project, hub);
@@ -101,6 +107,9 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
     });
     this.ctx.blockConcurrencyWhile(async () => {
       this.core.initSchema();
+      // Recover intent persisted just before an interrupted alarm registration.
+      if (this.core.getRuntimeContext().status === "active" && await this.ctx.storage.getAlarm() === null)
+        await this.core.syncAlarm();
     });
   }
 

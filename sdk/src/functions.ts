@@ -102,6 +102,42 @@ export function makeFunctionReference<
   }) as FunctionReference<Kind, Visibility, Args, Return>;
 }
 
+type PublicQuery = FunctionReference<"query", "public", any, any>;
+export type SnapshotRefs = Record<string, PublicQuery>;
+export type SnapshotArgs<R extends SnapshotRefs> = { [K in keyof R]: FunctionArgs<R[K]> };
+export type SnapshotResult<R extends SnapshotRefs> = { [K in keyof R]: FunctionReturnType<R[K]> };
+
+export function snapshotQuery<R extends SnapshotRefs>(refs: R, args: SnapshotArgs<R>) {
+  const calls = Object.keys(refs).map((name) => ({
+    name,
+    path: getFunctionPath(refs[name]!),
+    args: args[name],
+  }));
+  return [
+    makeFunctionReference<"query", { calls: typeof calls }, SnapshotResult<R>>("@snapshot"),
+    { calls },
+  ] as const;
+}
+
+export async function readSnapshot(args: unknown, read: (path: string, args: unknown) => Promise<unknown>) {
+  const calls = (args as { calls?: unknown })?.calls;
+  if (!Array.isArray(calls) || !calls.length || calls.length > 16)
+    throw new AndromedusError("invalid", "Expected 1–16 queries.");
+  const values = new Map<string, unknown>();
+  for (const { name, path, args } of calls) {
+    if (
+      !name ||
+      typeof name !== "string" ||
+      values.has(name) ||
+      typeof path !== "string" ||
+      path === "@snapshot"
+    )
+      throw new AndromedusError("invalid", "Invalid snapshot entry.");
+    values.set(name, await read(path, args ?? {}));
+  }
+  return Object.fromEntries(values);
+}
+
 export function isFunctionReference(
   value: unknown,
 ): value is FunctionReference<any, any, any, any> {
@@ -741,6 +777,11 @@ export interface MutationCtx<DM extends GenericDataModel = GenericDataModel>
 }
 
 export interface ActionCtx extends BaseFunctionCtx {
+  /** Requires an operator grant. Use a stable key across retries. */
+  ai: { generate(input: { model: string; prompt: string; idempotencyKey: string }): Promise<string> };
+  email: {
+    send(input: { to: string; subject: string; text: string; idempotencyKey: string }): Promise<string>;
+  };
   storage: FunctionStorageActionCtx;
   runQuery<Ref extends FunctionReference<"query", any, any, any>>(
     ref: Ref,
@@ -846,6 +887,11 @@ export interface WorkflowStepRetryOptions {
 }
 
 export interface WorkflowStepCtx {
+  /** Hosted only. Acknowledges enqueue, not completion. Use key for consumer deduplication. */
+  sendToShard(
+    name: string,
+    target: { queue: string; shardKey: string; body: unknown },
+  ): Promise<{ id: string; hub: string; key: string }>;
   do<T>(
     name: string,
     fn: () => Promise<T> | T,
@@ -853,14 +899,8 @@ export interface WorkflowStepCtx {
   ): Promise<T>;
   sleep(name: string, durationMs: number): Promise<void>;
   sleepUntil(name: string, timestamp: Date | number): Promise<void>;
-  waitForEvent<T = unknown>(
-    name: string,
-    opts: { type: string; timeoutMs?: number },
-  ): Promise<T>;
-  dispatchExternal<T = unknown>(
-    name: string,
-    options: WorkflowExternalStepOptions,
-  ): Promise<T>;
+  waitForEvent<T = unknown>(name: string, opts: { type: string; timeoutMs?: number }): Promise<T>;
+  dispatchExternal<T = unknown>(name: string, options: WorkflowExternalStepOptions): Promise<T>;
 }
 
 export interface WorkflowRunCtx extends ActionCtx {

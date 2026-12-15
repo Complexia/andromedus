@@ -104,6 +104,7 @@ suppressNodeSqliteExperimentalWarning();
 const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
 const BOOLEAN_FLAGS = new Set([
+  "linked",
   "help",
   "version",
   "json",
@@ -134,6 +135,8 @@ const BOOLEAN_FLAGS = new Set([
 
 export interface AndromedusConfigFile {
   auth?: StarterAuth;
+  deployApp?: boolean;
+  storage?: "auto" | "r2";
   url?: string;
   project?: string;
   functionsDir?: string;
@@ -456,12 +459,12 @@ function checkPreviewBranch(cwd: string, branch: string) {
   }
 }
 
-function envStorePath(cwd: string, previewBranch?: string): { path: string; previewSlug: string | null } {
+function envStorePath(cwd: string, previewBranch?: string, environment?:string): { path: string; previewSlug: string | null } {
   if (previewBranch) {
     const { slug, dir } = previewDirPath(cwd, previewBranch);
     return { path: join(dir, "env.json"), previewSlug: slug };
   }
-  return { path: resolve(cwd, ".andromedus", "env.json"), previewSlug: null };
+  return { path: resolve(cwd, ".andromedus", environment ? "env."+environment+".json" : "env.json"), previewSlug: null };
 }
 
 function readOptionalEnv(filePath: string): Record<string, string> | undefined {
@@ -1059,6 +1062,9 @@ function printHelp(stdout: (line: string) => void): void {
       "  logs [--limit <n>] [--kind <kind>] [--path <fn>] [--errors]",
       "                                                         Inspect recent function execution logs",
       "  env list [--preview <branch>] [--reveal]               List project or preview environment variables",
+      "  env set <KEY> --from-env <NAME>                        Read a value without putting it in argv",
+      "  doctor [--preview <branch> | --environment dev|prod]    Check release pairing, schema and recent failures",
+      "  release inspect | release rollback --confirm <id> [--app]   Inspect backend or revert a compatible release",
       "  env get <KEY> [--preview <branch>]                     Read a project or preview environment variable",
       "  env set <KEY> <VALUE> | <KEY=VALUE> [--preview <branch>]",
       "                                                         Set a project or preview environment variable",
@@ -1066,7 +1072,7 @@ function printHelp(stdout: (line: string) => void): void {
       "  export [--out <file>] [--preview <branch>]             Export tables, schema & KV snapshot as JSON",
       "  introspect | connect postgres [--env DATABASE_URL]    Generate typed validators and reviewable outbox SQL",
       "  mcp [--allow-build]                                   Serve project tools over stdio",
-      "  trace <id> [--preview <branch>]                       Inspect function execution metrics",
+      "  trace <id> [--linked] [--preview <branch>]              Inspect a call and related jobs",
       "  create <name> [--auth guest|managed|none]              Scaffold a Vite + React app (default: guest)",
       "  preview [--branch <name>] [--name <app>] [--out <dir>] [--seed <mutation>] [--from <branch>] Publish an isolated app",
       "  dev --share [--branch <name>]                         Rebuild and refresh a hosted preview on file changes",
@@ -2212,7 +2218,7 @@ async function runEnvCommand(
   asJson: boolean,
 ): Promise<number> {
   const previewBranch = flagString(flags, "preview");
-  const { path: filePath, previewSlug } = envStorePath(io.cwd, previewBranch);
+  const { path: filePath, previewSlug } = envStorePath(io.cwd, previewBranch,flagString(flags,"environment"));
 
   if (sub === "list") {
     const vars = readJsonEnvStore(filePath);
@@ -2274,7 +2280,13 @@ async function runEnvCommand(
     }
     let key: string;
     let value: string;
-    if (arg2 !== undefined) {
+    if (flags["from-env"] !== undefined) {
+      const source = flagString(flags, "from-env");
+      if (arg2 !== undefined || !source || !ENV_KEY_RE.test(source) || typeof io.env[source] !== "string")
+        throw new Error("Set the source variable and use env set KEY --from-env NAME.");
+      key = arg1;
+      value = io.env[source]!;
+    } else if (arg2 !== undefined) {
       key = arg1;
       value = arg2;
     } else {
@@ -2520,6 +2532,7 @@ async function deployApp(flags: Flags, io: CliIo, asJson: boolean, anonymous: bo
   if (fnDir) runCodegen(fnDir);
   const expectedDeployment = fnDir ? (await server.manifest.get()).version : undefined;
   const assets = await buildFrontend(io.cwd, target, input, [
+    ...Object.values(readOptionalEnv(envStorePath(io.cwd, branch ?? flagString(flags, "claimed"),flagString(flags,"environment")).path) ?? {}),
     target.secretKey, record?.credentials.signingSecret, record?.claim.token, cfg.secretKey, cfg.jwtSecret,
   ].filter((s): s is string => !!s), flags.share === true, io.signal);
   if (record) {
@@ -2535,10 +2548,11 @@ async function deployApp(flags: Flags, io: CliIo, asJson: boolean, anonymous: bo
     }
   }
   const publish = await stageAssets(fetchFn, server.baseUrl, target.secretKey, assets, !flags["no-spa"], initial.release);
+  let backendVersion: string | undefined;
   if (fnDir) {
     const options: Flags = { ...flags, ...(branch && {preview:branch}) };
     delete options["control-url"];
-    const code = await runDeployCommand(options, {...io, stdout: io.stderr}, false, expectedDeployment);
+    const code = await runDeployCommand(options, {...io, stdout: io.stderr}, false, expectedDeployment, version => { backendVersion = version; });
     if (code) throw new Error("Backend deployment failed. Frontend unchanged.");
   }
   if (fresh && flags.from) {
@@ -2546,7 +2560,15 @@ async function deployApp(flags: Flags, io: CliIo, asJson: boolean, anonymous: bo
     await forkData(source, io.fetch ?? fetch, server);
   }
   if (fresh && flagString(flags, "seed")) await server.fn.mutation(String(flags.seed), {});
-  const result = await publish();
+  const result = await publish(backendVersion).catch((error) => {
+    if (!backendVersion) throw error;
+    throw new Error(
+      "Backend " +
+        backendVersion +
+        " activated. Frontend unconfirmed. Inspect both releases before retrying. " +
+        error.message,
+    );
+  });
   if (!result.url || !result.release) throw new Error("No active release returned.");
   const live = await (io.fetch ?? fetch)(result.url, {method:"HEAD", redirect:"error", signal:AbortSignal.timeout(15000)});
   if (live.status !== 200 || live.headers.get("x-andromedus-release") !== result.release) {
@@ -2741,7 +2763,7 @@ async function runPreviewCommand(
   throw new Error("Unknown preview subcommand. Use: create, list, status, rollback, or delete.");
 }
 
-async function runDeployCommand(flags: Record<string, string | boolean>, io: CliIo, asJson: boolean, expectedDeployment?: string | null): Promise<number> {
+async function runDeployCommand(flags: Record<string, string | boolean>, io: CliIo, asJson: boolean, expectedDeployment?: string | null, onBackend?: (version:string)=>void): Promise<number> {
   const cfg = resolveRuntimeConfig(flags, io);
   const dryRun = flags["dry-run"] === true;
   const previewBranch = flagString(flags, "preview");
@@ -2872,14 +2894,23 @@ async function runDeployCommand(flags: Record<string, string | boolean>, io: Cli
     );
   }
 
-  const manifest = { ...local.manifest, functionsDir: basename(fnDir) };
+  const auth = configuredAuth(io.cwd);
+  const storage = loadConfigFile(io.cwd)?.config.storage;
+  if (storage !== undefined && storage !== "r2" && storage !== "auto")
+    throw new Error("Set storage to auto or r2 in andromedus.json.");
+  const manifest = {
+    ...local.manifest,
+    functionsDir: basename(fnDir),
+    ...(bundle && (auth || storage) && { bindings: { auth, storage } }),
+  };
   const manifestResult = bundle
     ? await callEdge<{version: string; schemaResult?: ApplySchemaResult}>(scopedFetch, server.baseUrl, targetSecretKey, "/fn/deploy", {
         bundle, manifest, version: manifest.version, expectedDeployment,
         schema: schemaSnapshot ? { snapshot: { version: schemaSnapshot.version, tables: Object.values(schemaSnapshot.tables) }, ...applyOpts } : undefined,
-        env: readOptionalEnv(envStorePath(io.cwd, previewBranch ?? flagString(flags, "claimed")).path),
+        env: readOptionalEnv(envStorePath(io.cwd, previewBranch ?? flagString(flags, "claimed"),flagString(flags,"environment")).path),
       })
     : await server.manifest.set(manifest, manifest.version);
+  onBackend?.(manifestResult.version);
   if ("schemaResult" in manifestResult) schemaResult = manifestResult.schemaResult ?? null;
   if (bundle && schemaSnapshot && !schemaResult) throw new Error("Missing schema deployment result.");
   if (!manifestResult.version) throw new Error("Missing hosted function deployment version.");
@@ -3287,6 +3318,68 @@ async function runStorageCommand(
 // Main CLI entry
 // ---------------------------------------------------------------------------
 
+async function diagnoseApp(flags: Flags, io: CliIo) {
+  const cfg = resolveRuntimeConfig(flags, io);
+  const server = requireServerClient(flags, io);
+  const edge = <T>(path: string) =>
+    callEdge<T>(projectFetch(io.fetch ?? fetch), server.baseUrl, cfg.secretKey!, path);
+  const [backend, site, schema, sample] = await Promise.all([
+    edge<{
+      release: string | null;
+      version: string | null;
+      previous?: { compatible: boolean };
+      handlers: unknown[];
+      bindings?: unknown;
+    }>("/fn/release"),
+    edge<Release>("/hosting/status"),
+    server.schema.get(),
+    server.fn.logs({ limit: 100 }),
+  ]);
+  const failures = sample.filter((log) => log.status === "error");
+  const findings: string[] = [];
+  if (!backend.release) findings.push("missing_backend");
+  if (!site.release) findings.push("missing_frontend");
+  if (site.backendVersion && site.backendVersion !== backend.version) findings.push("release_mismatch");
+  else if (site.release && !site.backendVersion) findings.push("unpaired_frontend");
+  if (failures.length) findings.push("recent_failures");
+  const actions: Record<string, string> = {
+    missing_backend: "Deploy the functions directory.",
+    missing_frontend: "Build and deploy the static frontend.",
+    release_mismatch: "Inspect both releases before retrying deploy or rollback.",
+    unpaired_frontend: "Deploy both components with a compatible CLI to record their pairing.",
+    recent_failures: "Inspect the failing trace IDs with the same project scope.",
+  };
+  const traceIds = failures
+    .map((log) => log.traceId)
+    .filter(Boolean)
+    .slice(0, 10);
+  io.stdout(
+    JSON.stringify(
+      {
+        ok: true,
+        project: cfg.project,
+        environment: flags.environment ?? (flags.preview ? "preview" : "configured"),
+        healthy: !findings.length,
+        findings,
+        next: findings.map((key) => actions[key]),
+        backend: {
+          version: backend.version,
+          release: backend.release,
+          handlers: backend.handlers.length,
+          bindings: backend.bindings,
+          canRollback: backend.previous?.compatible === true,
+        },
+        frontend: { release: site.release, backendVersion: site.backendVersion, expiresAt: site.expiresAt },
+        schemaVersion: schema.version,
+        sample: { calls: sample.length, failures: failures.length, traceIds },
+      },
+      null,
+      2,
+    ),
+  );
+  return 0;
+}
+
 export async function runCli(argv: readonly string[], customIo?: Partial<CliIo>): Promise<number> {
   const baseIo: CliIo = {
     stdout: customIo?.stdout ?? ((line) => process.stdout.write(`${line}\n`)),
@@ -3319,8 +3412,24 @@ export async function runCli(argv: readonly string[], customIo?: Partial<CliIo>)
     for (const key of BOOLEAN_FLAGS) {
       if (typeof flags[key] === "string") throw new Error("--" + key + " takes no value.");
     }
+    if (flags.environment !== undefined) {
+      const name=flagString(flags,"environment");
+      if (!["deploy","env","release","doctor"].includes(cmd) || (name!=="dev" && name!=="prod") ||
+          ["claimed","preview","url","project","secret-key","secret","publishable-key"].some(k=>flags[k]!==undefined))
+        throw new Error("Use --environment dev|prod alone with deploy, env, release or doctor.");
+      if (cmd !== "env") {
+        const prefix="ANDROMEDUS_"+name.toUpperCase()+"_";
+        const get=(suffix:string)=>envString(baseIo.env,prefix+suffix);
+        const project=get("PROJECT"), secret=get("SECRET_KEY"), pk=get("PUBLISHABLE_KEY");
+        if (!project || !secret || !pk || !/^[a-z0-9-]{1,63}$/.test(project))
+          throw new Error("Set "+prefix+"PROJECT, "+prefix+"SECRET_KEY and "+prefix+"PUBLISHABLE_KEY in your shell.");
+        Object.assign(flags,{project,"secret-key":secret,"publishable-key":pk,url:get("URL") ?? DEFAULT_EDGE_URL});
+      }
+    }
     if (cmd === "deploy") {
-      const accepted = new Set(["app", "dir", "preview", "claimed", "dry-run", "allow-breaking", "expected-version",
+      if (loadConfigFile(io.cwd)?.config.deployApp === true && !flags.backend && !flags["dry-run"]) flags.app=true;
+      if (flags.app && flags.backend) throw new Error("Choose --app or --backend.");
+      const accepted = new Set(["app", "dir", "backend", "environment", "preview", "claimed", "dry-run", "allow-breaking", "expected-version",
         "url", "project", "secret-key", "publishable-key", "secret", "json", "out", "no-spa", "control-url"]);
       for (const key of Object.keys(flags)) {
         if (!accepted.has(key)) throw new Error("Unknown deploy flag --" + key);
@@ -3352,7 +3461,7 @@ export async function runCli(argv: readonly string[], customIo?: Partial<CliIo>)
       io.fetch = projectFetch(io.fetch ?? fetch, preview.project.id);
     }
     if (flags.claimed !== undefined) {
-      if (cmd !== "deploy" || flags.app !== true || flags.preview || !flagString(flags, "claimed")) throw new Error("Use deploy --app --claimed <branch>.");
+      if (!((cmd === "deploy" && flags.app === true) || ["doctor","release","trace"].includes(cmd)) || flags.preview || !flagString(flags, "claimed")) throw new Error("Use deploy --app --claimed <branch>.");
       const record = requirePreview(io.cwd, String(flags.claimed), flags, true);
       // A saved sandbox proves neither identity nor permission to publish. Accept
       // only an independently issued server credential from the caller's process.
@@ -3379,9 +3488,49 @@ export async function runCli(argv: readonly string[], customIo?: Partial<CliIo>)
       Object.assign(flags, { url: edge, project:target.project, "secret-key":ownerKey, "publishable-key":target.publishableKey });
     }
     if (cmd === "mcp") return (await import("./mcp.js")).runMcp(io, runCli, flags["allow-build"] === true);
+    if (cmd === "doctor") return await diagnoseApp(flags, io);
+    if (cmd === "release") {
+      const server = requireServerClient(flags, io);
+      const key = resolveRuntimeConfig(flags, io).secretKey!;
+      const edge = <T>(path: string, data?: unknown) =>
+        callEdge<T>(projectFetch(io.fetch ?? fetch), server.baseUrl, key, path, data);
+      const current = await edge<{
+        release: string;
+        version: string;
+        previous?: { version: string; compatible: boolean };
+      }>("/fn/release");
+      const site = flags.app ? await edge<Release>("/hosting/status") : undefined;
+      if (sub === "inspect") {
+        io.stdout(JSON.stringify({ ok: true, backend: current, site }, null, 2));
+        return 0;
+      }
+      if (sub !== "rollback" || flags.confirm !== current.release || !current.previous?.compatible)
+        throw new Error(
+          "Inspect a compatible previous release and pass --confirm <active backend release id>.",
+        );
+      if (
+        site &&
+        (!site.previous ||
+          site.backendVersion !== current.version ||
+          site.previousBackendVersion !== current.previous.version)
+      )
+        throw new Error("Frontend and backend versions are not paired. Inspect both releases.");
+      const backend = await edge("/fn/rollback", { expectedRelease: current.release });
+      const frontend = site
+        ? await edge("/hosting/rollback", { expectedRelease: site.release }).catch(() => {
+            throw new Error(
+              "Backend reverted. Frontend unconfirmed. Run release inspect --app before retrying.",
+            );
+          })
+        : undefined;
+      io.stdout(JSON.stringify({ ok: true, backend, site: frontend }, null, 2));
+      return 0;
+    }
     if (cmd === "trace") {
       if (!sub || !/^[\w-]{1,128}$/.test(sub)) throw new Error("Usage: andromedus trace <id>");
-      const logs = (await requireServerClient(flags, io).fn.logs({traceId:sub})).filter(entry => entry.traceId === sub);
+      const linked = flags.linked === true;
+      const sample = await requireServerClient(flags, io).fn.logs({ traceId: sub, linked });
+      const logs = linked ? sample : sample.filter(entry => entry.traceId === sub);
       io.stdout(JSON.stringify({ok:true, logs}, null, 2));
       return 0;
     }
@@ -3707,7 +3856,19 @@ export async function runCli(argv: readonly string[], customIo?: Partial<CliIo>)
 
     throw new Error(`Unknown command "${cmd}". Run \`andromedus --help\` for usage.`);
   } catch (error) {
-    io.stderr(`Error: ${error instanceof Error ? error.message : String(error)}`);
+    const message = error instanceof Error ? error.message : String(error);
+    if (asJson) {
+      const code = /claim|preview identity/i.test(message)
+        ? "check_claim"
+        : /failed \(409\)|conflict|unconfirmed|release changed/i.test(message)
+          ? "inspect_release"
+          : /key|credential|set ANDROMEDUS/i.test(message)
+            ? "check_credentials"
+            : /failed \(429\)/.test(message)
+              ? "rate_limited"
+              : "command_failed";
+      io.stdout(JSON.stringify({ ok: false, code, message }));
+    } else io.stderr("Error: " + message);
     return 1;
   }
 }

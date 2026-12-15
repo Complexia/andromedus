@@ -32,7 +32,7 @@ export function createApp(cwd: string, name: string, version: string, auth: Star
       2,
     ) + "\n",
   );
-  write("andromedus.json", JSON.stringify({ auth }, null, 2) + "\n");
+  write("andromedus.json", JSON.stringify({ auth, deployApp: true }, null, 2) + "\n");
   write(".gitignore", "node_modules/\n.env*\n.andromedus/\ndist/\n");
   write(
     "vite.config.js",

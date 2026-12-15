@@ -68,3 +68,19 @@ test("cancelled preview operations produce no response", async () => {
   await send(JSON.stringify({jsonrpc:"2.0",method:"notifications/cancelled",params:{requestId:1}}));
   expect(await result).toBeUndefined();
 });
+
+test("diagnose_preview limits output to health and trace identifiers", async () => {
+  const send = createMcpSession(false, async (argv) => {
+    expect(argv).toEqual(["doctor", "--preview", "mossbell"]);
+    return {
+      healthy: false,
+      findings: ["recent_failures"],
+      claim: "sensitive",
+      sample: { traceIds: ["tr-1"], payload: "sensitive" },
+    };
+  });
+  await send(request("initialize"));
+  const result = JSON.stringify(await send(tool("diagnose_preview", { branch: "mossbell" })));
+  expect(result).toContain("tr-1");
+  expect(result).not.toContain("sensitive");
+});
