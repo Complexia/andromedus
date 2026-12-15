@@ -50,11 +50,15 @@ For example, set `ANDROMEDUS_DEV_PROJECT`, `ANDROMEDUS_DEV_SECRET_KEY` and
 `ANDROMEDUS_DEV_PUBLISHABLE_KEY` in the shell. Set `ANDROMEDUS_DEV_URL` for a
 self-hosted edge. Replace DEV with PROD for production. Ensure these resolve to
 different projects. The CLI does not create them or enforce distinct slugs.
+Before staging frontend files, including prebuilt exports, the CLI checks for
+foreign publishable keys and known server secrets. Encoded or dynamically
+assembled values can evade this check. Build separately for each project.
 
 ```sh
 npx andromedus env set WEBHOOK_SECRET --from-env TEST_SIGNING_SECRET --environment dev
 npx andromedus deploy --environment dev --json
 npx andromedus doctor --environment dev --json
+npx andromedus trace "$TRACE_ID" --linked --environment dev --json
 ```
 
 The CLI writes variable files with mode 0600. Keep the entire `.andromedus/`
@@ -110,16 +114,28 @@ export const process = defineWorkflow({
   `ctx.scheduler.runAfter(1000, internal.workers.cleanup, {})` for a one-shot job.
 - Await every intent. Use `ctx.queues.send("documents", {id})` and
   `ctx.workflows.create("process", {params: {id}})`. Hosted consumers receive one
-  message at a time. Failed deliveries are retried subject to queue settings.
+  message at a time. Set maxBatchSize to 1 or omit it. The stored policy includes
+  maxRetries (1–50 total attempts), backoff (constant, linear or exponential)
+  and an optional deadLetterQueue. Replay returns to the original consumer.
   Look for `fn.documents` and `fn.process` on the global hub. Pre-claim work uses
   `preview-fn.` and cannot run as owner work. Pending work resolves current handlers.
   Keep handler names, argument formats and recorded step meanings compatible.
 - Use unique deterministic step names, sequential awaits and JSON results. Each
-  new step checkpoints before replay from the beginning. Keep side effects inside
-  steps. Up to 64 steps support do, sleep, sleepUntil and shard handoff. Uncaught
-  failures can end the workflow. Event waits, custom step retries, dispatchExternal,
-  arbitrary fetch, queue batching, hot state and multipart operations are outside
-  this hosted subset. Background handlers should use storage IDs, not signed links.
+  step checkpoints before replay from the beginning. Suspension leaves application
+  catch and finally blocks untouched. Keep side effects inside steps. Up to 64
+  steps support do, sleep, sleepUntil, waitForEvent and shard handoff.
+  For example, use `await ctx.step.do("index", index, {retries:{limit:2,delayMs:500,backoff:"linear"}})`.
+  Retry limits range from 0 to 20 additional attempts. A failed attempt with this
+  policy discards its local writes and pending intents. Exhaustion throws a generic
+  error on replay. External effects can survive. Uncaught failures can end the workflow.
+- Use `await ctx.step.waitForEvent("review", {type:"approval",timeoutMs:60000})`
+  to consume one matching payload. Timeout throws on replay. From the server call
+  `server.workflows.sendEvent(id, {type:"approval",payload:true}, {hub:"global"})`.
+  Pass the same hub to get, pause, resume and terminate. Without an explicit hub,
+  server workflow calls use ID-based routing on sharded projects.
+- Custom execution timeouts, dispatchExternal, arbitrary fetch, queue batching,
+  hot state and multipart operations are outside this hosted subset. Use storage IDs
+  for background work. Rebuild and redeploy workflow bundles with the matching SDK.
 - A workflow can call
   `await ctx.step.sendToShard("index", {queue:"search", shardKey:"tenant-A", body:{id}})`.
   This requires a claimed project with multiple shards and a configured signed queue
@@ -156,7 +172,11 @@ create a persistent local journal by itself.
 
 The hub commits row writes, change log, invalidations, receipt and local scheduling
 intents together. A failed transaction schedules nothing. Alarm registration follows
-commit and a cold start repairs missing alarms. Database conflicts can retry up to
+commit. Hosted job, queue and workflow acknowledgements share the write transaction.
+A stale delivery lease aborts the transaction. Registration failures retry immediately
+and on the next RPC. A cold start checks for missing or late alarms, including an
+existing preview expiry alarm. A persistent outage can delay delivery until another
+request or restart. Database conflicts can retry up to
 three times. A deploy during execution can return conflict. Retry a mutation with
 the same ID. External calls, file writes and remote enqueue can survive failure.
 Use durable deduplication for external effects even when sending a provider key.
@@ -175,7 +195,8 @@ npx andromedus release rollback --app --environment dev --confirm "$ACTIVE_BACKE
 ```
 
 Use `backend.release` from inspection. One previous backend is retained across
-distinct versions with unchanged variables and ownership class. Rollback checks
+distinct versions with unchanged variables and ownership class. The top-level deploy
+version is authoritative, including for older manifests that omitted it. Rollback checks
 the table definitions and revalidates the bundle and bindings. It cannot prove
 application-level compatibility. Paired rollback checks both recorded backend
 versions and switches the backend first. If the frontend switch fails, inspect
@@ -191,21 +212,31 @@ mutations cannot call providers. The parent Worker accepts `LIVE_GRANTS` as JSON
 ```json
 [{"project":"project-id","release":"opaque-release-id","path":"workers:process",
   "payer":"approved-account","models":["approved-model"],"email":true,
-  "dailyCents":100,"subjectCents":20,"maxCents":5}]
+  "payerDailyCents":200,"dailyCents":100,"subjectCents":20,"maxCents":5}]
 ```
 
 Each attempt reserves maxCents before dispatch against UTC daily project and
-subject counters, including failed attempts. Use the same project and subject
-limits on all grants for a project. Background calls share the null subject.
-A release loses access on redeploy. The operator must verify payer consent,
-enforce hard service quotas and choose conservative upper bounds. Reservations
-measure an upper-bound allowance. They do not settle invoices.
+subject counters and a separate payer object in the same LIVE_HUB namespace.
+Use the same project and subject limits on all grants for a project. A shared
+payer requires the same explicit payerDailyCents across its projects. For a
+single project this defaults to dailyCents. The lowest observed payer cap holds
+until UTC midnight. Independent Worker namespaces have separate budgets.
+Background calls share the null subject. A release loses access on redeploy.
+The operator must verify payer consent, enforce hard service quotas and choose
+conservative upper bounds.
 
 Supply either a trusted `LIVE_PROVIDER` service binding or the Worker **secret**
 `LIVE_PROVIDER_ACCOUNTS` with a JSON array of project and payer records.
 The service binding takes precedence. It receives POST /ai or /email with project,
 release, path, subject, operation, input, payer and maxCents and returns
-`{"value":"..."}`. Enforce pricing, recipient policy and deduplication in the adapter.
+`{"value":"...","chargedCents":1}`. The optional charge must be a whole number
+from zero through maxCents. Only report an actual charge for this attempt.
+Confirmed amounts allow unused reservations to be returned. Failures, direct
+accounts and unconfirmed amounts retain the maximum. Settlement across objects
+is conservative and can leave unused allowance reserved after an interruption.
+Traces distinguish providerReservedCents and providerChargedCents. Confirmed
+charges are adapter reports. Reconcile invoices separately. Enforce pricing,
+recipient policy and deduplication in the adapter.
 
 For direct accounts match `project` and `payer`. Set `durango` with key, model and
 ceilingCents or `futuremail` with key, verified from, recipients array and

@@ -244,3 +244,42 @@ test("a paired rollback refuses mismatched releases before sending a write", asy
   expect(JSON.parse(result).message).toContain("not paired");
   expect(writes).toBe(0);
 });
+
+test("named deployments reject foreign credentials before staging a prebuilt app", async () => {
+  for (const [name, other] of [
+    ["dev", "PROD"],
+    ["prod", "DEV"],
+  ]) {
+    const { cwd, dist } = fixture();
+    const env = {
+      ANDROMEDUS_DEV_PROJECT: "dev",
+      ANDROMEDUS_DEV_SECRET_KEY: "development-private",
+      ANDROMEDUS_DEV_PUBLISHABLE_KEY: "development-public",
+      ANDROMEDUS_PROD_PROJECT: "prod",
+      ANDROMEDUS_PROD_SECRET_KEY: "production-private",
+      ANDROMEDUS_PROD_PUBLISHABLE_KEY: "production-public",
+    } as Record<string, string>;
+    for (const key of ["PUBLISHABLE_KEY", "SECRET_KEY"]) {
+      const calls: string[] = [];
+      const output: string[] = [];
+      writeFileSync(join(dist, "app.js"), env["ANDROMEDUS_" + other + "_" + key]!);
+      expect(
+        await runCli(["deploy", "--app", "--environment", name!, "--out", "dist", "--json"], {
+          cwd,
+          env,
+          stdout: (s) => output.push(s),
+          stderr: (s) => output.push(s),
+          fetch: async (input) => {
+            calls.push(String(input));
+            return Response.json({ url: "https://app.example", release: null });
+          },
+        }),
+      ).toBe(1);
+      expect(output.join(" ")).toMatch(
+        key === "SECRET_KEY" ? /credential|secret/i : /different project's publishable key/,
+      );
+      expect(calls).toHaveLength(1);
+      expect(calls[0]).toContain("/hosting/reserve");
+    }
+  }
+});

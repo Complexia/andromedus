@@ -45,10 +45,10 @@ const handoffs=[];
 const mf = new Miniflare(
   convertV4MiniflareOptions({
     modules: true,
-    script: source.outputFiles[0].text.replace("provider: provider(env)", `provider: (sql,req,now) => provider({...env,LIVE_GRANTS:JSON.stringify([{
+    script: source.outputFiles[0].text.replace("provider: provider(env)", `provider: (sql,req,now,report) => provider({...env,LIVE_GRANTS:JSON.stringify([{
       project:"project1",path:"workers:process",payer:"test",models:["test"],email:true,
       dailyCents:2,subjectCents:2,maxCents:1,release:req.release
-    }])})(sql,req,now)`),
+    }])})(sql,req,now,report)`),
     outboundService: async request => {
       if (request.url!=="https://trial.example/queue") return new Response(null,{status:403});
       handoffs.push(await request.json());
@@ -57,7 +57,7 @@ const mf = new Miniflare(
     serviceBindings: { LIVE_PROVIDER: async request => {
       const {operation,input} = await request.json();
       effects.push(operation === "ai" ? input.prompt : input.text);
-      return Response.json({value:operation === "ai" ? "summary of " + input.prompt : "sent"});
+      return Response.json({chargedCents:1,value:operation === "ai" ? "summary of " + input.prompt : "sent"});
     } },
     compatibilityDate: "2026-08-01",
     bindings: {
@@ -159,14 +159,33 @@ try {
     join(functionsDir, "workers.ts"),
     `
     import { defineQueue, defineWorkflow, internalMutation, action } from "./_generated/server";
+    import { api } from "./_generated/api";
     export const upload = action(async ctx => (await ctx.storage.store("document")).storageId);
     export const cleanup = internalMutation(async ctx => {
       for (const item of await ctx.db.query("tasks").where({done:true}).take(20)) await ctx.db.delete("tasks",item._id);
     });
     export const documents = defineQueue({name:"documents", handler:async(ctx,msg) => {
-      await ctx.workflows.create("process",{params:msg.body});
+      await ctx.workflows.create("process",{id:"document-workflow",params:msg.body});
     }});
     export const process = defineWorkflow({name:"process", handler:async(ctx,{id}) => {
+      try {
+        await ctx.step.waitForEvent("expire",{type:"absent",timeoutMs:10});
+        throw new Error("Expected timeout");
+      } catch (error) {
+        if (error.message !== "Workflow event timed out.") throw error;
+      }
+      const approved = await ctx.step.waitForEvent("approved",{type:"review",timeoutMs:15000});
+      if (!approved) throw new Error("Missing approval");
+      try {
+        await ctx.step.do("retry",async () => {
+          await ctx.runMutation(api.other.doc,{});
+          await ctx.queues.send("documents",{id:"must-not-commit"});
+          throw new Error("retry once");
+        },{retries:{limit:1,delayMs:10}});
+        throw new Error("Missing failure");
+      } catch (error) {
+        if (error.message !== "Workflow step failed.") throw error;
+      }
       const summary = await ctx.step.do("summary",async () => {
         const file = await ctx.storage.get(id);
         return ctx.ai.generate({model:"test",prompt:new TextDecoder().decode(file.bytes),idempotencyKey:id});
@@ -352,8 +371,17 @@ try {
       body,
     });
   assert.equal((await webhook(raw + " ")).status, 403);
+  const docsBefore = (await server.fn.query("other:search")).length;
   const accepted = await webhook(raw);
   assert.equal(accepted.status, 202, await accepted.text());
+  const workflow = () => server.workflows.get("document-workflow",{hub:"global"});
+  for (let i=0; i<50; i++) {
+    if ((await workflow())?.waitingEventType === "review") break;
+    await new Promise(resolve=>setTimeout(resolve,100));
+  }
+  assert.equal((await workflow())?.waitingEventType,"review");
+  assert.deepEqual(effects, []);
+  assert((await server.workflows.sendEvent("document-workflow",{type:"review",payload:true},{hub:"global"})).accepted);
   for (let i = 0; i < 50; i++) {
     if (effects.length === 2 && handoffs.length) break;
     await new Promise((resolve) => setTimeout(resolve, 100));
@@ -363,6 +391,8 @@ try {
   );
   assert.deepEqual(effects, ["document", "summary of document"], JSON.stringify(background));
   assert.equal(background.filter((x) => x.kind === "queue" && x.status === "success").length, 1);
+  assert.equal((await workflow()).steps.find(step=>step.name==="retry").attempts,2);
+  assert.equal((await server.fn.query("other:search")).length,docsBefore);
   assert.equal(handoffs.length, 1);
   assert.match(handoffs[0].hub, /^shard-[0-3]$/);
   assert.equal(handoffs[0].queue, "search");
@@ -371,6 +401,8 @@ try {
   const traceId = accepted.headers.get("x-andromedus-trace");
   assert(traceId);
   const related = await server.fn.logs({traceId,linked:true});
+  assert.equal(related.reduce((n, log) => n + (log.providerChargedCents ?? 0), 0), 2);
+  assert(related.every(log => Number.isFinite(log.activatedAt)));
   assert.deepEqual(new Set(related.map(log=>log.kind)),new Set(["httpRouter","queue","workflow"]));
   assert.equal(related.filter(log=>log.kind==="httpRouter").length,1);
   const noStoreVersion = randomUUID();

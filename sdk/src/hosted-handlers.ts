@@ -2,6 +2,7 @@ import {
   getFunctionPath,
   type HttpRouter,
   type RegisteredWorkflow,
+  type WorkflowStepRetryOptions,
   type RegisteredQueue,
 } from "./functions.js";
 import { validateArgs, validateReturn } from "./values.js";
@@ -56,14 +57,36 @@ export async function runHandler(
   const params = await validateArgs(fn.argsValidator as any, args.params);
   // Yield after one new step. The host saves the checkpoint in the same
   // transaction as this slice's writes before resuming from the beginning.
-  let pending: Data | undefined;
-  const suspend = {};
-  async function step(name: string, kind: string, handler: () => unknown) {
-    if (pending) throw suspend;
+  // Settle the outer invocation without throwing through the user's catch or
+  // finally. The suspended continuation is unreachable once the slice ends.
+  let yieldStep!: (slice: { pending: Data }) => void;
+  const checkpoint = new Promise<{ pending: Data }>((resolve) => {
+    yieldStep = resolve;
+  });
+  let running = false;
+  async function step(
+    name: string,
+    kind: string,
+    handler: () => unknown,
+    retries?: WorkflowStepRetryOptions,
+  ) {
+    if (running) throw new Error("Workflow steps must be awaited sequentially.");
+    running = true;
     const saved = JSON.parse(await call(JSON.stringify({ op: "checkpoint", name, kind })));
-    if (saved.done) return saved.value;
-    pending = { name, kind, value: await handler() };
-    throw suspend;
+    if (saved.done) {
+      running = false;
+      if (saved.failed)
+        throw new Error(kind === "waitForEvent" ? "Workflow event timed out." : "Workflow step failed.");
+      return saved.value;
+    }
+    try {
+      const value = await handler();
+      yieldStep({ pending: { name, kind, value } });
+    } catch (error) {
+      if (!retries) throw error;
+      yieldStep({ pending: { name, kind, retry: retries } });
+    }
+    return new Promise<never>(() => {});
   }
   const steps = {
     sendToShard: (name: string, target: Data) =>
@@ -81,18 +104,22 @@ export async function runHandler(
         ),
       ),
 
-    do: (name: string, fn: () => unknown, options?: unknown) => {
-      if (options) throw new Error("Hosted step options are unsupported.");
-      return step(name, "do", fn);
+    do: (
+      name: string,
+      fn: () => unknown,
+      options?: { retries?: WorkflowStepRetryOptions; timeoutMs?: number },
+    ) => {
+      if (options?.timeoutMs !== undefined) throw new Error("Custom hosted step timeouts are unsupported.");
+      return step(name, "do", fn, options?.retries);
     },
+    waitForEvent: (name: string, options: { type: string; timeoutMs?: number }) =>
+      step(name, "waitForEvent", () => options),
     sleep: (name: string, ms: number) => step(name, "sleep", () => Date.now() + ms),
     sleepUntil: (name: string, time: Date | number) => step(name, "sleep", () => Number(time)),
   };
-  try {
+  const completion = (async () => {
     const value = await fn.handler({ ...ctx, step: steps, instanceId: args.id }, params);
-    if (!pending) return { output: await validateReturn(fn.returnsValidator as any, value) };
-  } catch (error) {
-    if (error !== suspend) throw error;
-  }
-  return { pending };
+    return { output: await validateReturn(fn.returnsValidator as any, value) };
+  })();
+  return Promise.race([completion, checkpoint]);
 }

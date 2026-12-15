@@ -2531,20 +2531,24 @@ async function deployApp(flags: Flags, io: CliIo, asJson: boolean, anonymous: bo
   const fnDir = resolveFunctionsDir(io.cwd, cfg.functionsDir);
   if (fnDir) runCodegen(fnDir);
   const expectedDeployment = fnDir ? (await server.manifest.get()).version : undefined;
+  const credentials = Object.entries(io.env).filter(([key]) =>
+    /^ANDROMEDUS_(?:(?:DEV|PROD)_)?(?:SECRET_KEY|JWT_SECRET|CLAIMED_KEY|PUBLISHABLE_KEY)$/.test(key),
+  );
   const assets = await buildFrontend(io.cwd, target, input, [
     ...Object.values(readOptionalEnv(envStorePath(io.cwd, branch ?? flagString(flags, "claimed"),flagString(flags,"environment")).path) ?? {}),
+    ...credentials.filter(([key]) => !key.endsWith("PUBLISHABLE_KEY")).map(([, value]) => value),
     target.secretKey, record?.credentials.signingSecret, record?.claim.token, cfg.secretKey, cfg.jwtSecret,
   ].filter((s): s is string => !!s), flags.share === true, io.signal);
-  if (record) {
-    // Catch static exports still pointing at a production project. A public
-    // key is safe to publish, but changes which project's data visitors edit.
-    for (const bytes of assets.blobs.values()) {
-      const keys = bytes.toString("latin1").match(/\band_pub_[0-9a-f]{32}\b/g) ?? [];
-      if (keys.some(key => key !== target.publishableKey) ||
-          (cfg.publishableKey && cfg.publishableKey.length >= 12 &&
-           cfg.publishableKey !== target.publishableKey && bytes.includes(cfg.publishableKey))) {
-        throw new Error("Frontend contains a different project's publishable key. Rebuild with the preview settings.");
-      }
+  // A publishable key determines which project's data visitors edit, including
+  // in a prebuilt export where the selected environment cannot replace it.
+  const foreignKeys = [
+    cfg.publishableKey,
+    ...credentials.filter(([key]) => key.endsWith("PUBLISHABLE_KEY")).map(([, value]) => value),
+  ].filter((key): key is string => !!key && key.length >= 12 && key !== target.publishableKey);
+  for (const bytes of assets.blobs.values()) {
+    const keys = bytes.toString("latin1").match(/\band_pub_[0-9a-f]{32}\b/g) ?? [];
+    if (keys.some(key => key !== target.publishableKey) || foreignKeys.some(key => bytes.includes(key))) {
+      throw new Error("Frontend contains a different project's publishable key. Rebuild for the selected project.");
     }
   }
   const publish = await stageAssets(fetchFn, server.baseUrl, target.secretKey, assets, !flags["no-spa"], initial.release);
@@ -3414,9 +3418,9 @@ export async function runCli(argv: readonly string[], customIo?: Partial<CliIo>)
     }
     if (flags.environment !== undefined) {
       const name=flagString(flags,"environment");
-      if (!["deploy","env","release","doctor"].includes(cmd) || (name!=="dev" && name!=="prod") ||
+      if (!["deploy","env","release","doctor","trace"].includes(cmd) || (name!=="dev" && name!=="prod") ||
           ["claimed","preview","url","project","secret-key","secret","publishable-key"].some(k=>flags[k]!==undefined))
-        throw new Error("Use --environment dev|prod alone with deploy, env, release or doctor.");
+        throw new Error("Use --environment dev|prod alone with deploy, env, release, doctor or trace.");
       if (cmd !== "env") {
         const prefix="ANDROMEDUS_"+name.toUpperCase()+"_";
         const get=(suffix:string)=>envString(baseIo.env,prefix+suffix);

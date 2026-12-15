@@ -1,17 +1,28 @@
+import { updateBudget, type Reservation } from "./payer-budget";
 import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { provider, type CapabilityRequest } from "./capabilities";
 import type { LiveSql } from "./hub-core";
 
-test("provider grants are release, model and handler scoped, failed calls consume the shared daily reservation", async () => {
+function ledger() {
   const db = new Database(":memory:");
   db.run("CREATE TABLE _live_fn_spend(subject TEXT PRIMARY KEY, day INTEGER,cents INTEGER)");
   const sql = {
     exec: (statement: string, ...values: any[]) => db.query(statement).all(...values),
     transactionSync: (fn: () => unknown) => db.transaction(fn)(),
   } as LiveSql;
+  const hub = {
+    idFromName: (id: string) => id,
+    get: () => ({ providerBudget: async (req: Reservation) => updateBudget(sql, req, req.day * 86_400_000) }),
+  } as unknown as DurableObjectNamespace;
+  return { db, sql, hub };
+}
+
+test("provider grants are release, model and handler scoped, failed calls consume the shared daily reservation", async () => {
+  const { db, sql, hub } = ledger();
   let calls = 0;
   const call = provider({
+    LIVE_HUB: hub,
     LIVE_GRANTS: JSON.stringify([
       {
         project: "test",
@@ -106,4 +117,58 @@ test("opt-in provider accounts pin destination, payer, model, recipient and cost
   expect(sent[0]!.headers.get("idempotency-key")).toBe(sent[1]!.headers.get("idempotency-key"));
   expect(sent[2]!.url).toBe("https://api.futuremail.dev/v1/emails");
   expect(sent[2]!.headers.get("authorization")).toBe("Bearer mail-key");
+});
+
+test("a payer ceiling spans projects, refunds confirmed amounts once and retains unknown charges", async () => {
+  const shared = ledger(),
+    a = ledger(),
+    b = ledger();
+  const grants = ["a", "b"].map((project) => ({
+    project,
+    release: "r",
+    path: "mail",
+    email: true,
+    payer: "account",
+    maxCents: 5,
+    dailyCents: 10,
+    subjectCents: 5,
+    payerDailyCents: 7,
+  }));
+  let calls = 0;
+  const binding = {
+    LIVE_HUB: shared.hub,
+    LIVE_PROVIDER: {
+      fetch: async () => Response.json({ value: "ok", chargedCents: ++calls === 1 ? 2 : undefined }),
+    } as unknown as Fetcher,
+  };
+  const request: CapabilityRequest = {
+    project: "a",
+    release: "r",
+    path: "mail",
+    subject: "a",
+    operation: "email",
+    input: { to: "address", subject: "test", text: "test", idempotencyKey: "first" },
+  };
+  const invalid = provider({
+    ...binding,
+    LIVE_GRANTS: JSON.stringify(grants.map((g) => ({ ...g, payerDailyCents: undefined }))),
+  });
+  await expect(invalid(a.sql, request, 0)).rejects.toThrow("Inconsistent");
+  const call = provider({ ...binding, LIVE_GRANTS: JSON.stringify(grants) });
+  const report: number[][] = [];
+  await call(a.sql, request, 0, (reserved, charged) => report.push([reserved, charged ?? -1]));
+  expect(report).toEqual([
+    [5, -1],
+    [0, 2],
+  ]);
+  expect(a.sql.exec("SELECT cents FROM _live_fn_spend")).toEqual([{ cents: 2 }, { cents: 2 }]);
+  await call(b.sql, { ...request, project: "b" }, 0);
+  await expect(call(a.sql, { ...request, subject: "other" }, 0)).rejects.toThrow("Payer budget");
+  expect(calls).toBe(2);
+  expect(a.sql.exec("SELECT cents FROM _live_fn_spend WHERE subject='total'")).toEqual([{ cents: 2 }]);
+  const item = { id: "pending", payer: "account", maximum: 5, limit: 7, day: 1 };
+  expect(updateBudget(shared.sql, item, 86_400_000)).toBe(true);
+  expect(updateBudget(shared.sql, { ...item, charged: 1 }, 86_400_000)).toBe(true);
+  expect(updateBudget(shared.sql, { ...item, charged: 1 }, 86_400_000)).toBe(false);
+  for (const l of [shared, a, b]) l.db.close();
 });

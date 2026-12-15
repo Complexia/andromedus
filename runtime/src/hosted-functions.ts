@@ -15,6 +15,10 @@ export interface FunctionTrace {
   subscription?: string;
   workloadId?: string;
   providerCalls?: number;
+  activatedAt?: number;
+  providerReservedCents?: number;
+  providerChargedCents?: number;
+  providerSettledCalls?: number;
   readTables: string[];
   writtenTables: string[];
   sqlStatements: number;
@@ -55,7 +59,7 @@ interface Dependencies {
   stage: (request: Input, save: Array<() => void>, trace: FunctionTrace) => unknown;
   checkpoint: (id: string, pending: Input, startedAt: number) => void;
   syncAlarm: () => Promise<unknown>;
-  provider?: (request: CapabilityRequest) => Promise<string>;
+  provider?: (request: CapabilityRequest, report: (reserved:number, charged?:number) => void) => Promise<string>;
   queueReload: () => () => void;
 }
 
@@ -308,7 +312,7 @@ export class HostedFunctions {
       const activeVars = input.env === undefined
         ? this.deps.sql.exec<{ vars: string }>("SELECT vars FROM _live_fn_code WHERE id = 1")[0]?.vars ?? "{}"
         : vars;
-      this.deps.setManifest(manifest as Input, version);
+      this.deps.setManifest({ ...manifest, version }, version);
       this.deps.sql.exec(
         "INSERT OR REPLACE INTO _live_fn_code (id, release, source, vars) VALUES (1, ?, ?, ?)",
         release,
@@ -337,6 +341,7 @@ export class HostedFunctions {
     server: boolean,
     baseUrl: string,
     trace: FunctionTrace,
+    acknowledge?: (value: unknown) => void,
   ) {
     const { sql, now } = this.deps;
     const generation = this.generation;
@@ -356,6 +361,7 @@ export class HostedFunctions {
     )[0];
     if (!current) throw new LiveError("not_found", "No executable deployment found.");
     trace.release = current.release;
+    if (typeof manifest?.activatedAt === "number") trace.activatedAt = manifest.activatedAt;
     trace.providerCalls = 0;
     if (
       kind === "query" &&
@@ -475,6 +481,12 @@ export class HostedFunctions {
                         subject: user?.id ?? null,
                         operation: op,
                         input: operation.input,
+                      }, (reserved, charged) => {
+                        trace.providerReservedCents = (trace.providerReservedCents ?? 0) + reserved;
+                        if (charged !== undefined) {
+                          trace.providerChargedCents = (trace.providerChargedCents ?? 0) + charged;
+                          trace.providerSettledCalls = (trace.providerSettledCalls ?? 0) + 1;
+                        }
                       }),
                     );
                   }
@@ -487,19 +499,18 @@ export class HostedFunctions {
                   }
                   if (op === "checkpoint") {
                     if (kind !== "workflow") throw new Error("Denied.");
-                    const row = sql.exec<{ kind: string; output: string }>(
-                      "SELECT kind,output FROM live_workflow_steps WHERE instance_id=? AND step_name=? AND status='completed'",
+                    const row = sql.exec<{ kind: string; status: string; output: string }>(
+                      "SELECT kind,status,output FROM live_workflow_steps WHERE instance_id=? AND step_name=?",
                       (args as Input).id,
                       operation.name,
                     )[0];
-                    if (!row) {
-                      if (stepStart) throw new Error("Only one new step can run at a time.");
-                      stepStart = { name: operation.name, kind: operation.kind, time: now() };
-                    }
                     if (row && row.kind !== operation.kind) throw new Error("Step changed.");
-                    return JSON.stringify(
-                      row ? { done: true, value: JSON.parse(row.output ?? "null") } : { done: false },
-                    );
+                    if (row?.status === "completed")
+                      return JSON.stringify({ done: true, value: JSON.parse(row.output ?? "null") });
+                    if (row?.status === "failed") return JSON.stringify({ done: true, failed: true });
+                    if (stepStart) throw new Error("Only one new step can run at a time.");
+                    stepStart = { name: operation.name, kind: operation.kind, time: now() };
+                    return JSON.stringify({ done: false });
                   }
                   if (["schedule", "enqueue", "start"].includes(op)) {
                     if (kind === "query") throw new Error("Denied.");
@@ -531,7 +542,8 @@ export class HostedFunctions {
               },
             ),
           );
-          if (failed) throw new Error("Database operation failed.");
+          if (failed && !(kind === "workflow" && JSON.parse(result)?.value?.pending?.retry))
+            throw new Error("Database operation failed.");
         } catch (err) {
           check();
           if (err instanceof LiveError) throw err;
@@ -561,7 +573,17 @@ export class HostedFunctions {
           );
           return { value: parsed.value, tables, tableSeq };
         }
+        // Only the retry checkpoint may survive a failed step. Local mutations
+        // and staged deliveries belong to this attempt and must be discarded.
+        if (kind === "workflow" && parsed.value?.pending?.retry) {
+          db.writes.length = 0;
+          intents.length = 0;
+          enqueued.length = 0;
+        }
         const commitSeq = this.deps.commit(db, () => {
+          // The delivery row itself is the durable receipt. A lost lease aborts
+          // all writes, including any new work this delivery attempted to stage.
+          acknowledge?.(parsed.value);
           for (const save of intents) save();
           if (kind === "workflow" && parsed.value?.pending) {
             const pending = parsed.value.pending;

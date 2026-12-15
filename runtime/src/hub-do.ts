@@ -1,3 +1,4 @@
+import { payerName, updateBudget, type Reservation } from "./payer-budget";
 import { enqueueShard } from "./workflow-shard";
 import { provider } from "./capabilities";
 import { functionsDisabled, previewsDisabled } from "./hosted-budgets";
@@ -107,10 +108,22 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
     });
     this.ctx.blockConcurrencyWhile(async () => {
       this.core.initSchema();
-      // Recover intent persisted just before an interrupted alarm registration.
-      if (this.core.getRuntimeContext().status === "active" && await this.ctx.storage.getAlarm() === null)
-        await this.core.syncAlarm();
+      // A later alarm (including preview expiry) can predate a committed,
+      // earlier intent whose registration was interrupted.
+      if (this.core.getRuntimeContext().status === "active") {
+        await this.core.syncAlarm(await this.ctx.storage.getAlarm());
+      }
     });
+  }
+
+  async providerBudget(request: Reservation) {
+    if (!this.ctx.id.equals(this.env.LIVE_HUB.idFromName(payerName(request.payer)))) return false;
+    const storage = this.ctx.storage;
+    return updateBudget({
+      exec: <T extends Record<string, unknown>>(query: string, ...params: unknown[]) =>
+        storage.sql.exec(query, ...params).toArray() as unknown as T[],
+      transactionSync: fn => storage.transactionSync(fn),
+    }, request, Date.now());
   }
 
   override async fetch(request: Request): Promise<Response> {

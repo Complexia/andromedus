@@ -1805,7 +1805,16 @@ export async function handleWorkerFetch(
         }
         workflowId = validateWorkflowId(body.id.trim());
       }
-      const hub = resolveBoundedHubForKey(`wf:${workflowId}`, project.limits.maxShards);
+      // Hosted workflows live beside their creating mutation. Keep the legacy
+      // ID-based route for clients that do not select an explicit hub.
+      const hub = body.hub || body.shardKey
+        ? resolveHubName({
+            hub: typeof body.hub === "string" ? body.hub : undefined,
+            shardKey: typeof body.shardKey === "string" ? body.shardKey : undefined,
+            shardConfig: project.shardConfig,
+            maxShards: project.limits.maxShards,
+          })
+        : resolveBoundedHubForKey(`wf:${workflowId}`, project.limits.maxShards);
       const res = await forwardRpc(env, project, hub, "POST", `/__live${route.subpath}`, body);
       return attachCorsToResponse(res, corsHeaders);
     }

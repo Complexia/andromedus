@@ -2207,6 +2207,7 @@ test("preview intents stay isolated from owner handlers across claim", async () 
   await expect(h.core.queueSend({ queue: "fn.worker", body: {} })).rejects.toThrow(/access level/);
   await expect(h.core.workflowCreate({ name: "fn.process" })).rejects.toThrow(/access level/);
   await expect(h.core.scheduleJob({ id: "hosted-job:1", name: "work" })).rejects.toThrow(/Reserved/);
+  h.core.setManifest({workflows:[{name:"process",path:"app:process"}]}, "v1");
   const { id } = await h.core.workflowCreate({ name: "preview-fn.process" });
   h.core.setRuntimeContext({ ...h.core.getRuntimeContext(), isAnonymous: false });
   await h.core.runAlarm();
@@ -2247,4 +2248,218 @@ test("a write between snapshot reads retries the entire group before returning a
   const result = await call("query", { call: { path: "@snapshot" }, user: null });
   expect(await result.json()).toMatchObject({ value: [1, 1, 1], tables });
   expect(attempts).toBe(2);
+});
+
+function deliveryFixture() {
+  const sql = createSqliteBackend();
+  let rejectMail = false;
+  const functionLoader = {
+    get: () => ({
+      getEntrypoint: () => ({
+        describe: async () =>
+          JSON.stringify([
+            ["app:start", "mutation", "public"],
+            ["app:work", "mutation", "internal"],
+            ["app:finish", "action", "internal"],
+            ["app:mail", "queue", "internal"],
+            ["app:process", "workflow", "internal"],
+          ]),
+        run: async (
+          { path }: { path: string },
+          db: (s: string) => string,
+          service: (s: string) => Promise<string>,
+        ) => {
+          if (path === "app:mail" && rejectMail) throw new Error("unavailable");
+          if (path === "app:start") {
+            await service(JSON.stringify({ op: "schedule", name: "app:work", runAt: 1, args: {} }));
+            await service(JSON.stringify({ op: "enqueue", name: "mail", body: {} }));
+            await service(JSON.stringify({ op: "start", name: "process", options: { id: "flow" } }));
+          } else if (path !== "app:finish") {
+            db(JSON.stringify({ op: "insert", table: "effects", value: { label: path } }));
+            await service(JSON.stringify({ op: "schedule", name: "app:finish", runAt: 1, args: {} }));
+          }
+          return JSON.stringify({ value: path === "app:process" ? { output: "complete" } : true });
+        },
+      }),
+    }),
+  } as unknown as WorkerLoader;
+  const h = createHarness({ sql, functionLoader });
+  const call = (op: string, body?: unknown) =>
+    h.core.handleRpc(
+      new Request("https://test.invalid/__live/fn/" + op, {
+        method: body ? "POST" : "GET",
+        headers: { [INTERNAL_SECRET_AUTHED_HEADER]: "1" },
+        body: JSON.stringify(body),
+      }),
+    );
+  const deploy = (version: string, queue = {}) =>
+    call("deploy", {
+      version,
+      bundle: version,
+      manifest: {
+        queries: [],
+        mutations: [
+          { path: "app:start", visibility: "public", kind: "mutation" },
+          { path: "app:work", visibility: "internal", kind: "mutation" },
+        ],
+        actions: [{ path: "app:finish", visibility: "internal", kind: "action" }],
+        queues: [{ name: "mail", path: "app:mail", ...queue }],
+        workflows: [{ name: "process", path: "app:process" }],
+      },
+      schema: {
+        snapshot: {
+          version: 1,
+          tables: [
+            {
+              name: "effects",
+              indexes: [],
+              columns: [{ name: "label", sqlType: "TEXT", optional: false, nullable: false }],
+            },
+          ],
+        },
+      },
+    });
+  const start = () =>
+    call("mutation", { call: { path: "app:start", idempotencyKey: "one-operation" }, user: { id: "test" } });
+  return {
+    ...h,
+    sql,
+    functionLoader,
+    call,
+    deploy,
+    start,
+    failMail: (value: boolean) => {
+      rejectMail = value;
+    },
+  };
+}
+
+test("post-commit alarm failures repair on replay and delivery acknowledgements commit with writes", async () => {
+  const h = deliveryFixture();
+  expect((await h.deploy("v1")).ok).toBe(true);
+  const sync = h.core.syncAlarm.bind(h.core);
+  let failures = 2;
+  h.core.syncAlarm = async () => {
+    if (failures-- > 0) throw new Error("interrupted registration");
+    return sync();
+  };
+  expect((await h.start()).ok).toBe(true);
+  expect(h.getAlarmAt()).toBeNull();
+  const reopened = createHarness({ sql: h.sql, functionLoader: h.functionLoader });
+  await reopened.core.syncAlarm(h.getNow() + 60_000);
+  expect(reopened.getAlarmAt()).toBe(h.getNow());
+  expect(await (await h.start()).json()).toMatchObject({ deduplicated: true });
+  expect(h.getAlarmAt()).toBe(h.getNow());
+  // At each SQLite commit, a new effect must already have consumed its delivery.
+  const transaction = h.sql.transactionSync!;
+  const observed = new Set<string>();
+  h.sql.transactionSync = (fn) =>
+    transaction(() => {
+      const result = fn();
+      for (const { label } of h.sql.exec<{ label: string }>("SELECT label FROM effects")) {
+        if (observed.has(label)) continue;
+        if (label === "app:work")
+          expect(h.core.listJobs().find((j) => j.name === label)?.status).toBe("completed");
+        if (label === "app:mail") expect(h.core.queueStats("fn.mail").processing).toBe(0);
+        if (label === "app:process") expect(h.core.workflowGet("flow")?.status).toBe("complete");
+        observed.add(label);
+      }
+      return result;
+    });
+  failures = 1;
+  await h.core.runAlarm();
+  expect(observed).toEqual(new Set(["app:work", "app:mail", "app:process"]));
+  const cold = createHarness({ sql: h.sql, functionLoader: h.functionLoader });
+  cold.advance(300_000);
+  await cold.core.runAlarm();
+  expect(h.sql.exec("SELECT label FROM effects")).toHaveLength(3);
+  expect(
+    cold.core.listJobs().filter((j) => j.name === "app:finish" && j.status === "completed"),
+  ).toHaveLength(3);
+});
+
+test("release inspection, execution fences and rollback use the stored version for old manifests", async () => {
+  const h = deliveryFixture();
+  expect((await h.deploy("v1")).ok).toBe(true);
+  // Simulate already-persisted deployments whose manifest omitted the optional version.
+  h.sql.exec("UPDATE _live_app_manifest SET manifest_json=json_remove(manifest_json,'$.version')");
+  expect((await h.deploy("v2")).ok).toBe(true);
+  h.sql.exec("UPDATE _live_app_manifest SET manifest_json=json_remove(manifest_json,'$.version')");
+  const release = await (await h.call("release")).json<{ release: string; version: string }>();
+  expect(release.version).toBe("v2");
+  expect((await h.call("mutation", { call: { path: "app:start", expectedVersion: "v1" } })).status).toBe(409);
+  expect(await (await h.call("rollback", { expectedRelease: release.release })).json()).toMatchObject({
+    version: "v1",
+  });
+  expect((await h.call("rollback", { expectedRelease: release.release })).status).toBe(409);
+});
+
+test("legacy queues, workflows and cron-like IDs keep their original dispatch across upgrade", async () => {
+  const sql = createSqliteBackend();
+  const calls: string[] = [];
+  const config = {
+    sql,
+    queueHandlers: new Map<string, LocalQueueDefinition>([
+      [
+        "fn.mail",
+        {
+          handler: (batch) => {
+            calls.push("queue");
+            batch.ackAll();
+          },
+        },
+      ],
+    ]),
+    workflowHandlers: new Map<string, WorkflowHandler>([
+      [
+        "fn.process",
+        async () => {
+          calls.push("flow");
+        },
+      ],
+    ]),
+    jobHandlers: new Map<string, LocalJobHandler>([
+      [
+        "legacy",
+        () => {
+          calls.push("job");
+        },
+      ],
+    ]),
+  };
+  const first = createHarness(config);
+  await first.core.queueSend({ queue: "fn.mail", body: {} });
+  await first.core.workflowCreate({ name: "fn.process" });
+  await first.core.scheduleJob({ id: "ordinary", name: "legacy" });
+  sql.exec("UPDATE _live_jobs SET id='hosted-cron:legacy'");
+  for (const table of ["_live_jobs", "live_workflow_instances", "live_queue_messages", "live_queue_dlq"])
+    sql.exec(`ALTER TABLE ${table} DROP COLUMN hosted`);
+  const cold = createHarness(config);
+  cold.core.setManifest({}, "v1");
+  await cold.core.runAlarm();
+  expect(calls.sort()).toEqual(["flow", "job", "queue"]);
+  expect(cold.core.queueStats("fn.mail").deadLettered).toBe(0);
+});
+
+test("hosted queue policy survives retry, named dead letters and replay", async () => {
+  const h = deliveryFixture();
+  expect((await h.deploy("bad", { maxBatchSize: 5 })).ok).toBe(false);
+  expect(
+    (await h.deploy("v1", { maxRetries: 3, backoff: "constant", deadLetterQueue: "mail-errors" })).ok,
+  ).toBe(true);
+  h.failMail(true);
+  await h.start();
+  for (let i = 0; i < 3; i++) {
+    await h.core.runAlarm();
+    h.advance(5000);
+  }
+  expect(h.core.queueStats("mail-errors").deadLettered).toBe(1);
+  expect(h.core.queueStats("fn.mail").deadLettered).toBe(0);
+  const [letter] = h.core.queueListDeadLetters("mail-errors");
+  expect(letter?.attempts).toBe(3);
+  h.failMail(false);
+  expect(await h.core.queueReplayDeadLetter("mail-errors", letter!.id)).toBe(true);
+  expect(h.core.queueStats("fn.mail").pending).toBe(1);
+  await h.core.runAlarm();
+  expect(h.sql.exec("SELECT label FROM effects WHERE label='app:mail'")).toHaveLength(1);
 });
