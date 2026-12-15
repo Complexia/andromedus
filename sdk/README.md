@@ -67,7 +67,7 @@ claimed. Use `--local-only` on delete to forget local credentials without deleti
 - Backend code, schema and environment activate together. Frontend publication is a separate
   step. Use backward-compatible schema changes and check status after failures. Rolling the
   frontend back preserves backend changes and user data.
-- The [source build](./HOSTED.md) adds global-hub HTTP handlers, cron, queue consumers,
+- [Andromedus 0.8.0](./HOSTED.md) adds global-hub HTTP handlers, cron, queue consumers,
   workflow steps, grouped query snapshots and provider grants. These require matching
   SDK and runtime builds. The guest has no general network access.
 - New starters set `deployApp: true` so `andromedus deploy` includes the frontend.

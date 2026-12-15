@@ -1,8 +1,8 @@
 # Hosted applications and recovery
 
-This guide describes the 15 December 2026 source tree. Use matching builds of the SDK,
-CLI and Worker. The published 0.7.0 package predates these additions. No release is
-required to run the local trials below.
+This guide covers Andromedus 0.8.0. Use a compatible Worker when self-hosting.
+Rebuild and redeploy existing workflow bundles with the updated SDK to use
+checkpointed failure handling. The local trials below run from the source repository.
 
 ## From a blank folder to a claimed application
 
