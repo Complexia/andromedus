@@ -15,6 +15,7 @@ import {
 } from "./hub-core";
 import {
   INTERNAL_CONTEXT_HEADER,
+  INTERNAL_SECRET_AUTHED_HEADER,
   INTERNAL_SUBPROTOCOL_HEADER,
   type LiveHubRuntimeContext,
   INTERNAL_USER_HEADER,
@@ -312,6 +313,16 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
     if (!raw || request.headers.has("x-durango-live-console-read") || path === "/__live/disconnect")
       return this.execute(request);
     const context = JSON.parse(raw) as LiveHubRuntimeContext;
+    if (path === "/__live/obs/refresh-shadow" && request.method === "POST") {
+      const { account, projectId, hub } = context;
+      if (request.headers.get(INTERNAL_SECRET_AUTHED_HEADER) !== "1" || account?.mode !== "shadow" || context.isAnonymous)
+        return new Response(null, { status: 403 });
+      // Never charge inventory SQL to an overlapping application request.
+      if (this.active) return new Response(null, { status: 409 });
+      const snapshot = { database: this.ctx.storage.sql.databaseSize, files: this.core.meteredFileBytes() };
+      const result = await meter(this.env, account, { kind: "report", units: {}, snapshot }, projectId + ":" + hub);
+      return result ? Response.json(snapshot) : new Response(null, { status: 503 });
+    }
     const freeing = request.method === "DELETE" || path === "/__live/jobs/cancel";
     const growth = freeing || request.method === "GET" || /\/(query|get|list|search|ws)$/.test(path)
       ? 0 : 1;

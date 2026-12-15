@@ -140,6 +140,13 @@ export async function hostingRequest(env: LiveEnv, project: LiveProjectConfig, p
   }));
 }
 
+export async function refreshHostedShadow(env: LiveEnv, project: LiveProjectConfig) {
+  const { id, account } = project;
+  return writer(env, await siteLabel(id)).fetch(new Request("https://writer.internal/refresh-shadow", {
+    method: "POST", headers: { "x-owner": JSON.stringify({ id, account }) },
+  }));
+}
+
 export async function revokeHosting(env: LiveEnv, id: string, op: "purge" | "suspend" | "claim") {
   if (!env.LIVE_HOSTING) return;
   const response = await writer(env, await siteLabel(id)).fetch(new Request("https://writer.internal/" + op, {
@@ -278,6 +285,23 @@ export class LiveHosting {
       return result(site, owner, null);
     }
     if (await this.ctx.storage.get("purged")) throw new LiveError("not_found", "Project deleted.");
+    if (path === "/refresh-shadow") {
+      if (owner.account?.mode !== "shadow") throw new LiveError("forbidden", "Shadow metering required.");
+      // Serialize with uploads and collection. Count each retained blob once,
+      // including uploads in progress, without changing or collecting releases.
+      const root = prefix(site) + "blobs/";
+      const sizes: Record<string, number> = {};
+      let cursor: string | undefined;
+      do {
+        const page: R2Objects = await this.bucket.list({ prefix: root, cursor, limit: 1000 });
+        for (const obj of page.objects) sizes[obj.key.slice(root.length)] = obj.size;
+        cursor = page.truncated ? page.cursor : undefined;
+      } while (cursor);
+      const files = Object.values(sizes).reduce((sum, size) => sum + size, 0);
+      await this.ctx.storage.put("meterFiles", sizes);
+      const result = await meter(this.env, owner.account, { kind: "report", units: {}, snapshot: { files } }, owner.id + ":site");
+      return result ? Response.json({ files }) : new Response(null, { status: 503 });
+    }
     // A request can finish reading its body after the account transaction.
     // Fence all pre-claim writers here, including deletes and delayed uploads.
     if (path === "/claim") {

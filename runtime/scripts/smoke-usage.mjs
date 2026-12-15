@@ -28,6 +28,7 @@ const mf = new Miniflare(convertV4MiniflareOptions({
   r2Buckets: ["STORAGE_BUCKET"],
   durableObjects: {
     LIVE_HUB: { className: "DurangoLiveHub", useSQLite: true },
+    LIVE_HOSTING: { className: "LiveHosting", useSQLite: true },
     LIVE_USAGE: { className: "LiveUsage", useSQLite: true },
   },
 }));
@@ -92,6 +93,25 @@ try {
   const idle = { ...account, owner: "preview" };
   const preview = { ...idle, mode: "shadow" };
   await post("internal/usage", { account: idle, op: { kind: "disable" } });
+  const inventory = "internal/projects/idle/obs/refresh-shadow";
+  await post(inventory, {}, key, 401);
+  await post("internal/projects/alpha/obs/refresh-shadow", {}, secret, 403);
+  const bucket = await mf.getR2Bucket("STORAGE_BUCKET");
+  const label = "amd-" + createHash("sha256").update("andromedus:hosting:v1:idle").digest("hex").slice(0, 32);
+  const site = "hosting/v1/" + label;
+  await bucket.put(site + "/blobs/blob", "stored");
+  await bucket.put(site + "/state.json", "{}");
+  for (let i = 0; i < 2; i++) {
+    const hub = await post(inventory, { hub: "global", files: 9999 });
+    const release = await post(inventory, { hosting: true });
+    const snapshot = await post("internal/usage", { account: preview, op: { kind: "summary" } });
+    assert.ok(hub.database > 0);
+    assert.equal(snapshot.databaseBytes, hub.database);
+    assert.equal(release.files, 6);
+    assert.equal(snapshot.fileBytes, 6);
+    assert.deepEqual(snapshot.units, {});
+  }
+  assert.equal((await bucket.list({ prefix: site + "/" })).objects.length, 2);
   await post("projects/idle/state/get", { key: "example" }, key);
   let measured;
   for (let i = 0; i < 50; i++) {

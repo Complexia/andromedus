@@ -8,7 +8,7 @@ import {
   verifyJwt,
 } from "./auth";
 import { buildRuntimeContext, getCachedProjectConfig, getProjectConfig, invalidateProjectConfig } from "./config-store";
-import { hostingRequest, isHostedOrigin, revokeHosting } from "./hosting";
+import { hostingRequest, isHostedOrigin, refreshHostedShadow, revokeHosting } from "./hosting";
 import { validateQueueName, validateWorkflowId } from "./hub-core";
 import { TIER_REQUESTS_PER_MINUTE } from "./limits";
 import { functionsDisabled, previewsDisabled } from "./hosted-budgets";
@@ -620,6 +620,7 @@ const INTERNAL_DASHBOARD_GET_EXACT = new Set([
 ]);
 
 const INTERNAL_DASHBOARD_POST_EXACT = new Set([
+  "/obs/refresh-shadow",
   "/fn/rollback", "/fn/query", "/fn/mutation", "/fn/action", "/jobs/retry",
   "/schema/apply",
   "/manifest",
@@ -798,7 +799,7 @@ async function handleInternalProjectProxy(
 
   let project: LiveProjectConfig | null;
   try {
-    project = await getProjectConfig(slug, env, deps);
+    project = await getProjectConfig(slug, env, subpath === "/obs/refresh-shadow" ? { ...deps, bypassCache: true } : deps);
   } catch (err) {
     if (err instanceof LiveError) {
       return jsonWithCors({ error: err.code, message: err.message }, err.status);
@@ -843,6 +844,12 @@ async function handleInternalProjectProxy(
       const explicitShardKey =
         url.searchParams.get("shardKey") ?? (typeof body.shardKey === "string" ? body.shardKey : undefined);
       const hub = resolveInternalDashboardHub(subpath, url, body, project);
+      if (subpath === "/obs/refresh-shadow") {
+        if (project.isAnonymous || project.account?.mode !== "shadow")
+          throw new LiveError("forbidden", "Shadow metering required.");
+        if (body.hosting === true) return await refreshHostedShadow(env, project);
+        return await forwardRpc(env, project, hub, "POST", "/__live/obs/refresh-shadow", undefined, secretHeaders);
+      }
       if (["/fn/query", "/fn/mutation", "/fn/action"].includes(subpath)) {
         if (hub !== "global") throw new LiveError("invalid", "Select the global hub.");
         return await forwardRpc(env, project, hub, "POST", "/__live" + subpath, {
