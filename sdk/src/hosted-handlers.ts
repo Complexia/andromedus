@@ -82,9 +82,10 @@ export async function runHandler(
     try {
       const value = await handler();
       yieldStep({ pending: { name, kind, value } });
-    } catch (error) {
-      if (!retries) throw error;
-      yieldStep({ pending: { name, kind, retry: retries } });
+    } catch {
+      // A zero-retry failure still needs a durable boundary. Let the host
+      // discard this attempt before replay enters application catch/finally.
+      yieldStep({ pending: { name, kind, retry: retries ?? { limit: 0 } } });
     }
     return new Promise<never>(() => {});
   }

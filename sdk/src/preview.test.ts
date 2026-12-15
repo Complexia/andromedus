@@ -283,3 +283,41 @@ test("named deployments reject foreign credentials before staging a prebuilt app
     }
   }
 });
+
+test("dev rejects secrets from production, default and preview function stores before staging", async () => {
+  const { cwd, dist, run } = fixture();
+  const env = {
+    ANDROMEDUS_DEV_PROJECT: "dev",
+    ANDROMEDUS_DEV_SECRET_KEY: "development-private",
+    ANDROMEDUS_DEV_PUBLISHABLE_KEY: "development-public",
+  };
+  const calls: string[] = [];
+  const output: string[] = [];
+  const deploy = () =>
+    runCli(["deploy", "--app", "--environment", "dev", "--out", "dist", "--json"], {
+      cwd,
+      env,
+      stdout: (line) => output.push(line),
+      stderr: (line) => output.push(line),
+      fetch: async (input) => {
+        const url = String(input);
+        calls.push(url);
+        if (url.endsWith("/hosting/reserve")) return Response.json({ url: "https://app.example", release: null });
+        if (url.endsWith("/hosting/prepare")) return Response.json({ uploadId: "up", missing: [] });
+        if (url.endsWith("/hosting/publish")) return Response.json({ url: "https://app.example", release: "ok" });
+        return new Response(null, { headers: { "x-andromedus-release": "ok" } });
+      },
+    });
+  for (const flags of [["--environment", "prod"], [], ["--preview", "trial"]]) {
+    const value = crypto.randomUUID();
+    expect(await run("env", "set", "WEBHOOK_SECRET", value, ...flags)).toBe(0);
+    writeFileSync(join(dist, "app.js"), JSON.stringify({ value }));
+    expect(await deploy()).toBe(1);
+    expect(output.at(-1)).toContain("credential");
+    expect(output.join(" ")).not.toContain(value);
+    expect(calls.every(url => url.endsWith("/hosting/reserve"))).toBe(true);
+  }
+  writeFileSync(join(dist, "app.js"), "console.log('clean')");
+  expect(await deploy()).toBe(0);
+  expect(calls.some(url => url.endsWith("/hosting/publish"))).toBe(true);
+});

@@ -675,12 +675,11 @@ const READ_ONLY_INTERNAL_POST_ROUTES = new Set([
   "/obs/logs",
 ]);
 
-function resolveInternalDashboardHub(
-  subpath: string,
+function explicitHubForRequest(
   url: URL,
   body: Record<string, unknown> | undefined,
   project: LiveProjectConfig,
-): string {
+): string | undefined {
   const explicitHub = url.searchParams.get("hub") ?? (typeof body?.hub === "string" ? body.hub : undefined);
   const explicitShardKey =
     url.searchParams.get("shardKey") ?? (typeof body?.shardKey === "string" ? body.shardKey : undefined);
@@ -692,6 +691,27 @@ function resolveInternalDashboardHub(
       maxShards: project.limits.maxShards,
     });
   }
+
+  return undefined;
+}
+
+function workflowHub(
+  id: string,
+  url: URL,
+  body: Record<string, unknown>,
+  project: LiveProjectConfig,
+) {
+  return explicitHubForRequest(url, body, project) ?? resolveBoundedHubForKey(`wf:${id}`, project.limits.maxShards);
+}
+
+function resolveInternalDashboardHub(
+  subpath: string,
+  url: URL,
+  body: Record<string, unknown> | undefined,
+  project: LiveProjectConfig,
+): string {
+  const requested = explicitHubForRequest(url, body, project);
+  if (requested) return requested;
 
   // Match public API bounded shard routing for queue and workflow operations
   const restQueueMatch = /^\/queues\/([^/]+)\/dlq(?:\/(?:replay|purge))?$/.exec(subpath);
@@ -1529,19 +1549,24 @@ export async function handleWorkerFetch(
           corsHeaders,
         );
       }
-      if (!matchedServerKey && callbackToken) {
+      // A token always identifies the dispatching hub. Never route a
+      // token-authenticated callback by untrusted body or URL fields.
+      let callbackHub: string | undefined;
+      if (callbackToken) {
         const claims = await verifyHmacToken<{
           kind?: string;
           projectId?: string;
           workflowId?: string;
           stepName?: string;
+          hub?: string;
         }>(callbackToken, project.signingSecret, now());
         await verifySandboxSigner(project);
         if (
           claims.kind !== "workflow_callback" ||
           claims.projectId !== project.id ||
           claims.workflowId !== workflowId ||
-          claims.stepName !== stepName
+          claims.stepName !== stepName ||
+          (claims.hub !== undefined && !listPossibleProjectHubs(project.limits.maxShards).includes(claims.hub))
         ) {
           return jsonWithCors(
             { error: "unauthorized", message: "Callback token does not match workflow step." },
@@ -1549,14 +1574,16 @@ export async function handleWorkerFetch(
             corsHeaders,
           );
         }
+        // Tokens minted before hub binding used ID-based routing.
+        callbackHub = claims.hub ?? resolveBoundedHubForKey(`wf:${workflowId}`, project.limits.maxShards);
       }
       const cbRateLimited = enforceProjectRateLimit(project, now(), corsHeaders);
       if (cbRateLimited) return cbRateLimited;
 
       const body = await readOptionalJsonObject(request, maxJsonBytesForProject(project));
-      const hub = resolveBoundedHubForKey(`wf:${workflowId}`, project.limits.maxShards);
+      const hub = callbackHub ?? workflowHub(workflowId, url, body, project);
       const extraHeaders: Record<string, string> = {};
-      if (matchedServerKey) {
+      if (matchedServerKey && !callbackToken) {
         extraHeaders[INTERNAL_SECRET_AUTHED_HEADER] = "1";
       }
       if (callbackToken) {
@@ -1807,14 +1834,7 @@ export async function handleWorkerFetch(
       }
       // Hosted workflows live beside their creating mutation. Keep the legacy
       // ID-based route for clients that do not select an explicit hub.
-      const hub = body.hub || body.shardKey
-        ? resolveHubName({
-            hub: typeof body.hub === "string" ? body.hub : undefined,
-            shardKey: typeof body.shardKey === "string" ? body.shardKey : undefined,
-            shardConfig: project.shardConfig,
-            maxShards: project.limits.maxShards,
-          })
-        : resolveBoundedHubForKey(`wf:${workflowId}`, project.limits.maxShards);
+      const hub = workflowHub(workflowId, url, body, project);
       const res = await forwardRpc(env, project, hub, "POST", `/__live${route.subpath}`, body);
       return attachCorsToResponse(res, corsHeaders);
     }
@@ -2037,7 +2057,7 @@ export async function handleWorkerFetch(
     if (wfDispatchMatch && request.method === "POST") {
       const workflowId = validateWorkflowId(decodePathParamOrThrow(wfDispatchMatch[1]!));
       const body = await readOptionalJsonObject(request, maxJsonBytes);
-      const hub = resolveBoundedHubForKey(`wf:${workflowId}`, project.limits.maxShards);
+      const hub = workflowHub(workflowId, url, body, project);
       const res = await forwardRpc(
         env,
         project,

@@ -37,20 +37,35 @@ test("yielding a successful step never unwinds application catch or finally", as
   expect(effects).toEqual(["charge", "cleanup"]);
 });
 
-test("real step failures reach application error handling", async () => {
+test("a failed step without retries checkpoints once before catch can compensate", async () => {
+  const effects: string[] = [];
   const workflow = defineWorkflow({
     handler: async ({ step }) => {
       try {
         await step.do("charge", () => {
-          throw new Error("declined");
+          effects.push("charge");
+          throw new Error("sensitive detail");
         });
         return "unexpected";
       } catch (error) {
-        return (error as Error).message;
+        expect((error as Error).message).toBe("Workflow step failed.");
+        return await step.do("refund", () => {
+          effects.push("refund");
+          return "refunded";
+        });
       }
     },
   });
-  expect(await runHandler(workflow, {}, { id: "i", params: {} }, async () => '{"done":false}')).toEqual({
-    output: "declined",
-  });
+  const saved = new Map<string, unknown>();
+  const run = () =>
+    runHandler(workflow, {}, { id: "i", params: {} }, async (request) =>
+      JSON.stringify(saved.get(JSON.parse(request).name) ?? { done: false }),
+    );
+  expect(await run()).toEqual({ pending: { name: "charge", kind: "do", retry: { limit: 0 } } });
+  expect(effects).toEqual(["charge"]);
+  saved.set("charge", { done: true, failed: true });
+  expect(await run()).toEqual({ pending: { name: "refund", kind: "do", value: "refunded" } });
+  saved.set("refund", { done: true, value: "refunded" });
+  expect(await run()).toEqual({ output: "refunded" });
+  expect(effects).toEqual(["charge", "refund"]);
 });

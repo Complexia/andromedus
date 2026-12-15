@@ -2250,9 +2250,10 @@ test("a write between snapshot reads retries the entire group before returning a
   expect(attempts).toBe(2);
 });
 
-function deliveryFixture() {
+function deliveryFixture(options: { incompleteStep?: boolean } = {}) {
   const sql = createSqliteBackend();
   let rejectMail = false;
+  let rejectJob = false;
   const functionLoader = {
     get: () => ({
       getEntrypoint: () => ({
@@ -2269,6 +2270,9 @@ function deliveryFixture() {
           db: (s: string) => string,
           service: (s: string) => Promise<string>,
         ) => {
+          if (path === "app:process" && options.incompleteStep)
+            await service(JSON.stringify({ op: "checkpoint", name: "charge", kind: "do" }));
+          if (path === "app:work" && rejectJob) throw new Error("worker unavailable");
           if (path === "app:mail" && rejectMail) throw new Error("unavailable");
           if (path === "app:start") {
             await service(JSON.stringify({ op: "schedule", name: "app:work", runAt: 1, args: {} }));
@@ -2328,6 +2332,7 @@ function deliveryFixture() {
     call,
     deploy,
     start,
+    failJob: (value: boolean) => { rejectJob = value; },
     failMail: (value: boolean) => {
       rejectMail = value;
     },
@@ -2462,4 +2467,58 @@ test("hosted queue policy survives retry, named dead letters and replay", async 
   expect(h.core.queueStats("fn.mail").pending).toBe(1);
   await h.core.runAlarm();
   expect(h.sql.exec("SELECT label FROM effects WHERE label='app:mail'")).toHaveLength(1);
+});
+
+test("manual retry preserves hosted dispatch, checks access and consumes the failed delivery once", async () => {
+  const h = deliveryFixture();
+  expect((await h.deploy("v1")).ok).toBe(true);
+  h.failJob(true);
+  expect((await h.start()).ok).toBe(true);
+  for (let i = 0; i < 3; ++i) {
+    await h.core.runAlarm();
+    h.advance(20_000);
+  }
+  const job = h.core.listJobs().find(j => j.name === "app:work")!;
+  expect(job.status).toBe("failed");
+  const retry = () => h.core.handleRpc(new Request("https://test.invalid/__live/jobs/retry", {
+    method: "POST",
+    headers: { [INTERNAL_SECRET_AUTHED_HEADER]: "1" },
+    body: JSON.stringify({ id: job.id, hosted: null, name: "wrong" }),
+  }));
+  h.failJob(false);
+  const owner = h.core.getRuntimeContext();
+  h.core.setRuntimeContext({ ...owner, isAnonymous: true });
+  expect((await retry()).status).toBe(403);
+  h.core.setRuntimeContext(owner);
+  expect((await retry()).status).toBe(200);
+  expect((await retry()).status).toBe(409);
+  expect(h.core.getJob(job.id)).toMatchObject({ name: "app:work", status: "scheduled", attempts: 0 });
+  expect(h.getAlarmAt()).toBe(h.getNow());
+  await h.core.runAlarm();
+  expect(h.core.getJob(job.id)?.status).toBe("completed");
+  expect(h.sql.exec("SELECT * FROM effects WHERE label='app:work'")).toHaveLength(1);
+});
+
+test("a project webhook can still receive a legacy preview-fn queue after upgrade", async () => {
+  const received: string[] = [];
+  const h = createHarness({
+    webhookUrl: "https://hooks.acme.io/queues",
+    fetchImpl: (async (_url, init) => {
+      received.push(JSON.parse(String(init?.body)).queue);
+      return Response.json({ ackAll: true });
+    }) as typeof fetch,
+  });
+  await h.core.queueSend({ queue: "preview-fn.legacy", body: {} });
+  await h.core.runAlarm();
+  expect(received).toEqual(["preview-fn.legacy"]);
+});
+
+test("an older bundle cannot commit an unfinished step by returning a fallback", async () => {
+  const h = deliveryFixture({ incompleteStep: true });
+  expect((await h.deploy("old")).ok).toBe(true);
+  await h.core.workflowCreate({ name: "fn.process", id: "flow" });
+  await h.core.runAlarm();
+  expect(h.core.workflowGet("flow")?.error).toContain("Rebuild the workflow bundle");
+  expect(h.sql.exec("SELECT * FROM effects")).toHaveLength(0);
+  expect(h.core.listJobs()).toHaveLength(0);
 });

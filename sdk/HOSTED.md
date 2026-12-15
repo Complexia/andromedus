@@ -51,8 +51,11 @@ For example, set `ANDROMEDUS_DEV_PROJECT`, `ANDROMEDUS_DEV_SECRET_KEY` and
 self-hosted edge. Replace DEV with PROD for production. Ensure these resolve to
 different projects. The CLI does not create them or enforce distinct slugs.
 Before staging frontend files, including prebuilt exports, the CLI checks for
-foreign publishable keys and known server secrets. Encoded or dynamically
-assembled values can evade this check. Build separately for each project.
+foreign publishable keys and known server secrets. The scan includes literal
+values of at least eight characters from the local default, dev, prod and preview
+function stores. Only the selected store supplies backend deployment values.
+Short, encoded or dynamically assembled values can evade this check. Build
+separately for each project.
 
 ```sh
 npx andromedus env set WEBHOOK_SECRET --from-env TEST_SIGNING_SECRET --environment dev
@@ -125,14 +128,22 @@ export const process = defineWorkflow({
   catch and finally blocks untouched. Keep side effects inside steps. Up to 64
   steps support do, sleep, sleepUntil, waitForEvent and shard handoff.
   For example, use `await ctx.step.do("index", index, {retries:{limit:2,delayMs:500,backoff:"linear"}})`.
-  Retry limits range from 0 to 20 additional attempts. A failed attempt with this
-  policy discards its local writes and pending intents. Exhaustion throws a generic
-  error on replay. External effects can survive. Uncaught failures can end the workflow.
+  Retry limits range from 0 to 20 additional attempts and default to zero. Every
+  failed attempt discards its local writes and pending intents. After exhaustion
+  the host records failure and replays the workflow. The catch block receives
+  `Workflow step failed.` and may await a separate compensating step. Keep
+  compensation idempotent because external effects can survive local failure.
+  Uncaught failures can end the workflow. Rebuild existing bundles for this behavior.
+  The runtime rejects a fallback result that leaves an open step unfinished.
 - Use `await ctx.step.waitForEvent("review", {type:"approval",timeoutMs:60000})`
   to consume one matching payload. Timeout throws on replay. From the server call
   `server.workflows.sendEvent(id, {type:"approval",payload:true}, {hub:"global"})`.
-  Pass the same hub to get, pause, resume and terminate. Without an explicit hub,
-  server workflow calls use ID-based routing on sharded projects.
+  Pass the same hub to get, pause, resume and terminate. Without an explicit hub
+  or shard key, server workflow calls use ID-based routing on sharded projects.
+  The separate server API also accepts routing on external dispatch, for example
+  `server.workflows.dispatchExternal(id, "render", {url}, {hub:"global"})`.
+  The signed callback token carries the dispatching hub. For callbacks using
+  only a server key, pass the same routing options as the original dispatch.
 - Custom execution timeouts, dispatchExternal, arbitrary fetch, queue batching,
   hot state and multipart operations are outside this hosted subset. Use storage IDs
   for background work. Rebuild and redeploy workflow bundles with the matching SDK.
@@ -173,7 +184,9 @@ create a persistent local journal by itself.
 The hub commits row writes, change log, invalidations, receipt and local scheduling
 intents together. A failed transaction schedules nothing. Alarm registration follows
 commit. Hosted job, queue and workflow acknowledgements share the write transaction.
-A stale delivery lease aborts the transaction. Registration failures retry immediately
+A stale delivery lease aborts the transaction. The console can retry a failed job
+with its original dispatcher and access level. Confirm the job ID and reconcile
+any external effects before retrying. Registration failures retry immediately
 and on the next RPC. A cold start checks for missing or late alarms, including an
 existing preview expiry alarm. A persistent outage can delay delivery until another
 request or restart. Database conflicts can retry up to

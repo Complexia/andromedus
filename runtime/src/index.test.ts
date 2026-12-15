@@ -4173,3 +4173,65 @@ describe("Edge abuse hardening: bounded sharding, rate limits, sandbox storage c
     expect(authedStats.status).toBe(200);
   });
 });
+
+async function externalWorkflowFixture() {
+  const ns = createMockLiveHubNamespace({
+    fetchImpl: (async () => Response.json({ accepted: true })) as unknown as typeof fetch,
+  });
+  const { config, serverKey } = await makeProjectConfig({
+    tier: "pro",
+    limits: resolveProjectLimits("pro", { maxShards: 4 }),
+  });
+  const env: LiveEnv = {
+    LIVE_HUB: ns.namespace,
+    LIVE_DOMAIN: "api.andromedus.dev",
+    DURANGO_LIVE_STATIC_PROJECTS_JSON: JSON.stringify([config]),
+  };
+  const post = (path: string, body: unknown, token?: string) =>
+    handleWorkerFetch(new Request("https://api.andromedus.dev/v1/projects/acme/workflows/" + path, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        ...(token ? { "x-andromedus-callback-token": token } : { authorization: "Bearer " + serverKey }),
+      },
+      body: JSON.stringify(body),
+    }), env);
+  return { post, config };
+}
+
+test("external workflow dispatch and callbacks stay on the selected hub across duplicate IDs", async () => {
+  const { post } = await externalWorkflowFixture();
+  const id = "shared-instance";
+  const stepName = "render";
+  const start = async (route: Record<string, string>) => {
+    expect((await post("create", { id, name: "render-movie", ...route })).status).toBe(200);
+    const dispatch = await post(id + "/dispatch-external", {
+      stepName, url: "https://compute.example.com/render", ...route,
+    });
+    expect(dispatch.status).toBe(200);
+    return (await dispatch.json() as { callbackToken: string }).callbackToken;
+  };
+  const globalToken = await start({ hub: "global" });
+  const tenant = { shardKey: "tenant-A" };
+  await start(tenant);
+  const callback = id + "/callback/" + stepName;
+  const complete = await post(callback + "?hub=shard-0", { ok: true, output: 1, ...tenant }, globalToken);
+  expect(complete.status).toBe(200);
+  expect(await (await post("get", { id, hub: "global" })).json()).toMatchObject({
+    instance: { steps: [{ output: 1, status: "completed" }] },
+  });
+  expect((await post(callback, { ok: true, ...tenant }, globalToken)).status).toBe(409);
+  expect((await post(callback, { ok: true, ...tenant })).status).toBe(200);
+});
+
+test("callbacks issued before hub binding keep the original workflow ID route", async () => {
+  const { post, config } = await externalWorkflowFixture();
+  const id = "old-instance";
+  const stepName = "render";
+  const legacy = await signHmacToken({
+    kind: "workflow_callback", projectId: config.id, workflowId: id, stepName, attempt: 1, exp: Date.now() + 60_000,
+  }, config.signingSecret);
+  expect((await post("create", { id, name: "render-movie" })).status).toBe(200);
+  expect((await post(id + "/dispatch-external", { stepName, url: "https://compute.example.com/render" })).status).toBe(200);
+  expect((await post(id + "/callback/render", { ok: true, hub: "global" }, legacy)).status).toBe(200);
+});

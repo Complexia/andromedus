@@ -186,6 +186,17 @@ try {
       } catch (error) {
         if (error.message !== "Workflow step failed.") throw error;
       }
+      try {
+        await ctx.step.do("charge", async () => {
+          await ctx.runMutation(api.other.doc, {});
+          await ctx.queues.send("documents", {id:"must-not-commit"});
+          throw new Error("declined");
+        });
+        throw new Error("Expected failure");
+      } catch (error) {
+        if (error.message !== "Workflow step failed.") throw error;
+        await ctx.step.do("compensate", () => ctx.runMutation(api.other.doc, {}));
+      }
       const summary = await ctx.step.do("summary",async () => {
         const file = await ctx.storage.get(id);
         return ctx.ai.generate({model:"test",prompt:new TextDecoder().decode(file.bytes),idempotencyKey:id});
@@ -392,7 +403,15 @@ try {
   assert.deepEqual(effects, ["document", "summary of document"], JSON.stringify(background));
   assert.equal(background.filter((x) => x.kind === "queue" && x.status === "success").length, 1);
   assert.equal((await workflow()).steps.find(step=>step.name==="retry").attempts,2);
-  assert.equal((await server.fn.query("other:search")).length,docsBefore);
+  const { steps } = await workflow();
+  const charge = steps.find(step => step.name === "charge");
+  assert.equal(charge.attempts, 1);
+  assert.equal(charge.status, "failed");
+  const compensation = steps.find(step => step.name === "compensate");
+  assert.equal(compensation.status, "completed");
+  const docs = await server.fn.query("other:search");
+  assert.equal(docs.length, docsBefore + 1);
+  assert(docs.some(doc => doc._id === compensation.output));
   assert.equal(handoffs.length, 1);
   assert.match(handoffs[0].hub, /^shard-[0-3]$/);
   assert.equal(handoffs[0].queue, "search");

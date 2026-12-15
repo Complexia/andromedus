@@ -489,6 +489,21 @@ function readJsonEnvStore(filePath: string): Record<string, string> {
   return readOptionalEnv(filePath) ?? Object.create(null);
 }
 
+// A stale build can contain values from a different deployment target.
+// Only use these local stores for asset checks. Never merge them into the
+// build environment or the selected backend's deployment payload.
+function frontendSecretValues(cwd: string, branch?: string): string[] {
+  const paths = new Set([undefined, "dev", "prod"].map(name => envStorePath(cwd, undefined, name).path));
+  if (branch) paths.add(envStorePath(cwd, branch).path);
+  const root = previewsRootDir(cwd);
+  if (existsSync(root)) {
+    for (const entry of readdirSync(root, { withFileTypes: true })) {
+      if (entry.isDirectory()) paths.add(join(root, entry.name, "env.json"));
+    }
+  }
+  return [...new Set([...paths].flatMap(path => Object.values(readJsonEnvStore(path))))];
+}
+
 function writeJsonEnvStore(cwd: string, filePath: string, vars: Record<string, string>): void {
   ensureAndromedusGitignore(cwd);
   mkdirSync(dirname(filePath), { recursive: true });
@@ -2535,7 +2550,7 @@ async function deployApp(flags: Flags, io: CliIo, asJson: boolean, anonymous: bo
     /^ANDROMEDUS_(?:(?:DEV|PROD)_)?(?:SECRET_KEY|JWT_SECRET|CLAIMED_KEY|PUBLISHABLE_KEY)$/.test(key),
   );
   const assets = await buildFrontend(io.cwd, target, input, [
-    ...Object.values(readOptionalEnv(envStorePath(io.cwd, branch ?? flagString(flags, "claimed"),flagString(flags,"environment")).path) ?? {}),
+    ...frontendSecretValues(io.cwd, branch ?? flagString(flags, "claimed")),
     ...credentials.filter(([key]) => !key.endsWith("PUBLISHABLE_KEY")).map(([, value]) => value),
     target.secretKey, record?.credentials.signingSecret, record?.claim.token, cfg.secretKey, cfg.jwtSecret,
   ].filter((s): s is string => !!s), flags.share === true, io.signal);

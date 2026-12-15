@@ -3112,6 +3112,11 @@ export class StandaloneLiveHubCore {
   private registeredWorker(key: "queues" | "workflows", name: string) {
     if (!/^(preview-)?fn\./.test(name)) return false;
     if ((key === "queues" ? this.queueHandlers : this.workflowHandlers).has(name)) return false;
+    // A claimed project's default webhook may consume an old queue named
+    // preview-fn.*. Only new, unmarked sends reach this lookup. Persisted
+    // hosted messages still undergo the access check before dispatch.
+    if (key === "queues" && this.context.webhookUrl && !this.context.isAnonymous &&
+        !name.startsWith(this.workerPrefix)) return false;
     this.checkWorkerName(name);
     const entries = this.getManifest().manifest?.[key];
     return Array.isArray(entries) && entries.some((h) => this.workerPrefix + h.name === name);
@@ -3304,7 +3309,7 @@ export class StandaloneLiveHubCore {
       this.getWorkflowRow(id)?.status !== "running" ||
       !["do", "sleep", "shard", "waitForEvent"].includes(String(kind)) ||
       (kind === "sleep" && !Number.isSafeInteger(value)) ||
-      (retry && kind !== "do") ||
+      (retry && kind !== "do" && kind !== "shard") ||
       (prior && (prior.kind !== kind || !["retrying", "waiting"].includes(prior.status))) ||
       (!prior &&
         this.sql.exec("SELECT 1 FROM live_workflow_steps WHERE instance_id=? LIMIT 1 OFFSET 63", id).length)
@@ -3326,7 +3331,7 @@ export class StandaloneLiveHubCore {
       if (
         !Number.isInteger(limit) ||
         limit < 0 ||
-        limit > 20 ||
+        limit > (kind === "shard" ? 0 : 20) ||
         !Number.isSafeInteger(delayMs) ||
         delayMs < 0 ||
         !["constant", "linear", "exponential"].includes(backoff)
@@ -3566,6 +3571,22 @@ export class StandaloneLiveHubCore {
     const result = this.insertJob(input);
     await this.syncAlarm();
     return result;
+  }
+
+  private assertJobOwner(row: JobRow) {
+    if (row.hosted && (row.hosted === "cron" ? this.context.isAnonymous : row.hosted !== this.workerPrefix))
+      throw new LiveError("forbidden", "Job belongs to a different project access level.");
+  }
+
+  private async retryFailedJob(id: string) {
+    const row = this.sql.exec<JobRow>("SELECT * FROM _live_jobs WHERE id=?", id)[0];
+    if (row?.status !== "failed") throw new LiveError("conflict", "Only failed jobs can be retried.");
+    this.assertJobOwner(row);
+    // The public job view intentionally omits dispatch metadata. Restore it
+    // from the failed row, never from input supplied by the retry caller.
+    const job = this.insertJob({ ...this.rowToJob(row), runAt: this.now() }, row.hosted);
+    await this.repairHostedAlarm();
+    return job;
   }
 
   private insertJob(input: {
@@ -3821,8 +3842,7 @@ export class StandaloneLiveHubCore {
       try {
         if (row.hosted) {
           const { args, parent } = job.payload as {args: unknown; parent?: string};
-          if (row.hosted === "cron" ? this.context.isAnonymous : row.hosted !== this.workerPrefix)
-            throw new LiveError("forbidden", "Job belongs to a different project access level.");
+          this.assertJobOwner(row);
           const target = this.scheduledTarget(job.name);
           await this.runBackground(target.kind, target.path, args, row.id, () => {
             const now = this.now();
@@ -5430,11 +5450,12 @@ export class StandaloneLiveHubCore {
     this.assertDatabaseStorageBudget();
     const attempt = (existingStep?.attempts ?? 0) + 1;
 
-    // Mint HMAC-SHA256 signed callback token bound to (projectId, workflowId, stepName)
+    // Bind the callback to this exact instance, even if other hubs use the same ID.
     const callbackToken = await signHmacToken(
       {
         kind: "workflow_callback",
         projectId: this.context.projectId,
+        hub: this.context.hub,
         workflowId: id,
         stepName,
         attempt,
@@ -5608,10 +5629,12 @@ export class StandaloneLiveHubCore {
         workflowId?: string;
         stepName?: string;
         attempt?: number;
+        hub?: string;
       }>(input.token, this.context.signingSecret, this.now());
       if (
         claims.kind !== "workflow_callback" ||
         claims.projectId !== this.context.projectId ||
+        (claims.hub !== undefined && claims.hub !== this.context.hub) ||
         claims.workflowId !== id ||
         claims.stepName !== stepName
       ) {
@@ -9924,9 +9947,7 @@ export class StandaloneLiveHubCore {
         if (request.headers.get(INTERNAL_SECRET_AUTHED_HEADER) !== "1")
           throw new LiveError("forbidden", "Owner required.");
         const { id } = await this.readJsonBody<{ id: string }>(request);
-        const job = this.getJob(id);
-        if (job?.status !== "failed") throw new LiveError("conflict", "Only failed jobs can be retried.");
-        return jsonResponse(await this.scheduleJob({ ...job, runAt: this.now() }));
+        return jsonResponse(await this.retryFailedJob(id));
       }
       if (pathname === "/__live/jobs/cancel" && request.method === "POST") {
         const body = await this.readJsonBody<{ id: string }>(request);

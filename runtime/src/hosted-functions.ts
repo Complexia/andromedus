@@ -573,6 +573,10 @@ export class HostedFunctions {
           );
           return { value: parsed.value, tables, tableSeq };
         }
+        // Older bundles could catch an exception and return success without
+        // checkpointing the open step. Never commit its partial effects.
+        if (kind === "workflow" && stepStart && !parsed.value?.pending)
+          throw new LiveError("invalid", "Workflow step did not checkpoint. Rebuild the workflow bundle.");
         // Only the retry checkpoint may survive a failed step. Local mutations
         // and staged deliveries belong to this attempt and must be discarded.
         if (kind === "workflow" && parsed.value?.pending?.retry) {
