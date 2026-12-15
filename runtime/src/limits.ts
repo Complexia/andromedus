@@ -8,6 +8,7 @@ export const SANDBOX_MAX_STORAGE_BYTES = 25 * MIB;
 export const TIER_REQUESTS_PER_MINUTE: Record<LiveTier | "sandbox", number> = {
   sandbox: 300,
   free: 1_200,
+  payg: 3_000,
   pro: 12_000,
   scale: 60_000,
 };
@@ -22,6 +23,11 @@ export const TIER_LIMIT_PRESETS: Record<LiveTier, LiveProjectLimits> = {
     maxPendingJobs: 250,
     maxShards: 4,
     maxStorageBytes: 256 * MIB,
+  },
+  payg: {
+    maxConnectionsPerProject: 500, monthlyEvents: 100_000, maxPayloadBytes: 64 * 1024,
+    maxTopicsPerSocket: 32, maxRingEventsPerTopic: 100, maxPendingJobs: 250,
+    maxShards: 4, maxStorageBytes: 10 * GIB,
   },
   pro: {
     maxConnectionsPerProject: 2_500,
@@ -46,7 +52,7 @@ export const TIER_LIMIT_PRESETS: Record<LiveTier, LiveProjectLimits> = {
 };
 
 export function isValidTier(value: unknown): value is LiveTier {
-  return value === "free" || value === "pro" || value === "scale";
+  return value === "payg" || value === "free" || value === "pro" || value === "scale";
 }
 
 function positiveInt(value: unknown, fallback: number): number {

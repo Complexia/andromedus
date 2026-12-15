@@ -1,0 +1,119 @@
+import { price, type AdmissionResult, type Counters, type Operation, type UsageAccount } from "./account-usage";
+
+type Report = Extract<Operation, { kind: "report" }>;
+type Admission = Extract<Operation, { kind: "admit" }>;
+// The monetary ceiling usually closes a batch first. Bound the number of
+// tiny messages and the number of simultaneous, still unpriced executions.
+const maxEvents = 2048;
+const maxInFlight = 32;
+type Window = {
+  account: UsageAccount; source: string; report: Report; deadline: number;
+  last: number; idle: number; remaining: number; count: number; active: number; closed: boolean; growth: number;
+};
+
+function merge(target: Counters, units: Counters) {
+  for (const name of Object.keys(units) as (keyof Counters)[]) {
+    target[name] = (target[name] ?? 0) + units[name]!;
+  }
+}
+
+// Hot hubs borrow a tiny portion of the account budget. A cold call never
+// starts a timer. Unfinished windows are never treated as customer charges.
+export class UsageBatch {
+  private current?: Window;
+  private opening?: Promise<void>;
+  private last = -Infinity;
+
+  constructor(
+    private admit: (account: UsageAccount, source: string, op: Admission) => Promise<AdmissionResult>,
+    private send: (account: UsageAccount, source: string, report: Report) => Promise<void>,
+    private schedule: (callback: () => Promise<void>, delay: number) => void,
+    private now = Date.now,
+  ) {}
+
+  // Only one short idle check per open window. Never pin an idle isolate for
+  // the full lease. Steady traffic refreshes the deadline without a write.
+  private watch(batch: Window, delay = batch.idle) {
+    this.schedule(async () => {
+      if (batch.closed) return;
+      const left = Math.min(batch.deadline, batch.last + batch.idle) - this.now();
+      if (left > 0) this.watch(batch, left);
+      else await this.close(batch);
+    }, delay);
+  }
+
+  private async close(batch: Window) {
+    if (this.current === batch) this.current = undefined;
+    batch.closed = true;
+    if (!batch.active && batch.count) {
+      batch.count = 0;
+      await this.send(batch.account, batch.source, batch.report);
+    }
+  }
+
+  async begin(account: UsageAccount, source: string, units: Counters, growth: number): Promise<Window> {
+    const base = price(units);
+    const gap = this.now() - this.last;
+    const hot = gap <= 2000;
+    this.last = this.now();
+    for (;;) {
+      if (this.opening) {
+        await this.opening;
+        continue;
+      }
+      const batch = this.current;
+      if (batch) {
+        if (batch.source !== source || batch.account.owner !== account.owner ||
+            batch.account.mode !== account.mode || batch.account.revision !== account.revision ||
+            batch.deadline <= this.now() || batch.remaining < base || batch.count >= maxEvents ||
+            batch.active >= maxInFlight || (growth && !batch.growth)) {
+          await this.close(batch);
+          continue;
+        }
+        batch.idle = Math.min(3000, Math.max(batch.idle, gap * 1.5));
+        batch.last = this.now();
+        batch.count++;
+        batch.active++;
+        batch.remaining -= base;
+        merge(batch.report.units, units);
+        return batch;
+      }
+      const preview = account.mode === "shadow";
+      const window = hot || !growth ? crypto.randomUUID() : undefined;
+      const started = this.now();
+      let opened: Window | undefined;
+      const open = async () => {
+        const { grant = 0, permit } = preview ? { grant: window ? 1_000_000 : 0, permit: undefined }
+          : await this.admit(account, source, { kind: "admit", units, growth, window });
+        // Exact admission already collected the base cost. The trailing report
+        // carries only measured execution, tied to this admission's permit.
+        opened = {
+          account, source, remaining: grant - base, deadline: started + 180_000,
+          last: started, idle: hot ? Math.min(3000, Math.max(250, gap * 1.5)) : 0,
+          active: 1, count: 1, closed: !hot || !grant, growth,
+          report: { kind: "report", window: grant ? window : undefined, permit,
+            units: grant || preview ? { ...units } : {} },
+        };
+        if (!opened.closed) this.watch(this.current = opened);
+      };
+      this.opening = open().finally(() => { this.opening = undefined; });
+      await this.opening;
+      return opened!;
+    }
+  }
+
+  async finish(batch: Window, delta: Report) {
+    const { report } = batch;
+    merge(report.units, delta.units);
+    const changed = report.snapshot && report.snapshot.database !== delta.snapshot?.database;
+    report.snapshot = { ...report.snapshot, ...delta.snapshot };
+    if (delta.releases?.length) report.releases = [...new Set([...(report.releases ?? []), ...delta.releases])];
+    if (delta.settled?.length) (report.settled ??= []).push(...delta.settled);
+    batch.remaining -= price(delta.units);
+    batch.active--;
+    if (batch.closed || batch.count >= maxEvents || batch.remaining <= 0 ||
+        delta.settled?.length || delta.releases?.length || changed || delta.snapshot?.files !== undefined || batch.deadline <= this.now()) {
+      await this.close(batch);
+    }
+  }
+}

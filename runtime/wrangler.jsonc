@@ -7,6 +7,7 @@
   "worker_loaders": [{ "binding": "FUNCTION_LOADER" }],
   "durable_objects": {
     "bindings": [
+      { "name": "LIVE_USAGE", "class_name": "LiveUsage" },
       {
         "name": "LIVE_HUB",
         "class_name": "DurangoLiveHub"
@@ -31,7 +32,8 @@
     {
       "tag": "v2",
       "new_sqlite_classes": ["LiveHosting"]
-    }
+    },
+    { "tag": "v3", "new_sqlite_classes": ["LiveUsage"] }
   ],
   "vars": {
     "LIVE_DOMAIN": "api.andromedus.dev",

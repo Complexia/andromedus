@@ -1,0 +1,106 @@
+// Exercise real SQLite cursor accounting, shared budgets and recovery reads in workerd.
+import assert from "node:assert/strict";
+import { createHash, randomUUID } from "node:crypto";
+import { build } from "esbuild";
+import { Response as EdgeResponse, Miniflare, convertV4MiniflareOptions } from "miniflare";
+
+const secret = randomUUID();
+const key = randomUUID();
+const account = { owner: "first", tier: "free", revision: 1, mode: "enforce" };
+const projects = ["alpha", "beta", "gamma"].map(slug => ({
+  id: slug, slug, ownerId: slug === "gamma" ? "second" : account.owner,
+  usageMode: account.mode, usageRevision: account.revision, tier: account.tier,
+  authConfig: { mode: "mixed", allowAnonymous: true }, signingSecret: randomUUID(),
+  apiKeys: [{ id: "owner", role: "server", keyHash: createHash("sha256").update(key).digest("hex") }],
+}));
+const source = await build({ entryPoints: ["src/index.ts"], bundle: true, write: false, format: "esm", external: ["cloudflare:workers"] });
+const notices = [];
+const mf = new Miniflare(convertV4MiniflareOptions({
+  modules: true, script: source.outputFiles[0].text, compatibilityDate: "2026-08-01",
+  outboundService: async request => {
+    assert.equal(request.url, "https://control.test/api/live/internal/usage");
+    assert.equal(request.headers.get("authorization"), "Bearer " + secret);
+    notices.push(await request.json());
+    return new EdgeResponse("{}");
+  },
+  bindings: { ANDROMEDUS_FREE_DAILY_CENTS: "105", DURANGO_CONTROL_PLANE_URL: "https://control.test", DURANGO_LIVE_STATIC_PROJECTS_JSON: JSON.stringify(projects), DURANGO_LIVE_CONTROL_SECRET: secret },
+  r2Buckets: ["STORAGE_BUCKET"],
+  durableObjects: {
+    LIVE_HUB: { className: "DurangoLiveHub", useSQLite: true },
+    LIVE_USAGE: { className: "LiveUsage", useSQLite: true },
+  },
+}));
+async function post(path, body, token = secret, status = 200) {
+  const response = await mf.dispatchFetch("https://api.andromedus.dev/v1/" + path, {
+    method: "POST", headers: { authorization: "Bearer " + token, "content-type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  const result = await response.text();
+  assert.equal(response.status, status, path + " " + result);
+  return JSON.parse(result);
+}
+const summary = () => post("internal/usage", { account, op: { kind: "summary" } });
+try {
+  await post("internal/usage", { account, op: { kind: "summary" } }, key, 401);
+  await Promise.all(["alpha", "beta"].map(slug =>
+    post("projects/" + slug + "/publish", { topic: "tasks", event: "change", payload: 1 }, key)));
+  const first = await summary();
+  assert.equal(first.units.requests, 2);
+  assert.ok(first.units.rowsWritten >= 2);
+  assert.ok(first.databaseBytes > 0);
+  console.log("Two project publishes", first);
+  const costs = await post("internal/usage", { account, op: { kind: "projects" } });
+  assert.equal(costs.items.length, 2);
+  assert.ok(costs.items.every(project => project.operationCents > 0));
+  await post("internal/usage", { account, op: { kind: "project", project: "alpha", cents: 0 } });
+  await post("projects/alpha/state/get", { key: "test" }, key, 429);
+  await post("internal/usage", { account, op: { kind: "project", project: "alpha", cents: null } });
+  const socket = await mf.dispatchFetch("https://api.andromedus.dev/v1/projects/alpha/ws", { headers: { upgrade: "websocket" } });
+  assert.equal(socket.status, 101);
+  socket.webSocket.accept();
+  assert.equal((await summary()).connections, 1);
+  socket.webSocket.close(1000);
+  for (let i = 0; i < 20 && (await summary()).connections; i++) await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal((await summary()).connections, 0);
+  const file = await mf.dispatchFetch("https://api.andromedus.dev/v1/projects/beta/storage/upload", {
+    method: "POST", headers: { authorization: "Bearer " + key, "content-type": "text/plain" }, body: "hello",
+  });
+  assert.ok(file.ok, await file.text());
+  // A burst should retain every unit, including the partially filled last batch.
+  for (let i = 0; i < 64; i++)
+    await Promise.all(Array.from({length: 8}, () => post("projects/alpha/state/get", { key: "test" }, key)));
+  // Let the hot read window close before spending the exact remaining budget.
+  await new Promise(resolve => setTimeout(resolve, 350));
+  const after = await summary();
+  assert.equal(after.units.requests, 2 + 1 + 1 + 512);
+  console.log("Concurrent reads settled", after.units.requests);
+  assert.equal(after.fileBytes, 5);
+  assert.equal(after.units.fileWrites, 1);
+  await post("internal/usage", { account, op: { kind: "admit", units: { requests: Math.floor(after.availableCents * 10000) } } });
+  await post("projects/alpha/state/get", { key: "test" }, key, 429);
+  await post("projects/beta/state/get", { key: "test" }, key, 429);
+  await post("projects/gamma/state/get", { key: "test" }, key);
+  await post("internal/projects/alpha/db/query", { sql: "SELECT 1 as ok" });
+  const blocked = { ...account, owner: "third" };
+  await post("internal/usage", { account: blocked, op: { kind: "admit", units: { requests: 1000000 } } }, secret, 429);
+  await post("internal/usage", { account: { ...blocked, tier: "pro" }, op: { kind: "admit", units: { requests: 1 } } });
+  console.log("Account enforcement and isolated console read passed");
+
+  const other = { ...account, owner: "second", mode: "prepaid", tier: "payg", revision: 2 };
+  const call = op => post("internal/usage", { account: other, op });
+  await call({ kind: "limit", cents: 500 });
+  await call({ kind: "setup", token: "explicit" });
+  await call({ kind: "enable", token: "explicit", method: "pm_test" });
+  await call({ kind: "admit", units: { requests: 800_000 } });
+  for (let i = 0; i < 50 && !notices.some(n => n.threshold === 0); i++)
+    await new Promise(resolve => setTimeout(resolve, 100));
+  const reload = notices.find(n => n.threshold === 0 && n.owner === "second");
+  assert.ok(reload);
+  assert.equal((await call({ kind: "authorize", id: reload.id })).method, "pm_test");
+  await call({ kind: "disable" });
+  assert.equal((await call({ kind: "authorize", id: reload.id })).method, undefined);
+  console.log("Durable alarm delivered alerts and cancellable reload", notices.map(n => n.threshold));
+
+} finally {
+  await mf.dispose();
+}

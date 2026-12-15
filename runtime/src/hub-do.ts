@@ -2,6 +2,8 @@ import { payerName, updateBudget, type Reservation } from "./payer-budget";
 import { enqueueShard } from "./workflow-shard";
 import { provider } from "./capabilities";
 import { functionsDisabled, previewsDisabled } from "./hosted-budgets";
+import { UsageBatch } from "./usage-batch";
+import { meter, type Counters, type MeterRequest, type Operation, type UsageAccount } from "./account-usage";
 import { DurableObject } from "cloudflare:workers";
 import { buildRuntimeContext, getProjectConfig } from "./config-store";
 import {
@@ -12,7 +14,9 @@ import {
   type StandaloneSocketAttachment,
 } from "./hub-core";
 import {
+  INTERNAL_CONTEXT_HEADER,
   INTERNAL_SUBPROTOCOL_HEADER,
+  type LiveHubRuntimeContext,
   INTERNAL_USER_HEADER,
   LiveError,
   type LiveEnv,
@@ -49,37 +53,200 @@ function parseUserHeader(raw: string | null): { user: LiveUser | null; expiresAt
   }
 }
 
+type SocketCheck = { account: UsageAccount; source: string; at: number };
+const socketInterval = 15 * 60_000;
+
+type Outbox = { last: number; queue: MeterRequest[] };
+
 export class DurangoLiveHub extends DurableObject<LiveEnv> {
+  private reads = 0;
+  private writes = 0;
+  private filesDirty = true;
+  private reportedDatabase?: number;
+  private active = 0;
+  private activeSince = 0;
+  private refreshedAt = 0;
+  private calls = 0;
+  private fileReads = 0;
+  private fileWrites = 0;
+  private settled: string[] = [];
+  private sending?: Promise<void>;
+  private retryAt = 0;
+  private socketCheck?: SocketCheck;
+  private socketGeneration = 0;
+
+  private async scheduleAlarm(business?: number) {
+    const next = Math.min(business ?? Infinity, this.retryAt || Infinity, this.socketCheck?.at ?? Infinity);
+    if (Number.isFinite(next)) await this.ctx.storage.setAlarm(next);
+    else await this.ctx.storage.deleteAlarm();
+  }
+
+  private async armSockets(account: UsageAccount, source: string, delay: number) {
+    const at = Date.now() + delay;
+    if (this.socketCheck && this.socketCheck.at <= at && this.socketCheck.source === source &&
+        this.socketCheck.account.mode === account.mode && this.socketCheck.account.owner === account.owner) return;
+    this.socketCheck = { account, source, at };
+    this.ctx.storage.kv.put("socketCheck", this.socketCheck);
+    const wake = await this.ctx.storage.getAlarm();
+    if (!wake || at < wake) await this.ctx.storage.setAlarm(at);
+  }
+
+  private async repairSockets(check: SocketCheck) {
+    const generation = this.socketGeneration;
+    const before = Date.now();
+    const active: string[] = [];
+    for (const ws of this.ctx.getWebSockets()) {
+      const attachment = wrapWebSocket(ws).getAttachment();
+      if (attachment && ws.readyState === WebSocket.OPEN) active.push(attachment.connId);
+    }
+    let failed = false;
+    try {
+      const result = await meter(this.env, check.account, { kind: "sockets", active, before: before - 10_000 }, check.source);
+      failed = !!result?.socketsPending;
+    } catch { failed = true; }
+    if (this.socketCheck !== check) return;
+    this.socketCheck = undefined;
+    if (failed || active.length || generation !== this.socketGeneration)
+      await this.armSockets(check.account, check.source, failed ? 60_000 : socketInterval);
+    else this.ctx.storage.kv.delete("socketCheck");
+  }
+
+  private pending = true;
+  private batch = new UsageBatch(
+    async (account, source, op) => await meter(this.env, account, op, source) ?? {},
+    async (account, source, report) => { await this.settle(account, source, report); },
+    (flush, delay) => this.ctx.waitUntil(scheduler.wait(delay).then(flush).catch(() => {
+      this.filesDirty = true;
+      console.error("Deferred usage settlement failed");
+    })),
+  );
+
+  // One FIFO per hub. Keep a report until the account acknowledges its
+  // sequence. Lost responses and object restarts must never debit twice.
+  private async flush() {
+    if (!this.pending) return;
+    if (this.sending) return this.sending;
+    this.sending = this.drain().catch(async error => {
+      this.retryAt = Date.now() + 60_000;
+      const alarm = await this.ctx.storage.getAlarm();
+      if (!alarm || alarm > this.retryAt) await this.ctx.storage.setAlarm(this.retryAt);
+      throw error;
+    });
+    try {
+      await this.sending;
+    } finally {
+      this.sending = undefined;
+    }
+  }
+
+  private async drain() {
+    const kv = this.ctx.storage.kv;
+    for (;;) {
+      const [item] = kv.list<MeterRequest>({ prefix: "usage:", limit: 1 });
+      if (!item) {
+        const outbox = kv.get<Outbox>("outbox");
+        if (!outbox?.queue.length) {
+          this.pending = false;
+          this.retryAt = 0;
+          return;
+        }
+        const { account, source, op } = outbox.queue[0]!;
+        await meter(this.env, account, op, source);
+        if (op.kind === "report" && op.snapshot?.database !== undefined) this.reportedDatabase = op.snapshot.database;
+        // New completions can append while awaiting the account.
+        const latest = kv.get<Outbox>("outbox")!;
+        latest.queue.shift();
+        kv.put("outbox", latest);
+        continue;
+      }
+      const [id, { account, source, op }] = item;
+      await meter(this.env, account, op, source);
+      kv.delete(id);
+    }
+  }
+
+  private async settle(account: UsageAccount, source: string, op: Extract<Operation, { kind: "report" }>) {
+    if (account.mode === "shadow") return meter(this.env, account, op, source);
+    // Unchanged reads can settle with the window itself as a one-use receipt.
+    // Persist on failure only. A crash before delivery loses the unbilled tail.
+    if (op.window && !this.pending && !op.settled?.length && !op.releases?.length &&
+        !op.units.rowsWritten && !op.units.fileWrites && !op.units.calls &&
+        op.snapshot?.files === undefined && op.snapshot?.database === this.reportedDatabase) {
+      op = { ...op, direct: true, snapshot: undefined };
+      try {
+        await meter(this.env, account, op, source);
+        return;
+      } catch { /* Queue the same single-use receipt for recovery. */ }
+    }
+    const kv = this.ctx.storage.kv;
+    // Checkpoint the sequence in the same row as the queued counters.
+    const outbox = kv.get<Outbox>("outbox") ?? { last: kv.get<number>("lastSequence") ?? 0, queue: [] };
+    const sequence = outbox.last = Math.max(Date.now() * 1000, outbox.last + 1);
+    outbox.queue.push({ account, source, op: { ...op, sequence } });
+    kv.put("outbox", outbox);
+    this.pending = true;
+    await this.flush();
+  }
+  private releases = new Map<string, { day: number; id: string }>();
+
+  private measure(query: string, cursor: { rowsRead: number; rowsWritten: number }) {
+    if (cursor.rowsWritten && /_live_storage_/.test(query)) this.filesDirty = true;
+    // Service bookkeeping and console logging are not customer database writes.
+    if (!this.active || /^\s*(?:SELECT [^\n]+ FROM|INSERT (?:OR REPLACE )?INTO|DELETE FROM) _live_(meta|exec_logs|function_hours)\b/i.test(query)) return;
+    this.reads += cursor.rowsRead;
+    this.writes += cursor.rowsWritten;
+  }
+
   private readonly core: StandaloneLiveHubCore;
 
   constructor(ctx: DurableObjectState, env: LiveEnv) {
     super(ctx, env);
     this.ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
     this.core = new StandaloneLiveHubCore({
+      onFile: op => { if (this.active) op === "read" ? this.fileReads++ : this.fileWrites++; },
+      reserveFile: async bytes => {
+        const { account, projectId, hub } = this.core.getRuntimeContext();
+        if (!account || account.mode === "shadow") return () => {};
+        const id = crypto.randomUUID();
+        await meter(this.env, account, { kind: "reserve", id, bytes }, projectId + ":" + hub);
+        return () => { this.settled.push(id); this.filesDirty = true; };
+      },
+      onIsolate: release => {
+        if (!this.active) return;
+        this.calls++;
+        const day = Math.floor(Date.now() / 86_400_000);
+        this.releases.set(day + ":" + release, { day, id: release });
+      },
       sql: {
-        exec: <T extends Record<string, unknown>>(query: string, ...params: unknown[]) =>
-          this.ctx.storage.sql.exec(query, ...params).toArray() as unknown as T[],
+        exec: <T extends Record<string, unknown>>(query: string, ...params: unknown[]) => {
+          const cursor = this.ctx.storage.sql.exec(query, ...params);
+          const rows = cursor.toArray();
+          this.measure(query, cursor);
+          return rows as unknown as T[];
+        },
         execBounded: <T extends Record<string, unknown>>(maxRows: number, query: string, ...params: unknown[]) => {
           const cursor = this.ctx.storage.sql.exec(query, ...params);
           const rows: T[] = [];
           let totalBytes = 0;
           let truncated = false;
-          for (const row of cursor) {
-            if (rows.length >= maxRows) {
-              truncated = true;
-              break;
+          try {
+            for (const row of cursor) {
+              if (rows.length >= maxRows) {
+                truncated = true;
+                break;
+              }
+              const record = row as unknown as T;
+              totalBytes += estimateSqlRowBytes(record);
+              if (totalBytes > MAX_DB_QUERY_RESULT_BYTES) {
+                throw new LiveError(
+                  "payload_too_large",
+                  `SQL query result exceeded maximum allowed size (${MAX_DB_QUERY_RESULT_BYTES} bytes). Add a LIMIT or select fewer columns.`,
+                  413,
+                );
+              }
+              rows.push(record);
             }
-            const record = row as unknown as T;
-            totalBytes += estimateSqlRowBytes(record);
-            if (totalBytes > MAX_DB_QUERY_RESULT_BYTES) {
-              throw new LiveError(
-                "payload_too_large",
-                `SQL query result exceeded maximum allowed size (${MAX_DB_QUERY_RESULT_BYTES} bytes). Add a LIMIT or select fewer columns.`,
-                413,
-              );
-            }
-            rows.push(record);
-          }
+          } finally { this.measure(query, cursor); }
           return { rows, truncated };
         },
         transactionSync: <T>(fn: () => T): T => this.ctx.storage.transactionSync(fn),
@@ -88,11 +255,12 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
         list: () => this.ctx.getWebSockets().map(wrapWebSocket),
       },
       alarm: {
-        set: (ts) => this.ctx.storage.setAlarm(ts),
-        delete: () => this.ctx.storage.deleteAlarm(),
+        set: ts => this.scheduleAlarm(ts),
+        delete: () => this.scheduleAlarm(),
       },
       getDatabaseSize: () => this.ctx.storage.sql.databaseSize,
       deleteAll: async () => {
+        this.socketCheck = undefined;
         await this.ctx.storage.deleteAlarm();
         await this.ctx.storage.deleteAll();
       },
@@ -108,11 +276,23 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
     });
     this.ctx.blockConcurrencyWhile(async () => {
       this.core.initSchema();
+      const kv = this.ctx.storage.kv;
+      this.socketCheck = kv.get<SocketCheck>("socketCheck");
+      if (this.socketCheck) {
+        const alarm = await this.ctx.storage.getAlarm();
+        if (!alarm || this.socketCheck.at < alarm) await this.ctx.storage.setAlarm(this.socketCheck.at);
+      }
+      if (kv.get<Outbox>("outbox")?.queue.length || [...kv.list({ prefix: "usage:", limit: 1 })].length) {
+        this.retryAt = Date.now() + 60_000;
+        const alarm = await this.ctx.storage.getAlarm();
+        if (!alarm || this.retryAt < alarm) await this.ctx.storage.setAlarm(this.retryAt);
+      }
       // A later alarm (including preview expiry) can predate a committed,
       // earlier intent whose registration was interrupted.
       if (this.core.getRuntimeContext().status === "active") {
         await this.core.syncAlarm(await this.ctx.storage.getAlarm());
       }
+      this.reads = this.writes = 0;
     });
   }
 
@@ -127,6 +307,72 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
   }
 
   override async fetch(request: Request): Promise<Response> {
+    const path = new URL(request.url).pathname;
+    const raw = request.headers.get(INTERNAL_CONTEXT_HEADER);
+    if (!raw || request.headers.has("x-durango-live-console-read") || path === "/__live/disconnect")
+      return this.execute(request);
+    const context = JSON.parse(raw) as LiveHubRuntimeContext;
+    const freeing = request.method === "DELETE" || path === "/__live/jobs/cancel";
+    const growth = freeing || request.method === "GET" || /\/(query|get|list|search|ws)$/.test(path)
+      ? 0 : 1;
+    try {
+      return await this.measured(context, {
+        requests: 1, hubRequests: 1,
+      }, growth, () => this.execute(request), freeing);
+    } catch (err) {
+      if (err instanceof LiveError) return Response.json({ error: err.code, message: err.message }, { status: err.status });
+      throw err;
+    }
+  }
+
+  private async measured<T>(context: LiveHubRuntimeContext, units: Counters, growth: number,
+    run: () => Promise<T>, freeing = false): Promise<T> {
+    const { account, projectId, hub } = context;
+    if (!account) return run();
+    if (this.pending && !freeing && account.mode !== "shadow") {
+      try { await this.flush(); }
+      catch { throw new LiveError("unavailable", "Account usage temporarily unavailable.", 503); }
+    }
+    const source = projectId + ":" + hub;
+    const preview = account.mode === "shadow";
+    const batch = freeing ? undefined : await this.batch.begin(account, source, units, growth);
+    // Cursor totals belong to the hub. Drain once across interleaved requests,
+    // counting overlapping active time just once.
+    if (!this.active++) this.activeSince = Date.now();
+    try {
+      return await run();
+    } finally {
+      const now = Date.now();
+      const activeMs = Math.max(0, now - this.activeSince);
+      this.activeSince = now;
+      this.active--;
+      try {
+        const snapshot = {
+          database: this.ctx.storage.sql.databaseSize,
+          ...(this.filesDirty && { files: this.core.meteredFileBytes() }),
+        };
+        this.filesDirty = false;
+        const releases = [...this.releases.values()];
+        this.releases.clear();
+        const measured = { ...(freeing ? units : {}), activeMs,
+          rowsRead: this.reads, rowsWritten: this.writes, calls: this.calls,
+          fileReads: this.fileReads, fileWrites: this.fileWrites };
+        this.fileReads = this.fileWrites = 0;
+        this.calls = this.reads = this.writes = 0;
+        // An accounting outage after a committed mutation must never cause the
+        // caller to replay it. The next admission fails closed on an outage.
+        const delta = { kind: "report" as const, units: measured, snapshot, releases, settled: this.settled.splice(0) };
+        const report = batch ? this.batch.finish(batch, delta) : this.settle(account, source, delta);
+        if (preview) this.ctx.waitUntil(report);
+        else await report;
+      } catch {
+        this.filesDirty = true;
+        console.error("Usage settlement failed", projectId, hub);
+      }
+    }
+  }
+
+  private async execute(request: Request): Promise<Response> {
     const url = new URL(request.url);
     if (url.pathname === "/__live/ws") {
       try {
@@ -162,7 +408,21 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
       const { user, expiresAt } = parseUserHeader(request.headers.get(INTERNAL_USER_HEADER));
       const attachment = this.core.createAttachment(user, expiresAt);
 
-      this.ctx.acceptWebSocket(server);
+      const context = this.core.getRuntimeContext();
+      const scope = context.projectId + ":ws:" + encodeURIComponent(context.hub);
+      const source = scope + ":" + attachment.connId;
+      if (context.account) {
+        this.socketGeneration++;
+        await this.armSockets(context.account, scope, socketInterval);
+      }
+      await meter(this.env, context.account, { kind: "admit", connect: true }, source);
+      try {
+        this.core.assertSameAccess(context);
+        this.ctx.acceptWebSocket(server);
+      } catch (err) {
+        await meter(this.env, context.account, { kind: "report", units: {}, snapshot: { sockets: 0 } }, source);
+        throw err;
+      }
       server.serializeAttachment(attachment);
       this.core.onConnect(wrapWebSocket(server));
 
@@ -183,18 +443,66 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
   }
 
   override async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
-    await this.core.onMessage(wrapWebSocket(ws), message);
+    try {
+      const context = await this.backgroundContext();
+      await this.measured(context, { messages: 1 }, 0, async () => {
+        this.core.assertSameAccess(context);
+        await this.core.onMessage(wrapWebSocket(ws), message);
+      });
+    } catch {
+      ws.close(1013, "Account unavailable or usage limit reached");
+    }
   }
 
   override async webSocketClose(ws: WebSocket): Promise<void> {
-    this.core.onDisconnect(wrapWebSocket(ws));
+    const socket = wrapWebSocket(ws);
+    const attachment = socket.getAttachment();
+    this.core.onDisconnect(socket);
+    const context = this.core.getRuntimeContext();
+    if (attachment && context.account) {
+      const scope = attachment.projectId + ":ws:" + encodeURIComponent(context.hub);
+      try {
+        await meter(this.env, context.account, { kind: "report", units: {}, snapshot: { sockets: 0 } },
+          scope + ":" + attachment.connId);
+      } catch {
+        await this.armSockets(context.account, scope, 60_000);
+      }
+    }
   }
 
   override async webSocketError(ws: WebSocket): Promise<void> {
-    this.core.onDisconnect(wrapWebSocket(ws));
+    await this.webSocketClose(ws);
+  }
+
+  private async backgroundContext() {
+    const prior = this.core.getRuntimeContext();
+    if (prior.isAnonymous || Date.now() - this.refreshedAt < 60_000) return prior;
+    if (!this.env.DURANGO_CONTROL_PLANE_URL && !this.env.DURANGO_LIVE_STATIC_PROJECTS_JSON) return prior;
+    const project = await getProjectConfig(prior.projectSlug, this.env, { bypassCache: true });
+    if (!project || project.id !== prior.projectId || project.status !== "active")
+      throw new LiveError("project_suspended", "Inactive project.");
+    if (prior === this.core.getRuntimeContext()) this.core.setRuntimeContext(buildRuntimeContext(project, prior.hub));
+    this.refreshedAt = Date.now();
+    return this.core.getRuntimeContext();
   }
 
   override async alarm(): Promise<void> {
-    await this.core.runAlarm();
+    try {
+      const check = this.socketCheck;
+      if (check && check.at <= Date.now()) await this.repairSockets(check);
+      if (this.retryAt || check) {
+        if (this.retryAt) await this.flush();
+        const due = await this.core.syncAlarm();
+        if (due === null || due > Date.now()) return;
+      }
+      const context = await this.backgroundContext();
+      await this.measured(context, { hubRequests: 1 }, 0, async () => {
+        this.core.assertSameAccess(context);
+        return this.core.runAlarm();
+      });
+    } catch (error) {
+      if (error instanceof LiveError && error.code === "project_suspended") return;
+      await this.scheduleAlarm(Date.now() + 900_000);
+    }
   }
 }

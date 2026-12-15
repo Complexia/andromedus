@@ -1,3 +1,4 @@
+import { meter, type MeterRequest } from "./account-usage";
 import {
   buildCorsHeaders,
   isOriginAllowed,
@@ -154,6 +155,7 @@ const publicDownloadProjectWindows = new Map<string, { windowStart: number; coun
 const PUBLIC_DOWNLOAD_PROJECT_LIMITS_PER_MIN: Record<string, number> = {
   sandbox: 600,
   free: 1_200,
+  payg: 3_000,
   pro: 12_000,
   scale: 60_000,
 };
@@ -819,7 +821,10 @@ async function handleInternalProjectProxy(
     const limited = enforceProjectRateLimit(project, Date.now(), new Headers());
     if (limited) return limited;
   }
-  const secretHeaders = { [INTERNAL_SECRET_AUTHED_HEADER]: "1" };
+  const secretHeaders = {
+    [INTERNAL_SECRET_AUTHED_HEADER]: "1",
+    ...(!isMutatingInternalProxyRequest(request.method, subpath) && { "x-durango-live-console-read": "1" }),
+  };
 
   try {
     if (request.method === "GET" && /^\/storage\/files\/[^/]+$/.test(subpath)) {
@@ -896,6 +901,24 @@ export async function handleWorkerFetch(
   // 1. Health check
   if (url.pathname === "/healthz" && request.method === "GET") {
     return jsonWithCors({ ok: true, service: "durango-live", ts: now() }, 200);
+  }
+
+  if (url.pathname === "/v1/internal/usage" && request.method === "POST") {
+    const secret = getControlPlaneSecret(env);
+    if (!secret || !timingSafeEqualStrings(extractBearerToken(request) ?? "", secret))
+      return jsonWithCors({ error: "unauthorized" }, 401);
+    try {
+      const { account, op } = await readOptionalJsonObject(request) as unknown as MeterRequest;
+      if (!account?.owner || !["free", "payg", "pro", "scale"].includes(account.tier) ||
+          !["shadow", "enforce", "prepaid"].includes(account.mode) ||
+          !["summary", "project", "projects", "history", "restore", "limit", "credit", "admit", "purge", "setup", "enable", "disable", "authorize", "reverse"].includes(op?.kind))
+        throw new LiveError("invalid", "Invalid account operation.");
+      const result = await meter(env, account, op, op.kind === "admit" && op.project ? op.project + ":mail" : undefined);
+      return Response.json(result ?? { ok: true }, { headers: { "cache-control": "no-store" } });
+    } catch (err) {
+      if (err instanceof LiveError) return jsonWithCors({ error: err.code, message: err.message }, err.status);
+      return jsonWithCors({ error: "unavailable" }, 503);
+    }
   }
 
   // 2. Internal config cache invalidation

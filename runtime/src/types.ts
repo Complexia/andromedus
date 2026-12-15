@@ -1,5 +1,5 @@
 export type LiveProjectStatus = "active" | "suspended";
-export type LiveTier = "free" | "pro" | "scale";
+export type LiveTier = "free" | "payg" | "pro" | "scale";
 export type LiveAuthMode = "jwks" | "hs256" | "mixed" | "open";
 export type LiveApiKeyRole = "publishable" | "server" | "admin";
 export type LiveShardStrategy = "auto" | "manual";
@@ -42,6 +42,7 @@ export interface LiveProjectApiKey {
 }
 
 export interface LiveProjectConfig {
+  account?: import("./account-usage").UsageAccount;
   hostedLabel?: string | null;
   id: string;
   slug: string;
@@ -72,6 +73,7 @@ export interface LiveUser {
 }
 
 export interface LiveHubRuntimeContext {
+  account?: import("./account-usage").UsageAccount;
   tier?: LiveTier;
   projectId: string;
   projectSlug: string;
@@ -88,6 +90,9 @@ export interface LiveHubRuntimeContext {
 }
 
 export interface LiveEnv {
+  LIVE_USAGE?: DurableObjectNamespace;
+  ANDROMEDUS_FREE_DAILY_CENTS?: string;
+  ANDROMEDUS_IDLE_PAUSE?: string;
   LIVE_DISABLE_ANONYMOUS_PREVIEWS?: string;
   LIVE_DISABLE_HOSTED_FUNCTIONS?: string;
   FUNCTION_LOADER?: WorkerLoader;

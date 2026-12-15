@@ -38,6 +38,7 @@ interface Isolate {
 }
 
 interface Dependencies {
+  onIsolate?: (release: string) => void;
   sql: LiveSql;
   storage: (request: Input, baseUrl: string, user: LiveUser | null) => Promise<unknown>;
   loader?: WorkerLoader;
@@ -178,6 +179,7 @@ export class HostedFunctions {
     if (!loader || !sql.transactionSync) throw new LiveError("unavailable", "Hosted execution is unavailable.");
     // Cache identity is platform-issued, tenant-specific and independent of
     // the display version. Even the same app version gets a new isolate on redeploy.
+    this.deps.onIsolate?.(release);
     return loader
       .get(this.deps.projectId() + ":" + release, () => {
         const code =

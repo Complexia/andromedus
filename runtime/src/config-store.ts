@@ -112,6 +112,10 @@ function normalizeProjectConfig(raw: Record<string, unknown>): LiveProjectConfig
   const tier: LiveTier = isValidTier(raw.tier) ? raw.tier : "free";
   const status = raw.status === "suspended" ? "suspended" : "active";
   const isAnonymous = typeof raw.isAnonymous === "boolean" ? raw.isAnonymous : false;
+  const account = !isAnonymous && typeof raw.ownerId === "string" && raw.ownerId &&
+    (raw.usageMode === "shadow" || raw.usageMode === "enforce" || raw.usageMode === "prepaid")
+    ? { owner: raw.ownerId, tier, periodStart: Number(raw.usagePeriodStart) || undefined, periodEnd: Number(raw.usagePeriodEnd) || undefined, revision: Number(raw.usageRevision) || 0, mode: raw.usageMode } as const
+    : undefined;
   const rawLimits =
     raw.limits && typeof raw.limits === "object" ? (raw.limits as Record<string, unknown>) : undefined;
   const limits = resolveProjectLimits(
@@ -193,6 +197,7 @@ function normalizeProjectConfig(raw: Record<string, unknown>): LiveProjectConfig
 
   return {
     id,
+    ...(account && { account }),
     slug,
     status,
     tier,
@@ -245,6 +250,7 @@ function lookupStaticProject(slug: string, rawJson: string | undefined): LivePro
 export function buildRuntimeContext(project: LiveProjectConfig, hub: string): LiveHubRuntimeContext {
   return {
     projectId: project.id,
+    ...(project.account && { account: project.account }),
     projectSlug: project.slug,
     tier: project.tier,
     hub,

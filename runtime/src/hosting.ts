@@ -1,3 +1,4 @@
+import { meter } from "./account-usage";
 import { previewShell, previewPolicy, reportLink, screenUpload, checkPreviewFiles } from "./preview-policy";
 import { sha256Hex, sha256HexBytes } from "./auth";
 import { DEFAULT_CONFIG_CACHE_TTL_MS, getProjectConfig } from "./config-store";
@@ -23,7 +24,7 @@ const BLOCKED = /(?:^|\/)(?:package(?:-lock)?\.json|bun\.lockb?|pnpm-lock\.yaml|
 type FileEntry = { path: string; sha256: string; size: number };
 // Only a fresh deployment made by the claimed owner can leave the shell.
 type Release = { backendVersion?: string; id: string; spa: boolean; files: FileEntry[]; ownerPublished?: true };
-type Owner = Pick<LiveProjectConfig, "id" | "slug" | "expiresAt" | "isAnonymous" | "hostedLabel"> & { tier?: LiveProjectConfig["tier"] };
+type Owner = Pick<LiveProjectConfig, "id" | "slug" | "expiresAt" | "isAnonymous" | "hostedLabel" | "account"> & { tier?: LiveProjectConfig["tier"] };
 type State = {
   owner: Owner;
   active?: Release;
@@ -133,7 +134,7 @@ export async function hostingRequest(env: LiveEnv, project: LiveProjectConfig, p
     method: request.method,
     body: request.body,
     headers: {
-      "x-owner": JSON.stringify({ id, slug, expiresAt, isAnonymous, tier, hostedLabel }),
+      "x-owner": JSON.stringify({ id, slug, expiresAt, isAnonymous, tier, hostedLabel, account: project.account }),
       "x-preview": request.headers.has("x-andromedus-preview") ? "1" : "0",
     },
   }));
@@ -179,7 +180,7 @@ async function chargeRead(env: LiveEnv, project: LiveProjectConfig, bytes: numbe
   const response = await writer(env, site).fetch(new Request("https://writer.internal/charge", {
     method: "POST",
     headers: {
-      "x-owner": JSON.stringify({ isAnonymous: project.isAnonymous, tier: project.tier }),
+      "x-owner": JSON.stringify({ id: project.id, isAnonymous: project.isAnonymous, tier: project.tier, account: project.account }),
       "x-bytes": String(bytes),
     },
   }));
@@ -210,6 +211,9 @@ export class LiveHosting {
           try {
             const previous = await this.ctx.storage.get<DailyUsage>("readUsage");
             const next = reserveRead(previous, owner, bytes, Date.now());
+            await meter(this.env, owner.account, { kind: "admit", units: {
+              requests: 1, hubRequests: 1, fileReads: 2,
+            } }, owner.id + ":site");
             await this.ctx.storage.put("readUsage", next);
             return new Response(null, { status: 204 });
           } catch (err) {
@@ -294,6 +298,10 @@ export class LiveHosting {
       const pausedUntil = await this.ctx.storage.get<number>("pausedUntil");
       if (pausedUntil && pausedUntil > Date.now()) throw new LiveError("not_found", "Project suspended.");
       await this.charge(bytes.length, owner);
+      await meter(this.env, owner.account, {
+        kind: "admit", growth: upload ? bytes.length : 0,
+        units: { requests: 1, hubRequests: 1, fileWrites: 1, fileReads: 1 },
+      }, owner.id + ":site");
     }
     const state = await readState(this.bucket, site);
     if (state && state.owner.id !== owner.id) throw new LiveError("conflict", "Hosting identity changed.");
@@ -306,6 +314,7 @@ export class LiveHosting {
     if (expired(owner)) throw new LiveError("project_expired", "Project expired.");
     if (path === "/hosting/delete") {
       await this.clear(site);
+      await meter(this.env, owner.account, { kind: "report", units: {}, snapshot: { files: 0 } }, owner.id + ":site");
       return result(site, owner, null);
     }
     if (path === "/hosting/reserve") {
@@ -348,9 +357,24 @@ export class LiveHosting {
       const file = pending.files.find(f => f.sha256 === hash);
       if (!file || file.size !== bytes.length) throw new LiveError("invalid", "File does not match manifest.");
       screenUpload(bytes, !pending.ownerPublished);
-      await this.bucket.put(prefix(site) + "blobs/" + hash, bytes, {
+      const blob = prefix(site) + "blobs/" + hash;
+      const account = owner.account;
+      const source = owner.id + ":site";
+      const reservation = crypto.randomUUID();
+      const existing = account && await this.ctx.storage.get<Record<string, number>>("meterFiles") || {};
+      const growth = existing[hash] === bytes.length ? 0 : bytes.length;
+      if (account && growth && account.mode !== "shadow") {
+        await meter(this.env, account, { kind: "reserve", bytes: growth, id: reservation }, source);
+      }
+      await this.bucket.put(blob, bytes, {
         customMetadata: pending.ownerPublished ? { secretPolicy: "1" } : { previewPolicy: "1" },
       });
+      if (account) {
+        existing[hash] = bytes.length;
+        await this.ctx.storage.put("meterFiles", existing);
+        await meter(this.env, account, { kind: "report", units: {}, settled: [reservation],
+          snapshot: { files: Object.values(existing).reduce((a, b) => a + b, 0) } }, source);
+      }
       return result(site, owner, state);
     }
     if (!pending.ownerPublished) checkPreviewFiles(pending.files);
@@ -428,6 +452,11 @@ export class LiveHosting {
       cursor = page.truncated ? page.cursor : undefined;
     } while (cursor);
     for (let i = 0; i < remove.length; i += 1000) await this.bucket.delete(remove.slice(i, i + 1000));
+    if (state?.owner.account) {
+      await this.ctx.storage.put("meterFiles", Object.fromEntries(found));
+      const files = [...found.values()].reduce((sum, size) => sum + size, 0);
+      await meter(this.env, state.owner.account, { kind: "report", units: {}, snapshot: { files } }, state.owner.id + ":site");
+    }
     return found;
   }
 
@@ -436,6 +465,7 @@ export class LiveHosting {
     await this.collect(site, null);
     await this.ctx.storage.deleteAlarm();
     await this.ctx.storage.delete("site");
+    await this.ctx.storage.delete("meterFiles");
   }
 
   async alarm() {
@@ -461,7 +491,7 @@ export class LiveHosting {
           await this.ctx.storage.setAlarm(expiresAt + CLAIM_GRACE_MS);
           return;
         }
-        state.owner = { id: current.id, slug: current.slug, expiresAt: current.expiresAt, isAnonymous: current.isAnonymous };
+        state.owner = { account: current.account, tier: current.tier, id: current.id, slug: current.slug, expiresAt: current.expiresAt, isAnonymous: current.isAnonymous };
       }
       await this.save(site, state);
       await this.collect(site, state);

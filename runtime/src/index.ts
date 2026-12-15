@@ -4,6 +4,7 @@ import { serveHosted } from "./hosting";
 import { handleWorkerFetch } from "./router";
 import type { LiveEnv } from "./types";
 
+export { LiveUsage } from "./account-usage";
 export { LiveHosting } from "./hosting";
 
 export class HostingService extends WorkerEntrypoint<LiveEnv> {

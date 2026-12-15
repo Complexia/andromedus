@@ -128,3 +128,25 @@ Run the integration smoke test in local workerd after installing dependencies in
 (cd ../sdk && bun run build)
 node scripts/smoke-functions.mjs
 ```
+
+## Shared account usage
+
+The optional `LIVE_USAGE` binding uses a SQLite Durable Object for each account. Apply the v3 binding migration before turning on pooling. The trusted project resolver supplies `ownerId`, `usageRevision` (monotonically increasing subscription update time in milliseconds) and `usageMode`. Anonymous sandboxes and static projects without a mode keep their existing quotas.
+
+- `shadow` records a preview while continuing to apply event and project quotas. Observed storage and open sockets carry forward at activation. Credits and spending start fresh.
+- `enforce` uses a shared budget aligned to subscription renewals or UTC calendar months and stops new billable operations when it runs out.
+- `prepaid` also permits balance consumption, subject to the subscribed or pay-as-you-go owner's explicit monthly cap. Both the cap and initial balance default to zero.
+
+Usage counts application SQL cursor rows, elapsed active hub time, function attempts and distinct release-days, file operations, hosting and socket messages. Compute measurements exclude hibernation. SQL storage tracks allocated bytes and files track retained bytes. A hub can complete an operation that crosses a threshold. The ledger clips charges at the budget and blocks subsequent work. Hub reports use durable sequence numbers. Hosted reads and authentication sends are charged on admission. The control plane can read usage and apply payment receipts through the authenticated `POST /v1/internal/usage` route. Never forward client-provided account identities, prices or counters to it.
+
+Run `node scripts/smoke-usage.mjs` locally after installing runtime dependencies. It exercises the Worker, SQLite objects, WebSockets and file storage in workerd with no provider account.
+
+Busy hubs aggregate for up to 180 seconds, 2,048 events or $0.001. A short idle check closes a window after 250 ms to three seconds without traffic. Cold requests settle immediately. Near exhaustion the ledger admits individual requests. An unreported tail can be lost on restart. Its reservation expires after 185 seconds. Unchanged reads settle once against the reservation and queue only on delivery failure. Other reports share one durable sequence and queue checkpoint. Failed deliveries share the existing hub alarm. File reservations and socket capacity checks remain synchronous.
+
+Optional Worker settings apply outside shadow mode. Set `ANDROMEDUS_FREE_DAILY_CENTS` to an integer number of cents for a shared UTC daily Free operations budget. Zero pauses new Free admissions. A central object allocates slices to accounts, usually one cent at a time. Unused slices expire at midnight. This controls granted usage value. In-flight operations, storage, infrastructure and non-metered endpoints can still cost money. Set `ANDROMEDUS_IDLE_PAUSE=1` with alert delivery configured to warn after 60 idle days and pause Free accounts with stored data at 90 days. The control plane can restore access without data loss.
+
+Run `bun scripts/benchmark-usage.ts` for simulated timing and ledger write counts. Run `node scripts/stress-usage.mjs` for local SQLite connection accounting at 10,000 and 50,000 sessions. Benchmark actual traffic and provider charges before enabling enforcement.
+
+The account object sends threshold notices and separately authorized top-up jobs through its alarm to the configured control plane. It uses the control secret, refuses redirects and retries with stable job identifiers for up to 20 hours. No payment credentials are needed by the runtime.
+
+Delayed settlements keep their original receipt after a reservation expires. Function releases count once per project, release ID and UTC execution day across hubs. Free accounts check local capacity before borrowing from the daily pool and reuse allocation IDs on retries. Hubs with sockets reconcile open connections every 15 minutes, or sooner after a failed close report. A retried project purge can carry the original deletion timestamp to correct storage charges.

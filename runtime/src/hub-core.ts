@@ -967,6 +967,9 @@ function buildSafeStorageDownloadHeaders(metadata: StorageFileMetadata): Headers
 }
 
 export interface StandaloneHubCoreDeps {
+  onIsolate?: (release: string) => void;
+  onFile?: (op: "read" | "write") => void;
+  reserveFile?: (bytes: number) => Promise<() => void>;
   functionLoader?: WorkerLoader;
   shard?: (
     project: LiveHubRuntimeContext,
@@ -1327,6 +1330,8 @@ export class StandaloneLiveHubCore {
   private readonly getDatabaseSize?: () => number;
   private readonly deleteAll?: () => Promise<void>;
   private readonly storageBucket?: R2Bucket;
+  private readonly onFile?: StandaloneHubCoreDeps["onFile"];
+  private readonly reserveFile?: StandaloneHubCoreDeps["reserveFile"];
   private readonly now: () => number;
   private readonly fetchImpl: typeof fetch;
   private readonly jobHandlers: Map<string, LocalJobHandler>;
@@ -1354,6 +1359,8 @@ export class StandaloneLiveHubCore {
     this.getDatabaseSize = deps.getDatabaseSize;
     this.deleteAll = deps.deleteAll;
     this.storageBucket = deps.storageBucket;
+    this.onFile = deps.onFile;
+    this.reserveFile = deps.reserveFile;
     this.refreshContext = deps.refreshContext;
     this.now = deps.now ?? (() => Date.now());
     this.fetchImpl = deps.fetchImpl ?? fetch.bind(globalThis);
@@ -1383,6 +1390,7 @@ export class StandaloneLiveHubCore {
       stage: (request, saves, trace) => this.stageHosted(request, saves, trace),
       checkpoint: (id, pending, startedAt) => this.checkpoint(id, pending, startedAt),
       syncAlarm: () => this.repairHostedAlarm(),
+      onIsolate: deps.onIsolate,
       charge: (kind) => chargeHub(this.sql, this.context, kind, this.now()),
       projectId: () => this.context.projectId,
       storage: (request, baseUrl, user) => this.functionStorage(request, baseUrl, user),
@@ -1442,6 +1450,8 @@ export class StandaloneLiveHubCore {
   }
 
   private consumeMonthlyEvents(count = 1): void {
+    // The account ledger replaces this per-hub write and hard event ceiling.
+    if (this.context.account && this.context.account.mode !== "shadow") return;
     const delta = Math.max(1, Math.floor(count));
     const limit = this.context.limits.monthlyEvents;
     const key = this.getMonthlyEventsKey();
@@ -1653,6 +1663,7 @@ export class StandaloneLiveHubCore {
     await this.alarm.delete();
 
     if (this.deleteAll) {
+      this.persistedContext = undefined;
       await this.deleteAll();
       this.schemaInitialized = false;
       this.reactivityHydrated = false;
@@ -1707,18 +1718,23 @@ export class StandaloneLiveHubCore {
     return this.context.limits;
   }
 
+  private persistedContext?: string;
+
   setRuntimeContext(ctx: LiveHubRuntimeContext, persist = true): void {
     this.context = {
       ...ctx,
       limits: resolveProjectLimits("free", ctx.limits),
     };
     if (persist && this.schemaInitialized) {
+      const encoded = JSON.stringify(this.context);
+      if (encoded === this.persistedContext) return;
       this.sql.exec(
         `INSERT INTO _live_meta (key, value) VALUES (?, ?)
          ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
         META_CONTEXT_KEY,
-        JSON.stringify(this.context),
+        encoded,
       );
+      this.persistedContext = encoded;
     }
   }
 
@@ -1729,6 +1745,7 @@ export class StandaloneLiveHubCore {
     const parsed = safeParseJson<LiveHubRuntimeContext | null>(raw, null);
     if (parsed && parsed.projectId && parsed.limits) {
       this.context = parsed;
+      this.persistedContext = raw;
     }
   }
 
@@ -6695,6 +6712,10 @@ export class StandaloneLiveHubCore {
   // Phase 4: Built-In File Storage (R2-first with DO-SQLite fallback)
   // -------------------------------------------------------------------------
 
+  meteredFileBytes(): number {
+    return this.getUsedStorageBytes("r2") + this.getPendingMultipartBytes({ backend: "r2" });
+  }
+
   private getUsedStorageBytes(backend?: "r2" | "sqlite"): number {
     const row = backend
       ? this.sql.exec<{ total: number | null }>(
@@ -7086,7 +7107,13 @@ export class StandaloneLiveHubCore {
     const ownsReservation = !input.preReservedId;
     const reservationId = input.preReservedId ?? crypto.randomUUID();
     this.inFlightStorageBytes.set(reservationId, input.bytes.byteLength);
+    let release: (() => void) | undefined;
     try {
+      if (this.reserveFile) {
+        const prior = this.context;
+        release = await this.reserveFile(input.bytes.byteLength);
+        this.assertSameAccess(prior);
+      }
       const sha256 = await sha256HexBytes(input.bytes);
       const storageId = `st_${crypto.randomUUID().replace(/-/g, "")}`;
       const createdAt = this.now();
@@ -7097,6 +7124,7 @@ export class StandaloneLiveHubCore {
 
       if (this.storageBucket) {
         r2Key = `projects/${this.context.projectId}/${storageId}`;
+        this.onFile?.("write");
         await this.storageBucket.put(r2Key, input.bytes, {
           httpMetadata: { contentType: resolvedContentType },
           customMetadata: {
@@ -7143,6 +7171,7 @@ export class StandaloneLiveHubCore {
         createdAt,
       };
     } finally {
+      release?.();
       if (ownsReservation) {
         this.inFlightStorageBytes.delete(reservationId);
       }
@@ -7301,6 +7330,7 @@ export class StandaloneLiveHubCore {
     chargeHub(this.sql, this.context, "downloads", this.now(), metadata.sizeBytes);
 
     if (row.storage_backend === "r2" && this.storageBucket && row.r2_key) {
+      this.onFile?.("read");
       const obj = await this.storageBucket.get(row.r2_key);
       if (!obj) {
         throw new LiveError("not_found", `Storage object ${JSON.stringify(cleanId)} missing from R2.`, 404);
@@ -7376,6 +7406,7 @@ export class StandaloneLiveHubCore {
 
     let bytes: Uint8Array;
     if (row.storage_backend === "r2" && this.storageBucket && row.r2_key) {
+      this.onFile?.("read");
       const obj = await this.storageBucket.get(row.r2_key);
       if (!obj) {
         throw new LiveError("not_found", `Storage object ${JSON.stringify(cleanId)} missing from R2.`, 404);
@@ -7469,6 +7500,7 @@ export class StandaloneLiveHubCore {
 
       if (this.storageBucket) {
         r2Key = `projects/${this.context.projectId}/${storageId}`;
+        this.onFile?.("write");
         const mpu = await this.storageBucket.createMultipartUpload(r2Key, {
           httpMetadata: { contentType },
         });
@@ -7544,10 +7576,17 @@ export class StandaloneLiveHubCore {
     const ownsReservation = !input.preReservedId;
     const reservationId = input.preReservedId ?? crypto.randomUUID();
     this.inFlightStorageBytes.set(reservationId, input.bytes.byteLength);
+    let release: (() => void) | undefined;
     try {
+      if (this.reserveFile) {
+        const prior = this.context;
+        release = await this.reserveFile(input.bytes.byteLength);
+        this.assertSameAccess(prior);
+      }
       let etag: string;
       if (mp.storage_backend === "r2" && this.storageBucket && mp.r2_key && mp.r2_upload_id) {
         const r2Mpu = this.storageBucket.resumeMultipartUpload(mp.r2_key, mp.r2_upload_id);
+        this.onFile?.("write");
         const uploaded = await r2Mpu.uploadPart(input.partNumber, input.bytes);
         etag = uploaded.etag;
       } else {
@@ -7607,6 +7646,7 @@ export class StandaloneLiveHubCore {
         sizeBytes: input.bytes.byteLength,
       };
     } finally {
+      release?.();
       if (ownsReservation) {
         this.inFlightStorageBytes.delete(reservationId);
       }
@@ -7696,6 +7736,7 @@ export class StandaloneLiveHubCore {
       this.assertStorageQuota(verifiedTotalSize, { excludeUploadId: mp.upload_id });
 
       const r2Mpu = this.storageBucket.resumeMultipartUpload(mp.r2_key, mp.r2_upload_id);
+      this.onFile?.("write");
       const completed = await r2Mpu.complete(selectedParts);
       const usedWithoutThis = this.getCombinedStorageUsage({ excludeUploadId: mp.upload_id });
       if (usedWithoutThis + completed.size > this.context.limits.maxStorageBytes) {
