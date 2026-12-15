@@ -13,6 +13,7 @@ const projects = ["alpha", "beta", "gamma"].map(slug => ({
   authConfig: { mode: "mixed", allowAnonymous: true }, signingSecret: randomUUID(),
   apiKeys: [{ id: "owner", role: "server", keyHash: createHash("sha256").update(key).digest("hex") }],
 }));
+projects.push({ ...projects[0], id: "idle", slug: "idle", ownerId: "preview", usageMode: "shadow" });
 const source = await build({ entryPoints: ["src/index.ts"], bundle: true, write: false, format: "esm", external: ["cloudflare:workers"] });
 const notices = [];
 const mf = new Miniflare(convertV4MiniflareOptions({
@@ -85,6 +86,26 @@ try {
   await post("internal/usage", { account: blocked, op: { kind: "admit", units: { requests: 1000000 } } }, secret, 429);
   await post("internal/usage", { account: { ...blocked, tier: "pro" }, op: { kind: "admit", units: { requests: 1 } } });
   console.log("Account enforcement and isolated console read passed");
+
+  // A rollback-safe revocation before activation must not fence the shadow
+  // meter. An idle project still contributes storage on the first live page.
+  const idle = { ...account, owner: "preview" };
+  const preview = { ...idle, mode: "shadow" };
+  await post("internal/usage", { account: idle, op: { kind: "disable" } });
+  await post("projects/idle/state/get", { key: "example" }, key);
+  let measured;
+  for (let i = 0; i < 50; i++) {
+    measured = await post("internal/usage", { account: preview, op: { kind: "summary" } });
+    if (measured.units.requests) break;
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  assert.equal(measured.units.requests, 1);
+  assert.ok(measured.databaseBytes > 0);
+  const activated = await post("internal/usage", { account: idle, op: { kind: "projects" } });
+  assert.equal(activated.items.length, 1);
+  assert.equal(activated.items[0].databaseBytes, measured.databaseBytes);
+  assert.equal(activated.items[0].operationCents, 0);
+  console.log("Shadow reporting and idle project cutover passed");
 
   const other = { ...account, owner: "second", mode: "prepaid", tier: "payg", revision: 2 };
   const call = op => post("internal/usage", { account: other, op });

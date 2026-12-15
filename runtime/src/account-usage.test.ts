@@ -13,7 +13,10 @@ function ledger(tier: UsageAccount["tier"] = "free", mode: UsageAccount["mode"] 
     get: <T>(key: string) => structuredClone(records.get(key)) as T | undefined,
     put: (key, value) => { writes++; records.set(key, structuredClone(value)); },
     delete: key => records.delete(key),
-    list: <T>(opts?: SyncKvListOptions) => [...records].filter(([key]) => key.startsWith(opts?.prefix ?? "")) as [string, T][],
+    list: <T>(opts?: SyncKvListOptions) => [...records]
+      .filter(([key]) => key.startsWith(opts?.prefix ?? "") && (!opts?.startAfter || key > opts.startAfter))
+      .sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)
+      .slice(0, opts?.limit).map(([key, value]) => [key, structuredClone(value)] as [string, T]),
   };
   function run(op: Operation, source = "first:global", now = start, protection?: Parameters<typeof accountOperation>[4]) {
     return accountOperation(kv, { account, op, source }, now, job => jobs.push(job), protection);
@@ -502,4 +505,43 @@ test("skipped reloads free the attempt and processing payments poll the same int
   } finally {
     globalThis.fetch = original;
   }
+});
+
+test("disabling reload before first activation does not cut off preview reports", () => {
+  const { account, run, summary, kv } = ledger("free", "shadow");
+  run({ kind: "report", units: { requests: 2 } });
+  // The control plane routes revocations to the live ledger even during rollback.
+  account.mode = "enforce";
+  expect(run({ kind: "disable" })).toMatchObject({ ok: true });
+  account.mode = "shadow";
+  run({ kind: "report", units: { requests: 3 } });
+  expect(summary().units?.requests).toBe(5);
+  expect(kv.get("live")).toBeUndefined();
+});
+
+test("project pages include idle storage after activation without importing preview charges", () => {
+  const { account, run, summary } = ledger("free", "shadow");
+  for (let i = 0; i < 102; i++) {
+    run({ kind: "report", units: { requests: 3 }, snapshot: { files: 1000000 } }, "p" + (100 + i) + ":global");
+  }
+  account.mode = "enforce";
+  summary(start + day);
+  run({ kind: "report", units: { requests: 1 }, snapshot: { files: 100 } }, "p100:global", start + day);
+  run({ kind: "project", project: "p202", cents: 0 }, "control", start + day);
+  function page(after?: string) {
+    const result = run({ kind: "projects", after }, "control", start + day * 2);
+    if (!("items" in result) || !result.items) throw new Error("missing page");
+    return result;
+  }
+  const first = page();
+  expect(first.after).toBe("p199");
+  const second = page(first.after);
+  expect(second.after).toBeUndefined();
+  expect(second.items).toMatchObject([{ id: "p200" }, { id: "p201" }, { id: "p202", limitCents: 0 }]);
+  expect(first.items![0]).toMatchObject({ id: "p100", fileBytes: 100, units: { requests: 1 } });
+  expect(first.items![1]).toMatchObject({ id: "p101", fileBytes: 1000000, units: {}, operationCents: 0 });
+  const rows = [...first.items!, ...second.items!] as { storageCents: number; fileBytes: number }[];
+  const total = summary(start + day * 2);
+  expect(rows.reduce((n, p) => n + p.fileBytes, 0)).toBe(total.fileBytes!);
+  expect(rows.reduce((n, p) => n + p.storageCents, 0)).toBeCloseTo(total.storageCents!, 6);
 });

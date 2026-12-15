@@ -87,6 +87,13 @@ function projectAt(saved: Project | undefined, s: State): Project {
   return p;
 }
 
+// Import capacity from shadow at first live use. Until an idle project has
+// a live row, its contribution to the account must also appear in exports.
+function fromPreview(gauges: Project, s: State): Project {
+  return { ...gauges, cycle: s.cycle!, at: Math.max(s.liveSince!, s.start),
+    cost: 0, storage: 0, units: {}, cap: undefined };
+}
+
 function month(now: number) {
   const date = new Date(now);
   const year = date.getUTCFullYear(), m = date.getUTCMonth();
@@ -266,6 +273,9 @@ export function accountOperation(kv: SyncKvStorage, input: MeterRequest, now: nu
   // Seed live gauges from the preview without importing any preview charges.
   // Use the same per-source keys after cutover to avoid doubling idle data.
   const saved = kv.get<State>(key);
+  // Revocation is routed to live even in shadow mode. Creating a live
+  // ledger here would fence all subsequent preview reports for this owner.
+  if (op.kind === "disable" && !saved) return { ok: true };
   const preview = !saved && !shadow ? kv.get<State>("preview") : undefined;
   const s: State = saved ?? {
     holds: {}, ...empty(), ...period(account, now), tier: account.tier, revision: account.revision, at: now,
@@ -352,8 +362,7 @@ export function accountOperation(kv: SyncKvStorage, input: MeterRequest, now: nu
     else {
       // A cutover can occur during the same cycle. Import gauges only.
       const gauges = kv.get<Project>("preview:project:" + projectId);
-      project = projectAt(gauges && { ...gauges, cycle: s.cycle, at: Math.max(s.liveSince, s.start),
-        cost: 0, storage: 0, units: {}, cap: undefined }, s);
+      project = projectAt(gauges && fromPreview(gauges, s), s);
     }
   }
   const projectHeld = () => Object.entries(s.windows!).reduce((sum, [id, h]) =>
@@ -586,7 +595,19 @@ export function accountOperation(kv: SyncKvStorage, input: MeterRequest, now: nu
   if (op.kind === "sockets") return { ok: true, socketsPending };
   if (op.kind === "history" || op.kind === "projects") {
     const prefix = key + (op.kind === "projects" ? ":project:" : ":history:");
-    const rows = [...kv.list({ prefix, limit: 101, ...(op.after && { startAfter: prefix + op.after }) })];
+    const page = (prefix: string) => kv.list({ prefix, limit: 101, ...(op.after && { startAfter: prefix + op.after }) });
+    let rows = [...page(prefix)];
+    if (op.kind === "projects" && key === "live") {
+      // Use the same project cursor in both sorted lists. Live wins ties,
+      // including purged projects whose old gauges must never reappear.
+      const merged = new Map(rows);
+      const previewPrefix = "preview:project:";
+      for (const [id, value] of page(previewPrefix)) {
+        const liveKey = prefix + id.slice(previewPrefix.length);
+        if (!merged.has(liveKey)) merged.set(liveKey, fromPreview(value as Project, s));
+      }
+      rows = [...merged].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
+    }
     const items = rows.slice(0, 100).map(([id, value]) => {
       const name = id.slice(prefix.length);
       if (op.kind === "history") return { ...(value as object),
