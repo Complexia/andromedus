@@ -1,0 +1,732 @@
+import { Database } from "bun:sqlite";
+import { describe, expect, test } from "bun:test";
+import { signHs256Jwt } from "./auth";
+import {
+  estimateSqlRowBytes,
+  MAX_DB_QUERY_RESULT_BYTES,
+  StandaloneLiveHubCore,
+  type LiveSocketHandle,
+  type LiveSql,
+  type StandaloneSocketAttachment,
+} from "./hub-core";
+import { BufferedHubBudget } from "./hosted-budgets";
+import { LiveQueryRegistry } from "./live-queries";
+import { ReadCheckpoint } from "./read-checkpoint";
+import { resolveProjectLimits } from "./limits";
+import {
+  INTERNAL_SECRET_AUTHED_HEADER,
+  LiveError,
+  type LiveHubRuntimeContext,
+  type LiveUser,
+  type ServerLiveMessage,
+} from "./types";
+import type { RowChange } from "./reactivity";
+
+function createSqliteBackend(): LiveSql {
+  const db = new Database(":memory:");
+  return {
+    exec<T extends Record<string, unknown>>(query: string, ...params: unknown[]): T[] {
+      const stmt = db.query(query);
+      if (stmt.columnNames.length > 0) {
+        return stmt.all(...(params as never[])) as T[];
+      }
+      stmt.run(...(params as never[]));
+      return [];
+    },
+    execBounded<T extends Record<string, unknown>>(maxRows: number, query: string, ...params: unknown[]) {
+      const stmt = db.query(query);
+      if (stmt.columnNames.length === 0) {
+        stmt.run(...(params as never[]));
+        return { rows: [], truncated: false };
+      }
+      const rows: T[] = [];
+      let totalBytes = 0;
+      let truncated = false;
+      for (const row of stmt.iterate(...(params as never[]))) {
+        if (rows.length >= maxRows) {
+          truncated = true;
+          break;
+        }
+        const record = row as unknown as T;
+        totalBytes += estimateSqlRowBytes(record);
+        if (totalBytes > MAX_DB_QUERY_RESULT_BYTES) {
+          throw new LiveError("payload_too_large", "Result too large", 413);
+        }
+        rows.push(record);
+      }
+      return { rows, truncated };
+    },
+    transactionSync<T>(fn: () => T): T {
+      return db.transaction(fn)();
+    },
+  };
+}
+
+class MockSocket implements LiveSocketHandle {
+  sent: string[] = [];
+  closed = false;
+  private attachment: StandaloneSocketAttachment | null;
+
+  constructor(attachment: StandaloneSocketAttachment | null) {
+    this.attachment = attachment;
+  }
+
+  send(data: string): void {
+    if (this.closed) throw new Error("socket closed");
+    this.sent.push(data);
+  }
+
+  close(): void {
+    this.closed = true;
+  }
+
+  getAttachment(): StandaloneSocketAttachment | null {
+    return this.attachment;
+  }
+
+  setAttachment(attachment: StandaloneSocketAttachment): void {
+    this.attachment = attachment;
+  }
+
+  messages(): ServerLiveMessage[] {
+    return this.sent.filter((s) => s.startsWith("{")).map((s) => JSON.parse(s) as ServerLiveMessage);
+  }
+
+  clear(): void {
+    this.sent = [];
+  }
+}
+
+function createChatHarness(opts?: {
+  sql?: LiveSql;
+  authMode?: LiveHubRuntimeContext["authConfig"]["mode"];
+  allowAnonymous?: boolean;
+  signingSecret?: string;
+  deferObservability?: boolean;
+  onIsolate?: () => void;
+  nowStart?: number;
+}) {
+  let currentNow = opts?.nowStart ?? 1_750_000_000_000;
+  let queryExecutions = 0;
+  let mutationExecutions = 0;
+  let failNextQuery = false;
+  let nonDeterministic = false;
+  let queryBarrier: { promise: Promise<void>; release: () => void } | null = null;
+  const sockets: MockSocket[] = [];
+  const sql = opts?.sql ?? createSqliteBackend();
+
+  const functionLoader = {
+    get: () => ({
+      getEntrypoint: () => ({
+        describe: async () =>
+          JSON.stringify([
+            ["chat.list", "query", "public"],
+            ["chat.all", "query", "public"],
+            ["chat.send", "mutation", "public"],
+          ]),
+        run: async (
+          req: { path: string; kind: string; args: Record<string, unknown>; user: LiveUser | null },
+          db: (s: string) => string,
+        ) => {
+          if (req.kind === "query") {
+            queryExecutions++;
+            if (queryBarrier) {
+              const b = queryBarrier;
+              queryBarrier = null;
+              await b.promise;
+            }
+            if (failNextQuery) {
+              failNextQuery = false;
+              throw new Error("transient query failure");
+            }
+            if (req.path === "chat.list") {
+              if (req.args.token !== "good") {
+                throw new Error("forbidden");
+              }
+              const room = String(req.args.room ?? "main");
+              const rows = JSON.parse(
+                db(
+                  JSON.stringify({
+                    op: "read",
+                    table: "messages",
+                    index: "by_room_seq",
+                    range: [{ field: "room", op: "eq", value: room }],
+                    order: "desc",
+                    limit: 10,
+                  }),
+                ),
+              );
+              return JSON.stringify({
+                value: { room, userId: req.user?.id ?? null, count: rows.length, rows },
+                cacheable: !nonDeterministic,
+              });
+            }
+            if (req.path === "chat.all") {
+              const rows = JSON.parse(db(JSON.stringify({ op: "read", table: "messages", limit: 50 })));
+              return JSON.stringify({ value: rows, cacheable: true });
+            }
+            return JSON.stringify({ value: null, cacheable: true });
+          }
+          if (req.kind === "mutation") {
+            mutationExecutions++;
+            if (req.path === "chat.send") {
+              const room = String(req.args.room ?? "main");
+              const text = String(req.args.text ?? "");
+              const seq = Number(req.args.seq ?? mutationExecutions);
+              const inserted = JSON.parse(
+                db(JSON.stringify({ op: "insert", table: "messages", value: { room, text, seq } })),
+              );
+              if (req.args.abort) {
+                throw new Error("rollback_requested");
+              }
+              return JSON.stringify({ value: inserted });
+            }
+          }
+          return JSON.stringify({ value: null });
+        },
+      }),
+    }),
+  } as unknown as WorkerLoader;
+
+  const context: LiveHubRuntimeContext = {
+    projectId: "proj_1",
+    projectSlug: "chat-test",
+    hub: "global",
+    limits: resolveProjectLimits("pro"),
+    authConfig: {
+      mode: opts?.authMode ?? "hs256",
+      jwksUrl: null,
+      issuer: null,
+      audience: null,
+      allowAnonymous: opts?.allowAnonymous ?? true,
+    },
+    signingSecret: opts?.signingSecret ?? "test-hs256-secret",
+    webhookUrl: null,
+    status: "active",
+    isAnonymous: false,
+    expiresAt: null,
+  };
+
+  const core = new StandaloneLiveHubCore({
+    sql,
+    functionLoader,
+    sockets: { list: () => sockets },
+    alarm: { set: async () => {}, delete: async () => {} },
+    context,
+    now: () => currentNow,
+    deferObservability: opts?.deferObservability ?? false,
+    onIsolate: () => opts?.onIsolate?.(),
+  });
+  core.initSchema();
+
+  const deploy = async (version = "v1") => {
+    const res = await core.handleRpc(
+      new Request("https://test.invalid/__live/fn/deploy", {
+        method: "POST",
+        headers: { [INTERNAL_SECRET_AUTHED_HEADER]: "1" },
+        body: JSON.stringify({
+          version,
+          bundle: `// ${version}`,
+          manifest: {
+            version,
+            queries: [
+              { path: "chat.list", kind: "query", visibility: "public" },
+              { path: "chat.all", kind: "query", visibility: "public" },
+            ],
+            mutations: [{ path: "chat.send", kind: "mutation", visibility: "public" }],
+            actions: [],
+          },
+          schema: {
+            snapshot: {
+              version: 1,
+              tables: [
+                {
+                  name: "messages",
+                  columns: [
+                    { name: "room", sqlType: "TEXT", optional: false, nullable: false },
+                    { name: "text", sqlType: "TEXT", optional: false, nullable: false },
+                    { name: "seq", sqlType: "REAL", optional: false, nullable: false },
+                  ],
+                  indexes: [{ name: "by_room_seq", fields: ["room", "seq"], unique: false }],
+                },
+              ],
+            },
+          },
+        }),
+      }),
+    );
+    if (res.status !== 200) {
+      throw new Error(`deploy failed ${res.status}: ${await res.text()}`);
+    }
+    expect(res.status).toBe(200);
+  };
+
+  const connect = (user: LiveUser | null = null, expiresAt: number | null = null) => {
+    const att = core.createAttachment(user, expiresAt);
+    const ws = new MockSocket(att);
+    sockets.push(ws);
+    core.onConnect(ws);
+    return ws;
+  };
+
+  const query = async (path: string, args: Record<string, unknown>, user: LiveUser | null = null) => {
+    return core.invokeHostedFunctionDirect(context, "query", { path, args }, user, false, "");
+  };
+
+  const mutate = async (path: string, args: Record<string, unknown>, user: LiveUser | null = null) => {
+    return core.invokeHostedFunctionDirect(context, "mutation", { path, args }, user, false, "");
+  };
+
+  return {
+    core,
+    sql,
+    sockets,
+    deploy,
+    connect,
+    query,
+    mutate,
+    get queryExecutions() {
+      return queryExecutions;
+    },
+    get mutationExecutions() {
+      return mutationExecutions;
+    },
+    resetCounters() {
+      queryExecutions = 0;
+      mutationExecutions = 0;
+    },
+    setFailNextQuery(v: boolean) {
+      failNextQuery = v;
+    },
+    setNonDeterministic(v: boolean) {
+      nonDeterministic = v;
+    },
+    armQueryBarrier() {
+      let release!: () => void;
+      const promise = new Promise<void>((r) => {
+        release = r;
+      });
+      queryBarrier = { promise, release };
+      return release;
+    },
+    advanceNow(ms: number) {
+      currentNow += ms;
+    },
+  };
+}
+
+describe("LiveQueryRegistry unit matching", () => {
+  test("groups identical subscribers and matches only overlapping predicates", () => {
+    const reg = new LiveQueryRegistry();
+    const ws1 = new MockSocket(null);
+    const ws2 = new MockSocket(null);
+    const ws3 = new MockSocket(null);
+
+    const g1 = reg.subscribe({
+      connId: "c1",
+      subId: "q1",
+      ws: ws1,
+      release: "r1",
+      path: "chat.list",
+      args: { room: "alpha" },
+      serializedArgs: '{"room":"alpha"}',
+      user: null,
+      dependencies: [{ kind: "scan", table: "messages", where: { room: "alpha" } }],
+    });
+    const g2 = reg.subscribe({
+      connId: "c2",
+      subId: "q1",
+      ws: ws2,
+      release: "r1",
+      path: "chat.list",
+      args: { room: "alpha" },
+      serializedArgs: '{"room":"alpha"}',
+      user: null,
+      dependencies: [{ kind: "scan", table: "messages", where: { room: "alpha" } }],
+    });
+    const gBeta = reg.subscribe({
+      connId: "c3",
+      subId: "q1",
+      ws: ws3,
+      release: "r1",
+      path: "chat.list",
+      args: { room: "beta" },
+      serializedArgs: '{"room":"beta"}',
+      user: null,
+      dependencies: [{ kind: "scan", table: "messages", where: { room: "beta" } }],
+    });
+
+    expect(g1).toBe(g2);
+    expect(g1.subscribers.size).toBe(2);
+    expect(reg.activeGroupCount).toBe(2);
+
+    const changeAlpha: RowChange[] = [
+      { table: "messages", op: "insert", id: "m1", before: null, after: { _id: "m1", room: "alpha", seq: 1 }, ts: 1 },
+    ];
+    expect(reg.matchChanges(changeAlpha)).toEqual([g1]);
+
+    const changeMove: RowChange[] = [
+      {
+        table: "messages",
+        op: "update",
+        id: "m1",
+        before: { _id: "m1", room: "alpha" },
+        after: { _id: "m1", room: "beta" },
+        ts: 2,
+      },
+    ];
+    const matchedBoth = reg.matchChanges(changeMove);
+    expect(matchedBoth).toContain(g1);
+    expect(matchedBoth).toContain(gBeta);
+
+    reg.disconnect("c1");
+    expect(g1.subscribers.size).toBe(1);
+    expect(reg.activeGroupCount).toBe(2);
+    reg.unsubscribe("c2", "q1");
+    expect(reg.activeGroupCount).toBe(1);
+    expect(reg.matchChanges(changeAlpha)).toEqual([]);
+  });
+});
+
+describe("Predicate-tracked QueryResultCache & singleflight reads", () => {
+  test("preserves room isolation, auth-arg isolation, principal isolation, and determinism", async () => {
+    const h = createChatHarness();
+    await h.deploy("v1");
+    await h.mutate("chat.send", { room: "alpha", text: "hi", seq: 1 });
+    await h.mutate("chat.send", { room: "beta", text: "yo", seq: 1 });
+    h.resetCounters();
+
+    // First read populates cache for room alpha
+    const r1 = await h.query("chat.list", { room: "alpha", token: "good" });
+    expect(r1.status).toBe(200);
+    expect(JSON.parse(r1.json).value.count).toBe(1);
+    expect(h.queryExecutions).toBe(1);
+
+    // Second identical read hits cache (0 new isolate executions)
+    const r2 = await h.query("chat.list", { room: "alpha", token: "good" });
+    expect(r2.status).toBe(200);
+    expect(JSON.parse(r2.json).value.count).toBe(1);
+    expect(h.queryExecutions).toBe(1);
+
+    // Different auth arg ("bad") NEVER collides with cached "good" entry
+    const rBad = await h.query("chat.list", { room: "alpha", token: "bad" });
+    expect(rBad.status).toBe(400);
+    expect(h.queryExecutions).toBe(2);
+
+    // Different user principal NEVER shares cache
+    const rUser = await h.query("chat.list", { room: "alpha", token: "good" }, { id: "u1" });
+    expect(rUser.status).toBe(200);
+    expect(JSON.parse(rUser.json).value.userId).toBe("u1");
+    expect(h.queryExecutions).toBe(3);
+
+    // Unrelated room write ("beta") does NOT invalidate room "alpha" cache
+    await h.mutate("chat.send", { room: "beta", text: "second", seq: 2 });
+    const r3 = await h.query("chat.list", { room: "alpha", token: "good" });
+    expect(r3.status).toBe(200);
+    expect(JSON.parse(r3.json).value.count).toBe(1);
+    expect(h.queryExecutions).toBe(3);
+
+    // Matching room write ("alpha") DOES invalidate room "alpha" cache
+    await h.mutate("chat.send", { room: "alpha", text: "second", seq: 2 });
+    const r4 = await h.query("chat.list", { room: "alpha", token: "good" });
+    expect(r4.status).toBe(200);
+    expect(JSON.parse(r4.json).value.count).toBe(2);
+    expect(h.queryExecutions).toBe(4);
+
+    // Non-deterministic query is never cached
+    h.setNonDeterministic(true);
+    await h.deploy("v2");
+    h.resetCounters();
+    await h.query("chat.list", { room: "alpha", token: "good" });
+    await h.query("chat.list", { room: "alpha", token: "good" });
+    expect(h.queryExecutions).toBe(2);
+  });
+
+  test("singleflight coalesces concurrent deterministic reads and does not poison on error", async () => {
+    let isolateCharges = 0;
+    const h = createChatHarness({ onIsolate: () => { isolateCharges++; } });
+    await h.deploy("v1");
+    await h.mutate("chat.send", { room: "alpha", text: "hello", seq: 1 });
+    // Warm determinism bit with one read, then invalidate so next wave misses cache
+    await h.query("chat.list", { room: "alpha", token: "good" });
+    await h.mutate("chat.send", { room: "alpha", text: "hello2", seq: 2 });
+    h.resetCounters();
+    isolateCharges = 0;
+
+    const release = h.armQueryBarrier();
+    const p1 = h.query("chat.list", { room: "alpha", token: "good" });
+    const p2 = h.query("chat.list", { room: "alpha", token: "good" });
+    const p3 = h.query("chat.list", { room: "alpha", token: "good" });
+    release();
+    const [r1, r2, r3] = await Promise.all([p1, p2, p3]);
+    expect(r1.status).toBe(200);
+    expect(r2.status).toBe(200);
+    expect(r3.status).toBe(200);
+    expect(JSON.parse(r1.json).value.count).toBe(2);
+    expect(JSON.parse(r2.json).value.count).toBe(2);
+    expect(JSON.parse(r3.json).value.count).toBe(2);
+    // 1 shared isolate execution, but exact metering charged for all 3 callers
+    expect(h.queryExecutions).toBe(1);
+    expect(isolateCharges).toBe(3);
+
+    // Failed leader does not poison subsequent callers
+    await h.mutate("chat.send", { room: "alpha", text: "hello3", seq: 3 });
+    h.setFailNextQuery(true);
+    const failed = await h.query("chat.list", { room: "alpha", token: "good" });
+    expect(failed.status).toBe(400);
+    const recovered = await h.query("chat.list", { room: "alpha", token: "good" });
+    expect(recovered.status).toBe(200);
+    expect(JSON.parse(recovered.json).value.count).toBe(3);
+  });
+});
+
+describe("_live_table_versions durability, replay, and rollback safety", () => {
+  test("survives cold restart, replays coalesced invalidations on since < latest, and resists rollback", async () => {
+    const sql = createSqliteBackend();
+    const h1 = createChatHarness({ sql });
+    await h1.deploy("v1");
+    await h1.mutate("chat.send", { room: "alpha", text: "m1", seq: 1 });
+    await h1.mutate("chat.send", { room: "alpha", text: "m2", seq: 2 });
+
+    const q1 = JSON.parse((await h1.query("chat.list", { room: "alpha", token: "good" })).json);
+    const seqAfter2 = q1.tableSeq.messages;
+    expect(seqAfter2).toBeGreaterThanOrEqual(2);
+
+    // Aborted mutation rolls back SQLite and must NOT bump in-memory tableSeq
+    const aborted = await h1.mutate("chat.send", { room: "alpha", text: "abort", seq: 3, abort: true });
+    expect(aborted.status).toBe(400);
+    const qAfterAbort = JSON.parse((await h1.query("chat.list", { room: "alpha", token: "good" })).json);
+    expect(qAfterAbort.tableSeq.messages).toBe(seqAfter2);
+    expect(qAfterAbort.value.count).toBe(2);
+
+    // Cold restart with a brand new StandaloneLiveHubCore on the same SQLite DB
+    const h2 = createChatHarness({ sql });
+    await h2.mutate("chat.send", { room: "alpha", text: "m3", seq: 3 });
+    const qAfterRestart = JSON.parse((await h2.query("chat.list", { room: "alpha", token: "good" })).json);
+    expect(qAfterRestart.tableSeq.messages).toBeGreaterThan(seqAfter2);
+    expect(qAfterRestart.value.count).toBe(3);
+
+    // Reconnecting socket with since < latest receives coalesced invalidation replay
+    const ws = h2.connect();
+    await h2.core.onMessage(ws, JSON.stringify({ type: "subscribe", topic: "__fn:dirty:messages", since: seqAfter2 }));
+    const msgs = ws.messages();
+    const dirtyEvents = msgs.filter((m) => m.type === "event" && m.topic === "__fn:dirty:messages");
+    expect(dirtyEvents.length).toBe(1);
+    expect((dirtyEvents[0] as { seq?: number }).seq).toBe(qAfterRestart.tableSeq.messages);
+  });
+});
+
+describe("Server-pushed reactive fanout (query_subscribe / pushLiveQueries)", () => {
+  test("single-eval fanout to N subscribers, zero pushes on unrelated rooms, auth rejection, expiry, and hibernation", async () => {
+    const sql = createSqliteBackend();
+    const hsKey = "test-hs256-secret";
+    const h = createChatHarness({ sql, signingSecret: hsKey, allowAnonymous: false });
+    await h.deploy("v1");
+    await h.mutate("chat.send", { room: "alpha", text: "seed", seq: 1 });
+
+    // Anonymous socket is rejected when allowAnonymous=false
+    const anonWs = h.connect(null);
+    await h.core.onMessage(
+      anonWs,
+      JSON.stringify({ type: "query_subscribe", subId: "q1", path: "chat.list", args: { room: "alpha", token: "good" } }),
+    );
+    expect(anonWs.messages().find((m) => m.type === "query_error")).toMatchObject({
+      type: "query_error",
+      subId: "q1",
+      code: "forbidden",
+    });
+
+    // Authenticated socket with bad app token gets query_error and is NOT subscribed
+    const badArgWs = h.connect({ id: "u_bad" }, h.core.getRuntimeContext().status ? 1_750_000_060_000 : null);
+    await h.core.onMessage(
+      badArgWs,
+      JSON.stringify({ type: "query_subscribe", subId: "q1", path: "chat.list", args: { room: "alpha", token: "bad" } }),
+    );
+    expect(badArgWs.messages().find((m) => m.type === "query_error")).toMatchObject({
+      type: "query_error",
+      subId: "q1",
+      code: "invalid",
+    });
+
+    // 5 authenticated viewers sharing the same principal & query subscribe to room alpha
+    const viewers: MockSocket[] = [];
+    for (let i = 0; i < 5; i++) {
+      const ws = h.connect({ id: "viewer" }, 1_750_000_060_000);
+      await h.core.onMessage(
+        ws,
+        JSON.stringify({ type: "query_subscribe", subId: "q1", path: "chat.list", args: { room: "alpha", token: "good" } }),
+      );
+      const initMsg = ws.messages().find((m) => m.type === "query_data") as { value: { count: number } };
+      expect(initMsg.value.count).toBe(1);
+      ws.clear();
+      viewers.push(ws);
+    }
+
+    // 1 viewer watching an unrelated room "beta"
+    const betaWs = h.connect({ id: "viewer" }, 1_750_000_060_000);
+    await h.core.onMessage(
+      betaWs,
+      JSON.stringify({ type: "query_subscribe", subId: "q1", path: "chat.list", args: { room: "beta", token: "good" } }),
+    );
+    betaWs.clear();
+
+    // Mutation in room alpha executes query ONCE and pushes to all 5 alpha viewers, 0 pushes to beta
+    h.resetCounters();
+    await h.mutate("chat.send", { room: "alpha", text: "live!", seq: 2 });
+    expect(h.queryExecutions).toBe(1);
+    for (const ws of viewers) {
+      const updates = ws.messages().filter((m) => m.type === "query_data") as Array<{ value: { count: number } }>;
+      expect(updates).toHaveLength(1);
+      expect(updates[0]!.value.count).toBe(2);
+      ws.clear();
+    }
+    expect(betaWs.messages()).toHaveLength(0);
+
+    // Raw SQL dbMutate via RPC also pushes live query update
+    h.resetCounters();
+    const sqlRes = await h.core.handleRpc(
+      new Request("https://test.invalid/__live/db/mutate", {
+        method: "POST",
+        headers: { [INTERNAL_SECRET_AUTHED_HEADER]: "1" },
+        body: JSON.stringify({
+          statements: [
+            {
+              sql: 'INSERT INTO "messages" ("_id","_creationTime","room","text","seq") VALUES (?,?,?,?,?)',
+              params: ["raw_1", 100, "alpha", "from-sql", 3],
+            },
+          ],
+        }),
+      }),
+    );
+    expect(sqlRes.status).toBe(200);
+    expect(h.queryExecutions).toBe(1);
+    for (const ws of viewers) {
+      const updates = ws.messages().filter((m) => m.type === "query_data") as Array<{ value: { count: number } }>;
+      expect(updates).toHaveLength(1);
+      expect(updates[0]!.value.count).toBe(3);
+      ws.clear();
+    }
+
+    // Hibernation recovery: fresh core with existing socket attachments re-hydrates and pushes on mutation
+    const savedSockets = [...h.sockets];
+    const h2 = createChatHarness({ sql, signingSecret: hsKey, allowAnonymous: false });
+    h2.sockets.push(...savedSockets);
+    await h2.mutate("chat.send", { room: "alpha", text: "after-wake", seq: 4 });
+    for (const ws of viewers) {
+      const updates = ws.messages().filter((m) => m.type === "query_data") as Array<{ value: { count: number } }>;
+      expect(updates.length).toBeGreaterThanOrEqual(1);
+      expect(updates[updates.length - 1]!.value.count).toBe(4);
+      ws.clear();
+    }
+
+    // Expired JWT is revoked before next push
+    h2.advanceNow(120_000);
+    await h2.mutate("chat.send", { room: "alpha", text: "after-expiry", seq: 5 });
+    for (const ws of viewers) {
+      const errs = ws.messages().filter((m) => m.type === "query_error");
+      expect(errs).toHaveLength(1);
+      expect((errs[0] as { code?: string }).code).toBe("unauthorized");
+      ws.clear();
+    }
+
+    // In-band auth token refresh re-authorizes socket for new query_subscribe
+    const freshToken = await signHs256Jwt(
+      { sub: "refreshed_user", exp: Math.floor((1_750_000_120_000 + 300_000) / 1000) },
+      hsKey,
+    );
+    await h2.core.onMessage(viewers[0]!, JSON.stringify({ type: "auth", token: freshToken }));
+    viewers[0]!.clear();
+    await h2.core.onMessage(
+      viewers[0]!,
+      JSON.stringify({ type: "query_subscribe", subId: "q2", path: "chat.list", args: { room: "alpha", token: "good" } }),
+    );
+    const refreshedData = viewers[0]!.messages().find((m) => m.type === "query_data") as {
+      value: { userId: string; count: number };
+    };
+    expect(refreshedData.value.userId).toBe("refreshed_user");
+    expect(refreshedData.value.count).toBe(5);
+  });
+});
+
+describe("BufferedHubBudget, deferred observability, and ReadCheckpoint stride", () => {
+  test("BufferedHubBudget amortizes writes, enforces exact limits, and flushes accurately", () => {
+    const sql = createSqliteBackend();
+    sql.exec("CREATE TABLE _live_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
+    const writes: string[] = [];
+    const origExec = sql.exec.bind(sql);
+    sql.exec = <T extends Record<string, unknown>>(q: string, ...p: unknown[]): T[] => {
+      if (/INSERT|UPDATE|DELETE/i.test(q)) writes.push(q);
+      return origExec<T>(q, ...p);
+    };
+
+    const budget = new BufferedHubBudget(sql);
+    const project = { isAnonymous: true, plan: "free" as const };
+    const now = 1_750_000_000_000;
+    for (let i = 0; i < 100; i++) {
+      budget.charge(project, "attempts", now);
+    }
+    // Only 1st attempt + 64th attempt flushed so far (2 writes instead of 100)
+    expect(writes.length).toBeLessThanOrEqual(2);
+    budget.flush();
+
+    const row = origExec<{ value: string }>("SELECT value FROM _live_meta WHERE key = 'hosted_daily:attempts'")[0];
+    expect(JSON.parse(row!.value).count).toBe(100);
+  });
+
+  test("deferred observability flushes exec logs and analytics on read and flushDeferredObservability", async () => {
+    const h = createChatHarness({ deferObservability: true });
+    await h.deploy("v1");
+    await h.query("chat.list", { room: "alpha", token: "good" });
+    await h.query("chat.list", { room: "alpha", token: "good" });
+
+    // Reading obs logs flushes buffered entries transparently
+    const logs = h.core.getObsLogs({ limit: 10 });
+    expect(logs.logs.filter((e) => e.kind === "query")).toHaveLength(2);
+    const analytics = h.core.getObsAnalytics();
+    const totalCalls = analytics.buckets.reduce((s, b) => s + b.calls, 0);
+    expect(totalCalls).toBeGreaterThanOrEqual(2);
+  });
+
+  test("ReadCheckpoint stride writes immediately on new window, amortizes mid-window, and discards on close", () => {
+    const kv = new Map<string, unknown>();
+    let puts = 0;
+    const store: SyncKvStorage = {
+      get: <T>(k: string) => kv.get(k) as T | undefined,
+      put: (k: string, v: unknown) => {
+        puts++;
+        kv.set(k, v);
+      },
+      delete: (k: string) => kv.delete(k),
+      list: <T>(opts?: { prefix?: string }) => {
+        const out = new Map<string, T>();
+        for (const [k, v] of kv) {
+          if (!opts?.prefix || k.startsWith(opts.prefix)) out.set(k, v as T);
+        }
+        return out;
+      },
+    };
+    const cp = new ReadCheckpoint(store, 16);
+    const acct = {
+      owner: "acct_1",
+      tier: "payg" as const,
+      mode: "enforce" as const,
+      revision: 1,
+    };
+    const mkReport = (reads: number) => ({
+      kind: "report" as const,
+      window: "w1",
+      units: { requests: reads },
+      snapshot: { database: 4096 },
+      releases: [{ day: 20438, id: "rel_1" }],
+    });
+
+    cp.ack(acct, "s1", mkReport(0));
+    for (let i = 1; i <= 20; i++) {
+      expect(cp.save(acct, "s1", mkReport(i), 4096)).toBe(true);
+    }
+    // 1st write (new window) + 17th write (stride 16) = 2 puts instead of 20
+    expect(puts).toBe(2);
+    cp.discard("w1");
+    expect(kv.size).toBe(0);
+  });
+});

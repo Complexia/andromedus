@@ -455,6 +455,8 @@ export class AndromedusClient {
   private readonly customHeaders?: Record<string, string>;
   private readonly wsCtor?: WebSocketConstructor;
   private readonly fetchImpl?: ClientFetchLike;
+  private readonly fnEndpoints: Record<"query" | "mutation" | "action", string>;
+  private readonly baseHeaders: Record<string, string>;
   private readonly tokenRefreshLeadMs: number;
   private readonly idleCloseMs: number;
   private readonly pingIntervalMs: number;
@@ -490,6 +492,16 @@ export class AndromedusClient {
   private readonly eventListeners = new Map<string, Set<EventListener>>();
   private readonly resyncListeners = new Map<string, Set<ResyncListener>>();
   private readonly presenceListeners = new Map<string, Set<PresenceListener>>();
+  private readonly querySubs = new Map<
+    string,
+    {
+      path: string;
+      args: Record<string, unknown>;
+      onUpdate: (value: unknown) => void;
+      onError?: (error: AndromedusError) => void;
+    }
+  >();
+  private nextQuerySubId = 0;
   private readonly statusListeners = new Set<StatusListener>();
   private readonly authListeners = new Set<AuthListener>();
   private readonly errorListeners = new Set<ErrorListener>();
@@ -523,6 +535,23 @@ export class AndromedusClient {
     this.disconnectOnBackground = options.disconnectOnBackground ?? false;
     this.lifecycleAdapter =
       options.lifecycle !== undefined ? options.lifecycle : createDefaultBrowserLifecycle();
+    const makeFnEndpoint = (kind: "query" | "mutation" | "action") => {
+      const ep = new URL(buildLiveHttpEndpoint(this.url, this.project, `/fn/${kind}`));
+      if (this.hub && this.hub !== DEFAULT_HUB) ep.searchParams.set("hub", this.hub);
+      if (this.shardKey) ep.searchParams.set("shardKey", this.shardKey);
+      return ep.toString();
+    };
+    this.fnEndpoints = {
+      query: makeFnEndpoint("query"),
+      mutation: makeFnEndpoint("mutation"),
+      action: makeFnEndpoint("action"),
+    };
+    this.baseHeaders = {
+      ...(this.customHeaders ?? {}),
+      "Content-Type": "application/json",
+      Accept: "application/json",
+      ...(this.publishableKey ? { "X-Andromedus-Publishable-Key": this.publishableKey } : {}),
+    };
   }
 
   // -------------------------------------------------------------------------
@@ -788,6 +817,45 @@ export class AndromedusClient {
     };
   }
 
+  /**
+   * Server-managed reactive query subscription over the persistent WebSocket.
+   * Receives initial snapshot and predicate-matched server-pushed updates without
+   * HTTP polling or unrelated-table refetches, and automatically resumes on reconnect.
+   */
+  watchQuery<Ref extends FunctionReference<"query", "public", any, any>>(
+    ref: Ref,
+    args: FunctionArgs<Ref>,
+    onUpdate: (value: FunctionReturnType<Ref>) => void,
+    onError?: (error: AndromedusError) => void,
+  ): () => void {
+    const path = getFunctionPath(ref);
+    const subId = `q${++this.nextQuerySubId}`;
+    const safeArgs =
+      args && typeof args === "object" && !Array.isArray(args)
+        ? (args as Record<string, unknown>)
+        : {};
+    this.querySubs.set(subId, {
+      path,
+      args: safeArgs,
+      onUpdate: onUpdate as (value: unknown) => void,
+      onError,
+    });
+    this.ensureConnected();
+    if (this.ws?.readyState === WS_OPEN && !this.awaitingInitialMessageAuth) {
+      this.sendMessage({ type: "query_subscribe", subId, path, args: safeArgs });
+    }
+    let active = true;
+    return () => {
+      if (!active) return;
+      active = false;
+      this.querySubs.delete(subId);
+      if (this.ws?.readyState === WS_OPEN) {
+        this.sendMessage({ type: "query_unsubscribe", subId });
+      }
+      this.maybeScheduleIdleClose();
+    };
+  }
+
   // -------------------------------------------------------------------------
   // Phase 2 Typed Function RPC (query / mutation / action)
   // -------------------------------------------------------------------------
@@ -891,27 +959,29 @@ export class AndromedusClient {
     }
 
     let token = this.currentToken;
-    const expMs = decodeJwtExpMs(token);
-    const isExpired = expMs !== null && expMs <= Date.now();
-    if ((!token || isExpired) && this.getTokenFn) {
-      try {
-        const initialScope = this.cacheScope;
-        token = await this.readToken();
-        if (initialScope !== this.cacheScope && token !== this.currentToken) {
-          throw new AndromedusError("unauthorized", "Session changed during request.");
+    if (this.getTokenFn) {
+      const expMs = token ? decodeJwtExpMs(token) : null;
+      const isExpired = expMs !== null && expMs <= Date.now();
+      if (!token || isExpired) {
+        try {
+          const initialScope = this.cacheScope;
+          token = await this.readToken();
+          if (initialScope !== this.cacheScope && token !== this.currentToken) {
+            throw new AndromedusError("unauthorized", "Session changed during request.");
+          }
+          this.replaceToken(token);
+          if (opts?.expectedScope !== undefined && opts.expectedScope !== this.cacheScope) {
+            throw new AndromedusError("unauthorized", "Queued mutation belongs to a different session.");
+          }
+        } catch (err) {
+          throw err instanceof AndromedusError
+            ? err
+            : new AndromedusError(
+                "unauthorized",
+                err instanceof Error ? err.message : "Failed to fetch auth token.",
+                { cause: err },
+              );
         }
-        this.replaceToken(token);
-        if (opts?.expectedScope !== undefined && opts.expectedScope !== this.cacheScope) {
-          throw new AndromedusError("unauthorized", "Queued mutation belongs to a different session.");
-        }
-      } catch (err) {
-        throw err instanceof AndromedusError
-          ? err
-          : new AndromedusError(
-              "unauthorized",
-              err instanceof Error ? err.message : "Failed to fetch auth token.",
-              { cause: err },
-            );
       }
     }
 
@@ -922,25 +992,10 @@ export class AndromedusClient {
       }
     }
 
-    const endpoint = new URL(buildLiveHttpEndpoint(this.url, this.project, `/fn/${kind}`));
-    if (this.hub && this.hub !== DEFAULT_HUB) {
-      endpoint.searchParams.set("hub", this.hub);
-    }
-    if (this.shardKey) {
-      endpoint.searchParams.set("shardKey", this.shardKey);
-    }
-
-    const headers: Record<string, string> = {
-      ...(this.customHeaders ?? {}),
-      "Content-Type": "application/json",
-      Accept: "application/json",
-    };
-    if (this.publishableKey) {
-      headers["X-Andromedus-Publishable-Key"] = this.publishableKey;
-    }
-    if (token) {
-      headers["Authorization"] = `Bearer ${token}`;
-    }
+    const endpoint = this.fnEndpoints[kind];
+    const headers: Record<string, string> = token
+      ? { ...this.baseHeaders, Authorization: `Bearer ${token}` }
+      : this.baseHeaders;
 
     const payload: Record<string, unknown> = {
       path,
@@ -958,7 +1013,7 @@ export class AndromedusClient {
 
     let res: Response;
     try {
-      res = await fetchFn(endpoint.toString(), {
+      res = await fetchFn(endpoint, {
         method: "POST",
         headers,
         body: JSON.stringify(payload),
@@ -1074,7 +1129,7 @@ export class AndromedusClient {
   }
 
   private hasSubscribers(): boolean {
-    return this.activeTopics().length > 0;
+    return this.querySubs.size > 0 || this.activeTopics().length > 0;
   }
 
   private shouldBeConnected(): boolean {
@@ -1206,6 +1261,9 @@ export class AndromedusClient {
       if (presenceData) {
         this.sendMessage({ type: "presence", topic, data: presenceData });
       }
+    }
+    for (const [subId, sub] of this.querySubs) {
+      this.sendMessage({ type: "query_subscribe", subId, path: sub.path, args: sub.args });
     }
   }
 
@@ -1540,6 +1598,25 @@ export class AndromedusClient {
         this.topicPeers.set(msg.topic, msg.peers);
         for (const listener of this.presenceListeners.get(msg.topic) ?? []) {
           listener(msg.peers);
+        }
+        break;
+      }
+
+      case "query_data": {
+        const sub = this.querySubs.get(msg.subId);
+        if (sub) {
+          sub.onUpdate(msg.value);
+        }
+        break;
+      }
+
+      case "query_error": {
+        const err = new AndromedusError(normalizeServerErrorCode(msg.code), msg.message);
+        const sub = this.querySubs.get(msg.subId);
+        if (sub?.onError) {
+          sub.onError(err);
+        } else {
+          this.emitError(err);
         }
         break;
       }

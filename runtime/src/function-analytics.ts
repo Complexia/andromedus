@@ -44,15 +44,45 @@ function startOfWindow(now: number) {
   return now - now % HOUR - (HOURS - 1) * HOUR;
 }
 
-/** One local upsert per hosted invocation. Prune once per active hour. */
+/** One local upsert per hosted invocation, optionally batched in memory and flushed on read/batch/alarm. */
 export class FunctionAnalytics {
   private lastPruneHour?: number;
+  private pending = new Map<number, Hour>();
+  private pendingCount = 0;
 
-  constructor(private readonly sql: LiveSql) {}
+  constructor(private readonly sql: LiveSql, private readonly deferred = false) {}
 
   record(ts: number, kind: string, durationMs: number, ok: boolean, authenticated: boolean) {
     if (kind !== "query" && kind !== "mutation" && kind !== "action") return;
     const hour = ts - ts % HOUR;
+    if (!this.deferred) {
+      this.writeBucket({
+        ts: hour,
+        queries: Number(kind === "query"),
+        mutations: Number(kind === "mutation"),
+        actions: Number(kind === "action"),
+        failures: Number(!ok),
+        durationMs,
+        authenticatedCalls: Number(authenticated),
+      });
+      return;
+    }
+    let bucket = this.pending.get(hour);
+    if (!bucket) {
+      bucket = { ts: hour, queries: 0, mutations: 0, actions: 0, failures: 0, durationMs: 0, authenticatedCalls: 0 };
+      this.pending.set(hour, bucket);
+    }
+    if (kind === "query") bucket.queries++;
+    else if (kind === "mutation") bucket.mutations++;
+    else bucket.actions++;
+    if (!ok) bucket.failures++;
+    bucket.durationMs += durationMs;
+    if (authenticated) bucket.authenticatedCalls++;
+    this.pendingCount++;
+    if (this.pendingCount >= 64) this.flush();
+  }
+
+  private writeBucket(b: Hour) {
     this.sql.exec(`INSERT INTO _live_function_hours VALUES (?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(ts) DO UPDATE SET
         queries = queries + excluded.queries,
@@ -61,15 +91,28 @@ export class FunctionAnalytics {
         failures = failures + excluded.failures,
         durationMs = durationMs + excluded.durationMs,
         authenticatedCalls = authenticatedCalls + excluded.authenticatedCalls`,
-      hour, Number(kind === "query"), Number(kind === "mutation"), Number(kind === "action"),
-      Number(!ok), durationMs, Number(authenticated));
-    if (hour !== this.lastPruneHour) {
-      this.sql.exec("DELETE FROM _live_function_hours WHERE ts < ?", startOfWindow(ts));
-      this.lastPruneHour = hour;
+      b.ts, b.queries, b.mutations, b.actions, b.failures, b.durationMs, b.authenticatedCalls);
+    if (b.ts !== this.lastPruneHour) {
+      this.sql.exec("DELETE FROM _live_function_hours WHERE ts < ?", startOfWindow(b.ts));
+      this.lastPruneHour = b.ts;
     }
   }
 
+  flush() {
+    if (!this.pending.size) return;
+    const entries = [...this.pending.values()];
+    this.pending.clear();
+    this.pendingCount = 0;
+    for (const b of entries) this.writeBucket(b);
+  }
+
+  clearPending() {
+    this.pending.clear();
+    this.pendingCount = 0;
+  }
+
   read(now: number) {
+    this.flush();
     const start = startOfWindow(now);
     const coverage = this.sql.exec<{ value: string }>(
       "SELECT value FROM _live_meta WHERE key = ?", SINCE,

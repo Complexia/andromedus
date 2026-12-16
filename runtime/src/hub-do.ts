@@ -25,21 +25,33 @@ import {
   type LiveUser,
 } from "./types";
 
+const socketAttachmentCache = new WeakMap<WebSocket, StandaloneSocketAttachment>();
+const socketHandleCache = new WeakMap<WebSocket, LiveSocketHandle>();
+
 function wrapWebSocket(ws: WebSocket): LiveSocketHandle {
-  return {
+  let handle = socketHandleCache.get(ws);
+  if (handle) return handle;
+  handle = {
     send: (data) => ws.send(data),
     close: (code, reason) => ws.close(code, reason),
     getAttachment: () => {
+      const cached = socketAttachmentCache.get(ws);
+      if (cached) return cached;
       try {
-        return (ws.deserializeAttachment() as StandaloneSocketAttachment | null) ?? null;
+        const parsed = (ws.deserializeAttachment() as StandaloneSocketAttachment | null) ?? null;
+        if (parsed) socketAttachmentCache.set(ws, parsed);
+        return parsed;
       } catch {
         return null;
       }
     },
     setAttachment: (attachment) => {
+      socketAttachmentCache.set(ws, attachment);
       ws.serializeAttachment(attachment);
     },
   };
+  socketHandleCache.set(ws, handle);
+  return handle;
 }
 
 function parseUserHeader(raw: string | null): { user: LiveUser | null; expiresAt: number | null } {
@@ -170,7 +182,17 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
         }
         const { account, source, op } = outbox.queue[0]!;
         await meter(this.env, account, op, source);
-        if (op.kind === "report" && source) this.checkpoint.ack(account, source, op);
+        if (op.kind === "report" && source) {
+          this.checkpoint.ack(account, source, op);
+          if (op.releases?.length) {
+            for (const rel of op.releases) {
+              if (typeof rel === "object") {
+                if (this.acknowledgedReleases.size >= 64) this.acknowledgedReleases.clear();
+                this.acknowledgedReleases.add(this.releaseAckKey(account, source, rel.day, rel.id));
+              }
+            }
+          }
+        }
         if (op.kind === "report" && op.snapshot?.database !== undefined) this.reportedDatabase = op.snapshot.database;
         // New completions can append while awaiting the account.
         const latest = kv.get<Outbox>("outbox")!;
@@ -210,6 +232,11 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
     await this.flush();
   }
   private releases = new Map<string, { day: number; id: string }>();
+  private acknowledgedReleases = new Set<string>();
+
+  private releaseAckKey(account: UsageAccount, source: string, day: number, id: string): string {
+    return `${account.owner}\0${account.mode}\0${account.revision}\0${source}\0${day}\0${id}`;
+  }
 
   private measure(query: string, cursor: { rowsRead: number; rowsWritten: number }) {
     if (cursor.rowsWritten && /_live_storage_/.test(query)) this.filesDirty = true;
@@ -223,9 +250,10 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
 
   constructor(ctx: DurableObjectState, env: LiveEnv) {
     super(ctx, env);
-    this.checkpoint = new ReadCheckpoint(ctx.storage.kv);
+    this.checkpoint = new ReadCheckpoint(ctx.storage.kv, 16);
     this.ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
     this.core = new StandaloneLiveHubCore({
+      deferObservability: true,
       onFile: op => { if (this.active) op === "read" ? this.fileReads++ : this.fileWrites++; },
       reserveFile: async bytes => {
         const { account, projectId, hub } = this.core.getRuntimeContext();
@@ -330,6 +358,31 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
     }, request, Date.now());
   }
 
+  async fnInvokeRpc(
+    context: LiveHubRuntimeContext,
+    kind: "query" | "mutation" | "action",
+    call: Record<string, unknown>,
+    user: LiveUser | null,
+    server: boolean,
+    baseUrl: string,
+  ): Promise<{ status: number; json: string }> {
+    const growth = kind === "query" ? 0 : 1;
+    try {
+      return await this.measured(
+        context,
+        { requests: 1, hubRequests: 1 },
+        growth,
+        () => this.core.invokeHostedFunctionDirect(context, kind, call, user, server, baseUrl),
+        false,
+      );
+    } catch (err) {
+      if (err instanceof LiveError) {
+        return { status: err.status, json: JSON.stringify({ error: err.code, message: err.message }) };
+      }
+      throw err;
+    }
+  }
+
   override async fetch(request: Request): Promise<Response> {
     const path = new URL(request.url).pathname;
     const raw = request.headers.get(INTERNAL_CONTEXT_HEADER);
@@ -381,16 +434,27 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
       this.activeSince = now;
       this.active--;
       try {
+        const databaseSize =
+          growth === 0 && this.writes === 0 && !this.filesDirty && this.reportedDatabase !== undefined
+            ? this.reportedDatabase
+            : this.ctx.storage.sql.databaseSize;
         const snapshot = {
-          database: this.ctx.storage.sql.databaseSize,
+          database: databaseSize,
           ...(this.filesDirty && { files: this.core.meteredFileBytes() }),
         };
         this.filesDirty = false;
-        const releases = [...this.releases.values()];
+        const rawReleases = [...this.releases.values()];
         this.releases.clear();
-        const measured = { ...(freeing ? units : {}), activeMs,
-          rowsRead: this.reads, rowsWritten: this.writes, calls: this.calls,
-          fileReads: this.fileReads, fileWrites: this.fileWrites };
+        const releases = preview
+          ? rawReleases
+          : rawReleases.filter((r) => !this.acknowledgedReleases.has(this.releaseAckKey(account, source, r.day, r.id)));
+        const measured: Counters = freeing ? { ...units } : {};
+        if (activeMs) measured.activeMs = activeMs;
+        if (this.reads) measured.rowsRead = this.reads;
+        if (this.writes) measured.rowsWritten = this.writes;
+        if (this.calls) measured.calls = this.calls;
+        if (this.fileReads) measured.fileReads = this.fileReads;
+        if (this.fileWrites) measured.fileWrites = this.fileWrites;
         this.fileReads = this.fileWrites = 0;
         this.calls = this.reads = this.writes = 0;
         // An accounting outage after a committed mutation must never cause the
@@ -400,7 +464,7 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
         if (preview) this.ctx.waitUntil(report);
         else {
           await report;
-          if (batch?.checkpointed) await this.armReads();
+          if (batch?.checkpointed || this.batch.hasOpen()) await this.armReads();
         }
       } catch {
         this.filesDirty = true;
@@ -461,6 +525,7 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
         throw err;
       }
       server.serializeAttachment(attachment);
+      socketAttachmentCache.set(server, attachment);
       this.core.onConnect(wrapWebSocket(server));
 
       const responseHeaders = new Headers();
@@ -503,6 +568,8 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
     const socket = wrapWebSocket(ws);
     const attachment = socket.getAttachment();
     this.core.onDisconnect(socket);
+    socketAttachmentCache.delete(ws);
+    socketHandleCache.delete(ws);
     const context = this.core.getRuntimeContext();
     if (attachment && context.account) {
       const scope = attachment.projectId + ":ws:" + encodeURIComponent(context.hub);
@@ -538,12 +605,14 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
       if (this.retryAt || check || this.readWake) {
         if (this.readWake && this.readWake <= Date.now()) {
           this.readWake = 0;
-          await this.batch.flushReads();
+          this.core.flushDeferredObservability();
+          await this.batch.flushOpen();
         }
         if (this.retryAt) await this.flush();
         const due = await this.core.syncAlarm();
         if (due === null || due > Date.now()) return;
       }
+      this.core.flushDeferredObservability();
       const context = await this.backgroundContext();
       await this.measured(context, { hubRequests: 1 }, 0, async () => {
         this.core.assertSameAccess(context);

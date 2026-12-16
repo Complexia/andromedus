@@ -83,20 +83,47 @@ export function base64UrlDecodeString(input: string): string {
 // API Key verification
 // ---------------------------------------------------------------------------
 
+const API_KEY_HASH_CACHE = new Map<string, Uint8Array>();
+const MAX_API_KEY_HASH_CACHE = 256;
+
+async function sha256HexBytesCached(input: string): Promise<Uint8Array> {
+  const cached = API_KEY_HASH_CACHE.get(input);
+  if (cached) return cached;
+  const bytes = encoder.encode(await sha256Hex(input));
+  if (API_KEY_HASH_CACHE.size >= MAX_API_KEY_HASH_CACHE) {
+    const oldest = API_KEY_HASH_CACHE.keys().next().value;
+    if (oldest !== undefined) API_KEY_HASH_CACHE.delete(oldest);
+  }
+  API_KEY_HASH_CACHE.set(input, bytes);
+  return bytes;
+}
+
+const KEY_HASH_BYTES_CACHE = new WeakMap<LiveProjectApiKey, Uint8Array>();
+
+function candidateKeyHashBytes(candidate: LiveProjectApiKey): Uint8Array {
+  let bytes = KEY_HASH_BYTES_CACHE.get(candidate);
+  if (!bytes) {
+    bytes = encoder.encode(candidate.keyHash.trim().toLowerCase());
+    KEY_HASH_BYTES_CACHE.set(candidate, bytes);
+  }
+  return bytes;
+}
+
 export async function verifyApiKey(
   key: string | null | undefined,
   apiKeys: LiveProjectApiKey[],
   allowedRoles: LiveApiKeyRole[],
 ): Promise<LiveProjectApiKey | null> {
-  if (!key || typeof key !== "string" || key.trim().length === 0) return null;
-  const hashBytes = encoder.encode(await sha256Hex(key.trim()));
-  const roleSet = new Set<LiveApiKeyRole>(allowedRoles);
+  if (!key || typeof key !== "string") return null;
+  const trimmed = key.trim();
+  if (trimmed.length === 0) return null;
+  const hashBytes = await sha256HexBytesCached(trimmed);
   let matched: LiveProjectApiKey | null = null;
 
-  for (const candidate of apiKeys) {
-    if (!roleSet.has(candidate.role)) continue;
-    const candidateHashBytes = encoder.encode(candidate.keyHash.trim().toLowerCase());
-    if (timingSafeEqual(hashBytes, candidateHashBytes)) {
+  for (let i = 0; i < apiKeys.length; i++) {
+    const candidate = apiKeys[i]!;
+    if (!allowedRoles.includes(candidate.role)) continue;
+    if (timingSafeEqual(hashBytes, candidateKeyHashBytes(candidate))) {
       matched = candidate;
     }
   }

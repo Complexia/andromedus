@@ -1,7 +1,10 @@
+import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { resolve } from "node:path";
 import { discoverFunctionFiles } from "./codegen.js";
 import type { BackendManifest } from "./dev-functions.js";
+
+const NONDETERMINISTIC_RE = /\b(?:Date|Math\.random|crypto|performance)\b/;
 
 /** Build the hosted entrypoint in the user's project. No env values or source maps are embedded. */
 export async function bundleFunctions(functionsDir: string, manifest: BackendManifest): Promise<string> {
@@ -16,6 +19,8 @@ export async function bundleFunctions(functionsDir: string, manifest: BackendMan
   ];
   const imports: string[] = [];
   const registry: string[] = [];
+  const deterministicQueries: string[] = [];
+  const moduleDeterminism = new Map<string, boolean>();
   const quote = JSON.stringify;
   for (const entry of entries) {
     const [modulePath, exportName] = entry.path.split(":");
@@ -24,6 +29,19 @@ export async function bundleFunctions(functionsDir: string, manifest: BackendMan
     const alias = "handler" + registry.length;
     imports.push(`import { ${quote(exportName)} as ${alias} } from ${quote("./" + module.relPath)};`);
     registry.push(`[${quote(entry.path)}, ${alias}]`);
+    if ("kind" in entry && entry.kind === "query") {
+      let det = moduleDeterminism.get(module.relPath);
+      if (det === undefined) {
+        try {
+          const src = readFileSync(resolve(functionsDir, module.relPath), "utf8");
+          det = !NONDETERMINISTIC_RE.test(src);
+        } catch {
+          det = false;
+        }
+        moduleDeterminism.set(module.relPath, det);
+      }
+      if (det) deterministicQueries.push(quote(entry.path));
+    }
   }
   if (httpFile && manifest.httpRoutes.length) {
     imports.push(`import router from ${quote("./" + httpFile)};`);
@@ -37,9 +55,10 @@ export async function bundleFunctions(functionsDir: string, manifest: BackendMan
     schemaFile ? `import schema from ${quote("./" + schemaFile)};` : "const schema = null;",
     ...imports,
     `const handlers = new Map([${registry.join(",")}]);`,
+    `const deterministicQueries = new Set([${deterministicQueries.join(",")}]);`,
     "export default class extends WorkerEntrypoint {",
     "  describe() { return JSON.stringify([...handlers].map(([path, fn]) => [path, fn.kind, fn.visibility])); }",
-    "  run(input, database, storage) { return runHosted(handlers, schema, input, database, storage); }",
+    "  run(input, database, storage) { return runHosted(handlers, schema, input, database, storage, deterministicQueries); }",
     "}",
   ].join("\n");
   const result = await build({

@@ -3,8 +3,169 @@ import { sha256Hex } from "./auth";
 import { InvocationSlots } from "./invocation-slots";
 import { FunctionDatabase, ReadCache, type SearchOperations } from "./function-db";
 import type { LiveSql } from "./hub-core";
+import { matchesReadDependency, type ReadDependency, type RowChange } from "./reactivity";
 import type { SchemaSnapshot } from "./schema-sql";
 import { LiveError, type LiveUser } from "./types";
+
+const sharedEncoder = new TextEncoder();
+
+interface QueryCacheEntry {
+  value: unknown;
+  valueJson: string;
+  tables: string[];
+  tablesJson: string;
+  dependencies: ReadDependency[];
+  size: number;
+  indexedKeys: string[];
+}
+
+interface InFlightQuery {
+  revision: number;
+  generation: number;
+  invalidated: boolean;
+  dependencies?: ReadDependency[];
+  promise: Promise<QueryCacheEntry | null>;
+}
+
+/**
+ * Bounded, per-principal, predicate-tracked query result cache.
+ * Keys include release, path, serialized args, server flag, and full user principal.
+ * Invalidated synchronously at commit time via exact ReadDependency matching.
+ */
+class QueryResultCache {
+  private readonly items = new Map<string, QueryCacheEntry>();
+  private readonly eqIndex = new Map<string, Set<string>>();
+  private readonly tableWide = new Map<string, Set<string>>();
+  private size = 0;
+
+  clear() {
+    this.items.clear();
+    this.eqIndex.clear();
+    this.tableWide.clear();
+    this.size = 0;
+  }
+
+  get(key: string): QueryCacheEntry | undefined {
+    return this.items.get(key);
+  }
+
+  private removeKey(key: string, entry: QueryCacheEntry) {
+    this.items.delete(key);
+    this.size -= entry.size;
+    for (let i = 0; i < entry.indexedKeys.length; i++) {
+      const ik = entry.indexedKeys[i]!;
+      const bucket = ik.startsWith("E:") ? this.eqIndex.get(ik.slice(2)) : this.tableWide.get(ik.slice(2));
+      if (bucket) {
+        bucket.delete(key);
+        if (bucket.size === 0) {
+          if (ik.startsWith("E:")) this.eqIndex.delete(ik.slice(2));
+          else this.tableWide.delete(ik.slice(2));
+        }
+      }
+    }
+  }
+
+  put(key: string, value: unknown, valueJson: string, tables: string[], dependencies: ReadDependency[]): QueryCacheEntry {
+    const tablesJson = JSON.stringify(tables);
+    const size = key.length + valueJson.length + tablesJson.length;
+    const entry: QueryCacheEntry = { value, valueJson, tables, tablesJson, dependencies, size, indexedKeys: [] };
+    if (size > 128 * 1024) return entry;
+    const existing = this.items.get(key);
+    if (existing) this.removeKey(key, existing);
+    while (this.items.size > 0 && (this.size + size > 4 * 1024 * 1024 || this.items.size >= 1024)) {
+      const oldestKey = this.items.keys().next().value;
+      if (oldestKey === undefined) break;
+      const oldest = this.items.get(oldestKey);
+      if (oldest) this.removeKey(oldestKey, oldest);
+      else this.items.delete(oldestKey);
+    }
+    this.items.set(key, entry);
+    this.size += size;
+    for (let i = 0; i < dependencies.length; i++) {
+      const dep = dependencies[i]!;
+      if (dep.kind === "point") {
+        const idxKey = `${dep.table}\0_id\0${dep.id}`;
+        let set = this.eqIndex.get(idxKey);
+        if (!set) this.eqIndex.set(idxKey, (set = new Set()));
+        set.add(key);
+        entry.indexedKeys.push("E:" + idxKey);
+      } else if (dep.kind === "scan") {
+        const eqClause = dep.clauses?.find(
+          (c) => c.op === "eq" && (typeof c.value === "string" || typeof c.value === "number" || typeof c.value === "boolean"),
+        );
+        if (eqClause) {
+          const idxKey = `${dep.table}\0${eqClause.field}\0${String(eqClause.value)}`;
+          let set = this.eqIndex.get(idxKey);
+          if (!set) this.eqIndex.set(idxKey, (set = new Set()));
+          set.add(key);
+          entry.indexedKeys.push("E:" + idxKey);
+        } else {
+          let set = this.tableWide.get(dep.table);
+          if (!set) this.tableWide.set(dep.table, (set = new Set()));
+          set.add(key);
+          entry.indexedKeys.push("T:" + dep.table);
+        }
+      } else if (dep.kind === "raw") {
+        for (let j = 0; j < dep.tables.length; j++) {
+          const t = dep.tables[j]!;
+          let set = this.tableWide.get(t);
+          if (!set) this.tableWide.set(t, (set = new Set()));
+          set.add(key);
+          entry.indexedKeys.push("T:" + t);
+        }
+      }
+    }
+    return entry;
+  }
+
+  invalidateChanges(changes?: readonly RowChange[]) {
+    if (!changes || changes.length === 0) {
+      this.clear();
+      return;
+    }
+    for (let i = 0; i < changes.length; i++) {
+      const change = changes[i]!;
+      const candidates = new Set<string>();
+      const wide = this.tableWide.get(change.table);
+      if (wide) {
+        for (const k of wide) candidates.add(k);
+      }
+      const addRowEqKeys = (row: Record<string, unknown> | null | undefined) => {
+        if (!row) return;
+        for (const field in row) {
+          const val = row[field];
+          if (typeof val === "string" || typeof val === "number" || typeof val === "boolean") {
+            const set = this.eqIndex.get(`${change.table}\0${field}\0${String(val)}`);
+            if (set) {
+              for (const k of set) candidates.add(k);
+            }
+          }
+        }
+      };
+      addRowEqKeys(change.before);
+      addRowEqKeys(change.after);
+      if (candidates.size === 0) continue;
+      for (const key of candidates) {
+        const entry = this.items.get(key);
+        if (!entry) continue;
+        let hit = !change.before && !change.after;
+        if (!hit) {
+          for (let d = 0; d < entry.dependencies.length; d++) {
+            const dep = entry.dependencies[d]!;
+            if (
+              (change.before && matchesReadDependency(dep, change.before, change.table)) ||
+              (change.after && matchesReadDependency(dep, change.after, change.table))
+            ) {
+              hit = true;
+              break;
+            }
+          }
+        }
+        if (hit) this.removeKey(key, entry);
+      }
+    }
+  }
+}
 
 type Input = Record<string, unknown>;
 type Handler = [string, string, string];
@@ -66,7 +227,12 @@ interface Dependencies {
 }
 
 function bounded(value: unknown, size: number, what: string): asserts value is string {
-  if (typeof value !== "string" || !value || value.length > size || new TextEncoder().encode(value).length > size) {
+  if (
+    typeof value !== "string" ||
+    !value ||
+    value.length > size ||
+    (value.length * 3 > size && sharedEncoder.encode(value).byteLength > size)
+  ) {
     throw new LiveError("invalid", `Invalid ${what} (maximum ${size} bytes).`);
   }
 }
@@ -151,13 +317,99 @@ export class HostedFunctions {
   private generation = 0;
   private readonly slots = new InvocationSlots();
   private readonly cache = new ReadCache();
+  private readonly queryCache = new QueryResultCache();
+  private readonly inFlightQueries = new Map<string, InFlightQuery>();
+  private readonly deterministicPaths = new Set<string>();
+  private readonly recentChanges: Array<{ rev: number; changes: readonly RowChange[] | null }> = [];
+  private cachedManifest?: { manifest: Input; handlerMap: Map<string, Handler> };
+  private cachedCode?: { release: string; vars: string; env: Record<string, string> };
+  private cachedSchema?: SchemaSnapshot;
 
   constructor(private readonly deps: Dependencies) {}
 
-  changed(replaced = false) {
+  invalidateMetadata() {
+    this.cachedManifest = undefined;
+    this.cachedCode = undefined;
+    this.cachedSchema = undefined;
+    this.deterministicPaths.clear();
+  }
+
+  changed(replaced = false, changes?: readonly RowChange[]) {
     this.revision++;
-    this.cache.clear();
-    if (replaced) this.generation++;
+    const hasChanges = !replaced && !!changes && changes.length > 0;
+    this.recentChanges.push({ rev: this.revision, changes: hasChanges ? changes : null });
+    if (this.recentChanges.length > 64) this.recentChanges.shift();
+    if (!hasChanges) {
+      this.cache.clear();
+      this.queryCache.clear();
+      for (const flight of this.inFlightQueries.values()) flight.invalidated = true;
+    } else {
+      this.cache.invalidateChanges(changes);
+      this.queryCache.invalidateChanges(changes);
+    }
+    if (replaced) {
+      this.generation++;
+      this.invalidateMetadata();
+    }
+  }
+
+  private dependenciesInvalidatedSince(startRevision: number, deps: readonly ReadDependency[]): boolean {
+    if (this.revision === startRevision) return false;
+    const count = this.revision - startRevision;
+    if (count > this.recentChanges.length) return true;
+    for (let i = this.recentChanges.length - count; i < this.recentChanges.length; i++) {
+      const rec = this.recentChanges[i];
+      if (!rec || rec.changes === null) return true;
+      for (let c = 0; c < rec.changes.length; c++) {
+        const change = rec.changes[c]!;
+        if (!change.before && !change.after) return true;
+        for (let d = 0; d < deps.length; d++) {
+          const dep = deps[d]!;
+          if (
+            (change.before && matchesReadDependency(dep, change.before, change.table)) ||
+            (change.after && matchesReadDependency(dep, change.after, change.table))
+          ) {
+            return true;
+          }
+        }
+      }
+    }
+    return false;
+  }
+
+  private getActiveManifest(): { manifest: Input; handlerMap: Map<string, Handler> } | null {
+    if (this.cachedManifest) return this.cachedManifest;
+    const manifest = this.deps.manifest();
+    if (!manifest) return null;
+    const list = handlers(manifest);
+    const handlerMap = new Map<string, Handler>();
+    for (let i = 0; i < list.length; i++) {
+      const h = list[i]!;
+      handlerMap.set(h[1] + "\0" + h[0], h);
+    }
+    this.cachedManifest = { manifest, handlerMap };
+    return this.cachedManifest;
+  }
+
+  private getActiveCode(): { release: string; vars: string; env: Record<string, string> } | null {
+    if (this.cachedCode) return this.cachedCode;
+    const current = this.deps.sql.exec<{ release: string; vars: string }>(
+      "SELECT release, vars FROM _live_fn_code WHERE id = 1",
+    )[0];
+    if (!current) return null;
+    this.cachedCode = {
+      release: current.release,
+      vars: current.vars,
+      env: JSON.parse(current.vars) as Record<string, string>,
+    };
+    return this.cachedCode;
+  }
+
+  private getActiveSchema(): SchemaSnapshot {
+    if (this.cachedSchema) return this.cachedSchema;
+    const schema = this.deps.sql.exec<{ snapshot_json: string }>("SELECT snapshot_json FROM _live_app_schema WHERE id = 1")[0];
+    this.cachedSchema = schema ? (JSON.parse(schema.snapshot_json) as SchemaSnapshot) : { tables: [], version: 0 };
+    return this.cachedSchema;
   }
 
   init() {
@@ -355,15 +607,14 @@ export class HostedFunctions {
     }
     const path = body.path;
     bounded(path, 256, "function path");
-    const manifest = this.deps.manifest();
+    const activeManifest = this.getActiveManifest();
+    const manifest = activeManifest?.manifest ?? null;
     if (body.expectedVersion !== undefined && body.expectedVersion !== manifest?.version)
       throw new LiveError("conflict", "Deployment changed. Reload functions.");
-    const entry = manifest && handlers(manifest).find(([name, type]) => name === path && type === kind);
+    const entry = activeManifest?.handlerMap.get(kind + "\0" + path);
     if (!(kind === "query" && path === "@snapshot") && (!entry || (!server && entry[2] !== "public")))
       throw new LiveError("not_found", "Function not found.");
-    const current = sql.exec<{ release: string; vars: string }>(
-      "SELECT release, vars FROM _live_fn_code WHERE id = 1",
-    )[0];
+    const current = this.getActiveCode();
     if (!current) throw new LiveError("not_found", "No executable deployment found.");
     trace.release = current.release;
     if (typeof manifest?.activatedAt === "number") trace.activatedAt = manifest.activatedAt;
@@ -409,11 +660,79 @@ export class HostedFunctions {
     check();
     const prior = receipt();
     if (prior) return prior;
+
+    // Fast path for deterministic, pure queries: per-principal, predicate-tracked cache
+    // and in-flight singleflight coalescing. Always preserves auth, active checks, daily
+    // attempt budgets, and exact per-call metering.
+    const queryCacheKey =
+      kind === "query"
+        ? `${current.release}\0${path}\0${serialized}\0${server ? "1" : "0"}\0${user ? JSON.stringify(user) : ""}`
+        : undefined;
+    if (queryCacheKey !== undefined) {
+      const hit = this.queryCache.get(queryCacheKey);
+      if (hit) {
+        this.deps.charge("attempts");
+        this.deps.onIsolate?.(current.release);
+        trace.readTables = hit.tables;
+        const tableSeq = Object.fromEntries(
+          hit.tables.map((table) => [table, this.deps.latestSeq("__fn:dirty:" + table)]),
+        );
+        return {
+          value: hit.value,
+          tables: hit.tables,
+          tableSeq,
+          dependencies: hit.dependencies,
+          _preSerialized: { valueJson: hit.valueJson, tablesJson: hit.tablesJson },
+        };
+      }
+      if (this.deterministicPaths.has(path)) {
+        const existingFlight = this.inFlightQueries.get(queryCacheKey);
+        if (existingFlight && existingFlight.generation === generation && !existingFlight.invalidated) {
+          const shared = await existingFlight.promise;
+          check();
+          if (shared && !existingFlight.invalidated) {
+            this.deps.charge("attempts");
+            this.deps.onIsolate?.(current.release);
+            trace.readTables = shared.tables;
+            const tableSeq = Object.fromEntries(
+              shared.tables.map((table) => [table, this.deps.latestSeq("__fn:dirty:" + table)]),
+            );
+            return {
+              value: shared.value,
+              tables: shared.tables,
+              tableSeq,
+              dependencies: shared.dependencies,
+              _preSerialized: { valueJson: shared.valueJson, tablesJson: shared.tablesJson },
+            };
+          }
+        }
+      }
+    }
+
+    let resolveFlight: ((entry: QueryCacheEntry | null) => void) | undefined;
+    let ownFlight: InFlightQuery | undefined;
+    if (queryCacheKey !== undefined && this.deterministicPaths.has(path) && !this.inFlightQueries.has(queryCacheKey)) {
+      const promise = new Promise<QueryCacheEntry | null>((resolve) => {
+        resolveFlight = resolve;
+      });
+      ownFlight = { revision: this.revision, generation, invalidated: false, promise };
+      this.inFlightQueries.set(queryCacheKey, ownFlight);
+    }
+
     const wait = this.slots.acquire(
       (serialized.length + current.vars.length) * 2,
       kind === "query" || kind === "mutation",
     );
     let db: FunctionDatabase | undefined;
+    let settledFlight = false;
+    const finishFlight = (entry: QueryCacheEntry | null) => {
+      if (settledFlight || !ownFlight) return;
+      settledFlight = true;
+      if (this.inFlightQueries.get(queryCacheKey!) === ownFlight) {
+        this.inFlightQueries.delete(queryCacheKey!);
+      }
+      resolveFlight?.(entry);
+    };
     const measure = () => {
       if (!db) return;
       trace.sqlStatements += db.sqlStatements;
@@ -427,10 +746,29 @@ export class HostedFunctions {
         check();
         const replay = receipt();
         if (replay) return replay;
+        // Re-check query cache after waiting in slot queue
+        if (queryCacheKey !== undefined) {
+          const hitAfterWait = this.queryCache.get(queryCacheKey);
+          if (hitAfterWait) {
+            this.deps.charge("attempts");
+            this.deps.onIsolate?.(current.release);
+            trace.readTables = hitAfterWait.tables;
+            const tableSeq = Object.fromEntries(
+              hitAfterWait.tables.map((table) => [table, this.deps.latestSeq("__fn:dirty:" + table)]),
+            );
+            finishFlight(hitAfterWait);
+            return {
+              value: hitAfterWait.value,
+              tables: hitAfterWait.tables,
+              tableSeq,
+              dependencies: hitAfterWait.dependencies,
+              _preSerialized: { valueJson: hitAfterWait.valueJson, tablesJson: hitAfterWait.tablesJson },
+            };
+          }
+        }
       }
-      const input = { kind, path, args, user, server, env: JSON.parse(current.vars) };
-      const schema = sql.exec<{ snapshot_json: string }>("SELECT snapshot_json FROM _live_app_schema WHERE id = 1")[0];
-      const snapshot: SchemaSnapshot = schema ? JSON.parse(schema.snapshot_json) : { tables: [], version: 0 };
+      const input = { kind, path, args, user, server, env: current.env };
+      const snapshot = this.getActiveSchema();
       for (let attempt = 0; attempt < 4; attempt++) {
         this.deps.charge("attempts");
         trace.retries = attempt;
@@ -602,7 +940,32 @@ export class HostedFunctions {
           const tableSeq = Object.fromEntries(
             tables.map((table) => [table, cursors.get(table) ?? this.deps.latestSeq("__fn:dirty:" + table)]),
           );
-          return { value: parsed.value, tables, tableSeq };
+          const dependencies = db.dependencies;
+          let preSerialized: { valueJson: string; tablesJson: string } | undefined;
+          if (
+            queryCacheKey !== undefined &&
+            pure &&
+            !split &&
+            parsed.cacheable === true &&
+            trace.storageCalls === 0 &&
+            generation === this.generation &&
+            !this.dependenciesInvalidatedSince(revision, dependencies)
+          ) {
+            this.deterministicPaths.add(path);
+            const valueJson = JSON.stringify(parsed.value);
+            const entry = this.queryCache.put(queryCacheKey, parsed.value, valueJson, tables, dependencies);
+            preSerialized = { valueJson: entry.valueJson, tablesJson: entry.tablesJson };
+            finishFlight(entry);
+          } else {
+            finishFlight(null);
+          }
+          return {
+            value: parsed.value,
+            tables,
+            tableSeq,
+            dependencies,
+            ...(preSerialized ? { _preSerialized: preSerialized } : {}),
+          };
         }
         // Older bundles could catch an exception and return success without
         // checkpointing the open step. Never commit its partial effects.
@@ -648,6 +1011,7 @@ export class HostedFunctions {
       }
       throw new LiveError("conflict", "Concurrent application updates, please retry.");
     } finally {
+      finishFlight(null);
       measure();
       this.slots.release();
     }

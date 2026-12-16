@@ -16,8 +16,9 @@ export { isPrivateOrLoopbackHost } from "./auth";
 import { HostedFunctions, type FunctionTrace } from "./hosted-functions";
 import { FunctionAnalytics, initFunctionAnalytics } from "./function-analytics";
 import type { FunctionDatabase } from "./function-db";
+import { LiveQueryRegistry, type SocketQuerySubRecord } from "./live-queries";
 import { resolveProjectLimits } from "./limits";
-import { chargeHub } from "./hosted-budgets";
+import { BufferedHubBudget, chargeHub } from "./hosted-budgets";
 import {
   EdgeReactivityRegistry,
   SUBSCRIPTION_TOPIC_PREFIX,
@@ -746,6 +747,7 @@ export interface StandaloneSocketAttachment {
   expiresAt: number | null;
   topics: string[];
   presence: Record<string, { data: Record<string, unknown>; updatedAt: number }>;
+  querySubs?: SocketQuerySubRecord[];
   connectedAt?: number;
 }
 
@@ -994,6 +996,7 @@ export interface StandaloneHubCoreDeps {
   jobHandlers?: Map<string, LocalJobHandler>;
   queueHandlers?: Map<string, LocalQueueDefinition>;
   workflowHandlers?: Map<string, WorkflowHandler>;
+  deferObservability?: boolean;
 }
 
 export interface SchemaHistoryEntry {
@@ -1338,8 +1341,33 @@ export class StandaloneLiveHubCore {
   private readonly queueHandlers: Map<string, LocalQueueDefinition>;
   private readonly workflowHandlers: Map<string, WorkflowHandler>;
   private readonly reactivity: EdgeReactivityRegistry;
+  private readonly liveQueries: LiveQueryRegistry;
+  private lastCommitChanges: readonly RowChange[] | null = null;
+  private takeLastCommitChanges(): readonly RowChange[] | null {
+    const out = this.lastCommitChanges;
+    this.lastCommitChanges = null;
+    return out;
+  }
   private readonly hosted: HostedFunctions;
   private readonly analytics: FunctionAnalytics;
+  private readonly hubBudget?: BufferedHubBudget;
+  private readonly deferObservability: boolean;
+  private readonly pendingExecLogs: Array<{
+    ts: number;
+    kind: string;
+    target: string;
+    durationMs: number;
+    ok: number;
+    status: number;
+    detail: unknown;
+    userId: string | null;
+    impersonated: number;
+  }> = [];
+  private tableVersionsHydrated = false;
+  private tableVersions = new Map<string, { seq: number; commitSeq: number; updatedAt: number }>();
+  private tableEventFallbackSeq = new Map<string, number>();
+  private lastCommitSeq = -1;
+  private r2BudgetBytesCache: number | null = null;
   private readonly refreshContext: StandaloneHubCoreDeps["refreshContext"];
   private reactivityHydrated = false;
   private context: LiveHubRuntimeContext;
@@ -1353,7 +1381,9 @@ export class StandaloneLiveHubCore {
 
   constructor(deps: StandaloneHubCoreDeps) {
     this.sql = deps.sql;
-    this.analytics = new FunctionAnalytics(this.sql);
+    this.deferObservability = Boolean(deps.deferObservability);
+    this.analytics = new FunctionAnalytics(this.sql, this.deferObservability);
+    this.hubBudget = this.deferObservability ? new BufferedHubBudget(this.sql) : undefined;
     this.sockets = deps.sockets;
     this.alarm = deps.alarm;
     this.getDatabaseSize = deps.getDatabaseSize;
@@ -1368,6 +1398,7 @@ export class StandaloneLiveHubCore {
     this.queueHandlers = deps.queueHandlers ?? new Map();
     this.workflowHandlers = deps.workflowHandlers ?? new Map();
     this.reactivity = new EdgeReactivityRegistry(() => this.now());
+    this.liveQueries = new LiveQueryRegistry();
     this.context = deps.context ?? defaultRuntimeContext();
     this.hosted = new HostedFunctions({
       sql: this.sql,
@@ -1391,7 +1422,10 @@ export class StandaloneLiveHubCore {
       checkpoint: (id, pending, startedAt) => this.checkpoint(id, pending, startedAt),
       syncAlarm: () => this.repairHostedAlarm(),
       onIsolate: deps.onIsolate,
-      charge: (kind) => chargeHub(this.sql, this.context, kind, this.now()),
+      charge: (kind) =>
+        this.hubBudget
+          ? this.hubBudget.charge(this.context, kind, this.now())
+          : chargeHub(this.sql, this.context, kind, this.now()),
       projectId: () => this.context.projectId,
       storage: (request, baseUrl, user) => this.functionStorage(request, baseUrl, user),
       manifest: () => {
@@ -1512,7 +1546,10 @@ export class StandaloneLiveHubCore {
       return;
     }
     const dbBytes = this.getDatabaseBytes();
-    const r2Bytes = this.getUsedStorageBytes("r2") + this.getPendingMultipartBytes({ backend: "r2" });
+    if (this.r2BudgetBytesCache === null) {
+      this.r2BudgetBytesCache = this.getUsedStorageBytes("r2") + this.getPendingMultipartBytes({ backend: "r2" });
+    }
+    const r2Bytes = this.r2BudgetBytesCache;
     const inFlight = this.getInFlightStorageBytes();
     const totalUsed = dbBytes + r2Bytes + inFlight;
     if (totalUsed + delta > limit) {
@@ -1573,6 +1610,7 @@ export class StandaloneLiveHubCore {
   }
 
   disconnectAllSockets(reason = "Project suspended", markSuspended = false): { closedSockets: number; failedSockets: number } {
+    this.liveQueries.clear();
     const openSockets = this.sockets.list();
     if (markSuspended && this.context.status !== "suspended") {
       const hasPersistedContext = this.schemaInitialized
@@ -1604,6 +1642,15 @@ export class StandaloneLiveHubCore {
 
   async purgeAllData(): Promise<{ purged: boolean; closedSockets: number; deletedR2Objects: number }> {
     this.hosted.changed(true);
+    this.liveQueries.clear();
+    this.pendingExecLogs.length = 0;
+    this.analytics.clearPending();
+    this.hubBudget?.reset();
+    this.tableVersionsHydrated = false;
+    this.tableVersions.clear();
+    this.tableEventFallbackSeq.clear();
+    this.lastCommitSeq = -1;
+    this.r2BudgetBytesCache = null;
     let closedSockets = 0;
     for (const ws of this.sockets.list()) {
       try {
@@ -1696,6 +1743,7 @@ export class StandaloneLiveHubCore {
         "_live_storage_multipart_parts",
         "_live_exec_logs",
         "_live_function_hours",
+        "_live_table_versions",
         "_live_meta",
       ];
       for (const table of tables) {
@@ -1719,8 +1767,10 @@ export class StandaloneLiveHubCore {
   }
 
   private persistedContext?: string;
+  private lastContextHeaderRaw?: string;
 
   setRuntimeContext(ctx: LiveHubRuntimeContext, persist = true): void {
+    this.lastContextHeaderRaw = undefined;
     this.context = {
       ...ctx,
       limits: resolveProjectLimits("free", ctx.limits),
@@ -1755,6 +1805,14 @@ export class StandaloneLiveHubCore {
         key TEXT PRIMARY KEY,
         value TEXT NOT NULL
       )
+    `);
+    this.sql.exec(`
+      CREATE TABLE IF NOT EXISTS _live_table_versions (
+        table_name TEXT PRIMARY KEY,
+        seq INTEGER NOT NULL,
+        commit_seq INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      ) WITHOUT ROWID
     `);
     this.sql.exec(`
       CREATE TABLE IF NOT EXISTS _live_events (
@@ -2118,6 +2176,33 @@ export class StandaloneLiveHubCore {
           : entry.ok
             ? 200
             : 500;
+      if (this.deferObservability) {
+        const userId =
+          entry.userId !== undefined ? entry.userId : (this.activeLogMeta?.userId ?? null);
+        const impersonated =
+          (entry.impersonated !== undefined
+            ? entry.impersonated
+            : Boolean(this.activeLogMeta?.impersonated))
+            ? 1
+            : 0;
+        this.pendingExecLogs.push({
+          ts,
+          kind,
+          target,
+          durationMs,
+          ok,
+          status,
+          detail: entry.detail,
+          userId,
+          impersonated,
+        });
+        if (this.pendingExecLogs.length >= 64) {
+          this.flushPendingExecLogs();
+        }
+        this.analytics.record(ts, kind, durationMs, entry.ok, Boolean(userId));
+        return;
+      }
+
       let detailJson: string | null = null;
       if (entry.detail !== undefined) {
         try {
@@ -2160,6 +2245,56 @@ export class StandaloneLiveHubCore {
     } catch {
       // Observability logging must never break primary operations.
     }
+  }
+
+  private flushPendingExecLogs(): void {
+    if (this.pendingExecLogs.length === 0 || !this.schemaInitialized) return;
+    const batch = this.pendingExecLogs.splice(0, this.pendingExecLogs.length);
+    const write = () => {
+      for (let i = 0; i < batch.length; i++) {
+        const row = batch[i]!;
+        let detailJson: string | null = null;
+        if (row.detail !== undefined) {
+          try {
+            const raw = JSON.stringify(row.detail);
+            detailJson =
+              raw.length > 4096 ? JSON.stringify({ truncated: true, preview: raw.slice(0, 4000) }) : raw;
+          } catch {
+            detailJson = null;
+          }
+        }
+        this.sql.exec(
+          `INSERT INTO _live_exec_logs
+            (ts, kind, target, duration_ms, ok, status, detail_json, user_id, impersonated)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          row.ts,
+          row.kind,
+          row.target,
+          row.durationMs,
+          row.ok,
+          row.status,
+          detailJson,
+          row.userId,
+          row.impersonated,
+        );
+      }
+      this.sql.exec(
+        `DELETE FROM _live_exec_logs WHERE id <= (SELECT MAX(id) FROM _live_exec_logs) - ?`,
+        MAX_EXEC_LOG_ROWS,
+      );
+    };
+    try {
+      if (this.sql.transactionSync) this.sql.transactionSync(write);
+      else write();
+    } catch {
+      // Observability logging must never break primary operations.
+    }
+  }
+
+  flushDeferredObservability(): void {
+    this.flushPendingExecLogs();
+    this.analytics.flush();
+    this.hubBudget?.flush();
   }
 
   private runWithExecLog<T>(
@@ -2274,7 +2409,52 @@ export class StandaloneLiveHubCore {
     }
   }
 
+  private ensureTableVersionsHydrated(): void {
+    if (this.tableVersionsHydrated) return;
+    this.tableVersionsHydrated = true;
+    this.tableVersions.clear();
+    this.tableEventFallbackSeq.clear();
+    let maxCommit = 0;
+    try {
+      const rows = this.sql.exec<{ table_name: string; seq: number; commit_seq: number; updated_at: number }>(
+        `SELECT table_name, seq, commit_seq, updated_at FROM _live_table_versions`,
+      );
+      for (let i = 0; i < rows.length; i++) {
+        const r = rows[i]!;
+        this.tableVersions.set(r.table_name, { seq: r.seq, commitSeq: r.commit_seq, updatedAt: r.updated_at });
+        if (r.commit_seq > maxCommit) maxCommit = r.commit_seq;
+      }
+      const evRows = this.sql.exec<{ topic: string; seq: number }>(
+        `SELECT topic, MAX(seq) AS seq FROM _live_events WHERE topic LIKE '__fn:dirty:%' OR topic LIKE '__fn:table:%' GROUP BY topic`,
+      );
+      for (let i = 0; i < evRows.length; i++) {
+        const r = evRows[i]!;
+        this.tableEventFallbackSeq.set(r.topic, r.seq);
+      }
+    } catch {
+      // Table may not exist yet on an uninitialized hub
+    }
+    if (this.lastCommitSeq < 0) {
+      this.lastCommitSeq = Math.max(maxCommit, this.latestChangeLogSeq());
+    } else if (maxCommit > this.lastCommitSeq) {
+      this.lastCommitSeq = maxCommit;
+    }
+  }
+
+  private tableNameFromFnTopic(topic: string): string | null {
+    if (topic.startsWith("__fn:dirty:")) return topic.slice("__fn:dirty:".length);
+    if (topic.startsWith("__fn:table:")) return topic.slice("__fn:table:".length);
+    return null;
+  }
+
   private latestSeq(topic: string): number {
+    const table = this.tableNameFromFnTopic(topic);
+    if (table !== null) {
+      this.ensureTableVersionsHydrated();
+      const tv = this.tableVersions.get(table)?.seq ?? 0;
+      const ev = this.tableEventFallbackSeq.get(topic) ?? 0;
+      return tv > ev ? tv : ev;
+    }
     const rows = this.sql.exec<{ seq: number | null }>(
       `SELECT MAX(seq) AS seq FROM _live_events WHERE topic = ?`,
       topic,
@@ -2329,16 +2509,22 @@ export class StandaloneLiveHubCore {
     }
     if (this.ringSizes.size >= 256) this.ringSizes.clear();
     this.ringSizes.set(topic, { seq, size: Math.min(maxRing, size + 1) });
+    if (topic.startsWith("__fn:dirty:") || topic.startsWith("__fn:table:")) {
+      // Force re-hydration on next read so rollbacks never leave a stale fallback seq.
+      this.tableVersionsHydrated = false;
+    }
     return { seq, ts };
   }
 
   private broadcastToTopic(topic: string, msg: ServerLiveMessage, changedTables?: Set<string>): number {
-    const encoded = JSON.stringify(msg);
+    let encoded: string | undefined;
     const authMode = this.context.authConfig.mode;
     const allowAnonymous = this.context.authConfig.allowAnonymous;
     let delivered = 0;
     const presenceChangedTopics = new Set<string>();
-    for (const ws of this.sockets.list()) {
+    const sockets = this.sockets.list();
+    for (let i = 0; i < sockets.length; i++) {
+      const ws = sockets[i]!;
       const att = ws.getAttachment();
       if (!att || !att.topics.includes(topic)) continue;
       const { user } = this.effectiveSocketUser(att);
@@ -2355,6 +2541,7 @@ export class StandaloneLiveHubCore {
         continue;
       }
       try {
+        if (encoded === undefined) encoded = JSON.stringify(msg);
         if (changedTables && changedTables.size > 1 && msg.type === "event") {
           // Never reveal unrelated table names to subscribers. Stored replay
           // events carry only their own table, as subscribers may have changed.
@@ -2558,6 +2745,16 @@ export class StandaloneLiveHubCore {
           this.broadcastPresence(topic);
         }
 
+        // Re-verify active server-managed live query subscriptions under the new principal.
+        if (att.querySubs && att.querySubs.length > 0) {
+          const priorSubs = [...att.querySubs];
+          this.liveQueries.disconnect(att.connId);
+          att.querySubs = [];
+          for (const sub of priorSubs) {
+            await this.subscribeSocketQuery(ws, att, sub.subId, sub.path, sub.args);
+          }
+        }
+
         this.send(ws, {
           type: "auth_ok",
           user: verified.user,
@@ -2626,6 +2823,35 @@ export class StandaloneLiveHubCore {
         msg.since >= 0 &&
         latest > msg.since
       ) {
+        const fnTable = this.tableNameFromFnTopic(topic);
+        const tv = fnTable !== null ? this.tableVersions.get(fnTable) : undefined;
+        const evSeq = fnTable !== null ? (this.tableEventFallbackSeq.get(topic) ?? 0) : 0;
+        if (tv && tv.seq >= evSeq && tv.seq === latest) {
+          // Coalesced single invalidation for table-versioned __fn:dirty:* / __fn:table:* topics.
+          try {
+            this.consumeMonthlyEvents(1);
+          } catch (err) {
+            this.send(ws, {
+              type: "error",
+              code: err instanceof LiveError ? err.code : "limit_exceeded",
+              message: err instanceof Error ? err.message : "Monthly event quota exceeded.",
+              topic,
+            });
+            return;
+          }
+          const payload = topic.startsWith("__fn:dirty:")
+            ? { commitSeq: tv.commitSeq, tables: [fnTable!] }
+            : null;
+          this.send(ws, {
+            type: "event",
+            topic,
+            seq: tv.seq,
+            kind: "invalidate",
+            event: "invalidate",
+            payload,
+            ts: tv.updatedAt,
+          });
+        } else {
         const earliest = this.earliestSeq(topic);
         if (earliest === null || msg.since < earliest - 1) {
           this.send(ws, { type: "resync", topic, seq: latest });
@@ -2669,6 +2895,7 @@ export class StandaloneLiveHubCore {
               });
             }
           }
+        }
         }
       }
       // Acknowledging latest before replay makes clients discard every replayed event.
@@ -2782,13 +3009,285 @@ export class StandaloneLiveHubCore {
       return;
     }
 
+    if (msg.type === "query_subscribe") {
+      const subId = typeof msg.subId === "string" ? msg.subId.trim() : "";
+      const path = typeof msg.path === "string" ? msg.path.trim() : "";
+      if (!subId || subId.length > 64 || !path || path.length > 256) {
+        this.send(ws, {
+          type: "query_error",
+          subId: subId || "",
+          code: "invalid",
+          message: "query_subscribe requires valid subId and path.",
+        });
+        return;
+      }
+      const args =
+        msg.args && typeof msg.args === "object" && !Array.isArray(msg.args)
+          ? (msg.args as Record<string, unknown>)
+          : {};
+      await this.subscribeSocketQuery(ws, att, subId, path, args);
+      return;
+    }
+
+    if (msg.type === "query_unsubscribe") {
+      const subId = typeof msg.subId === "string" ? msg.subId.trim() : "";
+      if (!subId) return;
+      this.liveQueries.unsubscribe(att.connId, subId);
+      if (att.querySubs?.length) {
+        const next = att.querySubs.filter((s) => s.subId !== subId);
+        if (next.length !== att.querySubs.length) {
+          att.querySubs = next.length > 0 ? next : undefined;
+          ws.setAttachment(att);
+        }
+      }
+      return;
+    }
+
     this.send(ws, { type: "error", code: "invalid", message: "Unknown Live message type." });
+  }
+
+  private async subscribeSocketQuery(
+    ws: LiveSocketHandle,
+    att: StandaloneSocketAttachment,
+    subId: string,
+    path: string,
+    args: Record<string, unknown>,
+  ): Promise<void> {
+    const authMode = this.context.authConfig.mode;
+    const allowAnonymous = this.context.authConfig.allowAnonymous;
+    const { user, expired } = this.effectiveSocketUser(att);
+    if (authMode !== "open" && !allowAnonymous && !user) {
+      this.send(ws, {
+        type: "query_error",
+        subId,
+        code: expired ? "unauthorized" : "forbidden",
+        message: expired ? "Authentication token expired." : "Authentication required.",
+      });
+      return;
+    }
+    const existingSubs = att.querySubs ?? [];
+    const alreadyExists = existingSubs.some((s) => s.subId === subId);
+    const maxTopics = this.context.limits.maxTopicsPerSocket;
+    if (!alreadyExists && att.topics.length + existingSubs.length >= maxTopics) {
+      this.send(ws, {
+        type: "query_error",
+        subId,
+        code: "limit_exceeded",
+        message: `Too many active subscriptions (max ${maxTopics}).`,
+      });
+      return;
+    }
+    let serializedArgs: string;
+    try {
+      serializedArgs = serializeJsonPayload(args, "arguments", this.context.limits.maxPayloadBytes);
+    } catch (err) {
+      this.send(ws, {
+        type: "query_error",
+        subId,
+        code: err instanceof LiveError ? err.code : "invalid",
+        message: err instanceof Error ? err.message : "Invalid arguments.",
+      });
+      return;
+    }
+    const detail: FunctionTrace = {
+      traceId: crypto.randomUUID(),
+      readTables: [],
+      writtenTables: [],
+      sqlStatements: 0,
+      rowsRead: 0,
+      rowsWritten: 0,
+      retries: 0,
+      storageCalls: 0,
+    };
+    const start = this.measureStart();
+    try {
+      this.consumeMonthlyEvents(1);
+      const result = await this.hosted.invoke("query", { path, args }, user, false, "", detail);
+      this.recordExecLog({
+        kind: "query",
+        target: path,
+        durationMs: this.measureDurationMs(start),
+        ok: true,
+        userId: user?.id ?? null,
+        status: 200,
+        detail,
+      });
+      const release = detail.release ?? "";
+      const deps = "dependencies" in result && Array.isArray(result.dependencies) ? result.dependencies : [];
+      const group = this.liveQueries.subscribe({
+        connId: att.connId,
+        subId,
+        ws,
+        release,
+        path,
+        args,
+        serializedArgs,
+        user,
+        dependencies: deps,
+      });
+      const nextSubs = existingSubs.filter((s) => s.subId !== subId);
+      nextSubs.push({ subId, path, args });
+      att.querySubs = nextSubs;
+      ws.setAttachment(att);
+      const pre = "_preSerialized" in result ? result._preSerialized : undefined;
+      const valueJson = pre ? pre.valueJson : JSON.stringify(result.value ?? null);
+      try {
+        ws.send(`{"type":"query_data","subId":${JSON.stringify(subId)},"value":${valueJson},"version":${group.version}}`);
+      } catch {
+        this.liveQueries.unsubscribe(att.connId, subId);
+      }
+    } catch (err) {
+      const error = err instanceof LiveError ? err : new LiveError("invalid", "Function could not complete.");
+      this.recordExecLog({
+        kind: "query",
+        target: path,
+        durationMs: this.measureDurationMs(start),
+        ok: false,
+        userId: user?.id ?? null,
+        status: error.status,
+        detail,
+      });
+      this.send(ws, {
+        type: "query_error",
+        subId,
+        code: error.code,
+        message: error.message,
+      });
+    }
+  }
+
+  private async ensureLiveQueriesHydrated(): Promise<void> {
+    if (this.liveQueries.isHydrated) return;
+    this.liveQueries.markHydrated();
+    const sockets = this.sockets.list();
+    for (let i = 0; i < sockets.length; i++) {
+      const ws = sockets[i]!;
+      const att = ws.getAttachment();
+      if (!att?.querySubs?.length) continue;
+      for (const sub of att.querySubs) {
+        await this.subscribeSocketQuery(ws, att, sub.subId, sub.path, sub.args);
+      }
+    }
+  }
+
+  private async pushLiveQueries(changes?: readonly RowChange[]): Promise<void> {
+    if (!this.liveQueries.isHydrated) {
+      await this.ensureLiveQueriesHydrated();
+    }
+    if (this.liveQueries.activeGroupCount === 0) return;
+    const matched = changes ? this.liveQueries.matchChanges(changes) : this.liveQueries.getAllGroups();
+    if (matched.length === 0) return;
+
+    const authMode = this.context.authConfig.mode;
+    const allowAnonymous = this.context.authConfig.allowAnonymous;
+
+    for (let i = 0; i < matched.length; i++) {
+      const group = matched[i]!;
+      // Re-verify per-socket auth/expiry before evaluating and pushing
+      const liveTargets: Array<{ connId: string; subId: string; ws: LiveSocketHandle }> = [];
+      for (const sub of [...group.subscribers.values()]) {
+        const att = sub.ws.getAttachment();
+        if (!att) {
+          this.liveQueries.unsubscribe(sub.connId, sub.subId);
+          continue;
+        }
+        const { user, expired } = this.effectiveSocketUser(att);
+        if (expired || (authMode !== "open" && !allowAnonymous && !user)) {
+          this.liveQueries.unsubscribe(sub.connId, sub.subId);
+          if (att.querySubs) {
+            const next = att.querySubs.filter((s) => s.subId !== sub.subId);
+            att.querySubs = next.length > 0 ? next : undefined;
+            sub.ws.setAttachment(att);
+          }
+          this.send(sub.ws, {
+            type: "query_error",
+            subId: sub.subId,
+            code: "unauthorized",
+            message: "Authentication token expired.",
+          });
+          continue;
+        }
+        liveTargets.push(sub);
+      }
+      if (liveTargets.length === 0) continue;
+
+      const detail: FunctionTrace = {
+        traceId: crypto.randomUUID(),
+        readTables: [],
+        writtenTables: [],
+        sqlStatements: 0,
+        rowsRead: 0,
+        rowsWritten: 0,
+        retries: 0,
+        storageCalls: 0,
+      };
+      const start = this.measureStart();
+      try {
+        const result = await this.hosted.invoke("query", { path: group.path, args: group.args }, group.user, false, "", detail);
+        this.recordExecLog({
+          kind: "query",
+          target: group.path,
+          durationMs: this.measureDurationMs(start),
+          ok: true,
+          userId: group.user?.id ?? null,
+          status: 200,
+          detail,
+        });
+        if ("dependencies" in result && Array.isArray(result.dependencies)) {
+          this.liveQueries.updateDependencies(group, result.dependencies);
+        }
+        group.version += 1;
+        const pre = "_preSerialized" in result ? result._preSerialized : undefined;
+        const valueJson = pre ? pre.valueJson : JSON.stringify(result.value ?? null);
+        // Most viewers in a room use the same subId (e.g. "q1"), so cache the encoded frame per subId.
+        let cachedSubId: string | undefined;
+        let cachedFrame: string | undefined;
+        for (let t = 0; t < liveTargets.length; t++) {
+          const target = liveTargets[t]!;
+          let frame: string;
+          if (target.subId === cachedSubId && cachedFrame !== undefined) {
+            frame = cachedFrame;
+          } else {
+            frame = `{"type":"query_data","subId":${JSON.stringify(target.subId)},"value":${valueJson},"version":${group.version}}`;
+            cachedSubId = target.subId;
+            cachedFrame = frame;
+          }
+          try {
+            target.ws.send(frame);
+          } catch {
+            this.liveQueries.unsubscribe(target.connId, target.subId);
+          }
+        }
+      } catch (err) {
+        const error = err instanceof LiveError ? err : new LiveError("invalid", "Function could not complete.");
+        this.recordExecLog({
+          kind: "query",
+          target: group.path,
+          durationMs: this.measureDurationMs(start),
+          ok: false,
+          userId: group.user?.id ?? null,
+          status: error.status,
+          detail,
+        });
+        for (let t = 0; t < liveTargets.length; t++) {
+          const target = liveTargets[t]!;
+          this.liveQueries.unsubscribe(target.connId, target.subId);
+          this.send(target.ws, {
+            type: "query_error",
+            subId: target.subId,
+            code: error.code,
+            message: error.message,
+          });
+        }
+      }
+    }
   }
 
   onDisconnect(ws: LiveSocketHandle): void {
     const att = ws.getAttachment();
     if (!att) return;
     this.wsMsgWindows.delete(att.connId);
+    this.liveQueries.disconnect(att.connId);
     let attachmentDirty = false;
     if (typeof att.connectedAt === "number" && Number.isFinite(att.connectedAt)) {
       const elapsedSec = Math.max(0, (this.now() - att.connectedAt) / 1000);
@@ -6723,7 +7222,9 @@ export class StandaloneLiveHubCore {
   // -------------------------------------------------------------------------
 
   meteredFileBytes(): number {
-    return this.getUsedStorageBytes("r2") + this.getPendingMultipartBytes({ backend: "r2" });
+    const total = this.getUsedStorageBytes("r2") + this.getPendingMultipartBytes({ backend: "r2" });
+    this.r2BudgetBytesCache = total;
+    return total;
   }
 
   private getUsedStorageBytes(backend?: "r2" | "sqlite"): number {
@@ -7043,6 +7544,7 @@ export class StandaloneLiveHubCore {
     ownerId?: string;
     preReservedId?: string;
   }): Promise<StorageFileMetadata> {
+    this.r2BudgetBytesCache = null;
     let resolvedContentType = input.contentType?.trim() || "application/octet-stream";
     let resolvedAccess: StorageAccess = input.access === "public" ? "public" : "private";
     let resolvedMetadata: Record<string, unknown> | null = input.metadata ?? null;
@@ -7453,6 +7955,7 @@ export class StandaloneLiveHubCore {
     }
     this.sql.exec(`DELETE FROM _live_storage_blobs WHERE id = ?`, cleanId);
     this.sql.exec(`DELETE FROM _live_storage_files WHERE id = ?`, cleanId);
+    this.r2BudgetBytesCache = null;
     return { deleted: true, storageId: cleanId };
   }
 
@@ -7552,6 +8055,7 @@ export class StandaloneLiveHubCore {
     bytes: Uint8Array;
     preReservedId?: string;
   }): Promise<StorageMultipartPartResult> {
+    this.r2BudgetBytesCache = null;
     if (typeof input.uploadId !== "string" || !input.uploadId.trim()) {
       throw new LiveError("invalid", "uploadId must be a non-empty string.");
     }
@@ -7667,6 +8171,7 @@ export class StandaloneLiveHubCore {
     uploadId: string;
     parts?: Array<{ partNumber: number; etag: string }>;
   }): Promise<StorageFileMetadata> {
+    this.r2BudgetBytesCache = null;
     if (typeof input.uploadId !== "string" || !input.uploadId.trim()) {
       throw new LiveError("invalid", "uploadId must be a non-empty string.");
     }
@@ -7889,6 +8394,7 @@ export class StandaloneLiveHubCore {
   }
 
   async storageAbortMultipart(uploadId: string): Promise<{ aborted: boolean; uploadId: string }> {
+    this.r2BudgetBytesCache = null;
     const cleanId = typeof uploadId === "string" ? uploadId.trim() : "";
     if (!cleanId) {
       throw new LiveError("invalid", "uploadId must be a non-empty string.");
@@ -8288,6 +8794,7 @@ export class StandaloneLiveHubCore {
     // restore sqlite_sequence, and retention removes only a prefix.
     if (commitSeq > MAX_CHANGE_LOG_ROWS)
       this.sql.exec("DELETE FROM _live_change_log WHERE seq <= ?", commitSeq - MAX_CHANGE_LOG_ROWS);
+    if (commitSeq > this.lastCommitSeq) this.lastCommitSeq = commitSeq;
     return commitSeq;
   }
 
@@ -8836,6 +9343,9 @@ export class StandaloneLiveHubCore {
       }
     }
 
+    this.lastCommitChanges =
+      uncapturedMutatedTables.size === 0 && effectiveChanges.length > 0 ? effectiveChanges : null;
+
     return {
       results,
       invalidatedTables,
@@ -8910,6 +9420,7 @@ export class StandaloneLiveHubCore {
     onlyErrors?: boolean;
     since?: number;
   }): { logs: ExecLogEntry[] } {
+    this.flushPendingExecLogs();
     const rawLimit = input?.limit;
     const limit =
       typeof rawLimit === "number" && Number.isFinite(rawLimit)
@@ -9352,7 +9863,9 @@ export class StandaloneLiveHubCore {
         if (!Array.isArray(statements) || statements.length === 0) {
           throw new LiveError("invalid", "sql_mutate mode requires statements array or sql string.");
         }
+        this.lastCommitChanges = null;
         result = this.dbMutate(statements, body.invalidateTables, body.changes);
+        await this.pushLiveQueries(this.takeLastCommitChanges() ?? undefined);
       } else if (mode === "search") {
         result = this.dbSearch({
           table: body.table ?? "",
@@ -9482,6 +9995,7 @@ export class StandaloneLiveHubCore {
   applyContextFromRequest(request: Request): void {
     const raw = request.headers.get(INTERNAL_CONTEXT_HEADER);
     if (!raw) return;
+    if (raw === this.lastContextHeaderRaw) return;
     const parsed = safeParseJson<LiveHubRuntimeContext | null>(raw, null);
     if (parsed && parsed.projectId && parsed.limits) {
       const prior = this.context;
@@ -9494,6 +10008,7 @@ export class StandaloneLiveHubCore {
             (prior.status !== "suspended" && parsed.status === "suspended")) this.hosted.changed(true);
       }
       this.setRuntimeContext(parsed, true);
+      this.lastContextHeaderRaw = raw;
     }
   }
 
@@ -9789,32 +10304,214 @@ export class StandaloneLiveHubCore {
 
   private commitFunction(db: FunctionDatabase, save: () => void): number {
     const tables = new Set(db.writes.map((w) => w.table.name));
-    const topics = new Set<string>();
-    if (tables.size) this.ensureReactivityHydrated();
-    for (const table of tables) {
-      topics.add("__fn:dirty:" + table);
-      topics.add("__fn:table:" + table);
-      for (const topic of this.reactivity.getSubscriptionTopicsForTable(table)) topics.add(topic);
+    const reactiveTopics = new Set<string>();
+    if (tables.size) {
+      this.ensureReactivityHydrated();
+      this.ensureTableVersionsHydrated();
+      for (const table of tables) {
+        for (const topic of this.reactivity.getSubscriptionTopicsForTable(table)) reactiveTopics.add(topic);
+      }
     }
-    const events: Array<{ topic: string; seq: number; ts: number; payload: { commitSeq: number; tables: string[] } | null }> = [];
-    const commitSeq = this.sql.transactionSync!(() => {
+    const ts = this.now();
+    const tableUpdates: Array<{ table: string; seq: number; commitSeq: number; updatedAt: number }> = [];
+    const reactiveEvents: Array<{ topic: string; seq: number; ts: number }> = [];
+    const { commitSeq, changes } = this.sql.transactionSync!(() => {
       const changes = db.apply();
-      const seq = this.persistChangeLog(changes, "hosted", this.now());
+      let seq: number;
+      if (changes.length === 0) {
+        this.ensureTableVersionsHydrated();
+        seq = Math.max(0, this.lastCommitSeq);
+      } else {
+        seq = Math.max(0, this.lastCommitSeq) + changes.length;
+        for (const table of tables) {
+          const prevSeq = Math.max(this.latestSeq("__fn:dirty:" + table), this.latestSeq("__fn:table:" + table));
+          const nextSeq = prevSeq + 1;
+          this.sql.exec(
+            `INSERT INTO _live_table_versions (table_name, seq, commit_seq, updated_at)
+             VALUES (?, ?, ?, ?)
+             ON CONFLICT(table_name) DO UPDATE SET
+               seq = excluded.seq,
+               commit_seq = excluded.commit_seq,
+               updated_at = excluded.updated_at`,
+            table,
+            nextSeq,
+            seq,
+            ts,
+          );
+          tableUpdates.push({ table, seq: nextSeq, commitSeq: seq, updatedAt: ts });
+        }
+      }
       save();
-      if (topics.size) this.consumeMonthlyEvents(topics.size);
-      for (const topic of topics) {
-        const payload = topic.startsWith("__fn:dirty:") ? { commitSeq: seq, tables: [topic.slice("__fn:dirty:".length)] } : null;
-        events.push({ topic, payload, ...this.appendEvent(topic, "invalidate", "invalidate", payload) });
+      const eventTopicCount = tables.size * 2 + reactiveTopics.size;
+      if (eventTopicCount) this.consumeMonthlyEvents(eventTopicCount);
+      for (const topic of reactiveTopics) {
+        reactiveEvents.push({ topic, ...this.appendEvent(topic, "invalidate", "invalidate", null) });
       }
       this.assertDatabaseStorageBudget();
-      return seq;
+      return { commitSeq: seq, changes };
     });
-    if (tables.size) this.hosted.changed();
-    for (const event of events) {
-      this.broadcastToTopic(event.topic, { type: "event", ...event, kind: "invalidate", event: "invalidate" },
-        event.payload ? tables : undefined);
+    if (commitSeq > this.lastCommitSeq) this.lastCommitSeq = commitSeq;
+    for (let i = 0; i < tableUpdates.length; i++) {
+      const u = tableUpdates[i]!;
+      this.tableVersions.set(u.table, { seq: u.seq, commitSeq: u.commitSeq, updatedAt: u.updatedAt });
+    }
+    if (tables.size) {
+      this.hosted.changed(false, changes);
+      this.lastCommitChanges = changes;
+    }
+    for (let i = 0; i < tableUpdates.length; i++) {
+      const u = tableUpdates[i]!;
+      this.broadcastToTopic(
+        "__fn:dirty:" + u.table,
+        {
+          type: "event",
+          topic: "__fn:dirty:" + u.table,
+          seq: u.seq,
+          ts: u.updatedAt,
+          kind: "invalidate",
+          event: "invalidate",
+          payload: { commitSeq: u.commitSeq, tables: [u.table] },
+        },
+        tables,
+      );
+      this.broadcastToTopic(
+        "__fn:table:" + u.table,
+        {
+          type: "event",
+          topic: "__fn:table:" + u.table,
+          seq: u.seq,
+          ts: u.updatedAt,
+          kind: "invalidate",
+          event: "invalidate",
+          payload: null,
+        },
+      );
+    }
+    for (let i = 0; i < reactiveEvents.length; i++) {
+      const event = reactiveEvents[i]!;
+      this.broadcastToTopic(event.topic, { type: "event", ...event, kind: "invalidate", event: "invalidate", payload: null });
     }
     return commitSeq;
+  }
+
+  private isSameRuntimeContext(a: LiveHubRuntimeContext, b: LiveHubRuntimeContext): boolean {
+    if (
+      a.projectId !== b.projectId ||
+      a.projectSlug !== b.projectSlug ||
+      a.hub !== b.hub ||
+      a.tier !== b.tier ||
+      a.status !== b.status ||
+      a.configVersion !== b.configVersion ||
+      a.signingSecret !== b.signingSecret ||
+      a.managedSigningSecret !== b.managedSigningSecret ||
+      a.isAnonymous !== b.isAnonymous ||
+      a.expiresAt !== b.expiresAt ||
+      a.webhookUrl !== b.webhookUrl ||
+      a.authConfig.mode !== b.authConfig.mode ||
+      a.authConfig.allowAnonymous !== b.authConfig.allowAnonymous ||
+      a.limits.maxPayloadBytes !== b.limits.maxPayloadBytes ||
+      a.limits.maxStorageBytes !== b.limits.maxStorageBytes ||
+      a.limits.maxConnectionsPerProject !== b.limits.maxConnectionsPerProject ||
+      a.limits.maxRingEventsPerTopic !== b.limits.maxRingEventsPerTopic
+    ) {
+      return false;
+    }
+    const aa = a.account;
+    const ba = b.account;
+    if (aa === ba) return true;
+    if (!aa || !ba) return false;
+    return (
+      aa.owner === ba.owner &&
+      aa.tier === ba.tier &&
+      aa.mode === ba.mode &&
+      aa.revision === ba.revision &&
+      aa.periodStart === ba.periodStart &&
+      aa.periodEnd === ba.periodEnd
+    );
+  }
+
+  async invokeHostedFunctionDirect(
+    context: LiveHubRuntimeContext,
+    kind: "query" | "mutation" | "action" | "httpRouter",
+    call: Record<string, unknown>,
+    user: LiveUser | null,
+    server: boolean,
+    baseUrl: string,
+  ): Promise<{ status: number; json: string }> {
+    const prior = this.context;
+    if (!this.persistedContext || !this.isSameRuntimeContext(prior, context)) {
+      if (prior.projectId === context.projectId) {
+        if (
+          (prior.configVersion ?? 0) > (context.configVersion ?? 0) ||
+          (prior.isAnonymous === false && context.isAnonymous === true)
+        ) {
+          throw new LiveError("forbidden", "Project access changed. Retry with fresh configuration.");
+        }
+        if (
+          prior.signingSecret !== context.signingSecret ||
+          (prior.status !== "suspended" && context.status === "suspended")
+        ) {
+          this.hosted.changed(true);
+        }
+      }
+      this.setRuntimeContext(context, true);
+    }
+    const access = this.context;
+    if (access.isAnonymous && access.expiresAt) await this.ensureAnonymousExpiryAlarm();
+    if (this.alarmRepairPending && access.status === "active") await this.repairHostedAlarm();
+    this.assertSameAccess(access);
+    this.consumeMonthlyEvents(1);
+    const start = this.measureStart();
+    const traceId = crypto.randomUUID();
+    const detail: FunctionTrace = {
+      traceId,
+      readTables: [],
+      writtenTables: [],
+      sqlStatements: 0,
+      rowsRead: 0,
+      rowsWritten: 0,
+      retries: 0,
+      storageCalls: 0,
+    };
+    const log = (status: number) =>
+      this.recordExecLog({
+        kind,
+        target: typeof call.path === "string" ? call.path : "unknown",
+        durationMs: this.measureDurationMs(start),
+        ok: status === 200,
+        userId: user?.id ?? null,
+        status,
+        detail,
+      });
+    try {
+      this.lastCommitChanges = null;
+      const result = await this.hosted.invoke(kind, call, user, server === true, baseUrl, detail);
+      const committedChanges = this.takeLastCommitChanges();
+      if (kind !== "query" && committedChanges && committedChanges.length > 0) {
+        await this.pushLiveQueries(committedChanges);
+      }
+      log(200);
+      const pre = "_preSerialized" in result ? result._preSerialized : undefined;
+      if (pre && "tableSeq" in result) {
+        const tsObj = result.tableSeq as Record<string, number>;
+        const tables = result.tables as string[];
+        const tableSeqJson =
+          tables.length === 1
+            ? `{"${tables[0]}":${tsObj[tables[0]!] ?? 0}}`
+            : JSON.stringify(tsObj);
+        const json = `{"value":${pre.valueJson},"tables":${pre.tablesJson},"tableSeq":${tableSeqJson},"traceId":"${traceId}"}`;
+        return { status: 200, json };
+      }
+      const { _preSerialized: _p, dependencies: _d, ...publicResult } = result as Record<string, unknown>;
+      return { status: 200, json: JSON.stringify({ ...publicResult, traceId }) };
+    } catch (err) {
+      const error = err instanceof LiveError ? err : new LiveError("invalid", "Function could not complete.");
+      log(error.status);
+      return {
+        status: error.status,
+        json: JSON.stringify({ error: error.code, message: error.message, traceId }),
+      };
+    }
   }
 
   private async readJsonBody<T>(request: Request, fallback?: T): Promise<T> {
@@ -9871,9 +10568,23 @@ export class StandaloneLiveHubCore {
             ok: status === 200, userId: user?.id ?? null, status, detail,
           });
           try {
+            this.lastCommitChanges = null;
             const result = await this.hosted.invoke(kind, call, user, server === true, baseUrl, detail);
+            const committedChanges = this.takeLastCommitChanges();
+            if (kind !== "query" && committedChanges && committedChanges.length > 0) {
+              await this.pushLiveQueries(committedChanges);
+            }
             log(200);
-            return jsonResponse({ ...result, traceId });
+            const pre = "_preSerialized" in result ? result._preSerialized : undefined;
+            if (pre && "tableSeq" in result) {
+              const json = `{"value":${pre.valueJson},"tables":${pre.tablesJson},"tableSeq":${JSON.stringify(result.tableSeq)},"traceId":${JSON.stringify(traceId)}}`;
+              return new Response(json, {
+                status: 200,
+                headers: { "content-type": "application/json", "cache-control": "no-store" },
+              });
+            }
+            const { _preSerialized: _p, dependencies: _d, ...publicResult } = result as Record<string, unknown>;
+            return jsonResponse({ ...publicResult, traceId });
           } catch (err) {
             const error = err instanceof LiveError ? err : new LiveError("invalid", "Function could not complete.");
             log(error.status);
@@ -9887,14 +10598,19 @@ export class StandaloneLiveHubCore {
           return jsonResponse({ ...this.hosted.inspect(), bindings: this.hostedBindings() });
         if (request.method === "POST" && kind === "rollback") {
           const { expectedRelease } = await this.readJsonBody<{ expectedRelease: string }>(request);
-          return jsonResponse(await this.hosted.rollback(expectedRelease));
+          const out = await this.hosted.rollback(expectedRelease);
+          await this.pushLiveQueries();
+          return jsonResponse(out);
         }
         if (request.method === "POST" && kind === "deploy") {
           const bytes = await this.readBoundedBytes(request, 2 * 1024 * 1024);
-          return jsonResponse(await this.hosted.deploy(JSON.parse(textDecoder.decode(bytes))));
+          const out = await this.hosted.deploy(JSON.parse(textDecoder.decode(bytes)));
+          await this.pushLiveQueries();
+          return jsonResponse(out);
         }
         if (request.method === "GET" && kind === "manifest") return jsonResponse(this.getManifest().manifest ?? {});
         if (request.method === "GET" && kind === "logs") {
+          this.flushPendingExecLogs();
           const limit = Math.max(1, Math.min(500, Math.floor(Number(url.searchParams.get("limit")) || 100)));
           const logs = this.sql.exec(`SELECT id, ts, kind, target AS path, duration_ms AS durationMs, detail_json,
               CASE WHEN ok THEN 'success' ELSE 'error' END AS status
@@ -10105,7 +10821,9 @@ export class StandaloneLiveHubCore {
       }
       if (pathname === "/__live/snapshots/restore" && request.method === "POST") {
         const body = await this.readJsonBody<{ snapshotId: string }>(request);
-        return jsonResponse(this.restoreSnapshot(body.snapshotId));
+        const restored = this.restoreSnapshot(body.snapshotId);
+        await this.pushLiveQueries();
+        return jsonResponse(restored);
       }
       if (pathname === "/__live/manifest" && request.method === "POST") {
         const body = await this.readJsonBody<{ manifest: Record<string, unknown>; version?: string }>(request);
@@ -10127,7 +10845,10 @@ export class StandaloneLiveHubCore {
           invalidateTables?: string[];
           changes?: RowChange[];
         }>(request);
-        return jsonResponse(this.dbMutate(body.statements, body.invalidateTables, body.changes));
+        this.lastCommitChanges = null;
+        const mutated = this.dbMutate(body.statements, body.invalidateTables, body.changes);
+        await this.pushLiveQueries(this.takeLastCommitChanges() ?? undefined);
+        return jsonResponse(mutated);
       }
       if (pathname === "/__live/db/search" && request.method === "POST") {
         const body = await this.readJsonBody<DbSearchInput>(request);
@@ -10464,7 +11185,9 @@ export class StandaloneLiveHubCore {
       const snapRestoreMatch = /^\/__live\/snapshots\/([^/]+)\/restore$/.exec(pathname);
       if (snapRestoreMatch && request.method === "POST") {
         const snapshotId = safeDecodePathSegment(snapRestoreMatch[1]!);
-        return jsonResponse(this.restoreSnapshot(snapshotId));
+        const restored = this.restoreSnapshot(snapshotId);
+        await this.pushLiveQueries();
+        return jsonResponse(restored);
       }
       const queueDlqListMatch = /^\/__live\/queues\/([^/]+)\/dlq$/.exec(pathname);
       if (queueDlqListMatch && request.method === "GET") {

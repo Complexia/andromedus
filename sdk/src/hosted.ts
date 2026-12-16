@@ -188,6 +188,7 @@ export async function runHosted(
   },
   database: Database,
   storage: Database,
+  deterministicQueries?: Set<string>,
 ): Promise<string> {
   const auth = {
     getUser: () => input.user,
@@ -196,11 +197,15 @@ export async function runHosted(
       return input.user;
     },
   };
+  let allDeterministic = input.kind === "query";
   async function execute(kind: typeof input.kind, path: string, args: unknown, depth: number): Promise<unknown> {
     if (depth > 8) throw new Error("Nested function limit exceeded.");
     const fn = handlers.get(path);
     if (!fn || fn.kind !== kind || (depth === 0 && !input.server && fn.visibility !== "public")) {
       throw new Error("Function not found.");
+    }
+    if (kind !== "query" || !deterministicQueries?.has(path)) {
+      allDeterministic = false;
     }
     const nested =
       (target: FunctionKind) =>
@@ -232,5 +237,8 @@ export async function runHosted(
     input.kind === "query" && input.path === "@snapshot"
       ? await readSnapshot(input.args, (path, args) => execute("query", path, args, 0))
       : await execute(input.kind, input.path, input.args, 0);
+  if (allDeterministic && input.kind === "query") {
+    return JSON.stringify({ value: value ?? null, cacheable: true });
+  }
   return JSON.stringify({ value: value ?? null });
 }

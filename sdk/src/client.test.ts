@@ -819,4 +819,95 @@ describe("buildLiveHttpEndpoint & Phase 2 Function RPC", () => {
     expect(meta.tables).toEqual(["tasks"]);
     expect(meta.reactivity).toEqual(reactivitySpec);
   });
+
+  test("watchQuery subscribes over WebSocket, receives updates/errors, re-subscribes on reconnect, and unsubscribes cleanly", async () => {
+    resetMocks();
+    const client = createAndromedusClient({
+      url: "https://api.andromedus.dev",
+      project: "acme",
+      WebSocket: MockWebSocket as unknown as typeof WebSocket,
+      lifecycle: { subscribe: () => () => {} },
+      baseBackoffMs: 15,
+      maxBackoffMs: 30,
+      pingIntervalMs: 0,
+      idleCloseMs: 0,
+    });
+
+    const updates: unknown[] = [];
+    const errors: Error[] = [];
+    const unsub = client.watchQuery(
+      anyApi.chat.list,
+      { room: "general" },
+      (value) => updates.push(value),
+      (err) => errors.push(err),
+    );
+
+    await flushMicrotasks();
+    expect(MockWebSocket.instances).toHaveLength(1);
+    const ws1 = MockWebSocket.instances[0]!;
+    ws1.simulateOpen();
+    await flushMicrotasks();
+
+    const subMsg = ws1.sentJson().find((m: any) => m.type === "query_subscribe") as {
+      type: string;
+      subId: string;
+      path: string;
+      args: Record<string, unknown>;
+    };
+    expect(subMsg).toBeDefined();
+    expect(subMsg.path).toBe("chat:list");
+    expect(subMsg.args).toEqual({ room: "general" });
+
+    ws1.simulateServerMessage({
+      type: "query_data",
+      subId: subMsg.subId,
+      value: [{ id: "m1", text: "hello" }],
+      version: 1,
+    });
+    expect(updates).toEqual([[{ id: "m1", text: "hello" }]]);
+
+    // Server error dispatches DurangoLiveError to onError
+    ws1.simulateServerMessage({
+      type: "query_error",
+      subId: subMsg.subId,
+      code: "forbidden",
+      message: "denied",
+    });
+    expect(errors).toHaveLength(1);
+    expect(errors[0]).toBeInstanceOf(DurangoLiveError);
+    expect((errors[0] as DurangoLiveError).code).toBe("forbidden");
+
+    // Reconnect automatically re-subscribes active watchQuery
+    ws1.simulateDrop();
+    await new Promise((r) => setTimeout(r, 80));
+    expect(MockWebSocket.instances.length).toBeGreaterThanOrEqual(2);
+    const ws2 = MockWebSocket.instances[MockWebSocket.instances.length - 1]!;
+    ws2.simulateOpen();
+    await flushMicrotasks();
+    const resubMsg = ws2.sentJson().find((m: any) => m.type === "query_subscribe") as {
+      subId: string;
+      path: string;
+      args: Record<string, unknown>;
+    };
+    expect(resubMsg).toBeDefined();
+    expect(resubMsg.subId).toBe(subMsg.subId);
+    expect(resubMsg.path).toBe("chat:list");
+
+    // Unsubscribe sends query_unsubscribe and ignores any late frames
+    unsub();
+    const unsubMsg = ws2.sentJson().find((m: any) => m.type === "query_unsubscribe") as {
+      type: string;
+      subId: string;
+    };
+    expect(unsubMsg).toEqual({ type: "query_unsubscribe", subId: subMsg.subId });
+    ws2.simulateServerMessage({
+      type: "query_data",
+      subId: subMsg.subId,
+      value: [{ id: "m2", text: "late" }],
+      version: 2,
+    });
+    expect(updates).toHaveLength(1);
+
+    client.disconnect();
+  });
 });

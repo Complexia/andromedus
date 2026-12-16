@@ -415,6 +415,17 @@ async function readBoundedText(request: Request, maxBytes: number): Promise<stri
         413,
       );
     }
+    if (Number.isInteger(parsed) && parsed >= 0 && parsed <= maxBytes) {
+      const text = await request.text();
+      if (text.length * 3 > maxBytes && new TextEncoder().encode(text).byteLength > maxBytes) {
+        throw new LiveError(
+          "payload_too_large",
+          `Request body exceeds maximum allowed size (${maxBytes} bytes).`,
+          413,
+        );
+      }
+      return text;
+    }
   }
   if (!request.body) {
     return "";
@@ -478,6 +489,37 @@ function getHubStub(env: LiveEnv, project: LiveProjectConfig, hub: string): Dura
   return env.LIVE_HUB.get(id);
 }
 
+const runtimeContextCache = new WeakMap<LiveProjectConfig, Map<string, ReturnType<typeof buildRuntimeContext>>>();
+const serializedContextCache = new WeakMap<LiveProjectConfig, Map<string, string>>();
+
+function cachedRuntimeContext(project: LiveProjectConfig, hub: string): ReturnType<typeof buildRuntimeContext> {
+  let byHub = runtimeContextCache.get(project);
+  if (!byHub) {
+    byHub = new Map();
+    runtimeContextCache.set(project, byHub);
+  }
+  let cached = byHub.get(hub);
+  if (cached === undefined) {
+    cached = buildRuntimeContext(project, hub);
+    byHub.set(hub, cached);
+  }
+  return cached;
+}
+
+function serializedRuntimeContext(project: LiveProjectConfig, hub: string): string {
+  let byHub = serializedContextCache.get(project);
+  if (!byHub) {
+    byHub = new Map();
+    serializedContextCache.set(project, byHub);
+  }
+  let cached = byHub.get(hub);
+  if (cached === undefined) {
+    cached = JSON.stringify(cachedRuntimeContext(project, hub));
+    byHub.set(hub, cached);
+  }
+  return cached;
+}
+
 async function forwardRpc(
   env: LiveEnv,
   project: LiveProjectConfig,
@@ -489,7 +531,7 @@ async function forwardRpc(
 ): Promise<Response> {
   const stub = getHubStub(env, project, hub);
   const headers = new Headers();
-  headers.set(INTERNAL_CONTEXT_HEADER, JSON.stringify(buildRuntimeContext(project, hub)));
+  headers.set(INTERNAL_CONTEXT_HEADER, serializedRuntimeContext(project, hub));
   if (extraHeaders) {
     for (const [k, v] of Object.entries(extraHeaders)) {
       headers.set(k, v);
@@ -1129,13 +1171,14 @@ export async function handleWorkerFetch(
     return jsonWithCors({ error: "not_found", message: "Route not found." }, 404);
   }
 
-  const clientIp = extractEdgeClientIp(request);
+  let cachedClientIp: string | undefined;
+  const getClientIp = () => (cachedClientIp ??= extractEdgeClientIp(request));
   const nowMs = now();
   // Check positive config cache BEFORE unknown-slug rate limit so shared-NAT/IPv6-subnet scans never block known cached projects
   let project: LiveProjectConfig | null = getCachedProjectConfig(route.slug, nowMs);
   const cachedSandbox = project?.isAnonymous === true;
   if (!project) {
-    const unknownCheck = checkUnknownSlugRateLimit(clientIp, nowMs);
+    const unknownCheck = checkUnknownSlugRateLimit(getClientIp(), nowMs);
     if (!unknownCheck.allowed) {
       return jsonWithCors(
         {
@@ -1159,13 +1202,13 @@ export async function handleWorkerFetch(
   }
 
   if (!project) {
-    recordUnknownSlugMiss(clientIp, now());
+    recordUnknownSlugMiss(getClientIp(), now());
     return jsonWithCors({ error: "not_found", message: `Project ${JSON.stringify(route.slug)} not found.` }, 404);
   }
 
   const origin = request.headers.get("origin");
-  const allowedOrigins = env.LIVE_HOSTING && await isHostedOrigin(project.id, origin, project.hostedLabel)
-    ? [origin!] : project.allowedOrigins;
+  const allowedOrigins = origin && env.LIVE_HOSTING && await isHostedOrigin(project.id, origin, project.hostedLabel)
+    ? [origin] : project.allowedOrigins;
   const corsHeaders = buildCorsHeaders(origin, allowedOrigins);
 
   if (project.status !== "active") {
@@ -1423,6 +1466,37 @@ export async function handleWorkerFetch(
           (url.searchParams.get("hub") ?? "global") !== "global") {
         throw new LiveError("invalid", "Hosted functions run in the global hub. Remove hub and shardKey overrides.");
       }
+      const stub = getHubStub(env, project, "global") as DurableObjectStub & {
+        fnInvokeRpc?: (
+          context: ReturnType<typeof buildRuntimeContext>,
+          kind: "query" | "mutation" | "action",
+          call: Record<string, unknown>,
+          user: LiveUser | null,
+          server: boolean,
+          baseUrl: string,
+        ) => Promise<{ status: number; json: string }>;
+      };
+      if (typeof stub.fnInvokeRpc === "function") {
+        const kind = route.subpath.slice("/fn/".length) as "query" | "mutation" | "action";
+        const rpc = await stub.fnInvokeRpc(
+          cachedRuntimeContext(project, "global"),
+          kind,
+          body,
+          user,
+          Boolean(matchedServerKey),
+          projectBaseUrl(url, route, project),
+        );
+        if (!origin && allowedOrigins.length === 0) {
+          return new Response(rpc.json, {
+            status: rpc.status,
+            headers: { "content-type": "application/json", "cache-control": "no-store" },
+          });
+        }
+        const headers = new Headers(corsHeaders);
+        headers.set("content-type", "application/json");
+        headers.set("cache-control", "no-store");
+        return new Response(rpc.json, { status: rpc.status, headers });
+      }
       const res = await forwardRpc(env, project, "global", "POST", "/__live" + route.subpath,
         { call: body, user, server: Boolean(matchedServerKey), baseUrl: projectBaseUrl(url, route, project) });
       return attachCorsToResponse(res, corsHeaders);
@@ -1534,7 +1608,7 @@ export async function handleWorkerFetch(
         const dlRateLimited = enforceProjectRateLimit(project, now(), corsHeaders);
         if (dlRateLimited) return dlRateLimited;
       } else {
-        const publicRate = checkPublicDownloadRateLimit(project, clientIp, now());
+        const publicRate = checkPublicDownloadRateLimit(project, getClientIp(), now());
         if (!publicRate.allowed) {
           return jsonWithCors(
             {

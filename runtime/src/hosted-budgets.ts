@@ -86,3 +86,51 @@ export function chargeHub(
     key, JSON.stringify(usage),
   );
 }
+
+/**
+ * Buffered per-hub daily attempt budget tracker for live Durable Objects.
+ * Preserves exact daily limits while amortizing _live_meta SQLite writes across
+ * hot reads. Always persists immediately on deploys, downloads, near-limit
+ * headroom, first increment, periodic batch intervals, or explicit flush.
+ */
+export class BufferedHubBudget {
+  private attempts?: DailyUsage;
+  private dirtyAttempts = 0;
+
+  constructor(private readonly sql: LiveSql) {}
+
+  reset(): void {
+    this.attempts = undefined;
+    this.dirtyAttempts = 0;
+  }
+
+  charge(project: Account, kind: "attempts" | "deploys" | "downloads", now: number, bytes = 0): void {
+    if (kind !== "attempts") {
+      chargeHub(this.sql, project, kind, now, bytes);
+      return;
+    }
+    const key = "hosted_daily:attempts";
+    if (!this.attempts) {
+      const row = this.sql.exec<{ value: string }>("SELECT value FROM _live_meta WHERE key = ?", key)[0];
+      this.attempts = row ? (JSON.parse(row.value) as DailyUsage) : undefined;
+    }
+    const cap = limits(project);
+    const next = reserve(this.attempts, now, cap.attempts, 0, 0, "function attempts");
+    this.attempts = next;
+    this.dirtyAttempts++;
+    const remaining = cap.attempts - next.count;
+    if (this.dirtyAttempts >= 64 || remaining <= 64 || next.count === 1) {
+      this.flush();
+    }
+  }
+
+  flush(): void {
+    if (!this.dirtyAttempts || !this.attempts) return;
+    this.sql.exec(
+      "INSERT INTO _live_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+      "hosted_daily:attempts",
+      JSON.stringify(this.attempts),
+    );
+    this.dirtyAttempts = 0;
+  }
+}

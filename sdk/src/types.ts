@@ -131,6 +131,8 @@ export type ClientLiveMessage =
   | { type: "subscribe"; topic: string; since?: number }
   | { type: "unsubscribe"; topic: string }
   | { type: "presence"; topic: string; data: Record<string, unknown> }
+  | { type: "query_subscribe"; subId: string; path: string; args?: Record<string, unknown> }
+  | { type: "query_unsubscribe"; subId: string }
   | { type: "ping" };
 
 export type ServerLiveMessage =
@@ -166,6 +168,8 @@ export type ServerLiveMessage =
     }
   | { type: "resync"; topic: string; seq: number }
   | { type: "presence"; topic: string; peers: LivePresencePeer[] }
+  | { type: "query_data"; subId: string; value: unknown; version: number }
+  | { type: "query_error"; subId: string; code: string; message: string }
   | { type: "pong"; ts: number }
   | { type: "error"; code: string; message: string; topic?: string };
 

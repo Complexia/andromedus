@@ -1,5 +1,5 @@
 import type { DbSearchInput, DbSearchResult, DbVectorSearchInput, DbVectorSearchResult, LiveSql } from "./hub-core";
-import type { RowChange } from "./reactivity";
+import { matchesReadDependency, type IndexRangeOp, type ReadDependency, type RowChange } from "./reactivity";
 import type { SchemaColumnSpec, SchemaSnapshot, SchemaTableSpec } from "./schema-sql";
 import { LiveError } from "./types";
 
@@ -10,7 +10,28 @@ export interface SearchOperations {
 
 type RecordValue = Record<string, unknown>;
 type Read = (query: string, params: unknown[]) => RecordValue[];
-type Write = { table: SchemaTableSpec; id: string; sql: string; params: unknown[]; kind: RowChange["op"] };
+type Write = {
+  table: SchemaTableSpec;
+  id: string;
+  sql: string;
+  params: unknown[];
+  kind: RowChange["op"];
+  afterDoc?: RecordValue;
+};
+
+const sharedEncoder = new TextEncoder();
+
+function utf8Bytes(str: string): number {
+  // Fast ASCII check avoids TextEncoder allocation on the hot path.
+  let ascii = true;
+  for (let i = 0; i < str.length; i++) {
+    if (str.charCodeAt(i) > 0x7f) {
+      ascii = false;
+      break;
+    }
+  }
+  return ascii ? str.length : sharedEncoder.encode(str).byteLength;
+}
 
 function check(condition: unknown, message: string): asserts condition {
   if (!condition) throw new LiveError("invalid", message);
@@ -47,7 +68,8 @@ function decode(table: SchemaTableSpec, row: RecordValue): RecordValue {
   const result = Object.create(null) as RecordValue;
   result._id = row._id;
   result._creationTime = row._creationTime;
-  for (const c of table.columns) {
+  for (let i = 0; i < table.columns.length; i++) {
+    const c = table.columns[i]!;
     const value = row[c.name];
     if (value == null && c.optional && !c.nullable) continue;
     result[c.name] =
@@ -82,32 +104,98 @@ function column(table: SchemaTableSpec, field: unknown): SchemaColumnSpec {
   return c;
 }
 
+interface ReadCacheEntry {
+  value: string;
+  size: number;
+  dep: ReadDependency;
+}
+
 /** The only capability available to a hosted function. Never accept SQL, identifiers
  * or binding names directly from a guest. The schema has already been validated. */
-// Scoped to one hub and one committed database revision. Cache only the
-// serialized result of an exact database operation, never application code,
-// identities, storage capabilities, or the result of an authorized handler.
+// Scoped to one hub and committed database state with predicate-level invalidation.
+// Cache only the serialized result of an exact database operation, never application
+// code, identities, storage capabilities, or the result of an authorized handler.
 export class ReadCache {
-  private items = new Map<string, string>();
+  private items = new Map<string, ReadCacheEntry>();
+  private byTable = new Map<string, Set<string>>();
   private size = 0;
+
   clear() {
     this.items.clear();
+    this.byTable.clear();
     this.size = 0;
   }
-  get(request: string) {
+
+  invalidateChanges(changes?: readonly RowChange[]) {
+    if (!changes || changes.length === 0) {
+      this.clear();
+      return;
+    }
+    for (let i = 0; i < changes.length; i++) {
+      const change = changes[i]!;
+      const keys = this.byTable.get(change.table);
+      if (!keys || keys.size === 0) continue;
+      for (const key of keys) {
+        const entry = this.items.get(key);
+        if (!entry) {
+          keys.delete(key);
+          continue;
+        }
+        const hitBefore = change.before ? matchesReadDependency(entry.dep, change.before, change.table) : false;
+        const hitAfter = change.after ? matchesReadDependency(entry.dep, change.after, change.table) : false;
+        if (hitBefore || hitAfter || (!change.before && !change.after)) {
+          this.items.delete(key);
+          keys.delete(key);
+          this.size -= entry.size;
+        }
+      }
+      if (keys.size === 0) this.byTable.delete(change.table);
+    }
+  }
+
+  get(request: string): ReadCacheEntry | undefined {
     return this.items.get(request);
   }
-  put(request: string, value: string) {
+
+  put(request: string, value: string, dep: ReadDependency) {
     const size = request.length + value.length;
     if (size > 32768) return;
-    if (this.size + size > 512 * 1024 || this.items.size >= 128) this.clear();
-    this.items.set(request, value);
+    const existing = this.items.get(request);
+    if (existing) this.size -= existing.size;
+    while (this.items.size > 0 && (this.size + size > 1024 * 1024 || this.items.size >= 512)) {
+      const oldestKey = this.items.keys().next().value;
+      if (oldestKey === undefined) break;
+      const oldest = this.items.get(oldestKey);
+      this.items.delete(oldestKey);
+      if (oldest) {
+        this.size -= oldest.size;
+        const oldTable = oldest.dep.kind === "raw" ? oldest.dep.tables[0] : oldest.dep.table;
+        if (oldTable) {
+          const set = this.byTable.get(oldTable);
+          if (set) {
+            set.delete(oldestKey);
+            if (set.size === 0) this.byTable.delete(oldTable);
+          }
+        }
+      }
+    }
+    this.items.set(request, { value, size, dep });
     this.size += size;
+    const tableName = dep.kind === "raw" ? dep.tables[0] : dep.table;
+    if (tableName) {
+      let set = this.byTable.get(tableName);
+      if (!set) {
+        set = new Set();
+        this.byTable.set(tableName, set);
+      }
+      set.add(request);
+    }
   }
 }
 
 export class FunctionDatabase {
   readonly reads = new Set<string>();
+  readonly dependencies: ReadDependency[] = [];
   readonly writes: Write[] = [];
   sqlStatements = 0;
   rowsRead = 0;
@@ -135,7 +223,7 @@ export class FunctionDatabase {
 
   call(payload: string): string {
     check(typeof payload === "string" && payload.length <= this.maxPayload, "Invalid database operation.");
-    const requestBytes = new TextEncoder().encode(payload).length;
+    const requestBytes = utf8Bytes(payload);
     check(requestBytes <= this.maxPayload, "Invalid database operation.");
     check(--this.remainingCalls >= 0, "Function database call limit exceeded.");
     const req: unknown = JSON.parse(payload);
@@ -146,15 +234,23 @@ export class FunctionDatabase {
       req.op === "search" || req.op === "vector" || req.op === "read" || req.op === "count" || req.op === "page";
     const cache = !this.writable && (req.op === "read" || req.op === "page" || req.op === "count")
       ? this.cache : undefined;
-    let response = cache?.get(payload);
-    if (response === undefined) {
-      const result = read ? this.preview(() => this.select(table, req)) : this.stage(table, req);
-      response = JSON.stringify(result);
-      cache?.put(payload, response);
+    const cached = cache?.get(payload);
+    let response: string;
+    if (cached === undefined) {
+      if (read) {
+        const { result, dep } = this.preview(() => this.select(table, req));
+        this.dependencies.push(dep);
+        response = JSON.stringify(result);
+        cache?.put(payload, response, dep);
+      } else {
+        response = JSON.stringify(this.stage(table, req));
+      }
     } else {
       this.reads.add(table.name);
+      this.dependencies.push(cached.dep);
+      response = cached.value;
     }
-    this.remainingBytes -= new TextEncoder().encode(response).length + requestBytes;
+    this.remainingBytes -= utf8Bytes(response) + requestBytes;
     check(this.remainingBytes >= 0, "Function database byte limit exceeded.");
     return response;
   }
@@ -180,20 +276,21 @@ export class FunctionDatabase {
     return value!;
   }
 
-  private select(table: SchemaTableSpec, req: RecordValue): unknown {
+  private select(table: SchemaTableSpec, req: RecordValue): { result: unknown; dep: ReadDependency } {
     this.reads.add(table.name);
     if (req.op === "vector" || req.op === "search") {
       check(--this.remainingSearches >= 0, "Search limit exceeded.");
+      const dep: ReadDependency = { kind: "raw", tables: [table.name] };
       if (req.op === "vector") {
         const { hits } = this.search.vector(req as unknown as DbVectorSearchInput);
         this.rowsRead += hits.length;
-        return hits.map((hit) => ({ ...hit, doc: decode(table, hit.doc) }));
+        return { result: hits.map((hit) => ({ ...hit, doc: decode(table, hit.doc) })), dep };
       }
       const index = table.searchIndexes?.find((idx) => idx.name === req.indexName);
       check(index && index.searchField === req.searchField, "Unknown search field.");
       const { items } = this.search.search(req as unknown as DbSearchInput);
       this.rowsRead += items.length;
-      return items.map((row) => ({ ...decode(table, row), _score: row._score }));
+      return { result: items.map((row) => ({ ...decode(table, row), _score: row._score })), dep };
     }
     const conditions: string[] = [];
     const params: unknown[] = [];
@@ -206,6 +303,8 @@ export class FunctionDatabase {
       "Invalid predicate.",
     );
     const predicates = [...range, ...Object.entries(where).map(([field, value]) => ({ field, value, op: "eq" }))];
+    const depClauses: IndexRangeOp[] = [];
+    let pointId: string | undefined;
     for (const clause of predicates) {
       const c = column(table, clause.field);
       const op = ops.get(clause.op);
@@ -213,11 +312,23 @@ export class FunctionDatabase {
       if (clause.value == null) {
         check(op === "=", "Invalid null comparison.");
         conditions.push(`"${c.name}" IS NULL`);
+        depClauses.push({ op: "eq", field: c.name, value: null });
       } else {
         conditions.push(`"${c.name}" ${op} ?`);
         params.push(encode(c, clause.value));
+        depClauses.push({ op: clause.op as IndexRangeOp["op"], field: c.name, value: clause.value });
+        if (predicates.length === 1 && c.name === "_id" && clause.op === "eq" && typeof clause.value === "string") {
+          pointId = clause.value;
+        }
       }
     }
+    const dep: ReadDependency = pointId !== undefined && req.op === "read"
+      ? { kind: "point", table: table.name, id: pointId }
+      : {
+          kind: "scan",
+          table: table.name,
+          ...(depClauses.length > 0 ? { clauses: depClauses } : {}),
+        };
     // Match local sort semantics, including the ascending ID tiebreaker on
     // descending order. The cursor follows the final returned row, never an offset.
     const fields =
@@ -259,7 +370,7 @@ export class FunctionDatabase {
       }
     }
     const from = `FROM "${table.name}"${conditions.length ? " WHERE " + conditions.join(" AND ") : ""}`;
-    if (req.op === "count") return this.read(`SELECT COUNT(*) AS n ${from}`, params)[0]!.n;
+    if (req.op === "count") return { result: this.read(`SELECT COUNT(*) AS n ${from}`, params)[0]!.n, dep };
     const rows = this.read(`SELECT * ${from} ORDER BY ${order.join(",")} LIMIT ?`, [
       ...params,
       page || req.limit === undefined ? limit + 1 : limit,
@@ -267,17 +378,20 @@ export class FunctionDatabase {
     const items = rows.slice(0, limit).map((row) => decode(table, row));
     if (!page) {
       check(rows.length <= limit, "Too many results. Use paginate().");
-      return items;
+      return { result: items, dep };
     }
     const last = items[items.length - 1];
     const isDone = rows.length <= limit;
     return {
-      items,
-      isDone,
-      nextCursor:
-        isDone || !last
-          ? null
-          : JSON.stringify({ order: order.join(","), values: names.map((name) => last[name]), id: last._id }),
+      result: {
+        items,
+        isDone,
+        nextCursor:
+          isDone || !last
+            ? null
+            : JSON.stringify({ order: order.join(","), values: names.map((name) => last[name]), id: last._id }),
+      },
+      dep,
     };
   }
 
@@ -293,18 +407,33 @@ export class FunctionDatabase {
     }
     const doc = req.value;
     check(record(doc) && Object.keys(doc).every((key) => table.columns.some((c) => c.name === key)), "Invalid fields.");
-    const columns = table.columns.map((c) => `"${c.name}"`);
-    const values = table.columns.map((c) => encode(c, Object.hasOwn(doc, c.name) ? doc[c.name] : undefined));
+    const columns: string[] = [];
+    const values: unknown[] = [];
+    const afterDoc = Object.create(null) as RecordValue;
+    afterDoc._id = id;
+    for (let i = 0; i < table.columns.length; i++) {
+      const c = table.columns[i]!;
+      columns.push(`"${c.name}"`);
+      const raw = Object.hasOwn(doc, c.name) ? doc[c.name] : undefined;
+      values.push(encode(c, raw));
+      if (raw == null) {
+        if (c.nullable || !c.optional) afterDoc[c.name] = null;
+      } else {
+        afterDoc[c.name] = raw;
+      }
+    }
     if (req.op === "insert") {
+      const creationTime = Date.now();
+      afterDoc._creationTime = creationTime;
       columns.unshift('"_id"', '"_creationTime"');
-      values.unshift(id, Date.now());
+      values.unshift(id, creationTime);
       const sql = `INSERT INTO "${table.name}" (${columns.join(",")}) VALUES (${columns.map(() => "?").join(",")})`;
-      this.writes.push({ table, id, sql, params: values, kind: "insert" });
+      this.writes.push({ table, id, sql, params: values, kind: "insert", afterDoc });
       return id;
     }
     check(req.op === "replace" && columns.length, "Invalid write operation.");
     const sql = `UPDATE "${table.name}" SET ${columns.map((c) => c + " = ?").join(",")} WHERE "_id" = ?`;
-    this.writes.push({ table, id, sql, params: [...values, id], kind: "update" });
+    this.writes.push({ table, id, sql, params: [...values, id], kind: "update", afterDoc });
     return null;
   }
 
@@ -314,12 +443,20 @@ export class FunctionDatabase {
   }
 
   apply(): RowChange[] {
-    return this.writes.map(({ table, id, kind, sql, params }) => {
+    return this.writes.map(({ table, id, kind, sql, params, afterDoc }) => {
       const before = kind === "insert" ? null : this.find(table, id);
       check(kind === "insert" || before, "Document no longer exists.");
       this.sqlStatements++;
       this.sql.exec(sql, ...params);
-      const after = kind === "delete" ? null : this.find(table, id);
+      let after: RecordValue | null;
+      if (kind === "delete") {
+        after = null;
+      } else if (afterDoc) {
+        if (kind === "update" && before) afterDoc._creationTime = before._creationTime;
+        after = afterDoc;
+      } else {
+        after = this.find(table, id);
+      }
       return { table: table.name, id, op: kind, before, after };
     });
   }
