@@ -18,9 +18,9 @@ export interface UsageAccount {
 // Integer nanodollars. $1 per million = 1000 nanodollars per unit.
 // Active time is elapsed hub execution time, never socket or hibernation time.
 export const rates = {
-  requests: 1000, hubRequests: 500, messages: 25, rowsRead: 4, rowsWritten: 3500,
-  activeMs: 6, releases: 7_000_000, calls: 1000, emails: 1_000_000,
-  fileWrites: 15_000, fileReads: 1200,
+  requests: 500, hubRequests: 250, messages: 15, rowsRead: 2, rowsWritten: 1800,
+  activeMs: 3, releases: 5_000_000, calls: 250, emails: 1_000_000,
+  fileWrites: 7500, fileReads: 600,
 };
 export type Counters = Partial<Record<keyof typeof rates, number>>;
 export type Snapshot = { openedAt?: number; database?: number; files?: number; sockets?: number };
@@ -50,7 +50,7 @@ export interface MeterRequest {
   source?: string;
 }
 const CENT = 10_000_000;
-const allowance = { free: 100, payg: 100, pro: 2500, scale: 9900 };
+const allowance = { free: 200, payg: 200, pro: 2500, scale: 9900 };
 const empty = () => ({ database: 0, files: 0, sockets: 0 });
 type State = ReturnType<typeof empty> & {
   tier: LiveTier; revision: number; at: number; start: number; end: number;
@@ -82,7 +82,7 @@ function projectAt(saved: Project | undefined, s: State): Project {
   const p = saved ?? { ...empty(), cycle: s.cycle!, at: s.at, cost: 0, storage: 0, units: {} };
   if (p.cycle !== s.cycle)
     Object.assign(p, { cycle: s.cycle, at: s.start, cost: 0, storage: 0, units: {} });
-  p.storage += (p.database * 0.70 + p.files * 0.065) * Math.max(0, s.at - p.at) / (s.end - s.start);
+  p.storage += (p.database * 0.35 + p.files * 0.03) * Math.max(0, s.at - p.at) / (s.end - s.start);
   p.at = s.at;
   return p;
 }
@@ -119,7 +119,7 @@ function debit(s: State, amount: number, prepaid: boolean) {
 
 function accrue(s: State, until: number, prepaid: boolean) {
   // Byte-time, not a charge on the ending balance. No per-project timers.
-  const nanos = s.fraction + (s.database * 0.70 + s.files * 0.065) * ((until - s.at) / (s.end - s.start));
+  const nanos = s.fraction + (s.database * 0.35 + s.files * 0.03) * ((until - s.at) / (s.end - s.start));
   const amount = Math.floor(nanos);
   s.fraction = nanos - amount;
   s.storage += amount;
@@ -135,7 +135,7 @@ type Statement = {
   storageCents: number; storageCollected?: number; includedUsedCents: number; balanceCents: number;
 };
 function reverseDeletedStorage(kv: SyncKvStorage, key: string, s: State, p: Project, deletedAt: number) {
-  const rate = p.database * 0.70 + p.files * 0.065;
+  const rate = p.database * 0.35 + p.files * 0.03;
   if (!rate || deletedAt >= s.at) return;
   const excess = (start: number, end: number, until: number) =>
     Math.ceil(rate * Math.max(0, until - Math.max(deletedAt, start)) / (end - start));
