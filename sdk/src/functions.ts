@@ -3,6 +3,7 @@ import {
   type AppendLogOptions,
   type BackoffStrategy,
   type InvalidateResult,
+  type LiveErrorCode,
   type LivePresencePeer,
   type LiveRoutingOptions,
   type LiveStateEntry,
@@ -533,6 +534,72 @@ export interface PaginateResult<TDoc> {
   isDone: boolean;
 }
 
+export interface AggregateSpec<TDoc extends Record<string, unknown> = Record<string, unknown>> {
+  count?: true;
+  sum?: keyof TDoc & string;
+  avg?: keyof TDoc & string;
+  min?: keyof TDoc & string;
+  max?: keyof TDoc & string;
+}
+
+export interface AggregateResult {
+  count?: number;
+  sum?: number | null;
+  avg?: number | null;
+  min?: number | string | null;
+  max?: number | string | null;
+}
+
+export interface AppErrorOptions {
+  code?: LiveErrorCode;
+  data?: unknown;
+  cause?: unknown;
+}
+
+/**
+ * Structured application error explicitly surfaced to function callers.
+ * Plain `Error` exceptions remain redacted in hosted execution so internal
+ * stack details or secrets cannot leak; throw `AppError` when the message
+ * and optional structured `data` payload are intended for the caller.
+ */
+export class AppError<TData = unknown> extends Error {
+  readonly __andromedusAppError = true as const;
+  readonly code: LiveErrorCode;
+  readonly data?: TData;
+
+  constructor(message: string, options?: AppErrorOptions);
+  constructor(data: TData, options?: AppErrorOptions);
+  constructor(messageOrData: string | TData, options?: AppErrorOptions) {
+    const isString = typeof messageOrData === "string";
+    const message = isString
+      ? messageOrData
+      : typeof messageOrData === "object" &&
+          messageOrData !== null &&
+          "message" in messageOrData &&
+          typeof (messageOrData as { message?: unknown }).message === "string"
+        ? (messageOrData as { message: string }).message
+        : "Application error";
+    super(message, options?.cause !== undefined ? { cause: options.cause } : undefined);
+    this.name = "AppError";
+    this.code = options?.code ?? "invalid";
+    if (isString) {
+      if (options && "data" in options && options.data !== undefined) {
+        this.data = options.data as TData;
+      }
+    } else {
+      this.data = messageOrData;
+    }
+  }
+}
+
+export function isAppError(value: unknown): value is AppError {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    (value as { __andromedusAppError?: unknown }).__andromedusAppError === true
+  );
+}
+
 export interface TableQueryBuilder<TDoc extends Record<string, unknown>> {
   withIndex(
     indexName: string,
@@ -550,6 +617,7 @@ export interface TableQueryBuilder<TDoc extends Record<string, unknown>> {
   unique(): Promise<TDoc | null>;
   collect(): Promise<TDoc[]>;
   count(): Promise<number>;
+  aggregate(spec: AggregateSpec<TDoc>): Promise<AggregateResult>;
   paginate(opts: PaginateOptions): Promise<PaginateResult<TDoc>>;
 }
 

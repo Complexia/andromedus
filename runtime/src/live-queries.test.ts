@@ -10,7 +10,7 @@ import {
   type StandaloneSocketAttachment,
 } from "./hub-core";
 import { BufferedHubBudget } from "./hosted-budgets";
-import { LiveQueryRegistry } from "./live-queries";
+import { computeDelta, LiveQueryRegistry, type LiveQueryDeltaSpec } from "./live-queries";
 import { ReadCheckpoint } from "./read-checkpoint";
 import { resolveProjectLimits } from "./limits";
 import {
@@ -385,6 +385,408 @@ describe("LiveQueryRegistry unit matching", () => {
     reg.unsubscribe("c2", "q1");
     expect(reg.activeGroupCount).toBe(1);
     expect(reg.matchChanges(changeAlpha)).toEqual([]);
+  });
+});
+
+describe("Row-delta reactive push engine (computeDelta & broadcastDelta)", () => {
+  const makeBoundedProjectedGroup = (reg: LiveQueryRegistry, ws: MockSocket, room = "alpha") => {
+    const deltaSpec: LiveQueryDeltaSpec = {
+      table: "messages",
+      order: { field: "seq", dir: "desc" },
+      limit: 20,
+      projection: ["room", "seq", "body"],
+      eligible: true,
+    };
+    return reg.subscribe({
+      connId: "c1",
+      subId: "q1",
+      ws,
+      release: "r1",
+      path: "chat.list",
+      args: { room },
+      serializedArgs: JSON.stringify({ room }),
+      user: null,
+      dependencies: [
+        {
+          kind: "scan",
+          table: "messages",
+          index: "by_room_seq",
+          clauses: [{ op: "eq", field: "room", value: room }],
+          order: "desc",
+          orderBy: "seq",
+          limit: 20,
+        },
+      ],
+      deltaSpec,
+    });
+  };
+
+  test("pure insert into bounded desc top-N projected list emits compact delta with zero leaked fields", () => {
+    const reg = new LiveQueryRegistry();
+    const ws = new MockSocket(null);
+    const group = makeBoundedProjectedGroup(reg, ws, "alpha");
+
+    const res = reg.computeDelta(group, [
+      {
+        table: "messages",
+        op: "insert",
+        id: "m21",
+        before: null,
+        after: {
+          _id: "m21",
+          _creationTime: 1_750_000_000_000,
+          room: "alpha",
+          seq: 21,
+          body: "hello delta",
+          internalSecret: "do-not-leak",
+        },
+        ts: 100,
+      },
+    ]);
+
+    expect(res.kind).toBe("delta");
+    if (res.kind === "delta") {
+      expect(res.order).toEqual({ field: "seq", dir: "desc" });
+      expect(res.limit).toBe(20);
+      expect(res.ops).toEqual([
+        {
+          op: "upsert",
+          id: "m21",
+          sortKey: 21,
+          row: { room: "alpha", seq: 21, body: "hello delta" },
+        },
+      ]);
+      const op = res.ops[0]!;
+      expect(op.op).toBe("upsert");
+      if (op.op === "upsert") {
+        expect(Object.keys(op.row).sort()).toEqual(["body", "room", "seq"]);
+        expect("_id" in op.row).toBe(false);
+        expect("_creationTime" in op.row).toBe(false);
+        expect("internalSecret" in op.row).toBe(false);
+      }
+    }
+  });
+
+  test("update of matching row emits upsert delta; sort-key demotion on bounded list falls back to refetch", () => {
+    const reg = new LiveQueryRegistry();
+    const ws = new MockSocket(null);
+    const group = makeBoundedProjectedGroup(reg, ws, "alpha");
+
+    // In-place edit (same sortKey) -> upsert delta
+    const inPlace = computeDelta(group, [
+      {
+        table: "messages",
+        op: "update",
+        id: "m5",
+        before: { _id: "m5", room: "alpha", seq: 5, body: "old" },
+        after: { _id: "m5", room: "alpha", seq: 5, body: "edited" },
+      },
+    ]);
+    expect(inPlace).toEqual({
+      kind: "delta",
+      order: { field: "seq", dir: "desc" },
+      limit: 20,
+      ops: [{ op: "upsert", id: "m5", sortKey: 5, row: { room: "alpha", seq: 5, body: "edited" } }],
+    });
+
+    // Promoted sortKey (higher seq in desc) -> upsert delta
+    const promoted = computeDelta(group, [
+      {
+        table: "messages",
+        op: "update",
+        id: "m5",
+        before: { _id: "m5", room: "alpha", seq: 5, body: "edited" },
+        after: { _id: "m5", room: "alpha", seq: 99, body: "bumped" },
+      },
+    ]);
+    expect(promoted).toEqual({
+      kind: "delta",
+      order: { field: "seq", dir: "desc" },
+      limit: 20,
+      ops: [{ op: "upsert", id: "m5", sortKey: 99, row: { room: "alpha", seq: 99, body: "bumped" } }],
+    });
+
+    // Demoted sortKey (lower seq in desc on bounded list) -> refetch so unseen row #21 isn't missed
+    const demoted = computeDelta(group, [
+      {
+        table: "messages",
+        op: "update",
+        id: "m5",
+        before: { _id: "m5", room: "alpha", seq: 99, body: "bumped" },
+        after: { _id: "m5", room: "alpha", seq: 1, body: "demoted" },
+      },
+    ]);
+    expect(demoted).toEqual({ kind: "refetch" });
+
+    // Row moving INTO predicate -> upsert delta
+    const entered = computeDelta(group, [
+      {
+        table: "messages",
+        op: "update",
+        id: "m8",
+        before: { _id: "m8", room: "beta", seq: 8, body: "moved" },
+        after: { _id: "m8", room: "alpha", seq: 8, body: "moved" },
+      },
+    ]);
+    expect(entered).toEqual({
+      kind: "delta",
+      order: { field: "seq", dir: "desc" },
+      limit: 20,
+      ops: [{ op: "upsert", id: "m8", sortKey: 8, row: { room: "alpha", seq: 8, body: "moved" } }],
+    });
+  });
+
+  test("delete or predicate eviction on bounded list falls back to refetch, while unbounded emits delete op", () => {
+    const reg = new LiveQueryRegistry();
+    const ws1 = new MockSocket(null);
+    const boundedGroup = makeBoundedProjectedGroup(reg, ws1, "alpha");
+
+    // Delete on bounded list -> refetch
+    expect(
+      computeDelta(boundedGroup, [
+        {
+          table: "messages",
+          op: "delete",
+          id: "m5",
+          before: { _id: "m5", room: "alpha", seq: 5, body: "bye" },
+          after: null,
+        },
+      ]),
+    ).toEqual({ kind: "refetch" });
+
+    // Update moving row out of predicate on bounded list -> refetch
+    expect(
+      computeDelta(boundedGroup, [
+        {
+          table: "messages",
+          op: "update",
+          id: "m5",
+          before: { _id: "m5", room: "alpha", seq: 5, body: "bye" },
+          after: { _id: "m5", room: "beta", seq: 5, body: "bye" },
+        },
+      ]),
+    ).toEqual({ kind: "refetch" });
+
+    // Unbounded group emits delete op cleanly
+    const ws2 = new MockSocket(null);
+    const unboundedGroup = reg.subscribe({
+      connId: "c2",
+      subId: "q2",
+      ws: ws2,
+      release: "r1",
+      path: "chat.allInRoom",
+      args: { room: "alpha" },
+      serializedArgs: '{"room":"alpha"}',
+      user: null,
+      dependencies: [{ kind: "scan", table: "messages", where: { room: "alpha" } }],
+      deltaSpec: {
+        table: "messages",
+        order: { field: "seq", dir: "asc" },
+        eligible: true,
+      },
+    });
+
+    expect(
+      computeDelta(unboundedGroup, [
+        {
+          table: "messages",
+          op: "delete",
+          id: "m5",
+          before: { _id: "m5", room: "alpha", seq: 5, body: "bye" },
+          after: null,
+        },
+      ]),
+    ).toEqual({
+      kind: "delta",
+      order: { field: "seq", dir: "asc" },
+      ops: [{ op: "delete", id: "m5" }],
+    });
+  });
+
+  test("unrelated room/table changes return noop; table-wide or ineligible groups return refetch", () => {
+    const reg = new LiveQueryRegistry();
+    const ws = new MockSocket(null);
+    const group = makeBoundedProjectedGroup(reg, ws, "alpha");
+
+    // Unrelated room insert -> noop
+    expect(
+      computeDelta(group, [
+        {
+          table: "messages",
+          op: "insert",
+          id: "m99",
+          before: null,
+          after: { _id: "m99", room: "beta", seq: 99, body: "other room" },
+        },
+      ]),
+    ).toEqual({ kind: "noop" });
+
+    // Unrelated table insert -> noop
+    expect(
+      computeDelta(group, [
+        {
+          table: "users",
+          op: "insert",
+          id: "u1",
+          before: null,
+          after: { _id: "u1", name: "Ada" },
+        },
+      ]),
+    ).toEqual({ kind: "noop" });
+
+    // Table-wide change (!before && !after) -> refetch
+    expect(
+      computeDelta(group, [{ table: "messages", op: "insert", id: "*", before: null, after: null }]),
+    ).toEqual({ kind: "refetch" });
+
+    // Marking deltaSpec ineligible via updateGroupDependencies -> refetch
+    reg.updateGroupDependencies(group, group.dependencies, {
+      table: "messages",
+      eligible: false,
+    });
+    expect(
+      computeDelta(group, [
+        {
+          table: "messages",
+          op: "insert",
+          id: "m100",
+          before: null,
+          after: { _id: "m100", room: "alpha", seq: 100, body: "hello" },
+        },
+      ]),
+    ).toEqual({ kind: "refetch" });
+
+    // Multi-dependency group -> refetch even if deltaSpec.eligible is true
+    reg.updateDependencies(
+      group,
+      [
+        { kind: "scan", table: "messages", where: { room: "alpha" } },
+        { kind: "point", table: "rooms", id: "alpha" },
+      ],
+      { table: "messages", eligible: true },
+    );
+    expect(
+      computeDelta(group, [
+        {
+          table: "messages",
+          op: "insert",
+          id: "m101",
+          before: null,
+          after: { _id: "m101", room: "alpha", seq: 101, body: "hello" },
+        },
+      ]),
+    ).toEqual({ kind: "refetch" });
+  });
+
+  test("broadcastDelta shares O(1) serialized suffix across 256+ subscribers and prunes dead sockets", () => {
+    const reg = new LiveQueryRegistry();
+    const sameSubSockets: MockSocket[] = [];
+    const distinctSubSockets: Array<{ ws: MockSocket; subId: string }> = [];
+
+    const deltaSpec: LiveQueryDeltaSpec = {
+      table: "messages",
+      order: { field: "seq", dir: "desc" },
+      limit: 50,
+      projection: ["room", "seq", "body"],
+      eligible: true,
+    };
+    const deps = [{ kind: "scan" as const, table: "messages", where: { room: "alpha" } }];
+
+    let group!: ReturnType<LiveQueryRegistry["subscribe"]>;
+    for (let i = 0; i < 200; i++) {
+      const ws = new MockSocket(null);
+      group = reg.subscribe({
+        connId: `same_${i}`,
+        subId: "q1",
+        ws,
+        release: "r1",
+        path: "chat.list",
+        args: { room: "alpha" },
+        serializedArgs: '{"room":"alpha"}',
+        user: null,
+        dependencies: deps,
+        deltaSpec,
+      });
+      sameSubSockets.push(ws);
+    }
+
+    for (let i = 0; i < 60; i++) {
+      const ws = new MockSocket(null);
+      const subId = `custom_sub_${i}`;
+      reg.subscribe({
+        connId: `dist_${i}`,
+        subId,
+        ws,
+        release: "r1",
+        path: "chat.list",
+        args: { room: "alpha" },
+        serializedArgs: '{"room":"alpha"}',
+        user: null,
+        dependencies: deps,
+        deltaSpec,
+      });
+      distinctSubSockets.push({ ws, subId });
+    }
+
+    // Close one socket to verify dead-socket pruning during broadcast
+    sameSubSockets[10]!.close();
+
+    const delta = computeDelta(group, [
+      {
+        table: "messages",
+        op: "insert",
+        id: "m500",
+        before: null,
+        after: { _id: "m500", room: "alpha", seq: 500, body: "fanout!" },
+      },
+    ]);
+    expect(delta.kind).toBe("delta");
+    if (delta.kind !== "delta") return;
+
+    const origStringify = JSON.stringify;
+    let opsSerializeCalls = 0;
+    JSON.stringify = ((val: unknown, ...rest: unknown[]) => {
+      if (val === delta.ops) opsSerializeCalls += 1;
+      return (origStringify as (...a: unknown[]) => string)(val, ...rest);
+    }) as typeof JSON.stringify;
+
+    let delivered = 0;
+    try {
+      delivered = reg.broadcastDelta(group, delta);
+    } finally {
+      JSON.stringify = origStringify;
+    }
+
+    // ops was serialized ONCE across all 260 subscribers!
+    expect(opsSerializeCalls).toBe(1);
+    expect(delivered).toBe(259);
+    expect(group.version).toBe(2);
+    expect(group.subscribers.size).toBe(259);
+
+    // Every healthy same-subId subscriber received the exact same frame string
+    const refFrame = sameSubSockets[0]!.sent[0]!;
+    for (let i = 0; i < sameSubSockets.length; i++) {
+      if (i === 10) {
+        expect(sameSubSockets[i]!.sent).toHaveLength(0);
+        continue;
+      }
+      expect(sameSubSockets[i]!.sent).toHaveLength(1);
+      expect(sameSubSockets[i]!.sent[0]).toBe(refFrame);
+    }
+
+    // Every distinct-subId subscriber received valid query_delta with its own subId
+    for (const { ws, subId } of distinctSubSockets) {
+      const msgs = ws.messages();
+      expect(msgs).toHaveLength(1);
+      expect(msgs[0]).toEqual({
+        type: "query_delta",
+        subId,
+        version: 2,
+        ops: [{ op: "upsert", id: "m500", sortKey: 500, row: { room: "alpha", seq: 500, body: "fanout!" } }],
+        order: { field: "seq", dir: "desc" },
+        limit: 50,
+      });
+    }
   });
 });
 

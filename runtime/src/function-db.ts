@@ -193,6 +193,9 @@ export class ReadCache {
   }
 }
 
+const MAX_QUERY_LIMIT = 16384;
+const ALLOWED_AGGREGATE_KEYS = new Set(["count", "sum", "avg", "min", "max"]);
+
 export class FunctionDatabase {
   readonly reads = new Set<string>();
   readonly dependencies: ReadDependency[] = [];
@@ -200,8 +203,8 @@ export class FunctionDatabase {
   sqlStatements = 0;
   rowsRead = 0;
   private remainingSearches = 4;
-  private remainingCalls = 100;
-  private remainingBytes = 4 * 1024 * 1024;
+  private remainingCalls = 256;
+  private remainingBytes = 8 * 1024 * 1024;
   private remainingReplay = 500;
 
   constructor(
@@ -231,9 +234,16 @@ export class FunctionDatabase {
     const table = this.schema.tables.find((t) => t.name === req.table);
     check(table, "Unknown application table.");
     const read =
-      req.op === "search" || req.op === "vector" || req.op === "read" || req.op === "count" || req.op === "page";
-    const cache = !this.writable && (req.op === "read" || req.op === "page" || req.op === "count")
-      ? this.cache : undefined;
+      req.op === "search" ||
+      req.op === "vector" ||
+      req.op === "read" ||
+      req.op === "count" ||
+      req.op === "aggregate" ||
+      req.op === "page";
+    const cache =
+      !this.writable && (req.op === "read" || req.op === "page" || req.op === "count" || req.op === "aggregate")
+        ? this.cache
+        : undefined;
     const cached = cache?.get(payload);
     let response: string;
     if (cached === undefined) {
@@ -253,6 +263,30 @@ export class FunctionDatabase {
     this.remainingBytes -= utf8Bytes(response) + requestBytes;
     check(this.remainingBytes >= 0, "Function database byte limit exceeded.");
     return response;
+  }
+
+  /**
+   * Direct structured execution for verified in-DO fast plans.
+   * Avoids redundant JSON parse/stringify while preserving identical schema
+   * validation, dependency recording, preview semantics, and call limits.
+   */
+  exec(req: RecordValue): unknown {
+    check(--this.remainingCalls >= 0, "Function database call limit exceeded.");
+    const table = this.schema.tables.find((t) => t.name === req.table);
+    check(table, "Unknown application table.");
+    const read =
+      req.op === "search" ||
+      req.op === "vector" ||
+      req.op === "read" ||
+      req.op === "count" ||
+      req.op === "aggregate" ||
+      req.op === "page";
+    if (read) {
+      const { result, dep } = this.preview(() => this.select(table, req));
+      this.dependencies.push(dep);
+      return result;
+    }
+    return this.stage(table, req);
   }
 
   // Read-your-writes without holding a SQLite transaction across isolate awaits.
@@ -346,13 +380,16 @@ export class FunctionDatabase {
     const desc = req.order === "desc";
     const order = names.map((name) => `"${name}" ${desc ? "DESC" : "ASC"}`);
     if (tieBreak) order.push('"_id" ASC');
-    const limit = req.limit ?? 5000;
-    check(typeof limit === "number" && Number.isInteger(limit) && limit >= 0 && limit <= 5000, "Invalid limit.");
+    const limit = req.limit ?? MAX_QUERY_LIMIT;
+    check(
+      typeof limit === "number" && Number.isInteger(limit) && limit >= 0 && limit <= MAX_QUERY_LIMIT,
+      "Invalid limit.",
+    );
     const page = req.op === "page";
     if (page) {
       check(
-        limit > 0 && limit < 5000 && fields.every((c) => !c.nullable && !c.optional && c.sqlType !== "JSON"),
-        "Pagination requires non-null scalar ordering and a page size of 1–4999.",
+        limit > 0 && limit < MAX_QUERY_LIMIT && fields.every((c) => !c.nullable && !c.optional && c.sqlType !== "JSON"),
+        `Pagination requires non-null scalar ordering and a page size of 1–${MAX_QUERY_LIMIT - 1}.`,
       );
       if (req.cursor != null) {
         check(typeof req.cursor === "string", "Invalid cursor.");
@@ -370,7 +407,61 @@ export class FunctionDatabase {
       }
     }
     const from = `FROM "${table.name}"${conditions.length ? " WHERE " + conditions.join(" AND ") : ""}`;
-    if (req.op === "count") return { result: this.read(`SELECT COUNT(*) AS n ${from}`, params)[0]!.n, dep };
+    if (req.op === "count") {
+      return { result: Number(this.read(`SELECT COUNT(*) AS cnt ${from}`, params)[0]!.cnt), dep };
+    }
+    if (req.op === "aggregate") {
+      const spec = req.aggregate;
+      check(record(spec), "Invalid aggregate specification.");
+      for (const k of Object.keys(spec)) {
+        check(ALLOWED_AGGREGATE_KEYS.has(k), "Invalid aggregate operation.");
+      }
+      const exprs: string[] = [];
+      const outKeys: Array<"count" | "sum" | "avg" | "min" | "max"> = [];
+      if (spec.count !== undefined) {
+        check(spec.count === true, "Invalid count aggregate.");
+        exprs.push("COUNT(*) AS __agg_count");
+        outKeys.push("count");
+      }
+      if (spec.sum !== undefined) {
+        const col = column(table, spec.sum);
+        check(col.sqlType === "INTEGER" || col.sqlType === "REAL", "sum() requires a numeric column.");
+        exprs.push(`SUM("${col.name}") AS __agg_sum`);
+        outKeys.push("sum");
+      }
+      if (spec.avg !== undefined) {
+        const col = column(table, spec.avg);
+        check(col.sqlType === "INTEGER" || col.sqlType === "REAL", "avg() requires a numeric column.");
+        exprs.push(`AVG("${col.name}") AS __agg_avg`);
+        outKeys.push("avg");
+      }
+      if (spec.min !== undefined) {
+        const col = column(table, spec.min);
+        check(
+          col.sqlType === "INTEGER" || col.sqlType === "REAL" || col.sqlType === "TEXT",
+          "min() requires a numeric or text column.",
+        );
+        exprs.push(`MIN("${col.name}") AS __agg_min`);
+        outKeys.push("min");
+      }
+      if (spec.max !== undefined) {
+        const col = column(table, spec.max);
+        check(
+          col.sqlType === "INTEGER" || col.sqlType === "REAL" || col.sqlType === "TEXT",
+          "max() requires a numeric or text column.",
+        );
+        exprs.push(`MAX("${col.name}") AS __agg_max`);
+        outKeys.push("max");
+      }
+      check(exprs.length > 0, "Aggregate requires at least one operation.");
+      const row = this.read(`SELECT ${exprs.join(", ")} ${from}`, params)[0] ?? {};
+      const result: RecordValue = {};
+      for (const k of outKeys) {
+        const val = row["__agg_" + k];
+        result[k] = val === undefined ? null : val;
+      }
+      return { result, dep };
+    }
     const rows = this.read(`SELECT * ${from} ORDER BY ${order.join(",")} LIMIT ?`, [
       ...params,
       page || req.limit === undefined ? limit + 1 : limit,
@@ -401,6 +492,7 @@ export class FunctionDatabase {
     check(typeof id === "string" && id.length > 0 && id.length <= 256, "Invalid document id.");
     if (req.op === "delete") {
       this.reads.add(table.name);
+      this.dependencies.push({ kind: "point", table: table.name, id });
       if (!this.preview(() => this.find(table, id))) return false;
       this.writes.push({ table, id, kind: "delete", sql: `DELETE FROM "${table.name}" WHERE "_id" = ?`, params: [id] });
       return true;

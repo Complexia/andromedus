@@ -911,3 +911,496 @@ describe("buildLiveHttpEndpoint & Phase 2 Function RPC", () => {
     client.disconnect();
   });
 });
+
+function makeUnsignedJwt(payload: Record<string, unknown>): string {
+  const b64url = (obj: Record<string, unknown>) =>
+    Buffer.from(JSON.stringify(obj), "utf8").toString("base64url");
+  return `${b64url({ alg: "HS256", typ: "JWT" })}.${b64url(payload)}.sig`;
+}
+
+describe("Multiplexed WebSocket RPC (rpc_req / rpc_res)", () => {
+  test('transport: "ws" sends rpc_req for query, queryWithMeta, mutation, action, supports concurrent pipelining, errors, and disconnect rejection', async () => {
+    resetMocks();
+    let fetchCalls = 0;
+    const mockFetch: ClientFetchLike = async () => {
+      fetchCalls += 1;
+      return new Response(JSON.stringify({ value: "http" }), { status: 200 });
+    };
+
+    const client = createAndromedusClient({
+      url: "https://api.andromedus.dev",
+      project: "acme",
+      hub: "room-7",
+      shardKey: "org_42",
+      transport: "ws",
+      WebSocket: MockWebSocket,
+      fetch: mockFetch,
+      lifecycle: { subscribe: () => () => {} },
+      pingIntervalMs: 0,
+      idleCloseMs: 25,
+    });
+
+    // Fire 4 concurrent RPCs before socket is even open
+    const pQuery = client.query(anyApi.tasks.list, { room: "alpha" });
+    const pMeta = client.queryWithMeta(anyApi.tasks.list, { room: "beta" });
+    const pMut = client.mutation(anyApi.tasks.create, { title: "Ship v3" });
+    const pAct = client.action(anyApi.ai.summarize, { id: "t1" });
+
+    await flushMicrotasks();
+    expect(MockWebSocket.instances).toHaveLength(1);
+    const ws = MockWebSocket.instances[0]!;
+    expect(ws.url).toBe("wss://api.andromedus.dev/v1/projects/acme/ws?hub=room-7&shardKey=org_42");
+    expect(ws.sentJson()).toEqual([]); // Must wait until open
+
+    ws.simulateOpen();
+    await flushMicrotasks();
+
+    const sent = ws.sentJson() as Array<{
+      type: string;
+      id: string;
+      kind: string;
+      path: string;
+      args: Record<string, unknown>;
+      withMeta?: boolean;
+    }>;
+    expect(sent).toHaveLength(4);
+    expect(sent.map((m) => [m.type, m.kind, m.path, m.withMeta])).toEqual([
+      ["rpc_req", "query", "tasks:list", undefined],
+      ["rpc_req", "query", "tasks:list", true],
+      ["rpc_req", "mutation", "tasks:create", undefined],
+      ["rpc_req", "action", "ai:summarize", undefined],
+    ]);
+    expect(new Set(sent.map((m) => m.id)).size).toBe(4);
+    expect(fetchCalls).toBe(0);
+
+    // Respond OUT OF ORDER to prove true multiplexed pipelining
+    ws.simulateServerMessage({ type: "rpc_res", id: sent[3]!.id, ok: true, value: { summary: "ok" } });
+    ws.simulateServerMessage({ type: "rpc_res", id: sent[0]!.id, ok: true, value: [{ _id: "t1" }] });
+    ws.simulateServerMessage({
+      type: "rpc_res",
+      id: sent[1]!.id,
+      ok: true,
+      value: [{ _id: "t2" }],
+      tables: ["tasks"],
+      tableSeq: { tasks: 9 },
+    });
+    ws.simulateServerMessage({ type: "rpc_res", id: sent[2]!.id, ok: true, value: { _id: "t3" } });
+
+    const [rQuery, rMeta, rMut, rAct] = await Promise.all([pQuery, pMeta, pMut, pAct]);
+    expect(rQuery).toEqual([{ _id: "t1" }]);
+    expect(rMeta).toEqual({ value: [{ _id: "t2" }], tables: ["tasks"], tableSeq: { tasks: 9 } });
+    expect(rMut).toEqual({ _id: "t3" });
+    expect(rAct).toEqual({ summary: "ok" });
+
+    // Socket should stay open across idleCloseMs for transport: "ws"
+    await new Promise((r) => setTimeout(r, 45));
+    expect(ws.readyState).toBe(1);
+
+    // Server error / AppError propagation preserves code, status, message, and details
+    const pErr = client.mutation(anyApi.tasks.create, { title: "dup" });
+    await flushMicrotasks();
+    const errReq = ws.sentJson().at(-1) as { id: string };
+    ws.simulateServerMessage({
+      type: "rpc_res",
+      id: errReq.id,
+      ok: false,
+      code: "conflict",
+      status: 409,
+      message: "Duplicate title",
+      details: { field: "title", appError: true },
+    });
+    try {
+      await pErr;
+      throw new Error("Expected conflict error");
+    } catch (err) {
+      expect(err).toBeInstanceOf(AndromedusError);
+      const e = err as AndromedusError;
+      expect(e.code).toBe("conflict");
+      expect(e.status).toBe(409);
+      expect(e.message).toBe("Duplicate title");
+      expect(e.details).toEqual({ field: "title", appError: true });
+    }
+
+    // AbortSignal cancels in-flight WS RPC cleanly with "timeout"
+    const ac = new AbortController();
+    const pAborted = client.queryWithMeta(anyApi.tasks.list, { room: "gamma" }, { signal: ac.signal });
+    await flushMicrotasks();
+    const abortReq = ws.sentJson().at(-1) as { id: string };
+    ac.abort();
+    await expect(pAborted).rejects.toMatchObject({ code: "timeout" });
+    // Late response for aborted RPC is safely ignored
+    ws.simulateServerMessage({ type: "rpc_res", id: abortReq.id, ok: true, value: [] });
+
+    // In-flight RPCs reject with "network" if WebSocket drops or disconnects
+    const pDropped = client.query(anyApi.tasks.list, { room: "drop" });
+    await flushMicrotasks();
+    ws.simulateDrop();
+    await expect(pDropped).rejects.toMatchObject({
+      code: "network",
+      message: "WebSocket closed while waiting for RPC response.",
+    });
+
+    client.disconnect();
+  });
+
+  test('transport: "ws" waits for message auth_ok and refreshes expired token in-band before sending rpc_req', async () => {
+    resetMocks();
+    const expiredJwt = makeUnsignedJwt({ sub: "u1", exp: Math.floor(Date.now() / 1000) - 60 });
+    const freshJwt = makeUnsignedJwt({ sub: "u1", exp: Math.floor(Date.now() / 1000) + 3600 });
+    let tokenIndex = 0;
+    const tokens = [expiredJwt, freshJwt];
+
+    const client = createAndromedusClient({
+      url: "https://api.andromedus.dev",
+      project: "acme",
+      transport: "ws",
+      authTransport: "message",
+      getToken: async () => tokens[Math.min(tokenIndex++, tokens.length - 1)]!,
+      WebSocket: MockWebSocket,
+      lifecycle: { subscribe: () => () => {} },
+      pingIntervalMs: 0,
+    });
+
+    const p1 = client.query(anyApi.tasks.list, { room: "a" });
+    await flushMicrotasks();
+    const ws = MockWebSocket.instances[0]!;
+    ws.simulateOpen();
+    await flushMicrotasks();
+
+    // Must send initial auth before any rpc_req
+    expect(ws.sentJson()).toEqual([{ type: "auth", token: expiredJwt }]);
+
+    // Complete initial auth -> expiredJwt triggers refresh + in-band auth with freshJwt before rpc_req
+    ws.simulateServerMessage({
+      type: "auth_ok",
+      user: { id: "u1" },
+      expiresAt: Date.now() - 1000,
+    });
+    await flushMicrotasks();
+
+    expect(ws.sentJson()).toEqual([
+      { type: "auth", token: expiredJwt },
+      { type: "auth", token: freshJwt },
+    ]);
+
+    ws.simulateServerMessage({
+      type: "auth_ok",
+      user: { id: "u1" },
+      expiresAt: Date.now() + 3_600_000,
+    });
+    await flushMicrotasks();
+
+    const sent = ws.sentJson() as Array<{ type: string; id?: string; path?: string }>;
+    expect(sent).toHaveLength(3);
+    expect(sent[2]).toMatchObject({ type: "rpc_req", kind: "query", path: "tasks:list" });
+
+    ws.simulateServerMessage({ type: "rpc_res", id: sent[2]!.id!, ok: true, value: ["ok"] });
+    expect(await p1).toEqual(["ok"]);
+
+    client.disconnect();
+  });
+
+  test('transport: "auto" uses HTTP when disconnected or without server rpc capability, and upgrades to WS rpc_req once hello advertises rpc: true', async () => {
+    resetMocks();
+    const httpPaths: string[] = [];
+    const mockFetch: ClientFetchLike = async (_input, init) => {
+      const body = JSON.parse(String(init?.body ?? "{}")) as { path: string };
+      httpPaths.push(body.path);
+      return new Response(JSON.stringify({ value: { via: "http", path: body.path }, tables: ["tasks"] }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    };
+
+    const client = createAndromedusClient({
+      url: "https://api.andromedus.dev",
+      project: "acme",
+      WebSocket: MockWebSocket,
+      fetch: mockFetch,
+      lifecycle: { subscribe: () => () => {} },
+      pingIntervalMs: 0,
+    });
+
+    // 1. Disconnected -> uses HTTP fetch, zero WebSockets opened
+    expect(await client.query(anyApi.tasks.list, {})).toEqual({ via: "http", path: "tasks:list" });
+    expect(httpPaths).toEqual(["tasks:list"]);
+    expect(MockWebSocket.instances).toHaveLength(0);
+
+    // 2. Connect WS without hello.rpc -> stays on HTTP fetch (backwards-compatible with older servers)
+    client.connect();
+    await flushMicrotasks();
+    const ws = MockWebSocket.instances[0]!;
+    ws.simulateOpen();
+    ws.simulateServerMessage({
+      type: "hello",
+      connId: "c1",
+      project: "acme",
+      hub: "global",
+      user: null,
+      expiresAt: null,
+    });
+
+    expect(await client.mutation(anyApi.tasks.create, { title: "v1" })).toEqual({
+      via: "http",
+      path: "tasks:create",
+    });
+    expect(httpPaths).toEqual(["tasks:list", "tasks:create"]);
+    expect(ws.sentJson()).toEqual([]);
+
+    // 3. Server advertises rpc: true in hello -> automatically upgrades to WS rpc_req!
+    ws.simulateServerMessage({
+      type: "hello",
+      connId: "c1",
+      project: "acme",
+      hub: "global",
+      user: null,
+      expiresAt: null,
+      rpc: true,
+    } as ServerLiveMessage);
+
+    const pWsQuery = client.query(anyApi.tasks.list, { room: "fast" });
+    await flushMicrotasks();
+    const rpcMsg = ws.sentJson().find((m: any) => m.type === "rpc_req") as {
+      id: string;
+      kind: string;
+      path: string;
+      args: Record<string, unknown>;
+    };
+    expect(rpcMsg).toMatchObject({
+      type: "rpc_req",
+      kind: "query",
+      path: "tasks:list",
+      args: { room: "fast" },
+    });
+    ws.simulateServerMessage({
+      type: "rpc_res",
+      id: rpcMsg.id,
+      ok: true,
+      value: { via: "ws" },
+    });
+    expect(await pWsQuery).toEqual({ via: "ws" });
+    expect(httpPaths).toEqual(["tasks:list", "tasks:create"]);
+
+    // 4. HTTP-only options (e.g. subscription) stay on HTTP even when WS rpc is active
+    const metaSub = await client.queryWithMeta(anyApi.tasks.list, {}, { subscription: "sub_1" });
+    expect(metaSub.value).toEqual({ via: "http", path: "tasks:list" });
+    expect(httpPaths).toEqual(["tasks:list", "tasks:create", "tasks:list"]);
+
+    // 5. Explicit transport: "http" never uses WS even when hello advertises rpc: true
+    const httpOnly = createAndromedusClient({
+      url: "https://api.andromedus.dev",
+      project: "acme",
+      transport: "http",
+      WebSocket: MockWebSocket,
+      fetch: mockFetch,
+      lifecycle: { subscribe: () => () => {} },
+      pingIntervalMs: 0,
+    });
+    httpOnly.connect();
+    await flushMicrotasks();
+    const wsHttp = MockWebSocket.instances[1]!;
+    wsHttp.simulateOpen();
+    wsHttp.simulateServerMessage({
+      type: "hello",
+      connId: "c2",
+      project: "acme",
+      hub: "global",
+      user: null,
+      expiresAt: null,
+      rpc: true,
+    } as ServerLiveMessage);
+    expect(await httpOnly.query(anyApi.tasks.list, {})).toEqual({ via: "http", path: "tasks:list" });
+    expect(wsHttp.sentJson()).toEqual([]);
+
+    client.disconnect();
+    httpOnly.disconnect();
+  });
+});
+
+describe("Client-side query_delta reactive applier", () => {
+  test("applies upsert with desc top-N eviction, in-place update, and delete on projected rows with zero leaked internal fields", async () => {
+    resetMocks();
+    const client = createAndromedusClient({
+      url: "https://api.andromedus.dev",
+      project: "acme",
+      WebSocket: MockWebSocket,
+      lifecycle: { subscribe: () => () => {} },
+      pingIntervalMs: 0,
+    });
+
+    const snapshots: Array<Array<Record<string, unknown>>> = [];
+    const unsub = client.watchQuery(anyApi.chat.recent, { room: "alpha" }, (val) => {
+      snapshots.push(val as Array<Record<string, unknown>>);
+    });
+    await flushMicrotasks();
+    const ws = MockWebSocket.instances[0]!;
+    ws.simulateOpen();
+    await flushMicrotasks();
+
+    const subId = (ws.sentJson()[0] as { subId: string }).subId;
+
+    // 1. Initial projected query_data (note: no _id field on projected rows)
+    const row20 = { room: "alpha", seq: 20, body: "msg-20" };
+    const row19 = { room: "alpha", seq: 19, body: "msg-19" };
+    const row18 = { room: "alpha", seq: 18, body: "msg-18" };
+    ws.simulateServerMessage({
+      type: "query_data",
+      subId,
+      version: 1,
+      value: [row20, row19, row18],
+    });
+    expect(snapshots).toHaveLength(1);
+    const initialRow20Ref = snapshots[0]![0];
+    expect(initialRow20Ref).toEqual(row20);
+
+    // 2. Delta upsert inserts seq: 21 at top of desc limit-3 list and evicts seq: 18
+    ws.simulateServerMessage({
+      type: "query_delta",
+      subId,
+      version: 2,
+      order: { field: "seq", dir: "desc" },
+      limit: 3,
+      ops: [
+        {
+          op: "upsert",
+          id: "m21",
+          sortKey: 21,
+          row: { room: "alpha", seq: 21, body: "msg-21" },
+        },
+      ],
+    });
+    expect(snapshots).toHaveLength(2);
+    expect(snapshots[1]![1]).toBe(initialRow20Ref); // preserves exact object reference for untouched rows
+    expect(snapshots[1]).toEqual([
+      { room: "alpha", seq: 21, body: "msg-21" },
+      { room: "alpha", seq: 20, body: "msg-20" },
+      { room: "alpha", seq: 19, body: "msg-19" },
+    ]);
+    // Guarantee zero leaked internal fields (_id / sortKey)
+    for (const r of snapshots[1]!) {
+      expect(Object.keys(r).sort()).toEqual(["body", "room", "seq"]);
+      expect("_id" in r).toBe(false);
+      expect("sortKey" in r).toBe(false);
+    }
+
+    // 3. In-place update by id: "m21" updates row without duplicating
+    ws.simulateServerMessage({
+      type: "query_delta",
+      subId,
+      version: 3,
+      order: { field: "seq", dir: "desc" },
+      limit: 3,
+      ops: [
+        {
+          op: "upsert",
+          id: "m21",
+          sortKey: 21,
+          row: { room: "alpha", seq: 21, body: "msg-21-edited" },
+        },
+      ],
+    });
+    expect(snapshots[2]).toEqual([
+      { room: "alpha", seq: 21, body: "msg-21-edited" },
+      { room: "alpha", seq: 20, body: "msg-20" },
+      { room: "alpha", seq: 19, body: "msg-19" },
+    ]);
+
+    // 4. Delete by id: "m21" removes the row cleanly
+    ws.simulateServerMessage({
+      type: "query_delta",
+      subId,
+      version: 4,
+      order: { field: "seq", dir: "desc" },
+      limit: 3,
+      ops: [{ op: "delete", id: "m21" }],
+    });
+    expect(snapshots[3]).toEqual([
+      { room: "alpha", seq: 20, body: "msg-20" },
+      { room: "alpha", seq: 19, body: "msg-19" },
+    ]);
+
+    unsub();
+    client.disconnect();
+  });
+
+  test("handles asc ordering (with null sortKey last), _id matching, and resync fallback when delta arrives before initial snapshot", async () => {
+    resetMocks();
+    const client = createAndromedusClient({
+      url: "https://api.andromedus.dev",
+      project: "acme",
+      WebSocket: MockWebSocket,
+      lifecycle: { subscribe: () => () => {} },
+      pingIntervalMs: 0,
+    });
+
+    const snapshots: unknown[] = [];
+    const unsub = client.watchQuery(anyApi.tasks.list, { board: "b1" }, (val) => {
+      snapshots.push(val);
+    });
+    await flushMicrotasks();
+    const ws = MockWebSocket.instances[0]!;
+    ws.simulateOpen();
+    await flushMicrotasks();
+
+    const subId = (ws.sentJson()[0] as { subId: string }).subId;
+    expect(ws.sentJson()).toHaveLength(1);
+
+    // 1. Delta arrives BEFORE initial query_data -> triggers query_subscribe resync, no onUpdate
+    ws.simulateServerMessage({
+      type: "query_delta",
+      subId,
+      version: 2,
+      order: { field: "rank", dir: "asc" },
+      ops: [{ op: "upsert", id: "t1", sortKey: 1, row: { _id: "t1", rank: 1 } }],
+    });
+    expect(snapshots).toHaveLength(0);
+    expect(ws.sentJson()).toEqual([
+      { type: "query_subscribe", subId, path: "tasks:list", args: { board: "b1" } },
+      { type: "query_subscribe", subId, path: "tasks:list", args: { board: "b1" } },
+    ]);
+
+    // 2. Initial query_data with _id fields arrives
+    ws.simulateServerMessage({
+      type: "query_data",
+      subId,
+      version: 3,
+      value: [
+        { _id: "t2", rank: 20, title: "Second" },
+        { _id: "t3", rank: null, title: "Unranked" },
+      ],
+    });
+
+    // 3. Delta with asc ordering: inserts rank 5 first, updates t2 in-place via _id match, keeps null last
+    ws.simulateServerMessage({
+      type: "query_delta",
+      subId,
+      version: 4,
+      order: { field: "rank", dir: "asc" },
+      ops: [
+        { op: "upsert", id: "t1", sortKey: 5, row: { _id: "t1", rank: 5, title: "First" } },
+        { op: "upsert", id: "t2", sortKey: 10, row: { _id: "t2", rank: 10, title: "Second Updated" } },
+      ],
+    });
+    expect(snapshots[1]).toEqual([
+      { _id: "t1", rank: 5, title: "First" },
+      { _id: "t2", rank: 10, title: "Second Updated" },
+      { _id: "t3", rank: null, title: "Unranked" },
+    ]);
+
+    // 4. Delete t2 via _id match
+    ws.simulateServerMessage({
+      type: "query_delta",
+      subId,
+      version: 5,
+      order: { field: "rank", dir: "asc" },
+      ops: [{ op: "delete", id: "t2" }],
+    });
+    expect(snapshots[2]).toEqual([
+      { _id: "t1", rank: 5, title: "First" },
+      { _id: "t3", rank: null, title: "Unranked" },
+    ]);
+
+    unsub();
+    client.disconnect();
+  });
+});

@@ -877,3 +877,286 @@ describe("Phase 4: Schema compatibility validation, search/vector DDL, vector si
     );
   });
 });
+
+describe("Clustered WITHOUT ROWID tables and partitionBy sharding metadata", () => {
+  test("compiles WITHOUT ROWID DDL, skips redundant prefix indexes, honors idIndex, and executes cleanly on SQLite", () => {
+    const snap: SchemaSnapshot = {
+      version: 1,
+      tables: [
+        {
+          name: "messages",
+          columns: [
+            { name: "room", sqlType: "TEXT", optional: false, nullable: false },
+            { name: "seq", sqlType: "INTEGER", optional: false, nullable: false },
+            { name: "author", sqlType: "TEXT", optional: false, nullable: false },
+            { name: "body", sqlType: "TEXT", optional: false, nullable: false },
+          ],
+          indexes: [
+            { name: "by_room", fields: ["room"] },
+            { name: "by_room_seq", fields: ["room", "seq"] },
+            { name: "uniq_room_seq", fields: ["room", "seq"], unique: true },
+            { name: "by_author", fields: ["author"] },
+          ],
+          clustered: { fields: ["room", "seq"] },
+          partitionBy: "room",
+        },
+        {
+          name: "events",
+          columns: [
+            { name: "orgId", sqlType: "TEXT", optional: false, nullable: false },
+            { name: "ts", sqlType: "INTEGER", optional: false, nullable: false },
+            { name: "payload", sqlType: "JSON", optional: false, nullable: false },
+          ],
+          indexes: [
+            { name: "by_org_ts", fields: ["orgId", "ts"] },
+            { name: "by_org", fields: ["orgId"] },
+          ],
+          clustered: { fields: ["orgId", "ts"], idIndex: false },
+          partitionBy: "orgId",
+        },
+        {
+          name: "direct_id",
+          columns: [{ name: "val", sqlType: "TEXT", optional: false, nullable: false }],
+          indexes: [],
+          clustered: { fields: ["_id"] },
+        },
+      ],
+    };
+
+    const diff = diffAndCompileSqliteSchema(null, snap);
+    expect(diff.warnings).toEqual([]);
+    expect(diff.destructiveChanges).toEqual([]);
+    expect(diff.statements).toEqual([
+      `CREATE TABLE IF NOT EXISTS "messages" ("_id" TEXT NOT NULL, "_creationTime" REAL NOT NULL, "room" TEXT NOT NULL, "seq" INTEGER NOT NULL, "author" TEXT NOT NULL, "body" TEXT NOT NULL, PRIMARY KEY ("room", "seq", "_id")) WITHOUT ROWID`,
+      `CREATE UNIQUE INDEX IF NOT EXISTS "idx_messages__id" ON "messages" ("_id")`,
+      `CREATE UNIQUE INDEX IF NOT EXISTS "idx_messages_uniq_room_seq" ON "messages" ("room", "seq")`,
+      `CREATE INDEX IF NOT EXISTS "idx_messages_by_author" ON "messages" ("author")`,
+      `CREATE TABLE IF NOT EXISTS "events" ("_id" TEXT NOT NULL, "_creationTime" REAL NOT NULL, "orgId" TEXT NOT NULL, "ts" INTEGER NOT NULL, "payload" TEXT NOT NULL, PRIMARY KEY ("orgId", "ts", "_id")) WITHOUT ROWID`,
+      `CREATE TABLE IF NOT EXISTS "direct_id" ("_id" TEXT NOT NULL, "_creationTime" REAL NOT NULL, "val" TEXT NOT NULL, PRIMARY KEY ("_id")) WITHOUT ROWID`,
+    ]);
+
+    // Execute all DDL against real SQLite and verify physical query plans and indexes
+    const db = new Database(":memory:");
+    for (const stmt of diff.statements) db.exec(stmt);
+
+    // events (idIndex: false) has ZERO secondary indexes — only the clustered PRIMARY KEY B-tree
+    const eventIndexes = db.query(`PRAGMA index_list("events")`).all() as Array<{ name: string; origin: string }>;
+    expect(eventIndexes.filter((idx) => idx.origin === "c")).toEqual([]);
+
+    // messages has idx_messages__id, idx_messages_uniq_room_seq, idx_messages_by_author (no by_room or by_room_seq)
+    const msgIndexes = db.query(`PRAGMA index_list("messages")`).all() as Array<{ name: string; origin: string }>;
+    expect(msgIndexes.filter((idx) => idx.origin === "c").map((i) => i.name).sort()).toEqual([
+      "idx_messages__id",
+      "idx_messages_by_author",
+      "idx_messages_uniq_room_seq",
+    ]);
+
+    db.query(`INSERT INTO "messages" ("_id", "_creationTime", "room", "seq", "author", "body") VALUES (?, ?, ?, ?, ?, ?)`).run(
+      "m1",
+      100,
+      "general",
+      1,
+      "alice",
+      "hello",
+    );
+    db.query(`INSERT INTO "messages" ("_id", "_creationTime", "room", "seq", "author", "body") VALUES (?, ?, ?, ?, ?, ?)`).run(
+      "m2",
+      101,
+      "general",
+      2,
+      "bob",
+      "world",
+    );
+
+    // Range scan by (room, seq) uses the clustered PRIMARY KEY directly
+    const rangePlan = db
+      .query(`EXPLAIN QUERY PLAN SELECT * FROM "messages" WHERE "room" = ? AND "seq" > ? ORDER BY "seq" ASC`)
+      .all("general", 0) as Array<{ detail: string }>;
+    expect(rangePlan.some((p) => p.detail.includes("USING PRIMARY KEY"))).toBe(true);
+
+    // Point lookup by _id uses the unique _id secondary index
+    const idPlan = db
+      .query(`EXPLAIN QUERY PLAN SELECT * FROM "messages" WHERE "_id" = ?`)
+      .all("m1") as Array<{ detail: string }>;
+    expect(idPlan.some((p) => p.detail.includes("idx_messages__id"))).toBe(true);
+
+    // Forward migration: add column, add prefix index (skipped), add non-prefix index (emitted)
+    const v2: SchemaSnapshot = {
+      version: 2,
+      tables: [
+        {
+          ...snap.tables[0]!,
+          columns: [
+            ...snap.tables[0]!.columns,
+            { name: "edited", sqlType: "BOOLEAN", optional: true, nullable: false },
+          ],
+          indexes: [
+            ...snap.tables[0]!.indexes,
+            { name: "by_room_prefix_again", fields: ["room"] },
+            { name: "by_creation", fields: ["_creationTime"] },
+          ],
+        },
+        snap.tables[1]!,
+        snap.tables[2]!,
+      ],
+    };
+    const diff2 = diffAndCompileSqliteSchema(snap, v2);
+    expect(diff2.destructiveChanges).toEqual([]);
+    expect(diff2.statements).toEqual([
+      `ALTER TABLE "messages" ADD COLUMN "edited" INTEGER`,
+      `CREATE INDEX IF NOT EXISTS "idx_messages_by_creation" ON "messages" ("_creationTime")`,
+    ]);
+    for (const stmt of diff2.statements) db.exec(stmt);
+  });
+
+  test("normalizes SDK record-map snapshots with clustered/partitionBy and rejects invalid specs", () => {
+    // Record-map snapshot with empty searchIndexes: [] (as emitted by SDK toSnapshot()) succeeds
+    const normalized = normalizeSchemaSnapshot({
+      version: 1,
+      tables: {
+        messages: {
+          name: "messages",
+          columns: [
+            { name: "room", sqlType: "TEXT", optional: false, nullable: false },
+            { name: "seq", sqlType: "INTEGER", optional: false, nullable: false },
+          ],
+          indexes: [{ name: "by_room_seq", fields: ["room", "seq"], unique: false }],
+          searchIndexes: [],
+          vectorIndexes: [],
+          clustered: { fields: ["ROOM", "seq"], idIndex: false },
+          partitionBy: "ROOM",
+        },
+      },
+    });
+    expect(normalized.tables[0]!.clustered).toEqual({
+      fields: ["room", "seq"],
+      idIndex: false,
+    });
+    expect(normalized.tables[0]!.partitionBy).toBe("room");
+
+    // Rejects invalid clustered specs
+    const baseCols = [
+      { name: "room", sqlType: "TEXT" as const, optional: false, nullable: false },
+      { name: "opt", sqlType: "TEXT" as const, optional: true, nullable: false },
+      { name: "nil", sqlType: "TEXT" as const, optional: false, nullable: true },
+      { name: "meta", sqlType: "JSON" as const, optional: false, nullable: false },
+    ];
+    for (const badTable of [
+      { name: "t", columns: baseCols, indexes: [], clustered: { fields: [] } },
+      { name: "t", columns: baseCols, indexes: [], clustered: { fields: ["missing"] } },
+      { name: "t", columns: baseCols, indexes: [], clustered: { fields: ["room", "room"] } },
+      { name: "t", columns: baseCols, indexes: [], clustered: { fields: ["opt"] } },
+      { name: "t", columns: baseCols, indexes: [], clustered: { fields: ["nil"] } },
+      { name: "t", columns: baseCols, indexes: [], clustered: { fields: ["meta"] } },
+      { name: "t", columns: baseCols, indexes: [], clustered: { fields: ["room"], idIndex: "yes" } },
+      {
+        name: "t",
+        columns: baseCols,
+        indexes: [],
+        searchIndexes: [{ name: "s", searchField: "room" }],
+        clustered: { fields: ["room"] },
+      },
+      // Invalid partitionBy specs
+      { name: "t", columns: baseCols, indexes: [], partitionBy: "" },
+      { name: "t", columns: baseCols, indexes: [], partitionBy: "missing" },
+      { name: "t", columns: baseCols, indexes: [], partitionBy: "opt" },
+      { name: "t", columns: baseCols, indexes: [], partitionBy: "nil" },
+      { name: "t", columns: baseCols, indexes: [], partitionBy: "meta" },
+      { name: "t", columns: baseCols, indexes: [], partitionBy: "_id" },
+    ]) {
+      expectLiveError(
+        () => validateSchemaSnapshot({ version: 1, tables: [badTable] }),
+        "invalid",
+      );
+    }
+
+    // buildFtsStatementsForTable rejects clustered table with searchIndexes
+    expectLiveError(
+      () =>
+        buildFtsStatementsForTable({
+          name: "t",
+          columns: [{ name: "body", sqlType: "TEXT", optional: false, nullable: false }],
+          indexes: [],
+          searchIndexes: [{ name: "s", searchField: "body" }],
+          clustered: { fields: ["body"] },
+        }),
+      "invalid",
+    );
+  });
+
+  test("marks clustered and partitionBy changes as breaking compatibility issues", () => {
+    const v1: SchemaSnapshot = {
+      version: 1,
+      tables: [
+        {
+          name: "messages",
+          columns: [
+            { name: "room", sqlType: "TEXT", optional: false, nullable: false },
+            { name: "seq", sqlType: "INTEGER", optional: false, nullable: false },
+            { name: "tenantId", sqlType: "TEXT", optional: false, nullable: false },
+          ],
+          indexes: [],
+          clustered: { fields: ["room", "seq"] }, // idIndex omitted -> defaults to true
+          partitionBy: "room",
+        },
+      ],
+    };
+
+    // Omitted idIndex vs explicit idIndex: true is identical -> safe
+    const v1Same: SchemaSnapshot = {
+      version: 2,
+      tables: [
+        {
+          ...v1.tables[0]!,
+          clustered: { fields: ["room", "seq"], idIndex: true },
+          partitionBy: "room",
+        },
+      ],
+    };
+    const sameReport = validateSchemaCompatibility(v1, v1Same);
+    expect(sameReport.level).toBe("safe");
+    expect(sameReport.safe).toBe(true);
+    expect(sameReport.issues).toEqual([]);
+
+    // Changing clustered idIndex or fields, or changing partitionBy -> breaking
+    const v2Breaking: SchemaSnapshot = {
+      version: 2,
+      tables: [
+        {
+          ...v1.tables[0]!,
+          clustered: { fields: ["room", "seq"], idIndex: false },
+          partitionBy: "tenantId",
+        },
+      ],
+    };
+    const breakReport = validateSchemaCompatibility(v1, v2Breaking);
+    expect(breakReport.level).toBe("breaking");
+    expect(breakReport.safe).toBe(false);
+    expect(breakReport.issues.map((i) => i.code).sort()).toEqual([
+      "clustered_changed",
+      "partition_changed",
+    ]);
+
+    const breakDiff = diffAndCompileSqliteSchema(v1, v2Breaking);
+    expect(breakDiff.destructiveChanges).toHaveLength(2);
+    expect(breakDiff.statements).toEqual([]);
+
+    // Removing clustered or partitionBy -> breaking
+    const v2Removed: SchemaSnapshot = {
+      version: 2,
+      tables: [
+        {
+          name: "messages",
+          columns: v1.tables[0]!.columns,
+          indexes: [],
+        },
+      ],
+    };
+    const removedReport = validateSchemaCompatibility(v1, v2Removed);
+    expect(removedReport.level).toBe("breaking");
+    expect(removedReport.issues.map((i) => i.code).sort()).toEqual([
+      "clustered_changed",
+      "partition_changed",
+    ]);
+  });
+});

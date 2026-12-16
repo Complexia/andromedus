@@ -29,12 +29,15 @@ import {
   createIndexRangeBuilder,
   createSearchQueryBuilder,
   getFunctionPath, readSnapshot,
+  isAppError,
   isCronRegistry,
   isHttpRouter,
   isRegisteredFunction,
   isRegisteredQueue,
   isRegisteredWorkflow,
   type ActionCtx,
+  type AggregateResult,
+  type AggregateSpec,
   type CronJobSpec,
   type CronRegistry,
   type CronScheduleSpec,
@@ -1478,6 +1481,89 @@ function createTableQueryBuilder<TDoc extends Record<string, unknown>>(
       return total;
     },
 
+    async aggregate(spec: AggregateSpec<TDoc>): Promise<AggregateResult> {
+      readTables.add(table);
+      if (!spec || typeof spec !== "object" || Array.isArray(spec)) {
+        throw new AndromedusError("invalid", "Expected an aggregate spec.");
+      }
+      const allowedKeys = new Set(["count", "sum", "avg", "min", "max"]);
+      for (const k of Object.keys(spec)) {
+        if (!allowedKeys.has(k)) {
+          throw new AndromedusError("invalid", `Invalid aggregate operation: ${k}`);
+        }
+      }
+      const rows = initialPlan.search
+        ? (executeSearchPlan().items as Record<string, unknown>[])
+        : (storage.appQuery(table, initialPlan).items as Record<string, unknown>[]);
+      const out: AggregateResult = {};
+      let hasOp = false;
+      if (spec.count !== undefined) {
+        if (spec.count !== true) throw new AndromedusError("invalid", "Invalid count aggregate.");
+        hasOp = true;
+        out.count = rows.length;
+      }
+      if (spec.sum !== undefined) {
+        if (typeof spec.sum !== "string" || !spec.sum) throw new AndromedusError("invalid", "Invalid sum field.");
+        hasOp = true;
+        let total = 0;
+        let cnt = 0;
+        for (const row of rows) {
+          const val = row[spec.sum];
+          if (typeof val === "number" && Number.isFinite(val)) {
+            total += val;
+            cnt++;
+          }
+        }
+        out.sum = cnt > 0 ? total : null;
+      }
+      if (spec.avg !== undefined) {
+        if (typeof spec.avg !== "string" || !spec.avg) throw new AndromedusError("invalid", "Invalid avg field.");
+        hasOp = true;
+        let total = 0;
+        let cnt = 0;
+        for (const row of rows) {
+          const val = row[spec.avg];
+          if (typeof val === "number" && Number.isFinite(val)) {
+            total += val;
+            cnt++;
+          }
+        }
+        out.avg = cnt > 0 ? total / cnt : null;
+      }
+      if (spec.min !== undefined) {
+        if (typeof spec.min !== "string" || !spec.min) throw new AndromedusError("invalid", "Invalid min field.");
+        hasOp = true;
+        let best: number | string | null = null;
+        for (const row of rows) {
+          const val = row[spec.min];
+          if (typeof val === "number" || typeof val === "string") {
+            if (best === null || val < best) best = val;
+          }
+        }
+        out.min = best;
+      }
+      if (spec.max !== undefined) {
+        if (typeof spec.max !== "string" || !spec.max) throw new AndromedusError("invalid", "Invalid max field.");
+        hasOp = true;
+        let best: number | string | null = null;
+        for (const row of rows) {
+          const val = row[spec.max];
+          if (typeof val === "number" || typeof val === "string") {
+            if (best === null || val > best) best = val;
+          }
+        }
+        out.max = best;
+      }
+      if (!hasOp) throw new AndromedusError("invalid", "Aggregate requires at least one operation.");
+      if (recordedReads) {
+        recordedReads.push({
+          dependency: initialPlan.search ? { kind: "raw", tables: [table] } : buildScanDependency("count"),
+          resultRef: out,
+        });
+      }
+      return out;
+    },
+
     async paginate(opts: PaginateOptions): Promise<PaginateResult<TDoc>> {
       readTables.add(table);
       const cursor = opts.cursor ?? null;
@@ -2399,7 +2485,7 @@ export class BackendRuntime {
         durationMs,
         ok: false,
         error: err instanceof Error ? err.message : String(err),
-        errorCode: err instanceof AndromedusError ? err.code : "internal",
+        errorCode: err instanceof AndromedusError || isAppError(err) ? err.code : "internal",
         tables: [...readTables].sort(),
       });
       throw err;
@@ -2553,7 +2639,7 @@ export class BackendRuntime {
         durationMs,
         ok: false,
         error: err instanceof Error ? err.message : String(err),
-        errorCode: err instanceof AndromedusError ? err.code : "internal",
+        errorCode: err instanceof AndromedusError || isAppError(err) ? err.code : "internal",
         tables: [...writtenTables].sort(),
       });
       throw err;
@@ -2598,7 +2684,7 @@ export class BackendRuntime {
         durationMs,
         ok: false,
         error: err instanceof Error ? err.message : String(err),
-        errorCode: err instanceof AndromedusError ? err.code : "internal",
+        errorCode: err instanceof AndromedusError || isAppError(err) ? err.code : "internal",
       });
       throw err;
     }
@@ -2727,7 +2813,7 @@ export class BackendRuntime {
           durationMs: Date.now() - start,
           ok: false,
           error: err instanceof Error ? err.message : String(err),
-          errorCode: err instanceof AndromedusError ? err.code : "internal",
+          errorCode: err instanceof AndromedusError || isAppError(err) ? err.code : "internal",
         });
       }
     }
@@ -2763,7 +2849,7 @@ export class BackendRuntime {
         durationMs: Date.now() - start,
         ok: false,
         error: err instanceof Error ? err.message : String(err),
-        errorCode: err instanceof AndromedusError ? err.code : "internal",
+        errorCode: err instanceof AndromedusError || isAppError(err) ? err.code : "internal",
       });
       throw err;
     }
@@ -2803,7 +2889,7 @@ export class BackendRuntime {
         durationMs: Date.now() - start,
         ok: false,
         error: err instanceof Error ? err.message : String(err),
-        errorCode: err instanceof AndromedusError ? err.code : "internal",
+        errorCode: err instanceof AndromedusError || isAppError(err) ? err.code : "internal",
       });
       throw err;
     }
@@ -3093,7 +3179,7 @@ export class BackendRuntime {
         durationMs: Date.now() - start,
         ok: false,
         error: err instanceof Error ? err.message : String(err),
-        errorCode: err instanceof AndromedusError ? err.code : "internal",
+        errorCode: err instanceof AndromedusError || isAppError(err) ? err.code : "internal",
       });
       throw err;
     }

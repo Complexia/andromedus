@@ -1,23 +1,33 @@
 // Full zero-account local Andromedus HTTP + WebSocket dev server (`andromedus dev`).
 // Implements the exact `api.andromedus.dev` wire protocol using zero runtime dependencies.
 
-import { createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server as HttpServer, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
-import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, posix, resolve, sep } from "node:path";
 import type { Duplex } from "node:stream";
+import { pathToFileURL } from "node:url";
 import { resolveFunctionsDir, runCodegen } from "./codegen.js";
 import {
   createBackendRuntime,
   queryPrincipal,
   ingestCdcChanges,
+  stageAndLoadFunctions,
   validateRowChanges,
   type BackendLiveBridge,
   type BackendLogsFilter,
   type BackendReloadInfo,
   type BackendRuntime,
+  type InMemoryBackendRegistration,
+  type StageAndLoadResult,
 } from "./dev-functions.js";
+import {
+  isCronRegistry,
+  isHttpRouter,
+  type CronRegistry,
+  type HttpRouter,
+} from "./functions.js";
 import {
   ReactivityEngine,
   ROW_DIFF_EVENT,
@@ -45,7 +55,7 @@ import {
   rejectWebSocketUpgrade,
   upgradeWebSocket,
 } from "./dev-ws.js";
-import type { SchemaSnapshot } from "./schema.js";
+import { isSchemaDefinition, type SchemaDefinition, type SchemaSnapshot } from "./schema.js";
 import { signWebhookPayload, type FetchLike } from "./server.js";
 import {
   DurangoLiveError,
@@ -166,6 +176,8 @@ export interface LocalDevServerOptions {
   moduleAliases?: Record<string, string>;
 }
 
+export type DevStartupCacheStatus = "memory" | "disk" | "miss";
+
 export interface LocalDevServer {
   readonly url: string;
   readonly wsUrl: string;
@@ -178,6 +190,8 @@ export interface LocalDevServer {
   readonly server: HttpServer | null;
   /** Loaded Phase 2 local backend function runtime, or `null` if no functions directory was detected. */
   readonly backend: BackendRuntime | null;
+  /** Startup function-loading cache status (`"memory"`, `"disk"`, or `"miss"`) when functions were loaded. */
+  readonly startupCacheStatus?: DevStartupCacheStatus;
   /** Execute any due scheduled jobs and webhook-backed queue messages immediately. */
   runDueWork(): Promise<{ jobsRan: number; queuesRan: number }>;
   /** Gracefully close all WebSockets, background timers, HTTP server, and local storage. */
@@ -1019,6 +1033,393 @@ function listenWithFallback(
   });
 }
 
+// ---------------------------------------------------------------------------
+// Incremental content-hash startup cache for fast local dev restarts
+// ---------------------------------------------------------------------------
+
+const DEV_STARTUP_CACHE_VERSION = 1;
+const DEV_STARTUP_CACHE_DIR_NAME = ".dev-cache";
+const DEV_STARTUP_CACHE_FILE_NAME = "startup-cache.json";
+const DEV_STARTUP_MEMORY_CACHE_MAX = 64;
+const DEV_FINGERPRINT_EXTS = [".ts", ".tsx", ".js", ".mjs", ".json"] as const;
+const DEV_SOURCE_EXTS = [".ts", ".tsx", ".js", ".mjs"] as const;
+
+interface FunctionsDirFingerprint {
+  contentHash: string;
+  fileListHash: string;
+  aliasesKey: string;
+  hasGeneratedFiles: boolean;
+}
+
+interface CachedMemoryStartupEntry {
+  contentHash: string;
+  fileListHash: string;
+  registration: InMemoryBackendRegistration;
+}
+
+interface PersistedDevStartupCache {
+  version: number;
+  functionsDir: string;
+  aliasesKey: string;
+  contentHash: string;
+  fileListHash: string;
+  schemaStagedRel: string | null;
+  httpStagedRel: string | null;
+  cronsStagedRel: string | null;
+  modules: Array<{ modulePath: string; stagedRel: string }>;
+  createdAt: number;
+}
+
+const devStartupMemoryCache = new Map<string, CachedMemoryStartupEntry>();
+let nextStartupStageRevision = 0;
+
+/**
+ * Clear the in-memory local dev function startup cache (optionally scoped to one functions directory).
+ */
+export function clearDevStartupCache(functionsDir?: string): void {
+  if (!functionsDir) {
+    devStartupMemoryCache.clear();
+    return;
+  }
+  const resolved = resolve(functionsDir);
+  const prefix = `${resolved}\0`;
+  for (const key of devStartupMemoryCache.keys()) {
+    if (key.startsWith(prefix)) {
+      devStartupMemoryCache.delete(key);
+    }
+  }
+}
+
+function setDevStartupMemoryCache(key: string, entry: CachedMemoryStartupEntry): void {
+  if (devStartupMemoryCache.has(key)) {
+    devStartupMemoryCache.delete(key);
+  } else if (devStartupMemoryCache.size >= DEV_STARTUP_MEMORY_CACHE_MAX) {
+    const oldest = devStartupMemoryCache.keys().next().value;
+    if (oldest !== undefined) devStartupMemoryCache.delete(oldest);
+  }
+  devStartupMemoryCache.set(key, entry);
+}
+
+function stripDevSourceExt(relPosix: string): string {
+  for (const ext of DEV_SOURCE_EXTS) {
+    if (relPosix.endsWith(ext)) return relPosix.slice(0, -ext.length);
+  }
+  return relPosix;
+}
+
+function computeFunctionsDirFingerprint(
+  functionsDir: string,
+  cwd: string,
+  moduleAliases?: Record<string, string>,
+): FunctionsDirFingerprint {
+  const root = resolve(functionsDir);
+  const aliasesKey = moduleAliases
+    ? JSON.stringify(
+        Object.keys(moduleAliases)
+          .sort()
+          .map((k) => [k, moduleAliases[k]]),
+      )
+    : "";
+
+  const bunVersion = (globalThis as { Bun?: { version?: string } }).Bun?.version;
+  const runtimeTag = bunVersion ? `bun:${bunVersion}` : `node:${process.versions.node}`;
+
+  const contentHasher = createHash("sha256");
+  const fileListHasher = createHash("sha256");
+  contentHasher.update(`v=${DEV_STARTUP_CACHE_VERSION}\0sdk=${import.meta.url}\0rt=${runtimeTag}\0aliases=${aliasesKey}\0`);
+
+  const pkgPath = join(cwd, "package.json");
+  if (existsSync(pkgPath)) {
+    try {
+      const st = statSync(pkgPath);
+      contentHasher.update(`pkg=${st.size}:${st.mtimeMs}\0`);
+    } catch {
+      // Ignore stat errors
+    }
+  }
+
+  const walk = (absDir: string, relPrefix: string) => {
+    const entries = readdirSync(absDir, { withFileTypes: true }).sort((a, b) =>
+      a.name < b.name ? -1 : a.name > b.name ? 1 : 0,
+    );
+    for (const entry of entries) {
+      if (entry.name.startsWith(".")) continue;
+      if (entry.isDirectory()) {
+        if (entry.name === "node_modules" || entry.name === "_generated") continue;
+        const nextRel = relPrefix ? posix.join(relPrefix, entry.name) : entry.name;
+        walk(join(absDir, entry.name), nextRel);
+        continue;
+      }
+      if (!entry.isFile()) continue;
+      if (
+        entry.name.endsWith(".d.ts") ||
+        entry.name.endsWith(".d.mts") ||
+        /\.test\.[^.]+$/i.test(entry.name) ||
+        /\.spec\.[^.]+$/i.test(entry.name)
+      ) {
+        continue;
+      }
+      if (!DEV_FINGERPRINT_EXTS.some((ext) => entry.name.endsWith(ext))) continue;
+      const relPosix = relPrefix ? posix.join(relPrefix, entry.name) : entry.name;
+      const absPath = join(absDir, entry.name);
+      const st = statSync(absPath);
+      const bytes = readFileSync(absPath);
+      const fileSha = createHash("sha256").update(bytes).digest("hex");
+      contentHasher.update(`${relPosix}\0${st.size}\0${fileSha}\n`);
+      fileListHasher.update(`${relPosix}\n`);
+    }
+  };
+
+  if (existsSync(root)) {
+    walk(root, "");
+  }
+
+  const genDir = join(root, "_generated");
+  const hasGeneratedFiles =
+    existsSync(join(genDir, "api.ts")) &&
+    existsSync(join(genDir, "dataModel.ts")) &&
+    existsSync(join(genDir, "server.ts"));
+
+  return {
+    contentHash: contentHasher.digest("hex"),
+    fileListHash: fileListHasher.digest("hex"),
+    aliasesKey,
+    hasGeneratedFiles,
+  };
+}
+
+function buildInMemoryRegistrationFromLoaded(loaded: StageAndLoadResult): InMemoryBackendRegistration {
+  const modules: Record<string, Record<string, unknown>> = {};
+  const assignExport = (fnPath: string, value: unknown) => {
+    const colonIdx = fnPath.lastIndexOf(":");
+    if (colonIdx <= 0) return;
+    const modulePath = fnPath.slice(0, colonIdx);
+    const exportName = fnPath.slice(colonIdx + 1);
+    let mod = modules[modulePath];
+    if (!mod) {
+      mod = {};
+      modules[modulePath] = mod;
+    }
+    mod[exportName] = value;
+  };
+  for (const [fnPath, fn] of loaded.functions) {
+    assignExport(fnPath, fn);
+  }
+  for (const q of loaded.queues.values()) {
+    assignExport(q.path, q.def);
+  }
+  for (const w of loaded.workflows.values()) {
+    assignExport(w.path, w.def);
+  }
+  return {
+    ...(loaded.schema ? { schema: loaded.schema } : {}),
+    ...(loaded.httpRouter ? { http: loaded.httpRouter } : {}),
+    ...(loaded.cronRegistry ? { crons: loaded.cronRegistry } : {}),
+    modules,
+  };
+}
+
+function shouldUseDiskStartupCache(cwd: string, resolvedFnDir: string, rawDbPath: string): boolean {
+  if (rawDbPath !== ":memory:") return true;
+  return resolvedFnDir === cwd || resolvedFnDir.startsWith(cwd + sep);
+}
+
+function readPersistedStartupCache(cacheRoot: string): PersistedDevStartupCache | null {
+  const metaPath = join(cacheRoot, DEV_STARTUP_CACHE_FILE_NAME);
+  if (!existsSync(metaPath)) return null;
+  try {
+    const parsed = JSON.parse(readFileSync(metaPath, "utf8")) as PersistedDevStartupCache;
+    if (
+      !parsed ||
+      typeof parsed !== "object" ||
+      parsed.version !== DEV_STARTUP_CACHE_VERSION ||
+      typeof parsed.contentHash !== "string" ||
+      typeof parsed.functionsDir !== "string" ||
+      !Array.isArray(parsed.modules)
+    ) {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function resolveStagedRelForSource(revDir: string, relPosix: string | null): string | null {
+  if (!relPosix) return null;
+  const base = stripDevSourceExt(relPosix);
+  for (const ext of [".mjs", ".ts", ".js"] as const) {
+    const candidate = `${base}${ext}`;
+    if (existsSync(join(revDir, ...candidate.split("/")))) {
+      return candidate;
+    }
+  }
+  return null;
+}
+
+function copyStagedDirToCache(srcRevDir: string, dstStagedDir: string): void {
+  const srcUrl = pathToFileURL(srcRevDir).href;
+  const dstUrl = pathToFileURL(dstStagedDir).href;
+  mkdirSync(dstStagedDir, { recursive: true });
+
+  const copyWalk = (srcDir: string, dstDir: string) => {
+    const entries = readdirSync(srcDir, { withFileTypes: true });
+    for (const entry of entries) {
+      const srcPath = join(srcDir, entry.name);
+      const dstPath = join(dstDir, entry.name);
+      if (entry.isDirectory()) {
+        mkdirSync(dstPath, { recursive: true });
+        copyWalk(srcPath, dstPath);
+      } else if (entry.isFile()) {
+        if (entry.name.endsWith(".mjs") || entry.name.endsWith(".js") || entry.name.endsWith(".ts")) {
+          const text = readFileSync(srcPath, "utf8");
+          const rewritten = text.includes(srcUrl) ? text.split(srcUrl).join(dstUrl) : text;
+          writeFileSync(dstPath, rewritten, "utf8");
+        } else {
+          writeFileSync(dstPath, readFileSync(srcPath));
+        }
+      }
+    }
+  };
+
+  copyWalk(srcRevDir, dstStagedDir);
+}
+
+function persistStartupCache(
+  cwd: string,
+  cacheRoot: string,
+  resolvedFnDir: string,
+  fingerprint: FunctionsDirFingerprint,
+  loaded: StageAndLoadResult,
+): void {
+  try {
+    ensureAndromedusGitignore(cwd);
+    const stagedRoot = join(cacheRoot, "staged");
+    const stagedDir = join(stagedRoot, fingerprint.contentHash);
+    mkdirSync(stagedRoot, { recursive: true });
+    const pkgPath = join(cacheRoot, "package.json");
+    if (!existsSync(pkgPath)) {
+      writeFileSync(pkgPath, '{"type":"module"}\n', "utf8");
+    }
+
+    copyStagedDirToCache(loaded.revDir, stagedDir);
+
+    const schemaStagedRel = resolveStagedRelForSource(stagedDir, loaded.discovered.schemaFile);
+    const httpStagedRel = resolveStagedRelForSource(stagedDir, loaded.discovered.httpFile);
+    const cronsStagedRel = resolveStagedRelForSource(stagedDir, loaded.discovered.cronsFile);
+    const modules: Array<{ modulePath: string; stagedRel: string }> = [];
+    for (const mod of loaded.discovered.modules) {
+      const stagedRel = resolveStagedRelForSource(stagedDir, mod.relPath);
+      if (!stagedRel) return;
+      modules.push({ modulePath: mod.modulePath, stagedRel });
+    }
+
+    const meta: PersistedDevStartupCache = {
+      version: DEV_STARTUP_CACHE_VERSION,
+      functionsDir: resolvedFnDir,
+      aliasesKey: fingerprint.aliasesKey,
+      contentHash: fingerprint.contentHash,
+      fileListHash: fingerprint.fileListHash,
+      schemaStagedRel,
+      httpStagedRel,
+      cronsStagedRel,
+      modules,
+      createdAt: Date.now(),
+    };
+    writeFileSync(join(cacheRoot, DEV_STARTUP_CACHE_FILE_NAME), `${JSON.stringify(meta, null, 2)}\n`, "utf8");
+
+    // Prune older staged hash directories so `.dev-cache/staged` stays bounded
+    for (const entry of readdirSync(stagedRoot, { withFileTypes: true })) {
+      if (entry.isDirectory() && entry.name !== fingerprint.contentHash) {
+        try {
+          rmSync(join(stagedRoot, entry.name), { recursive: true, force: true });
+        } catch {
+          // Ignore cleanup errors
+        }
+      }
+    }
+  } catch {
+    // Disk cache persistence is best-effort
+  }
+}
+
+async function tryLoadFromDiskStartupCache(
+  cacheRoot: string,
+  resolvedFnDir: string,
+  fingerprint: FunctionsDirFingerprint,
+): Promise<InMemoryBackendRegistration | null> {
+  if (!fingerprint.hasGeneratedFiles) return null;
+  const meta = readPersistedStartupCache(cacheRoot);
+  if (
+    !meta ||
+    meta.functionsDir !== resolvedFnDir ||
+    meta.aliasesKey !== fingerprint.aliasesKey ||
+    meta.contentHash !== fingerprint.contentHash
+  ) {
+    return null;
+  }
+
+  const stagedDir = join(cacheRoot, "staged", meta.contentHash);
+  if (!existsSync(stagedDir)) return null;
+
+  const absFor = (rel: string): string => join(stagedDir, ...rel.split("/"));
+  if (meta.schemaStagedRel && !existsSync(absFor(meta.schemaStagedRel))) return null;
+  if (meta.httpStagedRel && !existsSync(absFor(meta.httpStagedRel))) return null;
+  if (meta.cronsStagedRel && !existsSync(absFor(meta.cronsStagedRel))) return null;
+  for (const mod of meta.modules) {
+    if (!existsSync(absFor(mod.stagedRel))) return null;
+  }
+
+  try {
+    const importStaged = async (rel: string): Promise<Record<string, unknown>> =>
+      (await import(pathToFileURL(absFor(rel)).href)) as Record<string, unknown>;
+
+    const [schemaMod, httpMod, cronsMod, loadedMods] = await Promise.all([
+      meta.schemaStagedRel ? importStaged(meta.schemaStagedRel) : Promise.resolve(null),
+      meta.httpStagedRel ? importStaged(meta.httpStagedRel) : Promise.resolve(null),
+      meta.cronsStagedRel ? importStaged(meta.cronsStagedRel) : Promise.resolve(null),
+      Promise.all(
+        meta.modules.map(async (m) => ({
+          modulePath: m.modulePath,
+          mod: await importStaged(m.stagedRel),
+        })),
+      ),
+    ]);
+
+    let schema: SchemaDefinition<any> | undefined;
+    if (schemaMod) {
+      if (!isSchemaDefinition(schemaMod.default)) return null;
+      schema = schemaMod.default;
+    }
+
+    let http: HttpRouter | undefined;
+    if (httpMod) {
+      if (!isHttpRouter(httpMod.default)) return null;
+      http = httpMod.default;
+    }
+
+    let crons: CronRegistry | undefined;
+    if (cronsMod) {
+      if (!isCronRegistry(cronsMod.default)) return null;
+      crons = cronsMod.default;
+    }
+
+    const modules: Record<string, Record<string, unknown>> = {};
+    for (const item of loadedMods) {
+      modules[item.modulePath] = item.mod;
+    }
+
+    return {
+      ...(schema ? { schema } : {}),
+      ...(http ? { http } : {}),
+      ...(crons ? { crons } : {}),
+      modules,
+    };
+  } catch {
+    return null;
+  }
+}
+
 export async function startLocalDevServer(options: LocalDevServerOptions = {}): Promise<LocalDevServer> {
   const cwd = options.cwd ? resolve(options.cwd) : process.cwd();
   const host = options.host ?? DEFAULT_HOST;
@@ -1045,6 +1446,11 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
       rmSync(join(dirname(rawDbPath), "blobs"), { recursive: true, force: true });
     } catch {
       // Ignore missing blobs dir
+    }
+    try {
+      rmSync(join(cwd, ".andromedus", DEV_STARTUP_CACHE_DIR_NAME), { recursive: true, force: true });
+    } catch {
+      // Ignore missing dev cache dir
     }
   }
 
@@ -2026,13 +2432,22 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
   };
 
   let backend: BackendRuntime | null = null;
+  let startupCacheStatus: DevStartupCacheStatus | undefined;
   if (options.functionsDir !== false) {
     const resolvedFnDir = resolveFunctionsDir(
       cwd,
       typeof options.functionsDir === "string" ? options.functionsDir : undefined,
     );
     if (resolvedFnDir) {
-      runCodegen(resolvedFnDir);
+      const fingerprint = computeFunctionsDirFingerprint(resolvedFnDir, cwd, options.moduleAliases);
+      const memCacheKey = `${resolvedFnDir}\0${fingerprint.aliasesKey}`;
+      const useDiskCache = shouldUseDiskStartupCache(cwd, resolvedFnDir, rawDbPath);
+      const cacheRoot = join(cwd, ".andromedus", DEV_STARTUP_CACHE_DIR_NAME);
+
+      if (options.reset) {
+        clearDevStartupCache(resolvedFnDir);
+      }
+
       backend = createBackendRuntime({
         cwd,
         functionsDir: resolvedFnDir,
@@ -2040,11 +2455,80 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
         env: options.functionEnv ?? process.env,
         liveBridge,
         watch: options.watchFunctions ?? false,
-        onReload: options.onFunctionsReload,
+        onReload: (info) => {
+          devStartupMemoryCache.delete(memCacheKey);
+          options.onFunctionsReload?.(info);
+        },
         fetch: fetchImpl,
         moduleAliases: options.moduleAliases,
       });
-      await backend.load();
+
+      // 1. Fast path: in-memory content-hash hit (skips codegen, transpilation, staging, and dynamic imports)
+      const memCached = devStartupMemoryCache.get(memCacheKey);
+      if (memCached && memCached.contentHash === fingerprint.contentHash && fingerprint.hasGeneratedFiles) {
+        backend.registerModulesInMemory(memCached.registration);
+        if (options.watchFunctions) {
+          backend.startWatching();
+        }
+        startupCacheStatus = "memory";
+      } else {
+        // 2. Cold-restart fast path: on-disk pre-staged content-hash cache (skips codegen & transpilation)
+        const diskCached =
+          useDiskCache && !options.reset
+            ? await tryLoadFromDiskStartupCache(cacheRoot, resolvedFnDir, fingerprint)
+            : null;
+        if (diskCached) {
+          backend.registerModulesInMemory(diskCached);
+          if (options.watchFunctions) {
+            backend.startWatching();
+          }
+          setDevStartupMemoryCache(memCacheKey, {
+            contentHash: fingerprint.contentHash,
+            fileListHash: fingerprint.fileListHash,
+            registration: diskCached,
+          });
+          startupCacheStatus = "disk";
+        } else {
+          // 3. Full build on cache miss (still skips codegen when file set is unchanged and _generated exists)
+          const prevFileListHash =
+            memCached?.fileListHash ??
+            (useDiskCache ? readPersistedStartupCache(cacheRoot)?.fileListHash : undefined);
+          if (!fingerprint.hasGeneratedFiles || prevFileListHash !== fingerprint.fileListHash) {
+            runCodegen(resolvedFnDir);
+          }
+
+          const loaded = await stageAndLoadFunctions({
+            cwd,
+            functionsDir: resolvedFnDir,
+            revision: ++nextStartupStageRevision,
+            moduleAliases: options.moduleAliases,
+          });
+
+          if (loaded.errors.length === 0) {
+            const registration = buildInMemoryRegistrationFromLoaded(loaded);
+            backend.registerModulesInMemory(registration);
+            if (options.watchFunctions) {
+              backend.startWatching();
+            }
+            setDevStartupMemoryCache(memCacheKey, {
+              contentHash: fingerprint.contentHash,
+              fileListHash: fingerprint.fileListHash,
+              registration,
+            });
+            if (useDiskCache) {
+              persistStartupCache(cwd, cacheRoot, resolvedFnDir, fingerprint, loaded);
+            }
+          } else {
+            try {
+              rmSync(loaded.revDir, { recursive: true, force: true });
+            } catch {
+              // Ignore cleanup errors
+            }
+            await backend.load();
+          }
+          startupCacheStatus = "miss";
+        }
+      }
     }
   }
 
@@ -4821,6 +5305,7 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
     storageBackend: storage.backend,
     server: nodeServer,
     backend,
+    ...(startupCacheStatus !== undefined ? { startupCacheStatus } : {}),
     runDueWork,
     close,
   };

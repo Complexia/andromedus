@@ -16,6 +16,7 @@ import {
   type Id,
 } from "./schema.js";
 import {
+  AppError,
   FUNCTION_REF_SYMBOL,
   REGISTERED_FN_SYMBOL,
   action,
@@ -33,6 +34,7 @@ import {
   internalAction,
   internalMutation,
   internalQuery,
+  isAppError,
   isCronRegistry,
   isFunctionReference,
   isHttpRouter,
@@ -44,6 +46,7 @@ import {
   makeFunctionReference,
   mutation,
   query,
+  type AggregateResult,
   type ApiFromModules,
   type FilterApi,
   type FunctionArgs,
@@ -53,6 +56,8 @@ import {
   type FunctionStorageReader,
   type FunctionStorageWriter,
 } from "./functions.js";
+import { runHosted } from "./hosted.js";
+import { extractFastPlansFromSource } from "./bundle.js";
 
 type AssertEqual<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2
   ? true
@@ -653,5 +658,283 @@ describe("functions: Phase 4 search, vectorSearch, storage contexts & external w
     expect(isRegisteredFunction(uploadAction)).toBe(true);
     expect(isRegisteredHttpAction(uploadHttp)).toBe(true);
     expect(isRegisteredWorkflow(renderWorkflow)).toBe(true);
+  });
+});
+
+describe("functions v3: AppError, aggregate(), and bundle fast-plan compiler", () => {
+  test("AppError supports message, options, ConvexError-style data, and brand detection", () => {
+    const e1 = new AppError("Insufficient balance");
+    expect(e1).toBeInstanceOf(Error);
+    expect(e1.name).toBe("AppError");
+    expect(e1.__andromedusAppError).toBe(true);
+    expect(e1.message).toBe("Insufficient balance");
+    expect(e1.code).toBe("invalid");
+    expect(e1.data).toBeUndefined();
+    expect(isAppError(e1)).toBe(true);
+
+    const e2 = new AppError("Access denied", { code: "forbidden", data: { role: "guest" } });
+    expect(e2.code).toBe("forbidden");
+    expect(e2.data).toEqual({ role: "guest" });
+
+    const e3 = new AppError({ reason: "quota_exceeded", limit: 100 });
+    expect(e3.message).toBe("Application error");
+    expect(e3.code).toBe("invalid");
+    expect(e3.data).toEqual({ reason: "quota_exceeded", limit: 100 });
+
+    const e4 = new AppError({ message: "Custom obj msg", retryAfter: 30 }, { code: "limit_exceeded" });
+    expect(e4.message).toBe("Custom obj msg");
+    expect(e4.code).toBe("limit_exceeded");
+    expect(e4.data).toEqual({ message: "Custom obj msg", retryAfter: 30 });
+
+    expect(isAppError(new Error("plain"))).toBe(false);
+    expect(isAppError(null)).toBe(false);
+  });
+
+  test("runHosted propagates AppError envelope, keeps plain Error throwing, and supports aggregate()", async () => {
+    const schema = defineSchema({
+      orders: defineTable({
+        room: v.string(),
+        amount: v.number(),
+      }).index("by_room", ["room"]),
+    });
+    type DM = DataModelFromSchema<typeof schema>;
+    const typed = createFunctionBuilders<DM>();
+
+    const statsQuery = typed.query({
+      args: { room: v.string() },
+      handler: async (ctx, { room }) => {
+        const agg = await ctx.db
+          .query("orders")
+          .withIndex("by_room", (q) => q.eq("room", room))
+          .aggregate({ count: true, sum: "amount", avg: "amount", min: "amount", max: "amount" });
+        assertType<AssertEqual<typeof agg, AggregateResult>>(true);
+        return agg;
+      },
+    });
+
+    const appFailQuery = typed.query({
+      handler: async () => {
+        throw new AppError("Bad promo code", { code: "not_found", data: { promo: "SAVE20" } });
+      },
+    });
+
+    const plainFailQuery = typed.query({
+      handler: async () => {
+        throw new Error("internal db password");
+      },
+    });
+
+    const handlers = new Map<string, any>([
+      ["orders:stats", statsQuery],
+      ["orders:appFail", appFailQuery],
+      ["orders:plainFail", plainFailQuery],
+    ]);
+
+    const seenReqs: unknown[] = [];
+    const dbRpc = async (reqJson: string) => {
+      const req = JSON.parse(reqJson);
+      seenReqs.push(req);
+      if (req.op === "aggregate") {
+        return JSON.stringify({ count: 3, sum: 60, avg: 20, min: 10, max: 30 });
+      }
+      return JSON.stringify([]);
+    };
+    const storageRpc = async () => JSON.stringify(null);
+
+    const statsRes = JSON.parse(
+      await runHosted(
+        handlers,
+        schema,
+        { kind: "query", path: "orders:stats", args: { room: "r1" }, user: null, server: false, env: {} },
+        dbRpc,
+        storageRpc,
+      ),
+    );
+    expect(statsRes.value).toEqual({ count: 3, sum: 60, avg: 20, min: 10, max: 30 });
+    expect(seenReqs[0]).toMatchObject({
+      op: "aggregate",
+      table: "orders",
+      index: "by_room",
+      range: [{ op: "eq", field: "room", value: "r1" }],
+      aggregate: { count: true, sum: "amount", avg: "amount", min: "amount", max: "amount" },
+    });
+
+    const appErrRes = JSON.parse(
+      await runHosted(
+        handlers,
+        schema,
+        { kind: "query", path: "orders:appFail", args: {}, user: null, server: false, env: {} },
+        dbRpc,
+        storageRpc,
+      ),
+    );
+    expect(appErrRes).toEqual({
+      appError: { message: "Bad promo code", code: "not_found", data: { promo: "SAVE20" } },
+    });
+
+    await expect(
+      runHosted(
+        handlers,
+        schema,
+        { kind: "query", path: "orders:plainFail", args: {}, user: null, server: false, env: {} },
+        dbRpc,
+        storageRpc,
+      ),
+    ).rejects.toThrow("internal db password");
+  });
+
+  test("extractFastPlansFromSource compiles declarative queries, collect().length, inserts, and RMW patches while rejecting unsafe handlers", async () => {
+    const src = `
+      import { query, mutation, AppError } from "andromedus/functions";
+      import { v } from "andromedus/values";
+
+      const MEMBER_TAG = "bench-member-tag";
+      function member(token: string) {
+        if (token !== MEMBER_TAG) throw new Error("denied");
+      }
+
+      export const listRecent = query({
+        args: { token: v.string(), room: v.string(), limit: v.optional(v.number()) },
+        handler: async (ctx, { token, room, limit }) => {
+          member(token);
+          const rows = await ctx.db
+            .query("messages")
+            .withIndex("by_room_seq", (q) => q.eq("room", room))
+            .order("desc")
+            .take(limit ?? 50);
+          return rows.map(({ _id, seq, author, body }) => ({ _id, seq, author, body }));
+        },
+      });
+
+      export const countRoom = query({
+        args: { token: v.string(), room: v.string() },
+        handler: async (ctx, { token, room }) => {
+          member(token);
+          const rows = await ctx.db
+            .query("messages")
+            .withIndex("by_room_seq", (q) => q.eq("room", room))
+            .collect();
+          return rows.length;
+        },
+      });
+
+      export const send = mutation({
+        args: { token: v.string(), room: v.string(), seq: v.number(), author: v.string(), body: v.string() },
+        handler: async (ctx, { token, ...message }) => {
+          member(token);
+          await ctx.db.insert("messages", message);
+          return message.seq;
+        },
+      });
+
+      export const increment = mutation({
+        args: { token: v.string(), key: v.string(), delta: v.optional(v.number()) },
+        handler: async (ctx, { token, key, delta }) => {
+          member(token);
+          const row = await ctx.db
+            .query("counters")
+            .withIndex("by_key", (q) => q.eq("key", key))
+            .first();
+          if (!row) {
+            await ctx.db.insert("counters", { key, value: delta ?? 1 });
+            return delta ?? 1;
+          }
+          const next = row.value + (delta ?? 1);
+          await ctx.db.patch("counters", row._id, { value: next });
+          return next;
+        },
+      });
+
+      // Must NOT produce fast plans:
+      export const nondeterministic = query({
+        args: {},
+        handler: async (ctx) => {
+          const rows = await ctx.db.query("messages").collect();
+          return rows.length + Date.now();
+        },
+      });
+
+      export const withReturnsValidator = query({
+        args: { room: v.string() },
+        returns: v.number(),
+        handler: async (ctx, { room }) => {
+          return await ctx.db.query("messages").withIndex("by_room_seq", (q) => q.eq("room", room)).count();
+        },
+      });
+
+      export const withFilter = query({
+        args: { room: v.string() },
+        handler: async (ctx, { room }) => {
+          return await ctx.db.query("messages").filter((q) => q.eq("room", room)).collect();
+        },
+      });
+    `;
+
+    const plans = await extractFastPlansFromSource(src, "bench", "ts");
+
+    expect(plans["bench:listRecent"]).toMatchObject({
+      kind: "query",
+      table: "messages",
+      index: "by_room_seq",
+      order: "desc",
+      terminal: "take",
+      limit: { kind: "arg", name: "limit", defaultValue: 50 },
+      guards: [{ kind: "argEq", arg: "token", literal: "bench-member-tag", errorKind: "error" }],
+      projection: [
+        { outKey: "_id", sourceField: "_id" },
+        { outKey: "seq", sourceField: "seq" },
+        { outKey: "author", sourceField: "author" },
+        { outKey: "body", sourceField: "body" },
+      ],
+    });
+
+    expect(plans["bench:countRoom"]).toMatchObject({
+      kind: "query",
+      table: "messages",
+      index: "by_room_seq",
+      terminal: "count",
+      countFromCollect: true,
+    });
+
+    expect(plans["bench:send"]).toMatchObject({
+      kind: "mutation",
+      op: "insert",
+      table: "messages",
+      fields: {
+        room: { kind: "arg", name: "room" },
+        seq: { kind: "arg", name: "seq" },
+        author: { kind: "arg", name: "author" },
+        body: { kind: "arg", name: "body" },
+      },
+      returnValue: { kind: "arg", name: "seq" },
+    });
+
+    expect(plans["bench:increment"]).toMatchObject({
+      kind: "mutation",
+      op: "rmw_patch",
+      table: "counters",
+      lookup: {
+        kind: "indexFirst",
+        index: "by_key",
+        clauses: [{ op: "eq", field: "key", value: { kind: "arg", name: "key" } }],
+      },
+      onMissing: {
+        kind: "insert",
+        fields: {
+          key: { kind: "arg", name: "key" },
+          value: { kind: "arg", name: "delta", defaultValue: 1 },
+        },
+        returnValue: { kind: "arg", name: "delta", defaultValue: 1 },
+      },
+      patches: {
+        value: { kind: "add", field: "value", delta: { kind: "arg", name: "delta", defaultValue: 1 } },
+      },
+      returnValue: { kind: "rowField", field: "value" },
+    });
+
+    // Unsafe/unsupported handlers must be skipped cleanly
+    expect(plans["bench:nondeterministic"]).toBeUndefined();
+    expect(plans["bench:withReturnsValidator"]).toBeUndefined();
+    expect(plans["bench:withFilter"]).toBeUndefined();
   });
 });

@@ -3,11 +3,279 @@ import { sha256Hex } from "./auth";
 import { InvocationSlots } from "./invocation-slots";
 import { FunctionDatabase, ReadCache, type SearchOperations } from "./function-db";
 import type { LiveSql } from "./hub-core";
-import { matchesReadDependency, type ReadDependency, type RowChange } from "./reactivity";
-import type { SchemaSnapshot } from "./schema-sql";
-import { LiveError, type LiveUser } from "./types";
+import { matchesReadDependency, type IndexRangeOp, type ReadDependency, type RowChange } from "./reactivity";
+import type { SchemaSnapshot, SchemaTableSpec } from "./schema-sql";
+import { LiveError, type LiveErrorCode, type LiveUser } from "./types";
 
 const sharedEncoder = new TextEncoder();
+const RECENT_CHANGES_LIMIT = 512;
+const MUTATION_MAX_ATTEMPTS = 12;
+const DEFAULT_MAX_ATTEMPTS = 4;
+const MAX_FAST_COLLECT_ROWS = 16384;
+const APP_ERROR_MAX_MESSAGE = 1024;
+const APP_ERROR_MAX_DATA_BYTES = 8192;
+
+const APP_ERROR_CODES = new Set<LiveErrorCode>([
+  "invalid",
+  "unauthorized",
+  "forbidden",
+  "not_found",
+  "conflict",
+  "limit_exceeded",
+  "payload_too_large",
+  "unavailable",
+]);
+
+// ---------------------------------------------------------------------------
+// FastPlan contract (emitted by sdk/src/bundle.ts `plans()` entrypoint)
+// ---------------------------------------------------------------------------
+
+type FastArgType = "string" | "number" | "integer" | "boolean" | "id";
+interface FastArgSpec {
+  type: FastArgType;
+  optional?: boolean;
+}
+type FastGuard =
+  | {
+      kind: "argEq";
+      arg: string;
+      literal: string | number | boolean;
+      errorKind: "error" | "appError";
+      errorMessage?: string;
+      errorCode?: string;
+    }
+  | {
+      kind: "argEqEnv";
+      arg: string;
+      envKey: string;
+      errorKind: "error" | "appError";
+      errorMessage?: string;
+      errorCode?: string;
+    };
+type FastValueRef =
+  | { kind: "arg"; name: string; defaultValue?: string | number | boolean | null }
+  | { kind: "literal"; value: string | number | boolean | null }
+  | { kind: "id" };
+interface FastIndexClause {
+  op: "eq" | "gt" | "gte" | "lt" | "lte";
+  field: string;
+  value: FastValueRef;
+}
+export interface FastProjectionField {
+  outKey: string;
+  sourceField: string;
+}
+export interface FastQueryDeltaSpec {
+  table: string;
+  index?: string;
+  clauses: IndexRangeOp[];
+  order?: { field: string; dir: "asc" | "desc" };
+  orderDirection: "asc" | "desc";
+  orderField?: string;
+  terminal: "take" | "first" | "collect" | "count" | "unique";
+  limit?: number;
+  projection?: string[];
+  projectionFields?: FastProjectionField[];
+  eligible: boolean;
+}
+interface FastQueryPlan {
+  kind: "query";
+  args: Record<string, FastArgSpec>;
+  guards?: FastGuard[];
+  table: string;
+  index?: string;
+  clauses?: FastIndexClause[];
+  where?: Record<string, FastValueRef>;
+  order?: "asc" | "desc";
+  orderField?: string;
+  terminal: "take" | "first" | "collect" | "count" | "unique";
+  limit?: FastValueRef;
+  projection?: FastProjectionField[];
+  countFromCollect?: boolean;
+  fieldExtract?: { field: string; defaultValue: string | number | boolean | null };
+}
+interface FastInsertPlan {
+  kind: "mutation";
+  op: "insert";
+  args: Record<string, FastArgSpec>;
+  guards?: FastGuard[];
+  table: string;
+  fields: Record<string, FastValueRef>;
+  returnValue: FastValueRef | { kind: "object"; fields: Record<string, FastValueRef> };
+}
+type FastPatchFieldOp =
+  | { kind: "set"; value: FastValueRef }
+  | { kind: "add"; field: string; delta: FastValueRef };
+type FastRmwReturn =
+  | FastValueRef
+  | { kind: "rowField"; field: string }
+  | { kind: "object"; fields: Record<string, FastValueRef | { kind: "rowField"; field: string }> };
+interface FastRmwPatchPlan {
+  kind: "mutation";
+  op: "rmw_patch";
+  args: Record<string, FastArgSpec>;
+  guards?: FastGuard[];
+  table: string;
+  lookup:
+    | { kind: "get"; id: FastValueRef }
+    | { kind: "indexFirst"; index?: string; clauses?: FastIndexClause[]; where?: Record<string, FastValueRef> };
+  onMissing:
+    | { kind: "throw"; errorKind: "error" | "appError"; errorMessage?: string; errorCode?: string }
+    | { kind: "returnNull" }
+    | { kind: "insert"; fields: Record<string, FastValueRef>; returnValue: FastValueRef };
+  patches: Record<string, FastPatchFieldOp>;
+  returnValue: FastRmwReturn;
+}
+type FastPlan = FastQueryPlan | FastInsertPlan | FastRmwPatchPlan;
+
+// ---------------------------------------------------------------------------
+// Deadlock-free FIFO per-key lock manager for contended mutation retries
+// ---------------------------------------------------------------------------
+
+export function extractLockKeys(deps: readonly ReadDependency[], fallbackTables?: ReadonlySet<string>): string[] {
+  const keys = new Set<string>();
+  if (deps.length === 0 && fallbackTables && fallbackTables.size > 0) {
+    for (const t of fallbackTables) keys.add(`T:${t}`);
+    return [...keys].sort();
+  }
+  for (let i = 0; i < deps.length; i++) {
+    const dep = deps[i]!;
+    if (dep.kind === "point") {
+      keys.add(`P:${dep.table}\0${dep.id}`);
+    } else if (dep.kind === "scan") {
+      const eqClause = dep.clauses?.find(
+        (c) =>
+          c.op === "eq" &&
+          (typeof c.value === "string" || typeof c.value === "number" || typeof c.value === "boolean"),
+      );
+      if (eqClause) {
+        keys.add(`E:${dep.table}\0${eqClause.field}\0${String(eqClause.value)}`);
+      } else {
+        keys.add(`T:${dep.table}`);
+      }
+    } else if (dep.kind === "raw") {
+      for (let j = 0; j < dep.tables.length; j++) {
+        keys.add(`T:${dep.tables[j]!}`);
+      }
+    }
+  }
+  return [...keys].sort();
+}
+
+export class KeyLockManager {
+  private readonly tails = new Map<string, Promise<void>>();
+
+  async acquire(sortedKeys: readonly string[]): Promise<() => void> {
+    if (sortedKeys.length === 0) return () => {};
+    const releases: Array<() => void> = [];
+    try {
+      for (let i = 0; i < sortedKeys.length; i++) {
+        const key = sortedKeys[i]!;
+        const prev = this.tails.get(key);
+        let releaseThis!: () => void;
+        const next = new Promise<void>((resolve) => {
+          releaseThis = resolve;
+        });
+        const tail = prev ? prev.then(() => next) : next;
+        this.tails.set(key, tail);
+        releases.push(() => {
+          if (this.tails.get(key) === tail) {
+            this.tails.delete(key);
+          }
+          releaseThis();
+        });
+        if (prev) {
+          await prev;
+        }
+      }
+    } catch (err) {
+      for (let i = releases.length - 1; i >= 0; i--) {
+        releases[i]!();
+      }
+      throw err;
+    }
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      for (let i = releases.length - 1; i >= 0; i--) {
+        releases[i]!();
+      }
+    };
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Structured AppError secret scrubbing & bounding
+// ---------------------------------------------------------------------------
+
+function extractSecretValues(env: Record<string, string>): string[] {
+  const vals: string[] = [];
+  for (const val of Object.values(env)) {
+    if (typeof val === "string" && val.length >= 4) {
+      vals.push(val);
+    }
+  }
+  if (vals.length > 1) vals.sort((a, b) => b.length - a.length);
+  return vals;
+}
+
+function scrubString(text: string, secrets: readonly string[]): string {
+  let out = text;
+  for (let i = 0; i < secrets.length; i++) {
+    const s = secrets[i]!;
+    if (out.includes(s)) out = out.split(s).join("[REDACTED]");
+  }
+  return out;
+}
+
+function scrubUnknown(value: unknown, secrets: readonly string[], depth = 0): unknown {
+  if (depth > 16) return "[max depth]";
+  if (typeof value === "string") return scrubString(value, secrets);
+  if (value === null || typeof value !== "object") return value;
+  if (Array.isArray(value)) {
+    return value.map((item) => scrubUnknown(item, secrets, depth + 1));
+  }
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    out[scrubString(k, secrets)] = scrubUnknown(v, secrets, depth + 1);
+  }
+  return out;
+}
+
+function toAppLiveError(
+  raw: { message?: unknown; code?: unknown; data?: unknown },
+  env: Record<string, string>,
+): LiveError {
+  const secrets = extractSecretValues(env);
+  const rawMsg = typeof raw.message === "string" && raw.message.length > 0 ? raw.message : "Application error";
+  const scrubbedMsg = scrubString(rawMsg, secrets).slice(0, APP_ERROR_MAX_MESSAGE);
+  const code: LiveErrorCode =
+    typeof raw.code === "string" && APP_ERROR_CODES.has(raw.code as LiveErrorCode)
+      ? (raw.code as LiveErrorCode)
+      : "invalid";
+  let details: Record<string, unknown> | undefined;
+  if (raw.data !== undefined) {
+    try {
+      const scrubbedData = scrubUnknown(raw.data, secrets);
+      const serialized = JSON.stringify(scrubbedData);
+      if (serialized !== undefined && sharedEncoder.encode(serialized).byteLength <= APP_ERROR_MAX_DATA_BYTES) {
+        details = { data: scrubbedData };
+      }
+    } catch {
+      // Drop unserializable data cleanly
+    }
+  }
+  return new LiveError(code, scrubbedMsg, undefined, details);
+}
+
+function isBrandAppError(err: unknown): err is { __andromedusAppError: true; message?: unknown; code?: unknown; data?: unknown } {
+  return (
+    typeof err === "object" &&
+    err !== null &&
+    (err as { __andromedusAppError?: unknown }).__andromedusAppError === true
+  );
+}
 
 interface QueryCacheEntry {
   value: unknown;
@@ -15,6 +283,7 @@ interface QueryCacheEntry {
   tables: string[];
   tablesJson: string;
   dependencies: ReadDependency[];
+  deltaSpec?: FastQueryDeltaSpec;
   size: number;
   indexedKeys: string[];
 }
@@ -65,10 +334,26 @@ class QueryResultCache {
     }
   }
 
-  put(key: string, value: unknown, valueJson: string, tables: string[], dependencies: ReadDependency[]): QueryCacheEntry {
+  put(
+    key: string,
+    value: unknown,
+    valueJson: string,
+    tables: string[],
+    dependencies: ReadDependency[],
+    deltaSpec?: FastQueryDeltaSpec,
+  ): QueryCacheEntry {
     const tablesJson = JSON.stringify(tables);
     const size = key.length + valueJson.length + tablesJson.length;
-    const entry: QueryCacheEntry = { value, valueJson, tables, tablesJson, dependencies, size, indexedKeys: [] };
+    const entry: QueryCacheEntry = {
+      value,
+      valueJson,
+      tables,
+      tablesJson,
+      dependencies,
+      ...(deltaSpec ? { deltaSpec } : {}),
+      size,
+      indexedKeys: [],
+    };
     if (size > 128 * 1024) return entry;
     const existing = this.items.get(key);
     if (existing) this.removeKey(key, existing);
@@ -192,6 +477,7 @@ export interface FunctionTrace {
 
 interface Isolate {
   describe(): Promise<string>;
+  plans?(): Promise<string>;
   run(
     input: Input,
     database: (request: string) => string,
@@ -310,12 +596,13 @@ async function deadline<T>(promise: Promise<T>): Promise<T> {
 }
 
 export class HostedFunctions {
-  // A DO is the single writer for its SQLite store. Never hold a transaction or
-  // a concurrency lock across an RPC. If data changed during a read, rerun the
-  // isolated, network-disabled handler before committing its staged writes.
+  // A DO is the single writer for its SQLite store. Never hold a transaction
+  // across an RPC. Mutations run optimistically on attempt 0; contended retries
+  // serialize cleanly on sorted predicate keys via KeyLockManager.
   private revision = 0;
   private generation = 0;
   private readonly slots = new InvocationSlots();
+  private readonly keyLocks = new KeyLockManager();
   private readonly cache = new ReadCache();
   private readonly queryCache = new QueryResultCache();
   private readonly inFlightQueries = new Map<string, InFlightQuery>();
@@ -324,6 +611,8 @@ export class HostedFunctions {
   private cachedManifest?: { manifest: Input; handlerMap: Map<string, Handler> };
   private cachedCode?: { release: string; vars: string; env: Record<string, string> };
   private cachedSchema?: SchemaSnapshot;
+  private cachedPlans?: { release: string; plans: Map<string, FastPlan> };
+  private plansLoading?: { release: string; promise: Promise<Map<string, FastPlan>> };
 
   constructor(private readonly deps: Dependencies) {}
 
@@ -331,6 +620,8 @@ export class HostedFunctions {
     this.cachedManifest = undefined;
     this.cachedCode = undefined;
     this.cachedSchema = undefined;
+    this.cachedPlans = undefined;
+    this.plansLoading = undefined;
     this.deterministicPaths.clear();
   }
 
@@ -338,7 +629,7 @@ export class HostedFunctions {
     this.revision++;
     const hasChanges = !replaced && !!changes && changes.length > 0;
     this.recentChanges.push({ rev: this.revision, changes: hasChanges ? changes : null });
-    if (this.recentChanges.length > 64) this.recentChanges.shift();
+    if (this.recentChanges.length > RECENT_CHANGES_LIMIT) this.recentChanges.shift();
     if (!hasChanges) {
       this.cache.clear();
       this.queryCache.clear();
@@ -351,6 +642,49 @@ export class HostedFunctions {
       this.generation++;
       this.invalidateMetadata();
     }
+  }
+
+  private isReadConflict(startRevision: number, db: FunctionDatabase): boolean {
+    if (this.revision === startRevision) return false;
+    if (db.reads.size === 0) return false;
+    // Conservatively treat any read without tracked dependencies as conflicting
+    if (db.dependencies.length === 0) return true;
+    return this.dependenciesInvalidatedSince(startRevision, db.dependencies);
+  }
+
+  private getFastPlansSyncOrLoad(release: string): Map<string, FastPlan> | Promise<Map<string, FastPlan>> {
+    if (this.cachedPlans?.release === release) return this.cachedPlans.plans;
+    if (this.plansLoading?.release === release) return this.plansLoading.promise;
+    const promise = (async () => {
+      const map = new Map<string, FastPlan>();
+      try {
+        const isolate = this.isolate(release);
+        if (typeof isolate.plans === "function") {
+          const raw = await deadline(isolate.plans());
+          if (typeof raw === "string" && raw.length <= 256 * 1024) {
+            const parsed = JSON.parse(raw) as unknown;
+            if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+              for (const [fnPath, plan] of Object.entries(parsed as Record<string, unknown>)) {
+                if (isValidFastPlan(plan)) {
+                  map.set(fnPath, plan);
+                }
+              }
+            }
+          }
+        }
+      } catch {
+        // Older bundles or mock isolates without `plans()` simply use isolate.run().
+      }
+      if (this.cachedCode?.release === release || !this.cachedCode) {
+        this.cachedPlans = { release, plans: map };
+      }
+      if (this.plansLoading?.release === release) {
+        this.plansLoading = undefined;
+      }
+      return map;
+    })();
+    this.plansLoading = { release, promise };
+    return promise;
   }
 
   private dependenciesInvalidatedSince(startRevision: number, deps: readonly ReadDependency[]): boolean {
@@ -538,6 +872,22 @@ export class HostedFunctions {
     }
     if (description !== JSON.stringify(expected))
       throw new LiveError("invalid", "Bundle does not match function manifest.");
+    const deployedPlans = new Map<string, FastPlan>();
+    if (typeof isolate.plans === "function") {
+      try {
+        const rawPlans = await deadline(isolate.plans());
+        if (typeof rawPlans === "string" && rawPlans.length <= 256 * 1024) {
+          const parsedPlans = JSON.parse(rawPlans) as unknown;
+          if (parsedPlans && typeof parsedPlans === "object" && !Array.isArray(parsedPlans)) {
+            for (const [fnPath, plan] of Object.entries(parsedPlans as Record<string, unknown>)) {
+              if (isValidFastPlan(plan)) deployedPlans.set(fnPath, plan);
+            }
+          }
+        }
+      } catch {
+        // Ignore invalid plans cleanly; isolate.run() remains the fallback.
+      }
+    }
     this.deps.assertActive();
     if (generation !== this.generation) throw new LiveError("conflict", "Deployment changed.");
     const { schemaResult, broadcast } = this.deps.sql.transactionSync!(() => {
@@ -586,6 +936,7 @@ export class HostedFunctions {
       return { schemaResult, broadcast };
     });
     this.changed(true);
+    this.cachedPlans = { release, plans: deployedPlans };
     broadcast();
     await this.deps.syncAlarm();
     return { ok: true, version, release, schemaResult };
@@ -682,6 +1033,7 @@ export class HostedFunctions {
           tables: hit.tables,
           tableSeq,
           dependencies: hit.dependencies,
+          ...(hit.deltaSpec ? { deltaSpec: hit.deltaSpec } : {}),
           _preSerialized: { valueJson: hit.valueJson, tablesJson: hit.tablesJson },
         };
       }
@@ -702,8 +1054,55 @@ export class HostedFunctions {
               tables: shared.tables,
               tableSeq,
               dependencies: shared.dependencies,
+              ...(shared.deltaSpec ? { deltaSpec: shared.deltaSpec } : {}),
               _preSerialized: { valueJson: shared.valueJson, tablesJson: shared.tablesJson },
             };
+          }
+        }
+      }
+    }
+
+    // Bundle-time declarative fast path (zero isolate hop, synchronous in-DO execution).
+    let alreadyChargedAttempt0 = false;
+    if ((kind === "query" || kind === "mutation") && path !== "@snapshot") {
+      let plansMap: Map<string, FastPlan> | undefined;
+      if (this.cachedPlans?.release === current.release) {
+        plansMap = this.cachedPlans.plans;
+      } else {
+        // Charge attempt budget BEFORE any isolate work on cold restart.
+        this.deps.charge("attempts");
+        alreadyChargedAttempt0 = true;
+        const loaded = this.getFastPlansSyncOrLoad(current.release);
+        plansMap = loaded instanceof Promise ? await loaded : loaded;
+        check();
+        const replayAfterPlans = receipt();
+        if (replayAfterPlans) return replayAfterPlans;
+      }
+      const fastPlan = plansMap?.get(path);
+      if (fastPlan && fastPlan.kind === kind) {
+        const snapshot = this.getActiveSchema();
+        const validatedArgs = validateFastArgs(fastPlan.args, args);
+        if (validatedArgs !== null && canRunFastPlan(fastPlan, snapshot)) {
+          if (!alreadyChargedAttempt0) {
+            this.deps.charge("attempts");
+            alreadyChargedAttempt0 = true;
+          }
+          this.deps.onIsolate?.(current.release);
+          const fastResult = this.runFastPlan(
+            fastPlan,
+            validatedArgs,
+            snapshot,
+            current,
+            maxPayload,
+            trace,
+            queryCacheKey,
+            path,
+            acknowledge,
+            key,
+            fingerprint,
+          );
+          if (fastResult !== null) {
+            return fastResult;
           }
         }
       }
@@ -750,7 +1149,7 @@ export class HostedFunctions {
         if (queryCacheKey !== undefined) {
           const hitAfterWait = this.queryCache.get(queryCacheKey);
           if (hitAfterWait) {
-            this.deps.charge("attempts");
+            if (!alreadyChargedAttempt0) this.deps.charge("attempts");
             this.deps.onIsolate?.(current.release);
             trace.readTables = hitAfterWait.tables;
             const tableSeq = Object.fromEntries(
@@ -762,6 +1161,7 @@ export class HostedFunctions {
               tables: hitAfterWait.tables,
               tableSeq,
               dependencies: hitAfterWait.dependencies,
+              ...(hitAfterWait.deltaSpec ? { deltaSpec: hitAfterWait.deltaSpec } : {}),
               _preSerialized: { valueJson: hitAfterWait.valueJson, tablesJson: hitAfterWait.tablesJson },
             };
           }
@@ -769,245 +1169,272 @@ export class HostedFunctions {
       }
       const input = { kind, path, args, user, server, env: current.env };
       const snapshot = this.getActiveSchema();
-      for (let attempt = 0; attempt < 4; attempt++) {
-        this.deps.charge("attempts");
-        trace.retries = attempt;
-        measure();
-        const session = (db = new FunctionDatabase(
-          sql,
-          this.deps.read,
-          snapshot,
-          kind !== "query",
-          maxPayload,
-          this.deps.search,
-          kind === "query" ? this.cache : undefined,
-        ));
-        let revision = this.revision;
-        // A pure query can linearize at its first DB read. Capture the replay
-        // cursors in that same turn. A subsequent read at a new revision still
-        // requires a retry, as does interleaving with another capability.
-        const cursors = new Map<string, number>();
-        let pure = kind === "query";
-        let split = false;
-        const intents: Array<() => void> = [];
-        const enqueued: string[] = [];
-        let checkpoints = 0;
-        let stepStart: { name: string; kind: string; time: number } | undefined;
-        let active = true;
-        let failed = false;
-        let storageWrite = false;
-        let result: string;
+      const maxAttempts = kind === "mutation" ? MUTATION_MAX_ATTEMPTS : DEFAULT_MAX_ATTEMPTS;
+      let lastConflictLockKeys: string[] = [];
+      for (let attempt = 0; attempt < maxAttempts; attempt++) {
+        // Attempt 0 runs optimistically with zero locking; contended mutation
+        // retries acquire sorted per-key FIFO locks across isolate.run + commit.
+        let releaseLocks: (() => void) | undefined;
+        if (attempt >= 1 && kind === "mutation" && lastConflictLockKeys.length > 0) {
+          releaseLocks = await this.keyLocks.acquire(lastConflictLockKeys);
+        }
         try {
-          const isolate = this.isolate(current.release);
-          result = await deadline(
-            isolate.run(
-              input,
-              (request) => {
-                if (!active || failed) throw new Error("Closed invocation.");
-                try {
-                  check();
-                  if (pure && !session.reads.size) revision = this.revision;
-                  const response = session.call(request);
-                  if (pure) {
-                    if (revision !== this.revision) split = true;
-                    for (const table of session.reads) {
-                      if (!cursors.has(table)) cursors.set(table, this.deps.latestSeq("__fn:dirty:" + table));
-                    }
-                  }
-                  return response;
-                } catch {
-                  failed = true;
-                  throw new Error("Database operation failed.");
-                }
-              },
-              async (request) => {
-                if (!active || failed) throw new Error("Storage capability exhausted.");
-                try {
-                  check();
-                  pure = false;
-                  bounded(request, 384 * 1024, "storage request");
-                  const operation = JSON.parse(request);
-                  const op = operation?.op;
-                  if (op === "checkpoint" ? ++checkpoints > 65 : ++trace.storageCalls > 8)
-                    throw new Error("Capability exhausted.");
-                  if (op === "ai" || op === "email") {
-                    if (kind === "query" || kind === "mutation" || !this.deps.provider)
-                      throw new Error("Denied.");
-                    if (
-                      !sql.exec(
-                        "SELECT 1 FROM _live_fn_history WHERE active=? AND anonymous=0",
-                        current.release,
-                      ).length
-                    )
-                      throw new Error("Owner deployment required.");
-                    storageWrite = true;
-                    trace.providerCalls = (trace.providerCalls ?? 0) + 1;
-                    return JSON.stringify(
-                      await this.deps.provider({
-                        project: this.deps.projectId(),
-                        release: current.release,
-                        path,
-                        subject: user?.id ?? null,
-                        operation: op,
-                        input: operation.input,
-                      }, (reserved, charged) => {
-                        trace.providerReservedCents = (trace.providerReservedCents ?? 0) + reserved;
-                        if (charged !== undefined) {
-                          trace.providerChargedCents = (trace.providerChargedCents ?? 0) + charged;
-                          trace.providerSettledCalls = (trace.providerSettledCalls ?? 0) + 1;
-                        }
-                      }),
-                    );
-                  }
-                  if (op === "shard") {
-                    if (kind !== "workflow" || this.deps.anonymous()) throw new Error("Denied.");
-                    storageWrite = true;
-                    const message = await this.deps.shard(String((args as Input).id), operation);
-                    enqueued.push(message.id);
-                    return JSON.stringify(message);
-                  }
-                  if (op === "checkpoint") {
-                    if (kind !== "workflow") throw new Error("Denied.");
-                    const row = sql.exec<{ kind: string; status: string; output: string }>(
-                      "SELECT kind,status,output FROM live_workflow_steps WHERE instance_id=? AND step_name=?",
-                      (args as Input).id,
-                      operation.name,
-                    )[0];
-                    if (row && row.kind !== operation.kind) throw new Error("Step changed.");
-                    if (row?.status === "completed")
-                      return JSON.stringify({ done: true, value: JSON.parse(row.output ?? "null") });
-                    if (row?.status === "failed") return JSON.stringify({ done: true, failed: true });
-                    if (stepStart) throw new Error("Only one new step can run at a time.");
-                    stepStart = { name: operation.name, kind: operation.kind, time: now() };
-                    return JSON.stringify({ done: false });
-                  }
-                  if (["schedule", "enqueue", "start"].includes(op)) {
-                    if (kind === "query") throw new Error("Denied.");
-                    if (
-                      !sql.exec(
-                        "SELECT 1 FROM _live_fn_history WHERE active=? AND anonymous=?",
-                        current.release,
-                        Number(this.deps.anonymous()),
-                      ).length
-                    )
-                      throw new Error("Redeploy after claim to schedule work.");
-                    const intent = this.deps.stage(operation, intents, trace) as { id: string };
-                    enqueued.push(intent.id);
-                    return JSON.stringify(intent);
-                  }
-                  if (op === "store" || op === "delete") {
-                    if (kind === "query" || kind === "mutation") throw new Error("Storage writes require an action.");
-                    storageWrite = true;
-                  }
-                  if (op === "generateUploadUrl" && kind === "query")
-                    throw new Error("Upload URLs require a mutation.");
-                  const response = JSON.stringify(await this.deps.storage(operation, baseUrl, user));
-                  bounded(response, 384 * 1024, "storage response");
-                  return response;
-                } catch {
-                  failed = true;
-                  throw new Error("Storage operation failed.");
-                }
-              },
-            ),
-          );
-          if (failed && !(kind === "workflow" && JSON.parse(result)?.value?.pending?.retry))
-            throw new Error("Database operation failed.");
-        } catch (err) {
           check();
-          if (err instanceof LiveError) throw err;
-          // A conflicting write can change an intermediate read and cause the
-          // application to throw before we reach the normal revision check.
-          if (revision !== this.revision && db.reads.size && !storageWrite) continue;
-          // Application exceptions can contain secrets. Do not return their messages to callers.
-          throw new LiveError("invalid", "Function failed. Check arguments, permissions and deployment.");
+          const replayBeforeAttempt = receipt();
+          if (replayBeforeAttempt) return replayBeforeAttempt;
+          if (!(attempt === 0 && alreadyChargedAttempt0)) {
+            this.deps.charge("attempts");
+          }
+          trace.retries = attempt;
+          measure();
+          const session = (db = new FunctionDatabase(
+            sql,
+            this.deps.read,
+            snapshot,
+            kind !== "query",
+            maxPayload,
+            this.deps.search,
+            kind === "query" ? this.cache : undefined,
+          ));
+          let revision = this.revision;
+          // A pure query can linearize at its first DB read. Capture the replay
+          // cursors in that same turn. A subsequent read at a new revision still
+          // requires a retry, as does interleaving with another capability.
+          const cursors = new Map<string, number>();
+          let pure = kind === "query";
+          let split = false;
+          const intents: Array<() => void> = [];
+          const enqueued: string[] = [];
+          let checkpoints = 0;
+          let stepStart: { name: string; kind: string; time: number } | undefined;
+          let active = true;
+          let failed = false;
+          let storageWrite = false;
+          let result: string;
+          try {
+            const isolate = this.isolate(current.release);
+            result = await deadline(
+              isolate.run(
+                input,
+                (request) => {
+                  if (!active || failed) throw new Error("Closed invocation.");
+                  try {
+                    check();
+                    if (pure && !session.reads.size) revision = this.revision;
+                    const response = session.call(request);
+                    if (pure) {
+                      if (revision !== this.revision) split = true;
+                      for (const table of session.reads) {
+                        if (!cursors.has(table)) cursors.set(table, this.deps.latestSeq("__fn:dirty:" + table));
+                      }
+                    }
+                    return response;
+                  } catch {
+                    failed = true;
+                    throw new Error("Database operation failed.");
+                  }
+                },
+                async (request) => {
+                  if (!active || failed) throw new Error("Storage capability exhausted.");
+                  try {
+                    check();
+                    pure = false;
+                    bounded(request, 384 * 1024, "storage request");
+                    const operation = JSON.parse(request);
+                    const op = operation?.op;
+                    if (op === "checkpoint" ? ++checkpoints > 65 : ++trace.storageCalls > 8)
+                      throw new Error("Capability exhausted.");
+                    if (op === "ai" || op === "email") {
+                      if (kind === "query" || kind === "mutation" || !this.deps.provider)
+                        throw new Error("Denied.");
+                      if (
+                        !sql.exec(
+                          "SELECT 1 FROM _live_fn_history WHERE active=? AND anonymous=0",
+                          current.release,
+                        ).length
+                      )
+                        throw new Error("Owner deployment required.");
+                      storageWrite = true;
+                      trace.providerCalls = (trace.providerCalls ?? 0) + 1;
+                      return JSON.stringify(
+                        await this.deps.provider({
+                          project: this.deps.projectId(),
+                          release: current.release,
+                          path,
+                          subject: user?.id ?? null,
+                          operation: op,
+                          input: operation.input,
+                        }, (reserved, charged) => {
+                          trace.providerReservedCents = (trace.providerReservedCents ?? 0) + reserved;
+                          if (charged !== undefined) {
+                            trace.providerChargedCents = (trace.providerChargedCents ?? 0) + charged;
+                            trace.providerSettledCalls = (trace.providerSettledCalls ?? 0) + 1;
+                          }
+                        }),
+                      );
+                    }
+                    if (op === "shard") {
+                      if (kind !== "workflow" || this.deps.anonymous()) throw new Error("Denied.");
+                      storageWrite = true;
+                      const message = await this.deps.shard(String((args as Input).id), operation);
+                      enqueued.push(message.id);
+                      return JSON.stringify(message);
+                    }
+                    if (op === "checkpoint") {
+                      if (kind !== "workflow") throw new Error("Denied.");
+                      const row = sql.exec<{ kind: string; status: string; output: string }>(
+                        "SELECT kind,status,output FROM live_workflow_steps WHERE instance_id=? AND step_name=?",
+                        (args as Input).id,
+                        operation.name,
+                      )[0];
+                      if (row && row.kind !== operation.kind) throw new Error("Step changed.");
+                      if (row?.status === "completed")
+                        return JSON.stringify({ done: true, value: JSON.parse(row.output ?? "null") });
+                      if (row?.status === "failed") return JSON.stringify({ done: true, failed: true });
+                      if (stepStart) throw new Error("Only one new step can run at a time.");
+                      stepStart = { name: operation.name, kind: operation.kind, time: now() };
+                      return JSON.stringify({ done: false });
+                    }
+                    if (["schedule", "enqueue", "start"].includes(op)) {
+                      if (kind === "query") throw new Error("Denied.");
+                      if (
+                        !sql.exec(
+                          "SELECT 1 FROM _live_fn_history WHERE active=? AND anonymous=?",
+                          current.release,
+                          Number(this.deps.anonymous()),
+                        ).length
+                      )
+                        throw new Error("Redeploy after claim to schedule work.");
+                      const intent = this.deps.stage(operation, intents, trace) as { id: string };
+                      enqueued.push(intent.id);
+                      return JSON.stringify(intent);
+                    }
+                    if (op === "store" || op === "delete") {
+                      if (kind === "query" || kind === "mutation") throw new Error("Storage writes require an action.");
+                      storageWrite = true;
+                    }
+                    if (op === "generateUploadUrl" && kind === "query")
+                      throw new Error("Upload URLs require a mutation.");
+                    const response = JSON.stringify(await this.deps.storage(operation, baseUrl, user));
+                    bounded(response, 384 * 1024, "storage response");
+                    return response;
+                  } catch {
+                    failed = true;
+                    throw new Error("Storage operation failed.");
+                  }
+                },
+              ),
+            );
+            if (failed && !(kind === "workflow" && JSON.parse(result)?.value?.pending?.retry))
+              throw new Error("Database operation failed.");
+          } catch (err) {
+            check();
+            if (err instanceof LiveError) throw err;
+            // A conflicting write can change an intermediate read and cause the
+            // application to throw before we reach the normal revision check.
+            if (!storageWrite && this.isReadConflict(revision, db)) {
+              lastConflictLockKeys = extractLockKeys(db.dependencies, db.reads);
+              continue;
+            }
+            if (isBrandAppError(err)) {
+              throw toAppLiveError(err, current.env);
+            }
+            // Application exceptions can contain secrets. Do not return their messages to callers.
+            throw new LiveError("invalid", "Function failed. Check arguments, permissions and deployment.");
+          } finally {
+            active = false;
+          }
+          check();
+          const replay = receipt();
+          if (replay) return replay;
+          if ((!pure || split) && this.isReadConflict(revision, db)) {
+            if (storageWrite)
+              throw new LiveError("conflict", "Database changed during action. External effects may have completed.");
+            lastConflictLockKeys = extractLockKeys(db.dependencies, db.reads);
+            continue;
+          }
+          bounded(result, maxPayload, "function result");
+          const parsed = JSON.parse(result);
+          if (parsed && typeof parsed === "object" && Object.hasOwn(parsed, "appError") && parsed.appError && typeof parsed.appError === "object") {
+            throw toAppLiveError(parsed.appError as { message?: unknown; code?: unknown; data?: unknown }, current.env);
+          }
+          if (!parsed || !Object.hasOwn(parsed, "value")) throw new LiveError("invalid", "Malformed function result.");
+          if (kind === "query") {
+            const tables = [...db.reads];
+            const tableSeq = Object.fromEntries(
+              tables.map((table) => [table, cursors.get(table) ?? this.deps.latestSeq("__fn:dirty:" + table)]),
+            );
+            const dependencies = db.dependencies;
+            let preSerialized: { valueJson: string; tablesJson: string } | undefined;
+            if (
+              queryCacheKey !== undefined &&
+              pure &&
+              !split &&
+              parsed.cacheable === true &&
+              trace.storageCalls === 0 &&
+              generation === this.generation &&
+              !this.dependenciesInvalidatedSince(revision, dependencies)
+            ) {
+              this.deterministicPaths.add(path);
+              const valueJson = JSON.stringify(parsed.value);
+              const entry = this.queryCache.put(queryCacheKey, parsed.value, valueJson, tables, dependencies);
+              preSerialized = { valueJson: entry.valueJson, tablesJson: entry.tablesJson };
+              finishFlight(entry);
+            } else {
+              finishFlight(null);
+            }
+            return {
+              value: parsed.value,
+              tables,
+              tableSeq,
+              dependencies,
+              ...(preSerialized ? { _preSerialized: preSerialized } : {}),
+            };
+          }
+          // Older bundles could catch an exception and return success without
+          // checkpointing the open step. Never commit its partial effects.
+          if (kind === "workflow" && stepStart && !parsed.value?.pending)
+            throw new LiveError("invalid", "Workflow step did not checkpoint. Rebuild the workflow bundle.");
+          // Only the retry checkpoint may survive a failed step. Local mutations
+          // and staged deliveries belong to this attempt and must be discarded.
+          if (kind === "workflow" && parsed.value?.pending?.retry) {
+            db.writes.length = 0;
+            intents.length = 0;
+            enqueued.length = 0;
+          }
+          const commitSeq = this.deps.commit(db, () => {
+            // The delivery row itself is the durable receipt. A lost lease aborts
+            // all writes, including any new work this delivery attempted to stage.
+            acknowledge?.(parsed.value);
+            for (const save of intents) save();
+            if (kind === "workflow" && parsed.value?.pending) {
+              const pending = parsed.value.pending;
+              if (!stepStart || pending.name !== stepStart.name || pending.kind !== stepStart.kind)
+                throw new LiveError("invalid", "Missing workflow checkpoint.");
+              this.deps.checkpoint(String((args as Input).id), pending, stepStart.time);
+            }
+            if (!key) return;
+            sql.exec(
+              "DELETE FROM _live_fn_receipts WHERE key IN (SELECT key FROM _live_fn_receipts WHERE expires <= ? LIMIT 100)",
+              now(),
+            );
+            sql.exec(
+              "INSERT OR REPLACE INTO _live_fn_receipts (key, fingerprint, result, expires) VALUES (?, ?, ?, ?)",
+              key,
+              fingerprint,
+              result,
+              now() + 86_400_000,
+            );
+          });
+          trace.rowsWritten = db.writes.length;
+          if (enqueued.length) trace.enqueuedIds = enqueued;
+          if (intents.length) {
+            await this.deps.syncAlarm();
+          }
+          return { value: parsed.value, invalidatedTables: [...new Set(db.writes.map((w) => w.table.name))], commitSeq };
         } finally {
-          active = false;
+          releaseLocks?.();
         }
-        check();
-        const replay = receipt();
-        if (replay) return replay;
-        if (revision !== this.revision && db.reads.size && (!pure || split)) {
-          if (storageWrite)
-            throw new LiveError("conflict", "Database changed during action. External effects may have completed.");
-          continue;
-        }
-        bounded(result, maxPayload, "function result");
-        const parsed = JSON.parse(result);
-        if (!parsed || !Object.hasOwn(parsed, "value")) throw new LiveError("invalid", "Malformed function result.");
-        if (kind === "query") {
-          const tables = [...db.reads];
-          const tableSeq = Object.fromEntries(
-            tables.map((table) => [table, cursors.get(table) ?? this.deps.latestSeq("__fn:dirty:" + table)]),
-          );
-          const dependencies = db.dependencies;
-          let preSerialized: { valueJson: string; tablesJson: string } | undefined;
-          if (
-            queryCacheKey !== undefined &&
-            pure &&
-            !split &&
-            parsed.cacheable === true &&
-            trace.storageCalls === 0 &&
-            generation === this.generation &&
-            !this.dependenciesInvalidatedSince(revision, dependencies)
-          ) {
-            this.deterministicPaths.add(path);
-            const valueJson = JSON.stringify(parsed.value);
-            const entry = this.queryCache.put(queryCacheKey, parsed.value, valueJson, tables, dependencies);
-            preSerialized = { valueJson: entry.valueJson, tablesJson: entry.tablesJson };
-            finishFlight(entry);
-          } else {
-            finishFlight(null);
-          }
-          return {
-            value: parsed.value,
-            tables,
-            tableSeq,
-            dependencies,
-            ...(preSerialized ? { _preSerialized: preSerialized } : {}),
-          };
-        }
-        // Older bundles could catch an exception and return success without
-        // checkpointing the open step. Never commit its partial effects.
-        if (kind === "workflow" && stepStart && !parsed.value?.pending)
-          throw new LiveError("invalid", "Workflow step did not checkpoint. Rebuild the workflow bundle.");
-        // Only the retry checkpoint may survive a failed step. Local mutations
-        // and staged deliveries belong to this attempt and must be discarded.
-        if (kind === "workflow" && parsed.value?.pending?.retry) {
-          db.writes.length = 0;
-          intents.length = 0;
-          enqueued.length = 0;
-        }
-        const commitSeq = this.deps.commit(db, () => {
-          // The delivery row itself is the durable receipt. A lost lease aborts
-          // all writes, including any new work this delivery attempted to stage.
-          acknowledge?.(parsed.value);
-          for (const save of intents) save();
-          if (kind === "workflow" && parsed.value?.pending) {
-            const pending = parsed.value.pending;
-            if (!stepStart || pending.name !== stepStart.name || pending.kind !== stepStart.kind)
-              throw new LiveError("invalid", "Missing workflow checkpoint.");
-            this.deps.checkpoint(String((args as Input).id), pending, stepStart.time);
-          }
-          if (!key) return;
-          sql.exec(
-            "DELETE FROM _live_fn_receipts WHERE key IN (SELECT key FROM _live_fn_receipts WHERE expires <= ? LIMIT 100)",
-            now(),
-          );
-          sql.exec(
-            "INSERT OR REPLACE INTO _live_fn_receipts (key, fingerprint, result, expires) VALUES (?, ?, ?, ?)",
-            key,
-            fingerprint,
-            result,
-            now() + 86_400_000,
-          );
-        });
-        trace.rowsWritten = db.writes.length;
-        if (enqueued.length) trace.enqueuedIds = enqueued;
-        if (intents.length) {
-          await this.deps.syncAlarm();
-        }
-        return { value: parsed.value, invalidatedTables: [...new Set(db.writes.map((w) => w.table.name))], commitSeq };
       }
       throw new LiveError("conflict", "Concurrent application updates, please retry.");
     } finally {
@@ -1016,4 +1443,499 @@ export class HostedFunctions {
       this.slots.release();
     }
   }
+
+  private runFastPlan(
+    plan: FastPlan,
+    validatedArgs: Record<string, unknown>,
+    snapshot: SchemaSnapshot,
+    current: { release: string; vars: string; env: Record<string, string> },
+    maxPayload: number,
+    trace: FunctionTrace,
+    queryCacheKey: string | undefined,
+    path: string,
+    acknowledge?: (value: unknown) => void,
+    idempotencyKey?: string,
+    idempotencyFingerprint?: string,
+  ) {
+    // 1. Evaluate guards before touching database
+    if (plan.guards) {
+      for (let i = 0; i < plan.guards.length; i++) {
+        const g = plan.guards[i]!;
+        const actual = validatedArgs[g.arg];
+        const expected = g.kind === "argEq" ? g.literal : current.env[g.envKey];
+        if (actual !== expected) {
+          if (g.errorKind === "appError") {
+            throw toAppLiveError({ message: g.errorMessage, code: g.errorCode }, current.env);
+          }
+          throw new LiveError("invalid", "Function failed. Check arguments, permissions and deployment.");
+        }
+      }
+    }
+
+    if (plan.kind === "query") {
+      const db = new FunctionDatabase(
+        this.deps.sql,
+        this.deps.read,
+        snapshot,
+        false,
+        maxPayload,
+        this.deps.search,
+        this.cache,
+      );
+      const range: IndexRangeOp[] = [];
+      if (plan.clauses) {
+        for (let i = 0; i < plan.clauses.length; i++) {
+          const c = plan.clauses[i]!;
+          const v = resolveFastValue(c.value, validatedArgs);
+          if (v === undefined) return null;
+          range.push({ op: c.op, field: c.field, value: v });
+        }
+      }
+      let where: Record<string, unknown> | undefined;
+      if (plan.where) {
+        where = {};
+        for (const [k, ref] of Object.entries(plan.where)) {
+          const v = resolveFastValue(ref, validatedArgs);
+          if (v === undefined) return null;
+          where[k] = v;
+        }
+      }
+
+      let resolvedLimit: number | undefined;
+      if (plan.terminal === "take") {
+        const rawLim = plan.limit ? resolveFastValue(plan.limit, validatedArgs) : undefined;
+        if (typeof rawLim !== "number" || !Number.isInteger(rawLim) || rawLim < 0 || rawLim > MAX_FAST_COLLECT_ROWS) {
+          return null;
+        }
+        resolvedLimit = rawLim;
+      }
+
+      let rawResult: unknown;
+      try {
+        if (plan.terminal === "count") {
+          const cnt = db.exec({
+            op: "count",
+            table: plan.table,
+            ...(plan.index !== undefined ? { index: plan.index } : {}),
+            ...(range.length > 0 ? { range } : {}),
+            ...(where ? { where } : {}),
+          }) as number;
+          if (plan.countFromCollect && cnt > MAX_FAST_COLLECT_ROWS) {
+            return null; // Let isolate enforce exact collect() overflow behavior
+          }
+          rawResult = cnt;
+        } else {
+          const readLimit =
+            plan.terminal === "first"
+              ? 1
+              : plan.terminal === "unique"
+                ? 2
+                : plan.terminal === "take"
+                  ? resolvedLimit
+                  : undefined;
+          const rows = db.exec({
+            op: "read",
+            table: plan.table,
+            ...(plan.index !== undefined ? { index: plan.index } : {}),
+            ...(range.length > 0 ? { range } : {}),
+            ...(where ? { where } : {}),
+            ...(plan.order ? { order: plan.order } : {}),
+            ...(plan.orderField ? { field: plan.orderField } : {}),
+            ...(readLimit !== undefined ? { limit: readLimit } : {}),
+          }) as Array<Record<string, unknown>>;
+
+          if (plan.terminal === "unique") {
+            if (rows.length > 1) {
+              throw new LiveError("invalid", "Function failed. Check arguments, permissions and deployment.");
+            }
+            const firstRow = rows[0] ?? null;
+            rawResult = applyFieldExtract(firstRow, plan.fieldExtract);
+          } else if (plan.terminal === "first") {
+            const firstRow = rows[0] ?? null;
+            rawResult = applyFieldExtract(firstRow, plan.fieldExtract);
+          } else if (plan.projection) {
+            const proj = plan.projection;
+            const mapped = new Array<Record<string, unknown>>(rows.length);
+            for (let i = 0; i < rows.length; i++) {
+              const r = rows[i]!;
+              const obj: Record<string, unknown> = {};
+              for (let p = 0; p < proj.length; p++) {
+                const pf = proj[p]!;
+                obj[pf.outKey] = r[pf.sourceField];
+              }
+              mapped[i] = obj;
+            }
+            rawResult = mapped;
+          } else {
+            rawResult = rows;
+          }
+        }
+      } catch (err) {
+        if (err instanceof LiveError && err.message === "Function failed. Check arguments, permissions and deployment.") {
+          throw err;
+        }
+        return null; // Clean fallback to isolate on any unexpected DB/schema error
+      }
+
+      const finalValue = rawResult === undefined ? null : rawResult;
+      const valueJson = JSON.stringify(finalValue);
+      bounded(valueJson, maxPayload, "function result");
+
+      trace.sqlStatements += db.sqlStatements;
+      trace.rowsRead += db.rowsRead;
+      trace.retries = 0;
+      const tables = [...db.reads];
+      trace.readTables = tables;
+      const tableSeq = Object.fromEntries(
+        tables.map((table) => [table, this.deps.latestSeq("__fn:dirty:" + table)]),
+      );
+      const dependencies = db.dependencies;
+
+      const deltaClauses: IndexRangeOp[] = [...range];
+      if (where) {
+        for (const [field, value] of Object.entries(where)) {
+          deltaClauses.push({ op: "eq", field, value });
+        }
+      }
+      const tableSpec = snapshot.tables.find((t) => t.name === plan.table);
+      const indexSpec = plan.index ? tableSpec?.indexes.find((idx) => idx.name === plan.index) : undefined;
+      const eqFields = new Set(deltaClauses.filter((c) => c.op === "eq").map((c) => c.field));
+      const effectiveOrderField =
+        plan.orderField ??
+        indexSpec?.fields.find((f) => !eqFields.has(f)) ??
+        indexSpec?.fields[indexSpec.fields.length - 1] ??
+        "_creationTime";
+      const orderDirection: "asc" | "desc" = plan.order ?? "asc";
+      const isIdentityProjection =
+        !plan.projection || plan.projection.every((pf) => pf.outKey === pf.sourceField);
+      const projectionNames =
+        plan.projection && isIdentityProjection ? plan.projection.map((pf) => pf.sourceField) : undefined;
+      const hasRowId = !projectionNames || projectionNames.includes("_id");
+      const eligible =
+        (plan.terminal === "take" || plan.terminal === "collect") &&
+        isIdentityProjection &&
+        hasRowId &&
+        !plan.fieldExtract;
+      const deltaSpec: FastQueryDeltaSpec = {
+        table: plan.table,
+        ...(plan.index !== undefined ? { index: plan.index } : {}),
+        clauses: deltaClauses,
+        order: { field: effectiveOrderField, dir: orderDirection },
+        orderDirection,
+        ...(plan.orderField !== undefined ? { orderField: plan.orderField } : {}),
+        terminal: plan.terminal,
+        ...(resolvedLimit !== undefined ? { limit: resolvedLimit } : {}),
+        ...(projectionNames ? { projection: projectionNames } : {}),
+        ...(plan.projection ? { projectionFields: plan.projection } : {}),
+        eligible,
+      };
+
+      let preSerialized: { valueJson: string; tablesJson: string };
+      if (queryCacheKey !== undefined) {
+        this.deterministicPaths.add(path);
+        const entry = this.queryCache.put(queryCacheKey, finalValue, valueJson, tables, dependencies, deltaSpec);
+        preSerialized = { valueJson: entry.valueJson, tablesJson: entry.tablesJson };
+      } else {
+        preSerialized = { valueJson, tablesJson: JSON.stringify(tables) };
+      }
+
+      return {
+        value: finalValue,
+        tables,
+        tableSeq,
+        dependencies,
+        deltaSpec,
+        _preSerialized: preSerialized,
+      };
+    }
+
+    // Mutation fast path: runs synchronously in a single JS turn -> ZERO OCC conflicts!
+    const db = new FunctionDatabase(
+      this.deps.sql,
+      this.deps.read,
+      snapshot,
+      true,
+      maxPayload,
+      this.deps.search,
+    );
+
+    let rawReturn: unknown;
+    let explicitError = false;
+    try {
+      if (plan.op === "insert") {
+        const doc: Record<string, unknown> = {};
+        let explicitId: string | undefined;
+        for (const [k, ref] of Object.entries(plan.fields)) {
+          const val = resolveFastValue(ref, validatedArgs);
+          if (k === "_id") {
+            if (typeof val !== "string" || !val) return null;
+            explicitId = val;
+          } else if (val !== undefined) {
+            doc[k] = val;
+          }
+        }
+        const insertedId = db.exec({
+          op: "insert",
+          table: plan.table,
+          ...(explicitId !== undefined ? { id: explicitId } : {}),
+          value: doc,
+        }) as string;
+        if (plan.returnValue.kind === "object") {
+          const out: Record<string, unknown> = {};
+          for (const [k, ref] of Object.entries(plan.returnValue.fields)) {
+            out[k] = resolveFastValue(ref, validatedArgs, insertedId) ?? null;
+          }
+          rawReturn = out;
+        } else {
+          rawReturn = resolveFastValue(plan.returnValue, validatedArgs, insertedId);
+        }
+      } else {
+        // op === "rmw_patch"
+        const lookupReq: Record<string, unknown> = { op: "read", table: plan.table, limit: 1 };
+        if (plan.lookup.kind === "get") {
+          const id = resolveFastValue(plan.lookup.id, validatedArgs);
+          if (typeof id !== "string" || !id) return null;
+          lookupReq.where = { _id: id };
+        } else {
+          if (plan.lookup.index !== undefined) lookupReq.index = plan.lookup.index;
+          if (plan.lookup.clauses) {
+            const range: IndexRangeOp[] = [];
+            for (const c of plan.lookup.clauses) {
+              const v = resolveFastValue(c.value, validatedArgs);
+              if (v === undefined) return null;
+              range.push({ op: c.op, field: c.field, value: v });
+            }
+            lookupReq.range = range;
+          }
+          if (plan.lookup.where) {
+            const w: Record<string, unknown> = {};
+            for (const [k, ref] of Object.entries(plan.lookup.where)) {
+              const v = resolveFastValue(ref, validatedArgs);
+              if (v === undefined) return null;
+              w[k] = v;
+            }
+            lookupReq.where = w;
+          }
+        }
+        const rows = db.exec(lookupReq) as Array<Record<string, unknown>>;
+        const row = rows[0] ?? null;
+        if (!row) {
+          if (plan.onMissing.kind === "throw") {
+            explicitError = true;
+            if (plan.onMissing.errorKind === "appError") {
+              throw toAppLiveError(
+                { message: plan.onMissing.errorMessage, code: plan.onMissing.errorCode },
+                current.env,
+              );
+            }
+            throw new LiveError("invalid", "Function failed. Check arguments, permissions and deployment.");
+          } else if (plan.onMissing.kind === "returnNull") {
+            rawReturn = null;
+          } else {
+            const doc: Record<string, unknown> = {};
+            let explicitId: string | undefined;
+            for (const [k, ref] of Object.entries(plan.onMissing.fields)) {
+              const val = resolveFastValue(ref, validatedArgs);
+              if (k === "_id") {
+                if (typeof val !== "string" || !val) return null;
+                explicitId = val;
+              } else if (val !== undefined) {
+                doc[k] = val;
+              }
+            }
+            const insertedId = db.exec({
+              op: "insert",
+              table: plan.table,
+              ...(explicitId !== undefined ? { id: explicitId } : {}),
+              value: doc,
+            }) as string;
+            rawReturn = resolveFastValue(plan.onMissing.returnValue, validatedArgs, insertedId);
+          }
+        } else {
+          const updatedFields: Record<string, unknown> = {};
+          for (const [k, v] of Object.entries(row)) {
+            if (k === "_id" || k === "_creationTime") continue;
+            updatedFields[k] = v;
+          }
+          for (const [k, patchOp] of Object.entries(plan.patches)) {
+            if (patchOp.kind === "set") {
+              const val = resolveFastValue(patchOp.value, validatedArgs);
+              if (val !== undefined) updatedFields[k] = val;
+            } else {
+              const cur = row[patchOp.field];
+              const delta = resolveFastValue(patchOp.delta, validatedArgs);
+              if (typeof cur !== "number" || typeof delta !== "number" || !Number.isFinite(cur + delta)) {
+                return null;
+              }
+              updatedFields[k] = cur + delta;
+            }
+          }
+          db.exec({ op: "replace", table: plan.table, id: String(row._id), value: updatedFields });
+          const postRow: Record<string, unknown> = {
+            _id: row._id,
+            _creationTime: row._creationTime,
+            ...updatedFields,
+          };
+          const resolveRmw = (r: FastValueRef | { kind: "rowField"; field: string }): unknown =>
+            r.kind === "rowField" ? postRow[r.field] : resolveFastValue(r, validatedArgs);
+          if (plan.returnValue.kind === "object") {
+            const out: Record<string, unknown> = {};
+            for (const [k, r] of Object.entries(plan.returnValue.fields)) {
+              out[k] = resolveRmw(r) ?? null;
+            }
+            rawReturn = out;
+          } else {
+            rawReturn = resolveRmw(plan.returnValue);
+          }
+        }
+      }
+    } catch (err) {
+      if (explicitError && err instanceof LiveError) throw err;
+      return null;
+    }
+
+    const finalValue = rawReturn === undefined ? null : rawReturn;
+    const resultJson = JSON.stringify({ value: finalValue });
+    bounded(resultJson, maxPayload, "function result");
+
+    const commitSeq = this.deps.commit(db, () => {
+      acknowledge?.(finalValue);
+      if (!idempotencyKey) return;
+      this.deps.sql.exec(
+        "DELETE FROM _live_fn_receipts WHERE key IN (SELECT key FROM _live_fn_receipts WHERE expires <= ? LIMIT 100)",
+        this.deps.now(),
+      );
+      this.deps.sql.exec(
+        "INSERT OR REPLACE INTO _live_fn_receipts (key, fingerprint, result, expires) VALUES (?, ?, ?, ?)",
+        idempotencyKey,
+        idempotencyFingerprint,
+        resultJson,
+        this.deps.now() + 86_400_000,
+      );
+    });
+
+    trace.sqlStatements += db.sqlStatements;
+    trace.rowsRead += db.rowsRead;
+    trace.rowsWritten = db.writes.length;
+    trace.readTables = [...db.reads];
+    trace.writtenTables = [...new Set(db.writes.map((w) => w.table.name))];
+    trace.retries = 0;
+
+    return {
+      value: finalValue,
+      invalidatedTables: trace.writtenTables,
+      commitSeq,
+    };
+  }
+}
+
+// ---------------------------------------------------------------------------
+// FastPlan runtime validation & value resolution helpers
+// ---------------------------------------------------------------------------
+
+function isValidFastPlan(value: unknown): value is FastPlan {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const obj = value as Record<string, unknown>;
+  if (typeof obj.table !== "string" || !obj.table) return false;
+  if (!obj.args || typeof obj.args !== "object" || Array.isArray(obj.args)) return false;
+  if (obj.kind === "query") {
+    return (
+      obj.terminal === "take" ||
+      obj.terminal === "first" ||
+      obj.terminal === "collect" ||
+      obj.terminal === "count" ||
+      obj.terminal === "unique"
+    );
+  }
+  if (obj.kind === "mutation") {
+    return obj.op === "insert" || obj.op === "rmw_patch";
+  }
+  return false;
+}
+
+function validateFastArgs(
+  specs: Record<string, FastArgSpec>,
+  rawArgs: unknown,
+): Record<string, unknown> | null {
+  if (!rawArgs || typeof rawArgs !== "object" || Array.isArray(rawArgs)) return null;
+  const input = rawArgs as Record<string, unknown>;
+  const out: Record<string, unknown> = {};
+  for (const [key, spec] of Object.entries(specs)) {
+    const val = Object.hasOwn(input, key) ? input[key] : undefined;
+    if (val === undefined) {
+      if (spec.optional) continue;
+      return null;
+    }
+    switch (spec.type) {
+      case "string":
+        if (typeof val !== "string") return null;
+        break;
+      case "id":
+        if (typeof val !== "string" || val.length === 0) return null;
+        break;
+      case "number":
+        if (typeof val !== "number" || !Number.isFinite(val)) return null;
+        break;
+      case "integer":
+        if (typeof val !== "number" || !Number.isSafeInteger(val)) return null;
+        break;
+      case "boolean":
+        if (typeof val !== "boolean") return null;
+        break;
+      default:
+        return null;
+    }
+    out[key] = val;
+  }
+  return out;
+}
+
+function hasColumn(table: SchemaTableSpec, name: string): boolean {
+  return name === "_id" || name === "_creationTime" || table.columns.some((c) => c.name === name);
+}
+
+function canRunFastPlan(plan: FastPlan, snapshot: SchemaSnapshot): boolean {
+  const table = snapshot.tables.find((t) => t.name === plan.table);
+  if (!table) return false;
+  if (plan.kind === "query") {
+    if (plan.index !== undefined && !table.indexes.some((idx) => idx.name === plan.index)) return false;
+    if (plan.clauses && !plan.clauses.every((c) => hasColumn(table, c.field))) return false;
+    if (plan.where && !Object.keys(plan.where).every((k) => hasColumn(table, k))) return false;
+    if (plan.orderField !== undefined && !hasColumn(table, plan.orderField)) return false;
+    return true;
+  }
+  if (plan.op === "insert") {
+    return Object.keys(plan.fields).every((k) => k === "_id" || table.columns.some((c) => c.name === k));
+  }
+  // rmw_patch
+  const lookup = plan.lookup;
+  if (lookup.kind === "indexFirst") {
+    if (lookup.index !== undefined && !table.indexes.some((idx) => idx.name === lookup.index)) return false;
+    if (lookup.clauses && !lookup.clauses.every((c) => hasColumn(table, c.field))) return false;
+    if (lookup.where && !Object.keys(lookup.where).every((k) => hasColumn(table, k))) return false;
+  }
+  if (!Object.keys(plan.patches).every((k) => table.columns.some((c) => c.name === k))) return false;
+  return true;
+}
+
+function resolveFastValue(
+  ref: FastValueRef,
+  args: Record<string, unknown>,
+  insertedId?: string,
+): unknown {
+  if (ref.kind === "literal") return ref.value;
+  if (ref.kind === "id") return insertedId;
+  const val = args[ref.name];
+  if (val === undefined) return ref.defaultValue;
+  return val;
+}
+
+function applyFieldExtract(
+  row: Record<string, unknown> | null,
+  extract?: { field: string; defaultValue: string | number | boolean | null },
+): unknown {
+  if (!extract) return row;
+  if (row === null) return extract.defaultValue;
+  const v = row[extract.field];
+  return v === undefined || v === null ? extract.defaultValue : v;
 }

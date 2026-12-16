@@ -6,6 +6,8 @@ export type LiveTier = "free" | "pro" | "scale";
 
 export type LiveAuthTransport = "subprotocol" | "query" | "message" | "header";
 
+export type LiveFunctionTransport = "auto" | "ws" | "http";
+
 export type LiveErrorCode =
   | "unavailable"
   | "unauthorized"
@@ -126,6 +128,10 @@ export interface LiveServerError {
 // WebSocket wire protocol
 // ---------------------------------------------------------------------------
 
+export type QueryDeltaOp =
+  | { op: "upsert"; id: string; sortKey?: string | number | null; row: Record<string, unknown> }
+  | { op: "delete"; id: string };
+
 export type ClientLiveMessage =
   | { type: "auth"; token: string }
   | { type: "subscribe"; topic: string; since?: number }
@@ -133,6 +139,17 @@ export type ClientLiveMessage =
   | { type: "presence"; topic: string; data: Record<string, unknown> }
   | { type: "query_subscribe"; subId: string; path: string; args?: Record<string, unknown> }
   | { type: "query_unsubscribe"; subId: string }
+  | {
+      type: "rpc_req";
+      id: string;
+      kind: "query" | "mutation" | "action";
+      path: string;
+      args?: Record<string, unknown>;
+      idempotencyKey?: string;
+      expectedVersion?: string;
+      expectedSubject?: string | null;
+      withMeta?: boolean;
+    }
   | { type: "ping" };
 
 export type ServerLiveMessage =
@@ -144,6 +161,7 @@ export type ServerLiveMessage =
       user: LiveUser | null;
       expiresAt: number | null;
       serverTime?: number;
+      rpc?: boolean;
     }
   | {
       type: "auth_ok";
@@ -169,7 +187,35 @@ export type ServerLiveMessage =
   | { type: "resync"; topic: string; seq: number }
   | { type: "presence"; topic: string; peers: LivePresencePeer[] }
   | { type: "query_data"; subId: string; value: unknown; version: number }
+  | {
+      type: "query_delta";
+      subId: string;
+      version: number;
+      ops: QueryDeltaOp[];
+      order?: { field: string; dir: "asc" | "desc" };
+      limit?: number;
+    }
   | { type: "query_error"; subId: string; code: string; message: string }
+  | {
+      type: "rpc_res";
+      id: string;
+      ok: true;
+      value: unknown;
+      tables?: string[];
+      tableSeq?: Record<string, number>;
+      traceId?: string;
+      deduplicated?: boolean;
+      commitSeq?: number;
+    }
+  | {
+      type: "rpc_res";
+      id: string;
+      ok: false;
+      code: string;
+      message: string;
+      status?: number;
+      details?: unknown;
+    }
   | { type: "pong"; ts: number }
   | { type: "error"; code: string; message: string; topic?: string };
 

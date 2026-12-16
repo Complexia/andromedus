@@ -188,6 +188,10 @@ export interface PresencePeer<T = Record<string, unknown>> {
 
 export type LivePresencePeer<T = Record<string, unknown>> = PresencePeer<T>;
 
+export type QueryDeltaOp =
+  | { op: "upsert"; id: string; sortKey?: string | number | null; row: Record<string, unknown> }
+  | { op: "delete"; id: string };
+
 export type ServerLiveMessage =
   | {
       type: "hello";
@@ -196,6 +200,7 @@ export type ServerLiveMessage =
       hub: string;
       user: LiveUser | null;
       expiresAt: number | null;
+      rpc?: boolean;
     }
   | { type: "auth_ok"; user: LiveUser; expiresAt: number | null }
   | { type: "auth_error"; code: string; message: string }
@@ -213,7 +218,35 @@ export type ServerLiveMessage =
   | { type: "resync"; topic: string; seq: number }
   | { type: "presence"; topic: string; peers: PresencePeer[] }
   | { type: "query_data"; subId: string; value: unknown; version: number }
+  | {
+      type: "query_delta";
+      subId: string;
+      version: number;
+      ops: QueryDeltaOp[];
+      order?: { field: string; dir: "asc" | "desc" };
+      limit?: number;
+    }
   | { type: "query_error"; subId: string; code: string; message: string }
+  | {
+      type: "rpc_res";
+      id: string;
+      ok: true;
+      value: unknown;
+      tables?: string[];
+      tableSeq?: Record<string, number>;
+      traceId?: string;
+      deduplicated?: boolean;
+      commitSeq?: number;
+    }
+  | {
+      type: "rpc_res";
+      id: string;
+      ok: false;
+      code: string;
+      message: string;
+      status?: number;
+      details?: unknown;
+    }
   | { type: "pong"; ts: number }
   | { type: "error"; code: string; message: string; topic?: string };
 
@@ -224,6 +257,17 @@ export type ClientLiveMessage =
   | { type: "presence"; topic: string; data: Record<string, unknown> }
   | { type: "query_subscribe"; subId: string; path: string; args?: Record<string, unknown> }
   | { type: "query_unsubscribe"; subId: string }
+  | {
+      type: "rpc_req";
+      id: string;
+      kind: "query" | "mutation" | "action";
+      path: string;
+      args?: Record<string, unknown>;
+      idempotencyKey?: string;
+      expectedVersion?: string;
+      expectedSubject?: string | null;
+      withMeta?: boolean;
+    }
   | { type: "ping" };
 
 export interface LiveStateEntry<T = unknown> {

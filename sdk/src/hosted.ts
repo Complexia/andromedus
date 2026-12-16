@@ -6,6 +6,9 @@ import {
   createIndexRangeBuilder,
   createSearchQueryBuilder,
   createFilterBuilder,
+  isAppError,
+  type AggregateResult,
+  type AggregateSpec,
   type SearchQueryBuilder,
   type FilterBuilder,
   type FilterExpression,
@@ -30,6 +33,75 @@ interface Plan {
   search?: Document;
   order?: "asc" | "desc";
   field?: string;
+}
+
+const ALLOWED_AGGREGATE_KEYS = new Set(["count", "sum", "avg", "min", "max"]);
+
+function computeAggregateInMemory(rows: Document[], spec: AggregateSpec): AggregateResult {
+  for (const key of Object.keys(spec)) {
+    if (!ALLOWED_AGGREGATE_KEYS.has(key)) throw new Error(`Invalid aggregate operation: ${key}`);
+  }
+  const out: AggregateResult = {};
+  let hasOp = false;
+  if (spec.count !== undefined) {
+    if (spec.count !== true) throw new Error("Invalid count aggregate.");
+    hasOp = true;
+    out.count = rows.length;
+  }
+  if (spec.sum !== undefined) {
+    if (typeof spec.sum !== "string" || !spec.sum) throw new Error("Invalid sum field.");
+    hasOp = true;
+    let total = 0;
+    let count = 0;
+    for (const row of rows) {
+      const val = row[spec.sum];
+      if (typeof val === "number" && Number.isFinite(val)) {
+        total += val;
+        count++;
+      }
+    }
+    out.sum = count > 0 ? total : null;
+  }
+  if (spec.avg !== undefined) {
+    if (typeof spec.avg !== "string" || !spec.avg) throw new Error("Invalid avg field.");
+    hasOp = true;
+    let total = 0;
+    let count = 0;
+    for (const row of rows) {
+      const val = row[spec.avg];
+      if (typeof val === "number" && Number.isFinite(val)) {
+        total += val;
+        count++;
+      }
+    }
+    out.avg = count > 0 ? total / count : null;
+  }
+  if (spec.min !== undefined) {
+    if (typeof spec.min !== "string" || !spec.min) throw new Error("Invalid min field.");
+    hasOp = true;
+    let best: number | string | null = null;
+    for (const row of rows) {
+      const val = row[spec.min];
+      if (typeof val === "number" || typeof val === "string") {
+        if (best === null || val < best) best = val;
+      }
+    }
+    out.min = best;
+  }
+  if (spec.max !== undefined) {
+    if (typeof spec.max !== "string" || !spec.max) throw new Error("Invalid max field.");
+    hasOp = true;
+    let best: number | string | null = null;
+    for (const row of rows) {
+      const val = row[spec.max];
+      if (typeof val === "number" || typeof val === "string") {
+        if (best === null || val > best) best = val;
+      }
+    }
+    out.max = best;
+  }
+  if (!hasOp) throw new Error("Aggregate requires at least one operation.");
+  return out;
 }
 
 function databaseContext(database: Database, schema: SchemaDefinition<any> | null, writable: boolean) {
@@ -96,11 +168,20 @@ function databaseContext(database: Database, schema: SchemaDefinition<any> | nul
         return rows[0] ?? null;
       },
       take(limit: number) {
-        if (!Number.isInteger(limit) || limit < 0 || limit > 5000) throw new Error("Expected a limit from 0 to 5000.");
+        if (!Number.isInteger(limit) || limit < 0 || limit > 16384) throw new Error("Expected a limit from 0 to 16384.");
         return read(limit);
       },
       collect: () => read(),
       count: async () => (plan.filter || plan.search ? (await read()).length : call({ op: "count", table, ...plan })),
+      aggregate: async (spec: AggregateSpec): Promise<AggregateResult> => {
+        if (!spec || typeof spec !== "object" || Array.isArray(spec)) {
+          throw new Error("Expected an aggregate spec.");
+        }
+        if (plan.filter || plan.search) {
+          return computeAggregateInMemory(await read(), spec);
+        }
+        return call({ op: "aggregate", table, ...plan, aggregate: spec });
+      },
       paginate({ limit, cursor }: { limit: number; cursor?: string | null }) {
         if (plan.filter || plan.search) throw new Error("Use indexed predicates or where() with hosted pagination.");
         return call({ op: "page", table, ...plan, limit, cursor });
@@ -233,12 +314,31 @@ export async function runHosted(
     const value = await fn.handler(context, parsed);
     return validateReturn(fn.returnsValidator as any, value);
   }
-  const value =
-    input.kind === "query" && input.path === "@snapshot"
-      ? await readSnapshot(input.args, (path, args) => execute("query", path, args, 0))
-      : await execute(input.kind, input.path, input.args, 0);
-  if (allDeterministic && input.kind === "query") {
-    return JSON.stringify({ value: value ?? null, cacheable: true });
+  try {
+    const value =
+      input.kind === "query" && input.path === "@snapshot"
+        ? await readSnapshot(input.args, (path, args) => execute("query", path, args, 0))
+        : await execute(input.kind, input.path, input.args, 0);
+    if (allDeterministic && input.kind === "query") {
+      return JSON.stringify({ value: value ?? null, cacheable: true });
+    }
+    return JSON.stringify({ value: value ?? null });
+  } catch (err) {
+    if (isAppError(err)) {
+      const appError: { message: string; code: string; data?: unknown } = {
+        message: typeof err.message === "string" ? err.message : "Application error",
+        code: typeof err.code === "string" ? err.code : "invalid",
+      };
+      if (err.data !== undefined) {
+        try {
+          JSON.stringify(err.data);
+          appError.data = err.data;
+        } catch {
+          // Drop non-serializable error data.
+        }
+      }
+      return JSON.stringify({ appError });
+    }
+    throw err;
   }
-  return JSON.stringify({ value: value ?? null });
 }

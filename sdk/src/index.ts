@@ -26,13 +26,18 @@ export {
 } from "./client.js";
 
 export {
+  AppError,
   FUNCTION_REF_SYMBOL,
   anyApi,
   createSearchQueryBuilder,
   getFunctionPath,
+  isAppError,
   isFunctionReference,
   makeFunctionReference,
+  type AggregateResult,
+  type AggregateSpec,
   type AnyApi,
+  type AppErrorOptions,
   type FunctionArgs,
   type FunctionKind,
   type FunctionReference,

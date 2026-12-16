@@ -11,7 +11,7 @@ import {
   type LivePresencePeer,
 } from "./index.js";
 import { runCodegen } from "./codegen.js";
-import { startLocalDevServer } from "./dev-server.js";
+import { clearDevStartupCache, startLocalDevServer } from "./dev-server.js";
 import {
   ROW_DIFF_EVENT,
   type QueryReactivitySpec,
@@ -2199,6 +2199,177 @@ export const getInfo = query({
     } finally {
       await dev.close();
       await new Promise<void>((resolveClose) => runnerServer.close(() => resolveClose()));
+    }
+  });
+
+  test("caches function staging/codegen across restarts (memory + disk) and invalidates immediately on file edits", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "andromedus-fast-startup-"));
+    try {
+      const fnDir = join(dir, "andromedus");
+      mkdirSync(fnDir, { recursive: true });
+
+      writeFileSync(
+        join(fnDir, "schema.ts"),
+        `import { defineSchema, defineTable } from "andromedus/schema";
+import { v } from "andromedus/values";
+
+export default defineSchema({
+  notes: defineTable({
+    title: v.string(),
+  }),
+});
+`,
+      );
+
+      writeFileSync(
+        join(fnDir, "notes.ts"),
+        `import { v } from "andromedus/values";
+import { mutation, query } from "./_generated/server";
+
+export const version = query({
+  args: {},
+  handler: async () => "v1",
+});
+
+export const add = mutation({
+  args: { title: v.string() },
+  handler: async (ctx, { title }) => ctx.db.insert("notes", { title }),
+});
+
+export const list = query({
+  args: {},
+  handler: async (ctx) => ctx.db.query("notes").collect(),
+});
+`,
+      );
+
+      const callQuery = async (devUrl: string, project: string, pubKey: string, path: string) => {
+        const res = await fetch(`${devUrl}/v1/projects/${project}/fn/query`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "x-andromedus-publishable-key": pubKey,
+          },
+          body: JSON.stringify({ path, args: {} }),
+        });
+        expect(res.status).toBe(200);
+        return (await res.json()) as { value: unknown };
+      };
+
+      // 1. Cold start -> cache miss, populates both memory and .andromedus/.dev-cache
+      const s1 = await startLocalDevServer({
+        cwd: dir,
+        port: 0,
+        project: "fast-boot",
+        tickIntervalMs: 0,
+      });
+      try {
+        expect(s1.startupCacheStatus).toBe("miss");
+        expect(existsSync(join(dir, ".andromedus", ".dev-cache", "startup-cache.json"))).toBe(true);
+        expect((await callQuery(s1.url, s1.project, s1.credentials.publishableKey, "notes:version")).value).toBe("v1");
+        const mutRes = await fetch(`${s1.url}/v1/projects/${s1.project}/fn/mutation`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "x-andromedus-publishable-key": s1.credentials.publishableKey,
+          },
+          body: JSON.stringify({ path: "notes:add", args: { title: "persisted" } }),
+        });
+        expect(mutRes.status).toBe(200);
+      } finally {
+        await s1.close();
+      }
+
+      // 2. Warm restart in same process with unchanged files -> memory cache hit
+      const s2 = await startLocalDevServer({
+        cwd: dir,
+        port: 0,
+        project: "fast-boot",
+        tickIntervalMs: 0,
+      });
+      try {
+        expect(s2.startupCacheStatus).toBe("memory");
+        expect((await callQuery(s2.url, s2.project, s2.credentials.publishableKey, "notes:version")).value).toBe("v1");
+        const notes = (await callQuery(s2.url, s2.project, s2.credentials.publishableKey, "notes:list")).value as Array<{
+          title: string;
+        }>;
+        expect(notes.map((n) => n.title)).toEqual(["persisted"]);
+      } finally {
+        await s2.close();
+      }
+
+      // 3. Simulated cold-process restart (clear in-memory cache, keep disk cache) -> disk cache hit
+      clearDevStartupCache(fnDir);
+      const s3 = await startLocalDevServer({
+        cwd: dir,
+        port: 0,
+        project: "fast-boot",
+        tickIntervalMs: 0,
+      });
+      try {
+        expect(s3.startupCacheStatus).toBe("disk");
+        expect((await callQuery(s3.url, s3.project, s3.credentials.publishableKey, "notes:version")).value).toBe("v1");
+      } finally {
+        await s3.close();
+      }
+
+      // 4. Editing a function file immediately invalidates both memory and disk caches
+      writeFileSync(
+        join(fnDir, "notes.ts"),
+        `import { v } from "andromedus/values";
+import { mutation, query } from "./_generated/server";
+
+export const version = query({
+  args: {},
+  handler: async () => "v2-updated",
+});
+
+export const add = mutation({
+  args: { title: v.string() },
+  handler: async (ctx, { title }) => ctx.db.insert("notes", { title }),
+});
+
+export const list = query({
+  args: {},
+  handler: async (ctx) => ctx.db.query("notes").collect(),
+});
+`,
+      );
+      const s4 = await startLocalDevServer({
+        cwd: dir,
+        port: 0,
+        project: "fast-boot",
+        tickIntervalMs: 0,
+      });
+      try {
+        expect(s4.startupCacheStatus).toBe("miss");
+        expect((await callQuery(s4.url, s4.project, s4.credentials.publishableKey, "notes:version")).value).toBe(
+          "v2-updated",
+        );
+      } finally {
+        await s4.close();
+      }
+
+      // 5. Removing `_generated` forces codegen + rebuild even when source files are unchanged
+      rmSync(join(fnDir, "_generated"), { recursive: true, force: true });
+      const s5 = await startLocalDevServer({
+        cwd: dir,
+        port: 0,
+        project: "fast-boot",
+        tickIntervalMs: 0,
+      });
+      try {
+        expect(s5.startupCacheStatus).toBe("miss");
+        expect(existsSync(join(fnDir, "_generated", "server.ts"))).toBe(true);
+        expect((await callQuery(s5.url, s5.project, s5.credentials.publishableKey, "notes:version")).value).toBe(
+          "v2-updated",
+        );
+      } finally {
+        await s5.close();
+      }
+    } finally {
+      clearDevStartupCache(join(dir, "andromedus"));
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });

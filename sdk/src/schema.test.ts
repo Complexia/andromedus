@@ -577,3 +577,195 @@ describe("schema: Phase 4 search/vector DDL, extensions, compatibility & vector 
     );
   });
 });
+
+describe("schema: clustered WITHOUT ROWID tables and partitionBy sharding metadata", () => {
+  test("serializes clustered and partitionBy metadata and compiles WITHOUT ROWID DDL cleanly", () => {
+    const schema = defineSchema({
+      messages: defineTable({
+        room: v.string(),
+        seq: v.int(),
+        author: v.string(),
+        body: v.string(),
+      })
+        .clustered(["room", "seq"])
+        .partitionBy("room")
+        .index("by_room", ["room"])
+        .index("by_room_seq", ["room", "seq"])
+        .uniqueIndex("uniq_room_seq", ["room", "seq"])
+        .index("by_author", ["author"]),
+      auditLogs: defineTable({
+        tenantId: v.string(),
+        ts: v.int(),
+        action: v.string(),
+      })
+        .index("by_tenant_ts", ["tenantId", "ts"])
+        .clustered(["tenantId", "ts"], { idIndex: false })
+        .partitionBy("tenantId"),
+      kv: defineTable({
+        val: v.string(),
+      }).clustered(["_id"]),
+    });
+
+    const snap = schema.toSnapshot();
+    expect(snap.tables.messages!.clustered).toEqual({
+      fields: ["room", "seq"],
+      idIndex: true,
+    });
+    expect(snap.tables.messages!.partitionBy).toBe("room");
+    // Redundant indexes remain in snapshot metadata so .withIndex(...) still works
+    expect(snap.tables.messages!.indexes.map((i) => i.name)).toEqual([
+      "by_author",
+      "by_room",
+      "by_room_seq",
+      "uniq_room_seq",
+    ]);
+    expect(snap.tables.auditLogs!.clustered).toEqual({
+      fields: ["tenantId", "ts"],
+      idIndex: false,
+    });
+    expect(snap.tables.auditLogs!.partitionBy).toBe("tenantId");
+    expect(snap.tables.kv!.clustered).toEqual({
+      fields: ["_id"],
+      idIndex: true,
+    });
+    expect(snap.tables.kv!.partitionBy).toBeUndefined();
+
+    // SQLite DDL
+    const sqliteSql = schema.toSql("sqlite");
+    // auditLogs (idIndex: false, only redundant by_tenant_ts index -> 1 single CREATE TABLE statement!)
+    expect(sqliteSql).toContain(
+      'CREATE TABLE IF NOT EXISTS "auditLogs" ("_id" TEXT NOT NULL, "_creationTime" REAL NOT NULL, "action" TEXT NOT NULL, "tenantId" TEXT NOT NULL, "ts" INTEGER NOT NULL, PRIMARY KEY ("tenantId", "ts", "_id")) WITHOUT ROWID',
+    );
+    expect(sqliteSql.some((s) => s.includes("idx_auditLogs__id"))).toBe(false);
+    expect(sqliteSql.some((s) => s.includes("idx_auditLogs_by_tenant_ts"))).toBe(false);
+
+    // kv (clustered on ["_id"] -> _id not duplicated, no redundant idx_kv__id)
+    expect(sqliteSql).toContain(
+      'CREATE TABLE IF NOT EXISTS "kv" ("_id" TEXT NOT NULL, "_creationTime" REAL NOT NULL, "val" TEXT NOT NULL, PRIMARY KEY ("_id")) WITHOUT ROWID',
+    );
+    expect(sqliteSql.some((s) => s.includes("idx_kv__id"))).toBe(false);
+
+    // messages (idIndex: true -> emits idx_messages__id, skips by_room & by_room_seq, keeps uniq_room_seq & by_author)
+    expect(sqliteSql).toContain(
+      'CREATE TABLE IF NOT EXISTS "messages" ("_id" TEXT NOT NULL, "_creationTime" REAL NOT NULL, "author" TEXT NOT NULL, "body" TEXT NOT NULL, "room" TEXT NOT NULL, "seq" INTEGER NOT NULL, PRIMARY KEY ("room", "seq", "_id")) WITHOUT ROWID',
+    );
+    expect(sqliteSql).toContain(
+      'CREATE UNIQUE INDEX IF NOT EXISTS "idx_messages__id" ON "messages" ("_id")',
+    );
+    expect(sqliteSql).toContain(
+      'CREATE INDEX IF NOT EXISTS "idx_messages_by_author" ON "messages" ("author")',
+    );
+    expect(sqliteSql).toContain(
+      'CREATE UNIQUE INDEX IF NOT EXISTS "idx_messages_uniq_room_seq" ON "messages" ("room", "seq")',
+    );
+    expect(sqliteSql.some((s) => s.includes("idx_messages_by_room"))).toBe(false);
+
+    // Postgres DDL uses composite PRIMARY KEY without SQLite's WITHOUT ROWID keyword
+    const pgSql = schema.toSql("postgres");
+    expect(pgSql).toContain(
+      'CREATE TABLE IF NOT EXISTS "auditLogs" ("_id" TEXT NOT NULL, "_creationTime" DOUBLE PRECISION NOT NULL, "action" TEXT NOT NULL, "tenantId" TEXT NOT NULL, "ts" BIGINT NOT NULL, PRIMARY KEY ("tenantId", "ts", "_id"))',
+    );
+    expect(pgSql.some((s) => s.includes("WITHOUT ROWID"))).toBe(false);
+
+    // diffSchemas(null, snap) matches compileSchemaSql(snap)
+    const initialDiff = diffSchemas(null, snap, "sqlite");
+    expect(initialDiff.statements).toEqual(sqliteSql);
+  });
+
+  test("validates clustered() and partitionBy() constraints strictly", () => {
+    const base = defineTable({
+      room: v.string(),
+      seq: v.int(),
+      opt: v.optional(v.string()),
+      nil: v.nullable(v.string()),
+      meta: v.object({ a: v.int() }),
+      tags: v.array(v.string()),
+    });
+
+    // clustered() rejections
+    expect(() => base.clustered([])).toThrow(AndromedusError);
+    expect(() => base.clustered(["missing" as "room"])).toThrow(AndromedusError);
+    expect(() => base.clustered(["room", "room"])).toThrow(AndromedusError);
+    expect(() => base.clustered(["opt"])).toThrow(AndromedusError);
+    expect(() => base.clustered(["nil"])).toThrow(AndromedusError);
+    expect(() => base.clustered(["meta"])).toThrow(AndromedusError);
+    expect(() => base.clustered(["tags"])).toThrow(AndromedusError);
+    expect(() => base.clustered(["room"]).clustered(["seq"])).toThrow(AndromedusError);
+
+    // Cannot combine clustered() with searchIndex() in either order
+    expect(() =>
+      base.clustered(["room"]).searchIndex("s_room", { searchField: "room" }),
+    ).toThrow(AndromedusError);
+    expect(() =>
+      base.searchIndex("s_room", { searchField: "room" }).clustered(["room"]),
+    ).toThrow(AndromedusError);
+
+    // System columns _creationTime and _id are allowed in clustered()
+    expect(() => base.clustered(["room", "_creationTime"])).not.toThrow();
+    expect(() => base.clustered(["room", "_id"])).not.toThrow();
+
+    // partitionBy() rejections
+    expect(() => base.partitionBy("missing" as "room")).toThrow(AndromedusError);
+    expect(() => base.partitionBy("opt")).toThrow(AndromedusError);
+    expect(() => base.partitionBy("nil")).toThrow(AndromedusError);
+    expect(() => base.partitionBy("meta")).toThrow(AndromedusError);
+    expect(() => base.partitionBy("tags")).toThrow(AndromedusError);
+    expect(() => base.partitionBy("_id" as "room")).toThrow(AndromedusError);
+    expect(() => base.partitionBy("room").partitionBy("seq")).toThrow(AndromedusError);
+  });
+
+  test("flags clustered and partitionBy mutations as breaking in diffSchemas and validateSchemaCompatibility", () => {
+    const v1 = defineSchema({
+      messages: defineTable({
+        room: v.string(),
+        seq: v.int(),
+        author: v.string(),
+      })
+        .clustered(["room", "seq"], { idIndex: true })
+        .partitionBy("room"),
+    });
+
+    // Safe forward addition on clustered table: new prefix index skipped, new non-prefix index emitted
+    const v2Safe = defineSchema({
+      messages: defineTable({
+        room: v.string(),
+        seq: v.int(),
+        author: v.string(),
+      })
+        .clustered(["room", "seq"], { idIndex: true })
+        .partitionBy("room")
+        .index("by_room", ["room"])
+        .index("by_author", ["author"]),
+    });
+    expect(validateSchemaCompatibility(v1.toSnapshot(), v2Safe.toSnapshot()).safe).toBe(true);
+    const safeDiff = diffSchemas(v1.toSnapshot(), v2Safe.toSnapshot(), "sqlite");
+    expect(safeDiff.destructiveChanges).toEqual([]);
+    expect(safeDiff.statements).toEqual([
+      'CREATE INDEX IF NOT EXISTS "idx_messages_by_author" ON "messages" ("author")',
+    ]);
+
+    // Breaking: changing clustered fields/idIndex and partitionBy
+    const v2Breaking = defineSchema({
+      messages: defineTable({
+        room: v.string(),
+        seq: v.int(),
+        author: v.string(),
+      })
+        .clustered(["room", "seq"], { idIndex: false })
+        .partitionBy("author"),
+    });
+    const compat = validateSchemaCompatibility(v1.toSnapshot(), v2Breaking.toSnapshot());
+    expect(compat.level).toBe("breaking");
+    expect(compat.safe).toBe(false);
+    expect(compat.breakingChanges.map((c) => c.kind).sort()).toEqual([
+      "clustered_changed",
+      "partition_changed",
+    ]);
+
+    const breakingDiff = diffSchemas(v1.toSnapshot(), v2Breaking.toSnapshot(), "sqlite");
+    expect(breakingDiff.destructiveChanges.map((c) => c.kind).sort()).toEqual([
+      "alter_clustered",
+      "alter_partition_by",
+    ]);
+  });
+});

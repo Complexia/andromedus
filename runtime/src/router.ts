@@ -9,7 +9,7 @@ import {
 } from "./auth";
 import { buildRuntimeContext, getCachedProjectConfig, getProjectConfig, invalidateProjectConfig } from "./config-store";
 import { hostingRequest, isHostedOrigin, refreshHostedShadow, revokeHosting } from "./hosting";
-import { validateQueueName, validateWorkflowId } from "./hub-core";
+import { validateQueueName, validateWorkflowId, type ExportedDeployment } from "./hub-core";
 import { TIER_REQUESTS_PER_MINUTE } from "./limits";
 import { functionsDisabled, previewsDisabled } from "./hosted-budgets";
 import {
@@ -165,6 +165,461 @@ export function resetProjectRateLimits(): void {
   unknownSlugRateWindows.clear();
   publicDownloadRateWindows.clear();
   publicDownloadProjectWindows.clear();
+  resetRouterEdgeState();
+}
+
+// ---------------------------------------------------------------------------
+// Router-Level Singleflight + Linearizable Edge L1 Read Cache + Shard Sync
+// ---------------------------------------------------------------------------
+
+interface FnInvokeRpcResult {
+  status: number;
+  json: string;
+  cacheable?: boolean;
+  tables?: string[];
+  release?: string;
+  wsActive?: boolean;
+  commitSeq?: number;
+}
+
+type HubRpcStub = DurableObjectStub & {
+  fnInvokeRpc?: (
+    context: ReturnType<typeof buildRuntimeContext>,
+    kind: "query" | "mutation" | "action",
+    call: Record<string, unknown>,
+    user: LiveUser | null,
+    server: boolean,
+    baseUrl: string,
+  ) => Promise<FnInvokeRpcResult>;
+  recordEdgeHitsRpc?: (
+    context: ReturnType<typeof buildRuntimeContext>,
+    count: number,
+    flush?: boolean,
+  ) => Promise<void>;
+  exportDeploymentRpc?: (
+    context: ReturnType<typeof buildRuntimeContext>,
+  ) => Promise<ExportedDeployment | null>;
+  syncDeploymentRpc?: (
+    context: ReturnType<typeof buildRuntimeContext>,
+    payload: ExportedDeployment,
+  ) => Promise<{ ok: true; synced: boolean; release: string }>;
+};
+
+const EDGE_CACHE_MAX_ENTRIES = 512;
+const EDGE_CACHE_MAX_BYTES = 2 * 1024 * 1024;
+const EDGE_CACHE_MAX_ENTRY_BYTES = 256 * 1024;
+const EDGE_CACHE_TTL_MS = 250;
+const EDGE_HITS_FLUSH_THRESHOLD = 32;
+const EDGE_HITS_DEBOUNCE_MS = 25;
+const EDGE_WS_SUPPRESS_MS = 2_000;
+const RECENT_BILLED_HUB_TTL_MS = 5_000;
+const MAX_RECENT_BILLED_HUBS = 64;
+
+interface EdgeQueryCacheEntry {
+  status: number;
+  json: string;
+  cachedAt: number;
+  size: number;
+  hubKey: string;
+  wsActive: boolean;
+  tables?: string[];
+  release?: string;
+  commitSeq?: number;
+}
+
+class EdgeQueryCache {
+  private readonly entries = new Map<string, EdgeQueryCacheEntry>();
+  private readonly byHub = new Map<string, Set<string>>();
+  private totalBytes = 0;
+
+  get size(): number {
+    return this.entries.size;
+  }
+
+  get(key: string, nowMs: number, ttlMs = EDGE_CACHE_TTL_MS): EdgeQueryCacheEntry | undefined {
+    const entry = this.entries.get(key);
+    if (!entry) return undefined;
+    if (nowMs - entry.cachedAt > ttlMs) {
+      this.delete(key);
+      return undefined;
+    }
+    // LRU touch
+    this.entries.delete(key);
+    this.entries.set(key, entry);
+    return entry;
+  }
+
+  set(key: string, entry: EdgeQueryCacheEntry): void {
+    if (entry.size > EDGE_CACHE_MAX_ENTRY_BYTES) return;
+    if (this.entries.has(key)) {
+      this.delete(key);
+    }
+    while (
+      this.entries.size >= EDGE_CACHE_MAX_ENTRIES ||
+      this.totalBytes + entry.size > EDGE_CACHE_MAX_BYTES
+    ) {
+      const oldestKey = this.entries.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.delete(oldestKey);
+    }
+    this.entries.set(key, entry);
+    this.totalBytes += entry.size;
+    let hubSet = this.byHub.get(entry.hubKey);
+    if (!hubSet) {
+      hubSet = new Set();
+      this.byHub.set(entry.hubKey, hubSet);
+    }
+    hubSet.add(key);
+  }
+
+  delete(key: string): void {
+    const entry = this.entries.get(key);
+    if (!entry) return;
+    this.entries.delete(key);
+    this.totalBytes = Math.max(0, this.totalBytes - entry.size);
+    const hubSet = this.byHub.get(entry.hubKey);
+    if (hubSet) {
+      hubSet.delete(key);
+      if (hubSet.size === 0) this.byHub.delete(entry.hubKey);
+    }
+  }
+
+  invalidateHub(hubKey: string): void {
+    const hubSet = this.byHub.get(hubKey);
+    if (!hubSet) return;
+    for (const key of hubSet) {
+      const entry = this.entries.get(key);
+      if (entry) {
+        this.entries.delete(key);
+        this.totalBytes = Math.max(0, this.totalBytes - entry.size);
+      }
+    }
+    this.byHub.delete(hubKey);
+  }
+
+  invalidateProject(projectId: string): void {
+    const prefix = `${projectId}\0`;
+    for (const hubKey of [...this.byHub.keys()]) {
+      if (hubKey.startsWith(prefix)) {
+        this.invalidateHub(hubKey);
+      }
+    }
+  }
+
+  clear(): void {
+    this.entries.clear();
+    this.byHub.clear();
+    this.totalBytes = 0;
+  }
+}
+
+interface PendingEdgeHits {
+  project: LiveProjectConfig;
+  hub: string;
+  count: number;
+}
+
+const edgeQueryCache = new EdgeQueryCache();
+const hubGeneration = new Map<string, number>();
+const wsActiveUntil = new Map<string, number>();
+const pendingEdgeHits = new Map<string, PendingEdgeHits>();
+const recentlyBilledEdgeHubs = new Map<
+  string,
+  { project: LiveProjectConfig; hub: string; at: number }
+>();
+
+const projectGlobalRelease = new Map<string, string>();
+const projectGlobalDeployment = new Map<string, ExportedDeployment>();
+const syncedShardRelease = new Map<string, string>();
+
+export function resetRouterEdgeState(): void {
+  edgeQueryCache.clear();
+  hubGeneration.clear();
+  wsActiveUntil.clear();
+  pendingEdgeHits.clear();
+  recentlyBilledEdgeHubs.clear();
+  projectGlobalRelease.clear();
+  projectGlobalDeployment.clear();
+  syncedShardRelease.clear();
+}
+
+function edgeHubKey(projectId: string, hub: string): string {
+  return `${projectId}\0${hub}`;
+}
+
+function getHubGeneration(hubKey: string): number {
+  return hubGeneration.get(hubKey) ?? 0;
+}
+
+function bumpHubGeneration(hubKey: string): number {
+  const next = (hubGeneration.get(hubKey) ?? 0) + 1;
+  if (hubGeneration.size >= 4096 && !hubGeneration.has(hubKey)) {
+    const oldest = hubGeneration.keys().next().value;
+    if (oldest !== undefined) hubGeneration.delete(oldest);
+  }
+  hubGeneration.set(hubKey, next);
+  return next;
+}
+
+function invalidateEdgeCacheForHub(projectId: string, hub: string): void {
+  const hubKey = edgeHubKey(projectId, hub);
+  bumpHubGeneration(hubKey);
+  edgeQueryCache.invalidateHub(hubKey);
+}
+
+function invalidateEdgeCacheForProject(projectId: string): void {
+  const prefix = `${projectId}\0`;
+  for (const hubKey of hubGeneration.keys()) {
+    if (hubKey.startsWith(prefix)) {
+      bumpHubGeneration(hubKey);
+    }
+  }
+  edgeQueryCache.invalidateProject(projectId);
+}
+
+function trackRecentBilledEdgeHub(
+  hubKey: string,
+  project: LiveProjectConfig,
+  hub: string,
+  nowMs: number,
+): void {
+  if (recentlyBilledEdgeHubs.size >= MAX_RECENT_BILLED_HUBS && !recentlyBilledEdgeHubs.has(hubKey)) {
+    for (const [k, v] of recentlyBilledEdgeHubs) {
+      if (nowMs - v.at > RECENT_BILLED_HUB_TTL_MS) recentlyBilledEdgeHubs.delete(k);
+    }
+    if (recentlyBilledEdgeHubs.size >= MAX_RECENT_BILLED_HUBS) {
+      const oldest = recentlyBilledEdgeHubs.keys().next().value;
+      if (oldest !== undefined) recentlyBilledEdgeHubs.delete(oldest);
+    }
+  }
+  recentlyBilledEdgeHubs.set(hubKey, { project, hub, at: nowMs });
+}
+
+function recordPendingEdgeHit(
+  env: LiveEnv,
+  project: LiveProjectConfig,
+  hub: string,
+  nowMs: number,
+  ctx?: ExecutionContext,
+): void {
+  const hubKey = edgeHubKey(project.id, hub);
+  trackRecentBilledEdgeHub(hubKey, project, hub, nowMs);
+  let entry = pendingEdgeHits.get(hubKey);
+  if (!entry) {
+    entry = { project, hub, count: 0 };
+    pendingEdgeHits.set(hubKey, entry);
+  }
+  entry.project = project;
+  entry.count += 1;
+  if (entry.count >= EDGE_HITS_FLUSH_THRESHOLD) {
+    const flushPromise = flushEdgeHitsForKey(env, hubKey, false);
+    if (ctx && typeof ctx.waitUntil === "function") {
+      ctx.waitUntil(flushPromise);
+    } else {
+      void flushPromise;
+    }
+  }
+}
+
+async function flushEdgeHitsForKey(
+  env: LiveEnv,
+  hubKey: string,
+  forceFlushBatch = false,
+): Promise<void> {
+  const entry = pendingEdgeHits.get(hubKey);
+  if (!entry) {
+    if (forceFlushBatch) {
+      const recent = recentlyBilledEdgeHubs.get(hubKey);
+      if (recent) {
+        recentlyBilledEdgeHubs.delete(hubKey);
+        const stub = getHubStub(env, recent.project, recent.hub) as HubRpcStub;
+        if (typeof stub.recordEdgeHitsRpc === "function") {
+          try {
+            await stub.recordEdgeHitsRpc(cachedRuntimeContext(recent.project, recent.hub), 0, true);
+          } catch {
+            // Best-effort flush
+          }
+        }
+      }
+    }
+    return;
+  }
+
+  // Atomically claim and zero pending count synchronously so concurrent requests
+  // never share a cross-request Promise (forbidden by Cloudflare workerd).
+  const count = entry.count;
+  entry.count = 0;
+  if (entry.count === 0 && pendingEdgeHits.get(hubKey) === entry) {
+    pendingEdgeHits.delete(hubKey);
+  }
+  if (count <= 0 && !forceFlushBatch) {
+    return;
+  }
+  const stub = getHubStub(env, entry.project, entry.hub) as HubRpcStub;
+  if (typeof stub.recordEdgeHitsRpc !== "function") {
+    return;
+  }
+  try {
+    await stub.recordEdgeHitsRpc(cachedRuntimeContext(entry.project, entry.hub), count, forceFlushBatch);
+  } catch {
+    // Best-effort settlement; do not re-credit to avoid double-billing if DO committed
+  }
+  if (forceFlushBatch) {
+    recentlyBilledEdgeHubs.delete(hubKey);
+  }
+}
+
+async function flushEdgeHitsForHub(
+  env: LiveEnv,
+  projectId: string,
+  hub: string,
+  forceFlushBatch = false,
+): Promise<void> {
+  const hubKey = edgeHubKey(projectId, hub);
+  if (!pendingEdgeHits.has(hubKey) && !(forceFlushBatch && recentlyBilledEdgeHubs.has(hubKey))) {
+    return;
+  }
+  await flushEdgeHitsForKey(env, hubKey, forceFlushBatch);
+}
+
+async function flushEdgeHitsForProject(
+  env: LiveEnv,
+  projectId: string,
+  forceFlushBatch = false,
+): Promise<void> {
+  const prefix = `${projectId}\0`;
+  const keys = new Set<string>();
+  for (const k of pendingEdgeHits.keys()) {
+    if (k.startsWith(prefix)) keys.add(k);
+  }
+  if (forceFlushBatch) {
+    for (const k of recentlyBilledEdgeHubs.keys()) {
+      if (k.startsWith(prefix)) keys.add(k);
+    }
+  }
+  if (keys.size === 0) return;
+  await Promise.all([...keys].map((k) => flushEdgeHitsForKey(env, k, forceFlushBatch)));
+}
+
+async function flushAllEdgeHits(env: LiveEnv, forceFlushBatch = false): Promise<void> {
+  const keys = new Set<string>(pendingEdgeHits.keys());
+  if (forceFlushBatch) {
+    for (const k of recentlyBilledEdgeHubs.keys()) keys.add(k);
+  }
+  if (keys.size === 0) return;
+  await Promise.all([...keys].map((k) => flushEdgeHitsForKey(env, k, forceFlushBatch)));
+}
+
+function onProjectDeploymentChanged(projectId: string, release?: string | null): void {
+  if (release) {
+    projectGlobalRelease.set(projectId, release);
+  } else {
+    projectGlobalRelease.delete(projectId);
+  }
+  projectGlobalDeployment.delete(projectId);
+  const prefix = `${projectId}\0`;
+  for (const key of [...syncedShardRelease.keys()]) {
+    if (key.startsWith(prefix)) syncedShardRelease.delete(key);
+  }
+  invalidateEdgeCacheForProject(projectId);
+}
+
+async function fetchGlobalDeployment(
+  env: LiveEnv,
+  project: LiveProjectConfig,
+): Promise<ExportedDeployment | null> {
+  const globalStub = getHubStub(env, project, "global") as HubRpcStub;
+  if (typeof globalStub.exportDeploymentRpc === "function") {
+    return await globalStub.exportDeploymentRpc(cachedRuntimeContext(project, "global"));
+  }
+  const res = await forwardRpc(
+    env,
+    project,
+    "global",
+    "GET",
+    "/__live/fn/export-deployment",
+    undefined,
+    { [INTERNAL_SECRET_AUTHED_HEADER]: "1" },
+  );
+  if (!res.ok) return null;
+  const body = (await res.json().catch(() => null)) as { deployment?: ExportedDeployment | null } | null;
+  return body?.deployment ?? null;
+}
+
+async function pushDeploymentToShard(
+  env: LiveEnv,
+  project: LiveProjectConfig,
+  hub: string,
+  deployment: ExportedDeployment,
+): Promise<boolean> {
+  const shardStub = getHubStub(env, project, hub) as HubRpcStub;
+  if (typeof shardStub.syncDeploymentRpc === "function") {
+    const out = await shardStub.syncDeploymentRpc(cachedRuntimeContext(project, hub), deployment);
+    return Boolean(out?.ok);
+  }
+  const res = await forwardRpc(
+    env,
+    project,
+    hub,
+    "POST",
+    "/__live/fn/sync-deployment",
+    deployment,
+    { [INTERNAL_SECRET_AUTHED_HEADER]: "1" },
+  );
+  return res.ok;
+}
+
+async function ensureShardSynced(
+  env: LiveEnv,
+  project: LiveProjectConfig,
+  hub: string,
+  forceRefresh = false,
+): Promise<void> {
+  if (hub === "global") return;
+  const shardKey = edgeHubKey(project.id, hub);
+  if (!forceRefresh) {
+    const knownGlobal = projectGlobalRelease.get(project.id);
+    if (knownGlobal && syncedShardRelease.get(shardKey) === knownGlobal) {
+      return;
+    }
+  }
+
+  let deployment = forceRefresh ? undefined : projectGlobalDeployment.get(project.id);
+  const knownGlobal = projectGlobalRelease.get(project.id);
+  if (!deployment || (knownGlobal && deployment.release !== knownGlobal)) {
+    const exported = await fetchGlobalDeployment(env, project);
+    if (!exported) return;
+    deployment = exported;
+    projectGlobalRelease.set(project.id, exported.release);
+    projectGlobalDeployment.set(project.id, exported);
+  }
+  if (!forceRefresh && syncedShardRelease.get(shardKey) === deployment.release) {
+    return;
+  }
+  const ok = await pushDeploymentToShard(env, project, hub, deployment);
+  if (ok) {
+    syncedShardRelease.set(shardKey, deployment.release);
+    invalidateEdgeCacheForHub(project.id, hub);
+  }
+}
+
+function buildFnJsonResponse(
+  json: string,
+  status: number,
+  origin: string | null,
+  allowedOrigins: string[],
+  corsHeaders: Headers,
+): Response {
+  if (!origin && allowedOrigins.length === 0) {
+    return new Response(json, {
+      status,
+      headers: { "content-type": "application/json", "cache-control": "no-store" },
+    });
+  }
+  const headers = new Headers(corsHeaders);
+  headers.set("content-type", "application/json");
+  headers.set("cache-control", "no-store");
+  return new Response(json, { status, headers });
 }
 
 function evictRateWindowMap(
@@ -893,19 +1348,56 @@ async function handleInternalProjectProxy(
         return await forwardRpc(env, project, hub, "POST", "/__live/obs/refresh-shadow", undefined, secretHeaders);
       }
       if (["/fn/query", "/fn/mutation", "/fn/action"].includes(subpath)) {
-        if (hub !== "global") throw new LiveError("invalid", "Select the global hub.");
-        return await forwardRpc(env, project, hub, "POST", "/__live" + subpath, {
-          call: { path: body.path, args: body.args, expectedVersion: body.expectedVersion },
-          user: null,
-          server: false,
-          baseUrl: url.origin + "/v1/projects/" + encodeURIComponent(project.slug),
-        });
+        if (hub !== "global") {
+          await ensureShardSynced(env, project, hub);
+        }
+        const isMutationOrAction = subpath !== "/fn/query";
+        if (isMutationOrAction) {
+          invalidateEdgeCacheForHub(project.id, hub);
+          await flushEdgeHitsForHub(env, project.id, hub, false);
+        }
+        try {
+          return await forwardRpc(env, project, hub, "POST", "/__live" + subpath, {
+            call: { path: body.path, args: body.args, expectedVersion: body.expectedVersion },
+            user: null,
+            server: false,
+            baseUrl: url.origin + "/v1/projects/" + encodeURIComponent(project.slug),
+          });
+        } finally {
+          if (isMutationOrAction) {
+            invalidateEdgeCacheForHub(project.id, hub);
+          }
+        }
+      }
+      if (subpath === "/fn/rollback") {
+        invalidateEdgeCacheForProject(project.id);
+        await flushEdgeHitsForProject(env, project.id, false);
+        const res = await forwardRpc(env, project, "global", "POST", "/__live/fn/rollback", body, secretHeaders);
+        if (res.ok) {
+          const out = (await res.clone().json().catch(() => null)) as { release?: string } | null;
+          onProjectDeploymentChanged(project.id, out?.release ?? null);
+        } else {
+          invalidateEdgeCacheForProject(project.id);
+        }
+        return res;
+      }
+      const mutatesAppDb =
+        subpath === "/db/mutate" ||
+        subpath === "/schema/apply" ||
+        subpath === "/snapshots/restore" ||
+        /^\/snapshots\/[^/]+\/restore$/.test(subpath);
+      if (mutatesAppDb) {
+        invalidateEdgeCacheForHub(project.id, hub);
+        await flushEdgeHitsForHub(env, project.id, hub, false);
       }
       const payload =
         /^\/storage\/files\/[^/]+\/url$/.test(subpath) && typeof body.baseUrl !== "string"
           ? { ...body, baseUrl: `${url.origin}/v1/projects/${encodeURIComponent(project.slug)}` }
           : body;
       const res = await forwardRpc(env, project, hub, "POST", `/__live${subpath}${url.search}`, payload, secretHeaders);
+      if (mutatesAppDb) {
+        invalidateEdgeCacheForHub(project.id, hub);
+      }
       if (!explicitHub && !explicitShardKey && hub !== "global") {
         if (res.status === 404) {
           return await forwardRpc(env, project, "global", "POST", `/__live${subpath}${url.search}`, payload, secretHeaders);
@@ -942,6 +1434,7 @@ export async function handleWorkerFetch(
   request: Request,
   env: LiveEnv,
   deps?: WorkerDeps,
+  ctx?: ExecutionContext,
 ): Promise<Response> {
   const url = new URL(request.url);
   const now = deps?.now ?? (() => Date.now());
@@ -962,6 +1455,7 @@ export async function handleWorkerFetch(
           !["shadow", "enforce", "prepaid"].includes(account.mode) ||
           !["summary", "project", "projects", "history", "restore", "limit", "credit", "admit", "purge", "setup", "enable", "disable", "authorize", "reverse"].includes(op?.kind))
         throw new LiveError("invalid", "Invalid account operation.");
+      await flushAllEdgeHits(env, true);
       const result = await meter(env, account, op, op.kind === "admit" && op.project ? op.project + ":mail" : undefined);
       return Response.json(result ?? { ok: true }, { headers: { "cache-control": "no-store" } });
     } catch (err) {
@@ -993,6 +1487,14 @@ export async function handleWorkerFetch(
       const message = err instanceof Error ? err.message : "Invalid JSON body.";
       return jsonWithCors({ error: "invalid", message }, 400);
     }
+    if (slug) {
+      const cached = getCachedProjectConfig(slug, now());
+      if (cached) {
+        invalidateEdgeCacheForProject(cached.id);
+      }
+    } else {
+      edgeQueryCache.clear();
+    }
     invalidateProjectConfig(slug);
     return jsonWithCors({ ok: true, invalidated: slug ?? "*" }, 200);
   }
@@ -1021,6 +1523,7 @@ export async function handleWorkerFetch(
       if (slug) {
         invalidateProjectConfig(slug);
       }
+      onProjectDeploymentChanged(projectId, null);
       if (!env.LIVE_HUB) {
         throw new LiveError("unavailable", "LIVE_HUB Durable Object binding is not configured.", 503);
       }
@@ -1095,6 +1598,7 @@ export async function handleWorkerFetch(
           : 1;
       const reason = typeof body.reason === "string" && body.reason.trim() ? body.reason.trim() : "Project suspended";
       if (slug) invalidateProjectConfig(slug);
+      invalidateEdgeCacheForProject(projectId);
       // Fence requests already authorized from another isolate's positive cache.
       // A control lookup failure must not prevent the socket disconnect itself.
       const latest = slug ? await getProjectConfig(slug, env, { fetchImpl, now, bypassCache: true }).catch(() => null) : null;
@@ -1355,6 +1859,11 @@ export async function handleWorkerFetch(
     }
 
     try {
+      invalidateEdgeCacheForHub(project.id, resolvedHub);
+      wsActiveUntil.set(edgeHubKey(project.id, resolvedHub), now() + EDGE_WS_SUPPRESS_MS);
+      if (resolvedHub !== "global") {
+        await ensureShardSynced(env, project, resolvedHub);
+      }
       const stub = getHubStub(env, project, resolvedHub);
       const forwardUrl = new URL("https://durango-live.internal/__live/ws");
       forwardUrl.search = url.search;
@@ -1462,43 +1971,157 @@ export async function handleWorkerFetch(
       const limited = !verifyTarget && enforceProjectRateLimit(project, now(), corsHeaders);
       if (limited) return limited;
       const body = await readOptionalJsonObject(request, maxJsonBytesForProject(project));
-      if ((body.hub && body.hub !== "global") || body.shardKey || url.searchParams.has("shardKey") ||
-          (url.searchParams.get("hub") ?? "global") !== "global") {
-        throw new LiveError("invalid", "Hosted functions run in the global hub. Remove hub and shardKey overrides.");
+      const targetHub = resolveHubName({
+        hub: typeof body.hub === "string" ? body.hub : url.searchParams.get("hub"),
+        shardKey: typeof body.shardKey === "string" ? body.shardKey : url.searchParams.get("shardKey"),
+        shardConfig: project.shardConfig,
+        maxShards: project.limits.maxShards,
+      });
+      if (targetHub !== "global") {
+        await ensureShardSynced(env, project, targetHub);
       }
-      const stub = getHubStub(env, project, "global") as DurableObjectStub & {
-        fnInvokeRpc?: (
-          context: ReturnType<typeof buildRuntimeContext>,
-          kind: "query" | "mutation" | "action",
-          call: Record<string, unknown>,
-          user: LiveUser | null,
-          server: boolean,
-          baseUrl: string,
-        ) => Promise<{ status: number; json: string }>;
-      };
+      const kind = route.subpath.slice("/fn/".length) as "query" | "mutation" | "action";
+      const isServer = Boolean(matchedServerKey);
+      const baseUrl = projectBaseUrl(url, route, project);
+      const stub = getHubStub(env, project, targetHub) as HubRpcStub;
+      const hubKey = edgeHubKey(project.id, targetHub);
+
+      if (kind !== "query") {
+        // Strict linearizability: invalidate before and after mutation/action & flush pending L1 hits
+        invalidateEdgeCacheForHub(project.id, targetHub);
+        await flushEdgeHitsForHub(env, project.id, targetHub, false);
+        try {
+          if (typeof stub.fnInvokeRpc === "function") {
+            const rpc = await stub.fnInvokeRpc(
+              cachedRuntimeContext(project, targetHub),
+              kind,
+              body,
+              user,
+              isServer,
+              baseUrl,
+            );
+            return buildFnJsonResponse(rpc.json, rpc.status, origin, allowedOrigins, corsHeaders);
+          }
+          const res = await forwardRpc(env, project, targetHub, "POST", "/__live" + route.subpath, {
+            call: body,
+            user,
+            server: isServer,
+            baseUrl,
+          });
+          return attachCorsToResponse(res, corsHeaders);
+        } finally {
+          invalidateEdgeCacheForHub(project.id, targetHub);
+        }
+      }
+
+      // Query path: Router-Level Singleflight + Linearizable Edge L1 Read Cache
       if (typeof stub.fnInvokeRpc === "function") {
-        const kind = route.subpath.slice("/fn/".length) as "query" | "mutation" | "action";
-        const rpc = await stub.fnInvokeRpc(
-          cachedRuntimeContext(project, "global"),
+        const fnPath = typeof body.path === "string" ? body.path : "";
+        const edgeCacheEligible =
+          fnPath.length > 0 &&
+          fnPath !== "@snapshot" &&
+          body.expectedVersion === undefined &&
+          body.expectedSubject === undefined &&
+          body.subscription === undefined;
+        let cacheKey: string | undefined;
+        if (edgeCacheEligible) {
+          let serializedArgs: string | undefined;
+          try {
+            serializedArgs = JSON.stringify(body.args ?? {});
+          } catch {
+            serializedArgs = undefined;
+          }
+          if (serializedArgs !== undefined) {
+            const userKey = user ? JSON.stringify(user) : "";
+            cacheKey = `${project.id}\0${targetHub}\0${fnPath}\0${serializedArgs}\0${isServer ? "1" : "0"}\0${userKey}`;
+          }
+        }
+
+        const queryNow = now();
+        const wsSuppressed = queryNow < (wsActiveUntil.get(hubKey) ?? 0);
+
+        if (cacheKey && !wsSuppressed) {
+          const hit = edgeQueryCache.get(cacheKey, queryNow);
+          if (hit && !hit.wsActive) {
+            recordPendingEdgeHit(env, project, targetHub, queryNow, ctx);
+            return buildFnJsonResponse(hit.json, hit.status, origin, allowedOrigins, corsHeaders);
+          }
+        }
+
+        const startGen = getHubGeneration(hubKey);
+        let rpc = await stub.fnInvokeRpc!(
+          cachedRuntimeContext(project, targetHub),
           kind,
           body,
           user,
-          Boolean(matchedServerKey),
-          projectBaseUrl(url, route, project),
+          isServer,
+          baseUrl,
         );
-        if (!origin && allowedOrigins.length === 0) {
-          return new Response(rpc.json, {
-            status: rpc.status,
-            headers: { "content-type": "application/json", "cache-control": "no-store" },
+        if (
+          targetHub !== "global" &&
+          rpc.status === 404 &&
+          rpc.json.includes("No executable deployment found")
+        ) {
+          await ensureShardSynced(env, project, targetHub, true);
+          rpc = await stub.fnInvokeRpc!(
+            cachedRuntimeContext(project, targetHub),
+            kind,
+            body,
+            user,
+            isServer,
+            baseUrl,
+          );
+        }
+
+        const doneNow = now();
+        if (rpc.wsActive) {
+          wsActiveUntil.set(hubKey, doneNow + EDGE_WS_SUPPRESS_MS);
+          invalidateEdgeCacheForHub(project.id, targetHub);
+        } else {
+          if (rpc.wsActive === false) {
+            wsActiveUntil.delete(hubKey);
+          }
+          if (
+            cacheKey &&
+            rpc.status === 200 &&
+            rpc.cacheable &&
+            getHubGeneration(hubKey) === startGen
+          ) {
+            edgeQueryCache.set(cacheKey, {
+              status: rpc.status,
+              json: rpc.json,
+              cachedAt: doneNow,
+              size: rpc.json.length * 2,
+              hubKey,
+              wsActive: false,
+              tables: rpc.tables,
+              release: rpc.release,
+              commitSeq: rpc.commitSeq,
+            });
+          }
+        }
+
+        return buildFnJsonResponse(rpc.json, rpc.status, origin, allowedOrigins, corsHeaders);
+      }
+
+      let res = await forwardRpc(env, project, targetHub, "POST", "/__live" + route.subpath, {
+        call: body,
+        user,
+        server: isServer,
+        baseUrl,
+      });
+      if (targetHub !== "global" && res.status === 404) {
+        const text = await res.clone().text().catch(() => "");
+        if (text.includes("No executable deployment found")) {
+          await ensureShardSynced(env, project, targetHub, true);
+          res = await forwardRpc(env, project, targetHub, "POST", "/__live" + route.subpath, {
+            call: body,
+            user,
+            server: isServer,
+            baseUrl,
           });
         }
-        const headers = new Headers(corsHeaders);
-        headers.set("content-type", "application/json");
-        headers.set("cache-control", "no-store");
-        return new Response(rpc.json, { status: rpc.status, headers });
       }
-      const res = await forwardRpc(env, project, "global", "POST", "/__live" + route.subpath,
-        { call: body, user, server: Boolean(matchedServerKey), baseUrl: projectBaseUrl(url, route, project) });
       return attachCorsToResponse(res, corsHeaders);
     }
 
@@ -1734,9 +2357,17 @@ export async function handleWorkerFetch(
   try {
     if (request.method === "POST" && ["/fn/deploy", "/fn/rollback"].includes(route.subpath)) {
       const payload = await readOptionalJsonObject(request, 2 * 1024 * 1024);
+      invalidateEdgeCacheForProject(project.id);
+      await flushEdgeHitsForProject(env, project.id, false);
       const res = await forwardRpc(env, project, "global", "POST", "/__live" + route.subpath, payload, {
         [INTERNAL_SECRET_AUTHED_HEADER]: "1",
       });
+      if (res.ok) {
+        const out = (await res.clone().json().catch(() => null)) as { release?: string } | null;
+        onProjectDeploymentChanged(project.id, out?.release ?? null);
+      } else {
+        invalidateEdgeCacheForProject(project.id);
+      }
       return attachCorsToResponse(res, corsHeaders);
     }
     if (request.method === "GET" && ["/fn/logs", "/fn/manifest", "/fn/release"].includes(route.subpath)) {
@@ -1964,10 +2595,25 @@ export async function handleWorkerFetch(
         shardConfig: project.shardConfig,
         maxShards: project.limits.maxShards,
       });
-      const res = await forwardRpc(env, project, hub, "POST", `/__live${route.subpath}`, body, {
-        [INTERNAL_SECRET_AUTHED_HEADER]: "1",
-      });
-      return attachCorsToResponse(res, corsHeaders);
+      const mutatesHub =
+        route.subpath === "/db/mutate" ||
+        route.subpath === "/schema/apply" ||
+        route.subpath === "/snapshots/restore" ||
+        route.subpath === "/cdc/ingest";
+      if (mutatesHub) {
+        invalidateEdgeCacheForHub(project.id, hub);
+        await flushEdgeHitsForHub(env, project.id, hub, false);
+      }
+      try {
+        const res = await forwardRpc(env, project, hub, "POST", `/__live${route.subpath}`, body, {
+          [INTERNAL_SECRET_AUTHED_HEADER]: "1",
+        });
+        return attachCorsToResponse(res, corsHeaders);
+      } finally {
+        if (mutatesHub) {
+          invalidateEdgeCacheForHub(project.id, hub);
+        }
+      }
     }
 
     // POST /snapshots/:id/restore
@@ -1981,11 +2627,17 @@ export async function handleWorkerFetch(
         shardConfig: project.shardConfig,
         maxShards: project.limits.maxShards,
       });
-      const res = await forwardRpc(env, project, hub, "POST", "/__live/snapshots/restore", {
-        ...body,
-        snapshotId,
-      });
-      return attachCorsToResponse(res, corsHeaders);
+      invalidateEdgeCacheForHub(project.id, hub);
+      await flushEdgeHitsForHub(env, project.id, hub, false);
+      try {
+        const res = await forwardRpc(env, project, hub, "POST", "/__live/snapshots/restore", {
+          ...body,
+          snapshotId,
+        });
+        return attachCorsToResponse(res, corsHeaders);
+      } finally {
+        invalidateEdgeCacheForHub(project.id, hub);
+      }
     }
 
     // Phase 4: Secret-key Storage routes

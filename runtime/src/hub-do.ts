@@ -11,6 +11,7 @@ import {
   estimateSqlRowBytes,
   MAX_DB_QUERY_RESULT_BYTES,
   StandaloneLiveHubCore,
+  type ExportedDeployment,
   type LiveSocketHandle,
   type StandaloneSocketAttachment,
 } from "./hub-core";
@@ -104,6 +105,7 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
       if (!alarm || alarm > at) await this.ctx.storage.setAlarm(at);
     } catch {
       this.readWake = 0;
+      this.core.flushDeferredObservability();
       await this.batch.flushReads();
     }
   }
@@ -365,22 +367,82 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
     user: LiveUser | null,
     server: boolean,
     baseUrl: string,
-  ): Promise<{ status: number; json: string }> {
+  ): Promise<{
+    status: number;
+    json: string;
+    cacheable?: boolean;
+    tables?: string[];
+    release?: string;
+    wsActive?: boolean;
+    commitSeq?: number;
+  }> {
     const growth = kind === "query" ? 0 : 1;
     try {
-      return await this.measured(
+      const res = await this.measured(
         context,
         { requests: 1, hubRequests: 1 },
         growth,
         () => this.core.invokeHostedFunctionDirect(context, kind, call, user, server, baseUrl),
         false,
       );
+      const wsActive = this.ctx.getWebSockets().length > 0;
+      return {
+        status: res.status,
+        json: res.json,
+        ...(res.cacheable !== undefined ? { cacheable: res.cacheable } : {}),
+        ...(res.tables !== undefined ? { tables: res.tables } : {}),
+        ...(res.release !== undefined ? { release: res.release } : {}),
+        ...(res.commitSeq !== undefined ? { commitSeq: res.commitSeq } : {}),
+        wsActive,
+      };
     } catch (err) {
       if (err instanceof LiveError) {
-        return { status: err.status, json: JSON.stringify({ error: err.code, message: err.message }) };
+        return {
+          status: err.status,
+          json: JSON.stringify({ error: err.code, message: err.message, ...(err.details ?? {}) }),
+        };
       }
       throw err;
     }
+  }
+
+  async recordEdgeHitsRpc(context: LiveHubRuntimeContext, count: number, flush = false): Promise<void> {
+    const n = Math.floor(count);
+    if (Number.isFinite(n) && n > 0) {
+      await this.measured(
+        context,
+        { requests: n, hubRequests: n },
+        0,
+        async () => {
+          this.calls += n;
+          this.core.recordEdgeCacheHits(n, context);
+        },
+        false,
+      );
+    }
+    if (flush) {
+      await this.batch.flushOpen();
+      if (this.pending) {
+        try {
+          await this.flush();
+        } catch {
+          // Best-effort flush; alarm retry retains recovery guarantee
+        }
+      }
+    }
+  }
+
+  async exportDeploymentRpc(context: LiveHubRuntimeContext): Promise<ExportedDeployment | null> {
+    this.core.applyRuntimeContextForRpc(context);
+    return this.core.exportDeployment();
+  }
+
+  async syncDeploymentRpc(
+    context: LiveHubRuntimeContext,
+    payload: ExportedDeployment,
+  ): Promise<{ ok: true; synced: boolean; release: string }> {
+    this.core.applyRuntimeContextForRpc(context);
+    return this.core.syncDeployment(payload);
   }
 
   override async fetch(request: Request): Promise<Response> {
@@ -415,7 +477,15 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
   private async measured<T>(context: LiveHubRuntimeContext, units: Counters, growth: number,
     run: () => Promise<T>, freeing = false): Promise<T> {
     const { account, projectId, hub } = context;
-    if (!account) return run();
+    if (!account) {
+      try {
+        return await run();
+      } finally {
+        if (this.core.hasDirtyTableVersions()) {
+          await this.armReads();
+        }
+      }
+    }
     if (this.pending && !freeing && account.mode !== "shadow") {
       try { await this.flush(); }
       catch { throw new LiveError("unavailable", "Account usage temporarily unavailable.", 503); }
@@ -461,10 +531,12 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
         // caller to replay it. The next admission fails closed on an outage.
         const delta = { kind: "report" as const, units: measured, snapshot, releases, settled: this.settled.splice(0) };
         const report = batch ? this.batch.finish(batch, delta) : this.settle(account, source, delta);
-        if (preview) this.ctx.waitUntil(report);
-        else {
+        if (preview) {
+          this.ctx.waitUntil(report);
+          if (this.core.hasDirtyTableVersions()) await this.armReads();
+        } else {
           await report;
-          if (batch?.checkpointed || this.batch.hasOpen()) await this.armReads();
+          if (batch?.checkpointed || this.batch.hasOpen() || this.core.hasDirtyTableVersions()) await this.armReads();
         }
       } catch {
         this.filesDirty = true;
@@ -547,7 +619,12 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
   override async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
     try {
       const context = await this.backgroundContext();
-      await this.measured(context, { messages: 1 }, 0, async () => {
+      const isWriteRpc =
+        typeof message === "string" &&
+        message.includes('"rpc_req"') &&
+        (message.includes('"mutation"') || message.includes('"action"'));
+      const growth = isWriteRpc ? 1 : 0;
+      await this.measured(context, { messages: 1 }, growth, async () => {
         this.core.assertSameAccess(context);
         await this.core.onMessage(wrapWebSocket(ws), message);
       });

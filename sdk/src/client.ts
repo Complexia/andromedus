@@ -16,6 +16,7 @@ import {
   type LiveConnectionStatus,
   type LiveErrorCode,
   type LiveEventMessage,
+  type LiveFunctionTransport,
   type LiveLifecycleAdapter,
   type LivePresencePeer,
   type LiveRoutingOptions,
@@ -81,6 +82,13 @@ export interface AndromedusClientOptions {
   WebSocket?: WebSocketConstructor;
   /** Optional custom `fetch` implementation for Phase 2 function RPC calls (defaults to `globalThis.fetch`). */
   fetch?: ClientFetchLike;
+  /**
+   * Transport used for function RPC (`query`, `mutation`, `action`):
+   * - `"auto"` (default): uses multiplexed WebSocket RPC when connected to a server that advertises `rpc: true` in `hello`, otherwise uses HTTP `fetch`.
+   * - `"ws"`: connects and sends function calls over the persistent WebSocket via `rpc_req`.
+   * - `"http"`: always uses HTTP `fetch`.
+   */
+  transport?: LiveFunctionTransport;
   /** Extra WebSocket upgrade headers (for runtimes supporting custom WS headers, e.g. React Native / Node / Bun). */
   headers?: Record<string, string>;
   /**
@@ -123,6 +131,30 @@ interface PendingAuthRequest {
   resolve: (state: LiveAuthState) => void;
   reject: (err: AndromedusError) => void;
   timer: ReturnType<typeof setTimeout> | null;
+}
+
+interface QuerySubRowEntry {
+  id?: string;
+  sortKey?: string | number | null;
+  row: Record<string, unknown>;
+}
+
+interface PendingRpcRequest {
+  resolve: (res: {
+    value: any;
+    tables?: string[];
+    tableSeq?: Record<string, number>;
+    invalidatedTables?: string[];
+    reactivity?: QueryReactivitySpec;
+  }) => void;
+  reject: (err: AndromedusError) => void;
+  cleanup: () => void;
+}
+
+interface SocketReadyWaiter {
+  resolve: () => void;
+  reject: (err: AndromedusError) => void;
+  cleanup: () => void;
 }
 
 const INITIAL_AUTH_STATE: LiveAuthState = Object.freeze({
@@ -450,6 +482,7 @@ export class AndromedusClient {
   readonly hub: string;
   readonly shardKey?: string;
   readonly authTransport: LiveAuthTransport;
+  readonly transport: LiveFunctionTransport;
 
   private readonly publishableKey?: string;
   private readonly customHeaders?: Record<string, string>;
@@ -479,6 +512,8 @@ export class AndromedusClient {
   private awaitingInitialMessageAuth = false;
   private needsPostOpenAuth = false;
   private pausedForBackground = false;
+  private serverSupportsRpc = false;
+  private wsRpcActivated = false;
 
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private pingTimer: ReturnType<typeof setInterval> | null = null;
@@ -488,6 +523,9 @@ export class AndromedusClient {
 
   private inflightRefreshPromise: Promise<LiveAuthState> | null = null;
   private readonly pendingAuthRequests: PendingAuthRequest[] = [];
+  private nextRpcId = 0;
+  private readonly pendingRpcs = new Map<string, PendingRpcRequest>();
+  private readonly readyWaiters = new Set<SocketReadyWaiter>();
 
   private readonly eventListeners = new Map<string, Set<EventListener>>();
   private readonly resyncListeners = new Map<string, Set<ResyncListener>>();
@@ -499,6 +537,7 @@ export class AndromedusClient {
       args: Record<string, unknown>;
       onUpdate: (value: unknown) => void;
       onError?: (error: AndromedusError) => void;
+      rows?: QuerySubRowEntry[];
     }
   >();
   private nextQuerySubId = 0;
@@ -526,6 +565,7 @@ export class AndromedusClient {
     this.getTokenFn = options.getToken;
     this.hasResolvedToken = Boolean(options.token) || !options.getToken;
     this.authTransport = options.authTransport ?? (options.headers ? "header" : "subprotocol");
+    this.transport = options.transport ?? "auto";
     this.tokenRefreshLeadMs = options.tokenRefreshLeadMs ?? DEFAULT_TOKEN_REFRESH_LEAD_MS;
     this.idleCloseMs = options.idleCloseMs ?? DEFAULT_IDLE_CLOSE_MS;
     this.pingIntervalMs = options.pingIntervalMs ?? DEFAULT_PING_INTERVAL_MS;
@@ -622,7 +662,9 @@ export class AndromedusClient {
 
   disconnect(options?: { discardSession?: boolean }): void {
     this.explicitlyConnected = false;
+    this.wsRpcActivated = false;
     this.pausedForBackground = false;
+    this.serverSupportsRpc = false;
     this.connectGeneration += 1;
     this.clearReconnectTimer();
     this.clearPingTimer();
@@ -638,6 +680,8 @@ export class AndromedusClient {
       ws.close(1000, "client_disconnect");
     }
     this.rejectPendingAuth(new AndromedusError("unavailable", "Connection closed before auth completed."));
+    this.rejectPendingRpcs(new AndromedusError("network", "WebSocket closed while waiting for RPC response."));
+    this.rejectReadyWaiters(new AndromedusError("network", "WebSocket closed while waiting for RPC response."));
     this.setStatus("idle");
     if (options?.discardSession) {
       this.tokenEpoch++;
@@ -887,9 +931,12 @@ export class AndromedusClient {
   async queryWithMeta<Ref extends FunctionReference<"query", "public", any, any>>(
     ref: Ref,
     args?: FunctionArgs<Ref>,
-    opts?: { signal?: AbortSignal; subscription?: string },
+    opts?: { signal?: AbortSignal; subscription?: string; hub?: string; shardKey?: string },
   ): Promise<{ value: FunctionReturnType<Ref>; tables: string[]; reactivity?: QueryReactivitySpec; tableSeq?: Record<string, number> }> {
-    const res = await this.invokeFunction<FunctionReturnType<Ref>>("query", ref, args, opts);
+    const res = await this.invokeFunction<FunctionReturnType<Ref>>("query", ref, args, {
+      ...opts,
+      withMeta: true,
+    });
     return {
       value: res.value,
       tables: res.tables ?? [],
@@ -941,7 +988,16 @@ export class AndromedusClient {
     kind: "query" | "mutation" | "action",
     fnRefOrPath: FunctionReference<any, any, any, any> | string,
     args?: unknown,
-    opts?: { signal?: AbortSignal; subscription?:string; expectedScope?: number; idempotencyKey?: string; journal?: { userId: string; expiresAt: number } },
+    opts?: {
+      signal?: AbortSignal;
+      subscription?: string;
+      expectedScope?: number;
+      idempotencyKey?: string;
+      journal?: { userId: string; expiresAt: number };
+      withMeta?: boolean;
+      hub?: string;
+      shardKey?: string;
+    },
   ): Promise<{
     value: T;
     tableSeq?: Record<string, number>;
@@ -950,6 +1006,26 @@ export class AndromedusClient {
     reactivity?: QueryReactivitySpec;
   }> {
     const path = getFunctionPath(fnRefOrPath);
+    const effectiveHub = opts?.hub?.trim() || this.hub;
+    const effectiveShardKey = opts?.shardKey !== undefined ? opts.shardKey : this.shardKey;
+    const hasRoutingOverride =
+      effectiveHub !== this.hub || effectiveShardKey !== this.shardKey;
+    const requiresHttp = Boolean(opts?.journal || opts?.subscription || hasRoutingOverride);
+
+    if (!requiresHttp) {
+      if (this.transport === "ws") {
+        return this.invokeFunctionViaWs<T>(kind, path, args, opts);
+      }
+      if (
+        this.transport === "auto" &&
+        this.ws?.readyState === WS_OPEN &&
+        !this.awaitingInitialMessageAuth &&
+        this.serverSupportsRpc
+      ) {
+        return this.invokeFunctionViaWs<T>(kind, path, args, opts);
+      }
+    }
+
     const fetchFn = this.fetchImpl ?? globalThis.fetch?.bind(globalThis);
     if (!fetchFn) {
       throw new AndromedusError(
@@ -992,7 +1068,13 @@ export class AndromedusClient {
       }
     }
 
-    const endpoint = this.fnEndpoints[kind];
+    let endpoint = this.fnEndpoints[kind];
+    if (hasRoutingOverride) {
+      const ep = new URL(buildLiveHttpEndpoint(this.url, this.project, `/fn/${kind}`));
+      if (effectiveHub && effectiveHub !== DEFAULT_HUB) ep.searchParams.set("hub", effectiveHub);
+      if (effectiveShardKey) ep.searchParams.set("shardKey", effectiveShardKey);
+      endpoint = ep.toString();
+    }
     const headers: Record<string, string> = token
       ? { ...this.baseHeaders, Authorization: `Bearer ${token}` }
       : this.baseHeaders;
@@ -1004,11 +1086,11 @@ export class AndromedusClient {
       ...(opts?.idempotencyKey ? { idempotencyKey: opts.idempotencyKey } : {}),
       ...(opts?.journal ? { expectedSubject: opts.journal.userId } : {}),
     };
-    if (this.hub && this.hub !== DEFAULT_HUB) {
-      payload.hub = this.hub;
+    if (effectiveHub && effectiveHub !== DEFAULT_HUB) {
+      payload.hub = effectiveHub;
     }
-    if (this.shardKey) {
-      payload.shardKey = this.shardKey;
+    if (effectiveShardKey) {
+      payload.shardKey = effectiveShardKey;
     }
 
     let res: Response;
@@ -1086,6 +1168,144 @@ export class AndromedusClient {
     };
   }
 
+  private waitForSocketReady(signal?: AbortSignal): Promise<void> {
+    if (signal?.aborted) {
+      return Promise.reject(new AndromedusError("timeout", "Andromedus RPC was aborted."));
+    }
+    if (this.ws?.readyState === WS_OPEN && !this.awaitingInitialMessageAuth) {
+      return Promise.resolve();
+    }
+    return new Promise<void>((resolve, reject) => {
+      const onAbort = () => {
+        if (!this.readyWaiters.has(waiter)) return;
+        this.readyWaiters.delete(waiter);
+        waiter.cleanup();
+        reject(new AndromedusError("timeout", "Andromedus RPC was aborted while waiting for WebSocket."));
+        this.maybeScheduleIdleClose();
+      };
+      const waiter: SocketReadyWaiter = {
+        resolve,
+        reject,
+        cleanup: () => {
+          signal?.removeEventListener("abort", onAbort);
+        },
+      };
+      if (signal) {
+        signal.addEventListener("abort", onAbort, { once: true });
+      }
+      this.readyWaiters.add(waiter);
+      this.ensureConnected();
+    });
+  }
+
+  private async invokeFunctionViaWs<T>(
+    kind: "query" | "mutation" | "action",
+    path: string,
+    args?: unknown,
+    opts?: {
+      signal?: AbortSignal;
+      expectedScope?: number;
+      idempotencyKey?: string;
+      withMeta?: boolean;
+    },
+  ): Promise<{
+    value: T;
+    tableSeq?: Record<string, number>;
+    tables?: string[];
+    invalidatedTables?: string[];
+    reactivity?: QueryReactivitySpec;
+  }> {
+    if (opts?.signal?.aborted) {
+      throw new AndromedusError("timeout", `Andromedus ${kind} "${path}" was aborted.`);
+    }
+
+    if (this.transport === "ws") {
+      this.wsRpcActivated = true;
+    }
+
+    await this.waitForSocketReady(opts?.signal);
+
+    let token = this.currentToken;
+    if (this.getTokenFn) {
+      const expMs = token ? decodeJwtExpMs(token) : null;
+      const isExpired = expMs !== null && expMs <= Date.now();
+      if (!token || isExpired) {
+        try {
+          const initialScope = this.cacheScope;
+          token = await this.readToken();
+          if (initialScope !== this.cacheScope && token !== this.currentToken) {
+            throw new AndromedusError("unauthorized", "Session changed during request.");
+          }
+          this.replaceToken(token);
+          if (opts?.expectedScope !== undefined && opts.expectedScope !== this.cacheScope) {
+            throw new AndromedusError("unauthorized", "Queued mutation belongs to a different session.");
+          }
+        } catch (err) {
+          throw err instanceof AndromedusError
+            ? err
+            : new AndromedusError(
+                "unauthorized",
+                err instanceof Error ? err.message : "Failed to fetch auth token.",
+                { cause: err },
+              );
+        }
+        if (token && this.ws?.readyState === WS_OPEN) {
+          await this.sendInBandAuth(token);
+        }
+      }
+    }
+
+    if (opts?.expectedScope !== undefined && opts.expectedScope !== this.cacheScope) {
+      throw new AndromedusError("unauthorized", "Queued mutation belongs to a different session.");
+    }
+
+    if (opts?.signal?.aborted) {
+      throw new AndromedusError("timeout", `Andromedus ${kind} "${path}" was aborted.`);
+    }
+
+    if (!this.ws || this.ws.readyState !== WS_OPEN) {
+      throw new AndromedusError("network", "WebSocket closed while waiting for RPC response.");
+    }
+
+    const id = `r${++this.nextRpcId}`;
+    const safeArgs =
+      args && typeof args === "object" && !Array.isArray(args)
+        ? (args as Record<string, unknown>)
+        : {};
+
+    const rpcMsg: ClientLiveMessage = {
+      type: "rpc_req",
+      id,
+      kind,
+      path,
+      args: safeArgs,
+      ...(opts?.idempotencyKey ? { idempotencyKey: opts.idempotencyKey } : {}),
+      ...(opts?.withMeta ? { withMeta: true } : {}),
+    };
+
+    return new Promise((resolve, reject) => {
+      const signal = opts?.signal;
+      const onAbort = () => {
+        const pending = this.pendingRpcs.get(id);
+        if (!pending) return;
+        this.pendingRpcs.delete(id);
+        pending.cleanup();
+        reject(new AndromedusError("timeout", `Andromedus ${kind} "${path}" was aborted.`));
+        if (this.pendingRpcs.size === 0 && !this.explicitlyConnected && this.transport !== "ws") {
+          this.maybeScheduleIdleClose();
+        }
+      };
+      const cleanup = () => {
+        signal?.removeEventListener("abort", onAbort);
+      };
+      if (signal) {
+        signal.addEventListener("abort", onAbort, { once: true });
+      }
+      this.pendingRpcs.set(id, { resolve, reject, cleanup });
+      this.sendMessage(rpcMsg);
+    });
+  }
+
   // -------------------------------------------------------------------------
   // Internal state helpers
   // -------------------------------------------------------------------------
@@ -1132,8 +1352,17 @@ export class AndromedusClient {
     return this.querySubs.size > 0 || this.activeTopics().length > 0;
   }
 
+  private hasActiveWork(): boolean {
+    return (
+      this.hasSubscribers() ||
+      this.pendingRpcs.size > 0 ||
+      this.readyWaiters.size > 0 ||
+      (this.transport === "ws" && this.wsRpcActivated)
+    );
+  }
+
   private shouldBeConnected(): boolean {
-    return !this.pausedForBackground && (this.explicitlyConnected || this.hasSubscribers());
+    return !this.pausedForBackground && (this.explicitlyConnected || this.hasActiveWork());
   }
 
   private isTopicActive(topic: string): boolean {
@@ -1200,6 +1429,7 @@ export class AndromedusClient {
 
   private pauseSocket(): void {
     this.connectGeneration += 1;
+    this.serverSupportsRpc = false;
     this.clearReconnectTimer();
     this.clearPingTimer();
     this.clearTokenRefreshTimer();
@@ -1208,6 +1438,8 @@ export class AndromedusClient {
     if (ws && (ws.readyState === WS_OPEN || ws.readyState === WS_CONNECTING)) {
       ws.close(1000, "background");
     }
+    this.rejectPendingRpcs(new AndromedusError("network", "WebSocket closed while waiting for RPC response."));
+    this.rejectReadyWaiters(new AndromedusError("network", "WebSocket closed while waiting for RPC response."));
     this.setStatus("idle");
   }
 
@@ -1221,12 +1453,12 @@ export class AndromedusClient {
   }
 
   private maybeScheduleIdleClose(): void {
-    if (this.explicitlyConnected || this.hasSubscribers()) return;
+    if (this.explicitlyConnected || this.hasActiveWork()) return;
     if (!Number.isFinite(this.idleCloseMs)) return;
     if (this.idleCloseTimer) return;
     const closeNow = () => {
       this.idleCloseTimer = null;
-      if (this.explicitlyConnected || this.hasSubscribers()) return;
+      if (this.explicitlyConnected || this.hasActiveWork()) return;
       this.disconnect();
     };
     if (this.idleCloseMs <= 0) {
@@ -1238,6 +1470,7 @@ export class AndromedusClient {
 
   private reconnectNow(): void {
     this.connectGeneration += 1;
+    this.serverSupportsRpc = false;
     this.clearReconnectTimer();
     this.clearPingTimer();
     const ws = this.ws;
@@ -1245,10 +1478,12 @@ export class AndromedusClient {
     if (ws && (ws.readyState === WS_OPEN || ws.readyState === WS_CONNECTING)) {
       ws.close(1000, "reconnect");
     }
+    this.rejectPendingRpcs(new AndromedusError("network", "WebSocket closed while waiting for RPC response."));
     this.reconnectAttempt = 0;
     if (this.shouldBeConnected()) {
       this.openConnection();
     } else {
+      this.rejectReadyWaiters(new AndromedusError("network", "WebSocket closed while waiting for RPC response."));
       this.setStatus("idle");
     }
   }
@@ -1263,6 +1498,7 @@ export class AndromedusClient {
       }
     }
     for (const [subId, sub] of this.querySubs) {
+      sub.rows = undefined;
       this.sendMessage({ type: "query_subscribe", subId, path: sub.path, args: sub.args });
     }
   }
@@ -1304,6 +1540,36 @@ export class AndromedusClient {
     for (const entry of queued) {
       if (entry.timer) clearTimeout(entry.timer);
       entry.reject(error);
+    }
+  }
+
+  private rejectPendingRpcs(error: AndromedusError): void {
+    if (this.pendingRpcs.size === 0) return;
+    const entries = [...this.pendingRpcs.values()];
+    this.pendingRpcs.clear();
+    for (const entry of entries) {
+      entry.cleanup();
+      entry.reject(error);
+    }
+  }
+
+  private resolveReadyWaiters(): void {
+    if (this.readyWaiters.size === 0) return;
+    const waiters = [...this.readyWaiters];
+    this.readyWaiters.clear();
+    for (const waiter of waiters) {
+      waiter.cleanup();
+      waiter.resolve();
+    }
+  }
+
+  private rejectReadyWaiters(error: AndromedusError): void {
+    if (this.readyWaiters.size === 0) return;
+    const waiters = [...this.readyWaiters];
+    this.readyWaiters.clear();
+    for (const waiter of waiters) {
+      waiter.cleanup();
+      waiter.reject(error);
     }
   }
 
@@ -1360,6 +1626,7 @@ export class AndromedusClient {
                   cause: err,
                 });
           this.emitError(liveErr);
+          this.rejectReadyWaiters(liveErr);
           this.scheduleReconnect();
           return;
         }
@@ -1376,6 +1643,7 @@ export class AndromedusClient {
             ? err
             : new AndromedusError("unavailable", "Unable to construct WebSocket.", { cause: err });
         this.emitError(liveErr);
+        this.rejectReadyWaiters(liveErr);
         this.setStatus("idle");
         return;
       }
@@ -1438,6 +1706,7 @@ export class AndromedusClient {
       ws.addEventListener("open", () => {
         if (this.ws !== ws) return;
         this.reconnectAttempt = 0;
+        this.serverSupportsRpc = false;
         this.setStatus("connected");
 
         if (this.pingIntervalMs > 0) {
@@ -1464,6 +1733,7 @@ export class AndromedusClient {
 
         this.awaitingInitialMessageAuth = false;
         this.flushSubscriptions();
+        this.resolveReadyWaiters();
       });
 
       ws.addEventListener("message", (event) => {
@@ -1482,11 +1752,18 @@ export class AndromedusClient {
       ws.addEventListener("close", () => {
         if (this.ws !== ws) return;
         this.ws = null;
+        this.serverSupportsRpc = false;
         this.clearPingTimer();
         this.clearTokenRefreshTimer();
         this.awaitingInitialMessageAuth = false;
         this.rejectPendingAuth(
           new AndromedusError("network", "WebSocket closed while waiting for auth acknowledgement."),
+        );
+        this.rejectPendingRpcs(
+          new AndromedusError("network", "WebSocket closed while waiting for RPC response."),
+        );
+        this.rejectReadyWaiters(
+          new AndromedusError("network", "WebSocket closed while waiting for RPC response."),
         );
 
         if (!this.shouldBeConnected()) {
@@ -1507,6 +1784,7 @@ export class AndromedusClient {
   private handleServerMessage(msg: ServerLiveMessage): void {
     switch (msg.type) {
       case "hello": {
+        this.serverSupportsRpc = (msg as { rpc?: boolean }).rpc === true;
         const expiresAt = msg.expiresAt ?? decodeJwtExpMs(this.currentToken);
         const nextAuth: LiveAuthState = {
           authenticated: Boolean(msg.user),
@@ -1532,6 +1810,7 @@ export class AndromedusClient {
         if (this.awaitingInitialMessageAuth) {
           this.awaitingInitialMessageAuth = false;
           this.flushSubscriptions();
+          this.resolveReadyWaiters();
         }
         this.scheduleProactiveRefresh(expiresAt);
         break;
@@ -1546,6 +1825,7 @@ export class AndromedusClient {
         if (this.awaitingInitialMessageAuth) {
           this.awaitingInitialMessageAuth = false;
           this.flushSubscriptions();
+          this.rejectReadyWaiters(err);
         }
         break;
       }
@@ -1605,8 +1885,109 @@ export class AndromedusClient {
       case "query_data": {
         const sub = this.querySubs.get(msg.subId);
         if (sub) {
+          if (Array.isArray(msg.value)) {
+            sub.rows = msg.value.map((el) => {
+              const isObj = el !== null && typeof el === "object" && !Array.isArray(el);
+              const rec = el as Record<string, unknown>;
+              return {
+                id: isObj && typeof rec._id === "string" ? rec._id : undefined,
+                row: rec,
+              };
+            });
+          } else {
+            sub.rows = undefined;
+          }
           sub.onUpdate(msg.value);
         }
+        break;
+      }
+
+      case "query_delta": {
+        const sub = this.querySubs.get(msg.subId);
+        if (!sub) break;
+        if (!sub.rows) {
+          if (this.ws?.readyState === WS_OPEN && !this.awaitingInitialMessageAuth) {
+            this.sendMessage({
+              type: "query_subscribe",
+              subId: msg.subId,
+              path: sub.path,
+              args: sub.args,
+            });
+          }
+          break;
+        }
+        const nextRows = sub.rows.slice();
+        for (const op of msg.ops) {
+          if (op.op === "delete") {
+            for (let i = nextRows.length - 1; i >= 0; i--) {
+              const entry = nextRows[i]!;
+              if (entry.id === op.id || entry.row?._id === op.id) {
+                nextRows.splice(i, 1);
+              }
+            }
+          } else if (op.op === "upsert") {
+            const idx = nextRows.findIndex(
+              (entry) => entry.id === op.id || entry.row?._id === op.id,
+            );
+            const nextEntry: QuerySubRowEntry = {
+              id: op.id,
+              sortKey: op.sortKey,
+              row: op.row,
+            };
+            if (idx !== -1) {
+              nextRows[idx] = nextEntry;
+            } else {
+              nextRows.push(nextEntry);
+            }
+          }
+        }
+        if (msg.order) {
+          const orderField = msg.order.field;
+          const isDesc = msg.order.dir === "desc";
+          const readSortKey = (entry: QuerySubRowEntry): string | number | null | undefined => {
+            if (entry.sortKey !== undefined) return entry.sortKey;
+            if (orderField && entry.row && typeof entry.row === "object") {
+              return entry.row[orderField] as string | number | null | undefined;
+            }
+            return undefined;
+          };
+          nextRows.sort((a, b) => {
+            const aKey = readSortKey(a);
+            const bKey = readSortKey(b);
+            const aNull = aKey === null || aKey === undefined;
+            const bNull = bKey === null || bKey === undefined;
+            if (aNull && bNull) {
+              // Fall through to tie-breaker
+            } else if (aNull) {
+              return 1;
+            } else if (bNull) {
+              return -1;
+            } else {
+              let cmp = 0;
+              if (typeof aKey === "number" && typeof bKey === "number") {
+                cmp = aKey < bKey ? -1 : aKey > bKey ? 1 : 0;
+              } else {
+                const aStr = String(aKey);
+                const bStr = String(bKey);
+                cmp = aStr < bStr ? -1 : aStr > bStr ? 1 : 0;
+              }
+              if (cmp !== 0) {
+                return isDesc ? -cmp : cmp;
+              }
+            }
+            const aId = a.id ?? (typeof a.row?._id === "string" ? a.row._id : undefined);
+            const bId = b.id ?? (typeof b.row?._id === "string" ? b.row._id : undefined);
+            if (aId !== undefined && bId !== undefined && aId !== bId) {
+              return aId < bId ? -1 : 1;
+            }
+            return 0;
+          });
+        }
+        if (typeof msg.limit === "number" && msg.limit >= 0 && nextRows.length > msg.limit) {
+          nextRows.length = msg.limit;
+        }
+        sub.rows = nextRows;
+        sub.onUpdate(nextRows.map((entry) => entry.row));
         break;
       }
 
@@ -1617,6 +1998,31 @@ export class AndromedusClient {
           sub.onError(err);
         } else {
           this.emitError(err);
+        }
+        break;
+      }
+
+      case "rpc_res": {
+        const pending = this.pendingRpcs.get(msg.id);
+        if (!pending) break;
+        this.pendingRpcs.delete(msg.id);
+        pending.cleanup();
+        if (msg.ok) {
+          pending.resolve({
+            value: msg.value,
+            ...(msg.tables !== undefined ? { tables: msg.tables } : {}),
+            ...(msg.tableSeq !== undefined ? { tableSeq: msg.tableSeq } : {}),
+          });
+        } else {
+          pending.reject(
+            new AndromedusError(normalizeServerErrorCode(msg.code), msg.message, {
+              status: msg.status,
+              details: msg.details,
+            }),
+          );
+        }
+        if (this.pendingRpcs.size === 0 && !this.explicitlyConnected && this.transport !== "ws") {
+          this.maybeScheduleIdleClose();
         }
         break;
       }

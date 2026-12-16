@@ -32,12 +32,19 @@ export interface SchemaVectorIndexSpec {
   filterFields?: string[];
 }
 
+export interface SchemaClusteredSpec {
+  fields: string[];
+  idIndex?: boolean;
+}
+
 export interface SchemaTableSpec {
   name: string;
   columns: SchemaColumnSpec[];
   indexes: SchemaIndexSpec[];
   searchIndexes?: SchemaSearchIndexSpec[];
   vectorIndexes?: SchemaVectorIndexSpec[];
+  clustered?: SchemaClusteredSpec;
+  partitionBy?: string;
 }
 
 export interface SchemaSnapshot {
@@ -74,7 +81,9 @@ export interface SchemaCompatibilityIssue {
     | "search_index_changed"
     | "vector_index_dropped"
     | "vector_dimensions_changed"
-    | "vector_index_changed";
+    | "vector_index_changed"
+    | "clustered_changed"
+    | "partition_changed";
   table: string;
   field?: string;
   index?: string;
@@ -261,6 +270,7 @@ export function normalizeSchemaSnapshot(input: unknown): SchemaSnapshot {
     }
 
     const seenCols = new Map<string, string>();
+    const colsByLower = new Map<string, SchemaColumnSpec>();
     const columns: SchemaColumnSpec[] = [];
     for (const rawCol of t.columns) {
       if (!rawCol || typeof rawCol !== "object" || Array.isArray(rawCol)) {
@@ -287,13 +297,15 @@ export function normalizeSchemaSnapshot(input: unknown): SchemaSnapshot {
       if (typeof c.nullable !== "boolean") {
         throw new LiveError("invalid", `Column "${tableName}.${colName}" requires boolean nullable flag.`);
       }
-      seenCols.set(colLower, colName);
-      columns.push({
+      const colSpec: SchemaColumnSpec = {
         name: colName,
         sqlType: c.sqlType as SqlColumnType,
         optional: c.optional,
         nullable: c.nullable,
-      });
+      };
+      seenCols.set(colLower, colName);
+      colsByLower.set(colLower, colSpec);
+      columns.push(colSpec);
     }
 
     const resolveValidField = (field: unknown, contextLabel: string): string => {
@@ -434,12 +446,103 @@ export function normalizeSchemaSnapshot(input: unknown): SchemaSnapshot {
       });
     }
 
+    let clustered: SchemaClusteredSpec | undefined;
+    if (t.clustered !== undefined) {
+      if (!t.clustered || typeof t.clustered !== "object" || Array.isArray(t.clustered)) {
+        throw new LiveError("invalid", `Table ${JSON.stringify(tableName)} clustered specification must be an object.`);
+      }
+      const rawClustered = t.clustered as Record<string, unknown>;
+      if (!Array.isArray(rawClustered.fields) || rawClustered.fields.length === 0) {
+        throw new LiveError(
+          "invalid",
+          `Table ${JSON.stringify(tableName)} clustered specification requires a non-empty fields array.`,
+        );
+      }
+      if (rawClustered.idIndex !== undefined && typeof rawClustered.idIndex !== "boolean") {
+        throw new LiveError(
+          "invalid",
+          `Table ${JSON.stringify(tableName)} clustered.idIndex must be a boolean if provided.`,
+        );
+      }
+      if (searchIndexes && searchIndexes.length > 0) {
+        throw new LiveError(
+          "invalid",
+          `Table ${JSON.stringify(tableName)} cannot combine clustered WITHOUT ROWID storage with searchIndexes (FTS5 requires rowid).`,
+        );
+      }
+      const seenClusteredFields = new Set<string>();
+      const clusteredFields: string[] = [];
+      for (const rawField of rawClustered.fields) {
+        const canonical = resolveValidField(rawField, `Clustered primary key on "${tableName}"`);
+        const lower = canonical.toLowerCase();
+        if (seenClusteredFields.has(lower)) {
+          throw new LiveError(
+            "invalid",
+            `Duplicate field ${JSON.stringify(canonical)} in clustered specification for table ${JSON.stringify(tableName)}.`,
+          );
+        }
+        if (canonical !== "_id" && canonical !== "_creationTime") {
+          const colSpec = colsByLower.get(lower)!;
+          if (colSpec.optional || colSpec.nullable) {
+            throw new LiveError(
+              "invalid",
+              `Clustered primary key column "${tableName}.${canonical}" must be required and non-nullable.`,
+            );
+          }
+          if (colSpec.sqlType === "JSON") {
+            throw new LiveError(
+              "invalid",
+              `Clustered primary key column "${tableName}.${canonical}" must be a scalar (non-JSON) column.`,
+            );
+          }
+        }
+        seenClusteredFields.add(lower);
+        clusteredFields.push(canonical);
+      }
+      clustered = {
+        fields: clusteredFields,
+        ...(rawClustered.idIndex !== undefined ? { idIndex: rawClustered.idIndex } : {}),
+      };
+    }
+
+    let partitionBy: string | undefined;
+    if (t.partitionBy !== undefined) {
+      if (typeof t.partitionBy !== "string" || t.partitionBy.length === 0) {
+        throw new LiveError(
+          "invalid",
+          `Table ${JSON.stringify(tableName)} partitionBy must be a non-empty column name.`,
+        );
+      }
+      const colSpec = colsByLower.get(t.partitionBy.toLowerCase());
+      if (!colSpec) {
+        throw new LiveError(
+          "invalid",
+          `Table ${JSON.stringify(tableName)} partitionBy references unknown column ${JSON.stringify(t.partitionBy)}.`,
+        );
+      }
+      if (colSpec.optional || colSpec.nullable) {
+        throw new LiveError(
+          "invalid",
+          `Table ${JSON.stringify(tableName)} partitionBy column ${JSON.stringify(colSpec.name)} must be required and non-nullable.`,
+        );
+      }
+      if (colSpec.sqlType === "JSON") {
+        throw new LiveError(
+          "invalid",
+          `Table ${JSON.stringify(tableName)} partitionBy column ${JSON.stringify(colSpec.name)} must be a scalar (non-JSON) column.`,
+        );
+      }
+      partitionBy = colSpec.name;
+    }
+
     tables.push({
       name: tableName,
       columns,
       indexes,
       ...(searchIndexes ? { searchIndexes } : {}),
       ...(vectorIndexes ? { vectorIndexes } : {}),
+      ...(clustered ? { clustered } : {}),
+      ...(partitionBy !== undefined ? { partitionBy } : {}),
     });
   }
 
@@ -517,6 +620,12 @@ export function buildFtsStatementsForTable(table: SchemaTableSpec): string[] {
   const safeTable = validateTableName(table.name);
   const searchIndexes = table.searchIndexes ?? [];
   if (searchIndexes.length === 0) return [];
+  if (table.clustered) {
+    throw new LiveError(
+      "invalid",
+      `Table ${JSON.stringify(safeTable)} cannot build FTS5 search indexes on a clustered WITHOUT ROWID table.`,
+    );
+  }
   const statements: string[] = [];
   const tableIdent = quoteIdent(safeTable);
 
@@ -546,7 +655,67 @@ export function buildFtsStatementsForTable(table: SchemaTableSpec): string[] {
   return statements;
 }
 
+function getClusteredPrimaryKeyFields(clustered: SchemaClusteredSpec): string[] {
+  const pkFields = [...clustered.fields];
+  if (!pkFields.some((f) => f.toLowerCase() === "_id")) {
+    pkFields.push("_id");
+  }
+  return pkFields;
+}
+
+function isIndexRedundantWithClusteredPk(index: SchemaIndexSpec, pkFields: readonly string[]): boolean {
+  if (index.fields.length === 0 || index.fields.length > pkFields.length) {
+    return false;
+  }
+  for (let i = 0; i < index.fields.length; i++) {
+    if (index.fields[i]!.toLowerCase() !== pkFields[i]!.toLowerCase()) {
+      return false;
+    }
+  }
+  if (index.unique) {
+    return index.fields.length === pkFields.length;
+  }
+  return true;
+}
+
+function shouldEmitClusteredIdIndex(clustered: SchemaClusteredSpec, pkFields: readonly string[]): boolean {
+  if (clustered.idIndex === false) return false;
+  if (pkFields.length === 1 && pkFields[0]!.toLowerCase() === "_id") return false;
+  return true;
+}
+
+function compileClusteredIdIndexDdl(tableName: string): string {
+  const idxIdent = quoteIdent(`idx_${tableName}__id`);
+  return `CREATE UNIQUE INDEX IF NOT EXISTS ${idxIdent} ON ${quoteIdent(tableName)} ("_id")`;
+}
+
+function clusteredSpecsMatch(
+  a: SchemaClusteredSpec | undefined,
+  b: SchemaClusteredSpec | undefined,
+): boolean {
+  if (!a && !b) return true;
+  if (!a || !b) return false;
+  if ((a.idIndex !== false) !== (b.idIndex !== false)) return false;
+  return stringListsMatch(a.fields, b.fields);
+}
+
 function compileCreateTableDdl(table: SchemaTableSpec): string {
+  if (table.clustered) {
+    const pkFields = getClusteredPrimaryKeyFields(table.clustered);
+    const colDefs: string[] = [
+      `"_id" TEXT NOT NULL`,
+      `"_creationTime" REAL NOT NULL`,
+    ];
+    for (const col of table.columns) {
+      const typeSql = sqliteColumnType(col.sqlType);
+      const notNullSql = col.optional || col.nullable ? "" : " NOT NULL";
+      colDefs.push(`${quoteIdent(col.name)} ${typeSql}${notNullSql}`);
+    }
+    const pkSql = pkFields.map((f) => quoteIdent(f)).join(", ");
+    colDefs.push(`PRIMARY KEY (${pkSql})`);
+    return `CREATE TABLE IF NOT EXISTS ${quoteIdent(table.name)} (${colDefs.join(", ")}) WITHOUT ROWID`;
+  }
+
   const colDefs: string[] = [
     `"_id" TEXT PRIMARY KEY NOT NULL`,
     `"_creationTime" REAL NOT NULL`,
@@ -634,6 +803,29 @@ export function validateSchemaCompatibility(
     if (!prevTable) {
       // Brand-new table is always additive / safe
       continue;
+    }
+
+    if (!clusteredSpecsMatch(prevTable.clustered, table.clustered)) {
+      issues.push({
+        level: "breaking",
+        code: "clustered_changed",
+        table: table.name,
+        message: `Table "${table.name}" changed clustered primary key configuration; modifying WITHOUT ROWID clustering requires recreating the table.`,
+      });
+    }
+
+    if (prevTable.partitionBy?.toLowerCase() !== table.partitionBy?.toLowerCase()) {
+      issues.push({
+        level: "breaking",
+        code: "partition_changed",
+        table: table.name,
+        ...(table.partitionBy
+          ? { field: table.partitionBy }
+          : prevTable.partitionBy
+            ? { field: prevTable.partitionBy }
+            : {}),
+        message: `Table "${table.name}" changed partitionBy from ${prevTable.partitionBy ? `"${prevTable.partitionBy}"` : "none"} to ${table.partitionBy ? `"${table.partitionBy}"` : "none"}.`,
+      });
     }
 
     const prevCols = new Map<string, SchemaColumnSpec>();
@@ -855,7 +1047,14 @@ export function diffAndCompileSqliteSchema(
     const prevTable = prevTables.get(table.name.toLowerCase());
     if (!prevTable) {
       statements.push(compileCreateTableDdl(table));
+      const pkFields = table.clustered ? getClusteredPrimaryKeyFields(table.clustered) : null;
+      if (table.clustered && pkFields && shouldEmitClusteredIdIndex(table.clustered, pkFields)) {
+        statements.push(compileClusteredIdIndexDdl(table.name));
+      }
       for (const idx of table.indexes) {
+        if (pkFields && isIndexRedundantWithClusteredPk(idx, pkFields)) {
+          continue;
+        }
         statements.push(compileIndexDdl(table.name, idx));
       }
       for (const si of table.searchIndexes ?? []) {
@@ -867,6 +1066,18 @@ export function diffAndCompileSqliteSchema(
         if (filterDdl) statements.push(filterDdl);
       }
       continue;
+    }
+
+    if (!clusteredSpecsMatch(prevTable.clustered, table.clustered)) {
+      destructiveChanges.push(
+        `Table "${table.name}" changed clustered primary key configuration; existing table layout was preserved (in-place WITHOUT ROWID migration is not supported).`,
+      );
+    }
+
+    if (prevTable.partitionBy?.toLowerCase() !== table.partitionBy?.toLowerCase()) {
+      destructiveChanges.push(
+        `Table "${table.name}" changed partitionBy from ${prevTable.partitionBy ? `"${prevTable.partitionBy}"` : "none"} to ${table.partitionBy ? `"${table.partitionBy}"` : "none"}; in-place repartitioning is not supported.`,
+      );
     }
 
     const prevCols = new Map<string, SchemaColumnSpec>();
@@ -936,9 +1147,14 @@ export function diffAndCompileSqliteSchema(
       }
     }
 
+    const existingPkFields = prevTable.clustered ? getClusteredPrimaryKeyFields(prevTable.clustered) : null;
+
     for (const nextIdx of table.indexes) {
       const prevIdx = prevIndexes.get(nextIdx.name.toLowerCase());
       if (!prevIdx) {
+        if (existingPkFields && isIndexRedundantWithClusteredPk(nextIdx, existingPkFields)) {
+          continue;
+        }
         statements.push(compileIndexDdl(table.name, nextIdx));
       } else if (!indexesMatch(prevIdx, nextIdx)) {
         destructiveChanges.push(
