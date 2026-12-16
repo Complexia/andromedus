@@ -1397,6 +1397,7 @@ export class StandaloneLiveHubCore {
   private schemaInitialized = false;
   private activeLogMeta: { userId?: string | null; impersonated?: boolean } | null = null;
   private readonly wsMsgWindows = new Map<string, { windowStart: number; count: number }>();
+  private readonly wsRpcWindows = new Map<string, { windowStart: number; count: number }>();
   private readonly inFlightStorageBytes = new Map<string, number>();
   private inFlightUploadBodyBytes = 0;
   private readonly inFlightUploadJtis = new Set<string>();
@@ -1652,6 +1653,7 @@ export class StandaloneLiveHubCore {
       const att = ws.getAttachment();
       if (att) {
         this.wsMsgWindows.delete(att.connId);
+        this.wsRpcWindows.delete(att.connId);
       }
       try {
         ws.close(1008, reason);
@@ -2729,7 +2731,10 @@ export class StandaloneLiveHubCore {
   async onMessage(ws: LiveSocketHandle, raw: string | ArrayBuffer): Promise<void> {
     if (this.context.status === "suspended" || this.isProjectExpired()) {
       const att = ws.getAttachment();
-      if (att) this.wsMsgWindows.delete(att.connId);
+      if (att) {
+        this.wsMsgWindows.delete(att.connId);
+        this.wsRpcWindows.delete(att.connId);
+      }
       try {
         ws.close(1008, this.context.status === "suspended" ? "Project suspended" : "Project expired");
       } catch {
@@ -2741,42 +2746,101 @@ export class StandaloneLiveHubCore {
     const att = ws.getAttachment();
     if (!att) return;
 
-    // Per-socket WebSocket message rate limit BEFORE payload sizing or JSON parsing (60 frames / 10s; disconnect at 3x burst)
+    // Per-socket WebSocket message rate limit BEFORE full JSON parsing:
+    // - Control frames (subscribe/unsubscribe/presence/auth/unknown): strict 60 frames / 10s (disconnect at 3x burst)
+    // - Function RPC frames (rpc_req): tier-scaled window matching project throughput limits (still metered & budgeted per call)
     const wsNow = this.now();
     const WS_MSG_WINDOW_MS = 10_000;
-    const WS_MSG_LIMIT = 60;
-    let wsWindow = this.wsMsgWindows.get(att.connId);
-    if (!wsWindow || wsNow - wsWindow.windowStart >= WS_MSG_WINDOW_MS) {
-      wsWindow = { windowStart: wsNow, count: 1 };
-      this.wsMsgWindows.set(att.connId, wsWindow);
-    } else {
-      wsWindow.count += 1;
-      if (wsWindow.count > WS_MSG_LIMIT * 3) {
-        this.wsMsgWindows.delete(att.connId);
-        try {
-          ws.close(1008, "WebSocket message rate limit exceeded");
-        } catch {
-          // Ignore closed socket
+    const isRpcFrame = typeof raw === "string" && raw.length >= 24 && raw.startsWith('{"type":"rpc_req"');
+    const extractRpcId = (frame: string): string | null => {
+      const m = /"id"\s*:\s*"([^"\\]{1,64})"/.exec(frame.slice(0, 256));
+      return m ? m[1]! : null;
+    };
+    if (isRpcFrame) {
+      const tier = this.context.tier;
+      const rpcLimit =
+        tier === "scale" ? 50_000 : tier === "pro" ? 10_000 : tier === "payg" ? 3_000 : 1_000;
+      let rpcWindow = this.wsRpcWindows.get(att.connId);
+      if (!rpcWindow || wsNow - rpcWindow.windowStart >= WS_MSG_WINDOW_MS) {
+        rpcWindow = { windowStart: wsNow, count: 1 };
+        this.wsRpcWindows.set(att.connId, rpcWindow);
+      } else {
+        rpcWindow.count += 1;
+        if (rpcWindow.count > rpcLimit) {
+          const reqId = extractRpcId(raw);
+          if (reqId) {
+            this.send(ws, {
+              type: "rpc_res",
+              id: reqId,
+              ok: false,
+              code: "limit_exceeded",
+              status: 429,
+              message: `WebSocket RPC rate limit exceeded (max ${rpcLimit} RPCs per 10s).`,
+            });
+          } else {
+            this.send(ws, {
+              type: "error",
+              code: "limit_exceeded",
+              message: `WebSocket RPC rate limit exceeded (max ${rpcLimit} RPCs per 10s).`,
+            });
+          }
+          return;
         }
-        return;
       }
-      if (wsWindow.count > WS_MSG_LIMIT) {
-        this.send(ws, {
-          type: "error",
-          code: "limit_exceeded",
-          message: `WebSocket message rate limit exceeded (max ${WS_MSG_LIMIT} frames per 10s).`,
-        });
-        return;
+    } else {
+      const WS_MSG_LIMIT = 60;
+      let wsWindow = this.wsMsgWindows.get(att.connId);
+      if (!wsWindow || wsNow - wsWindow.windowStart >= WS_MSG_WINDOW_MS) {
+        wsWindow = { windowStart: wsNow, count: 1 };
+        this.wsMsgWindows.set(att.connId, wsWindow);
+      } else {
+        wsWindow.count += 1;
+        if (wsWindow.count > WS_MSG_LIMIT * 3) {
+          this.wsMsgWindows.delete(att.connId);
+          this.wsRpcWindows.delete(att.connId);
+          try {
+            ws.close(1008, "WebSocket message rate limit exceeded");
+          } catch {
+            // Ignore closed socket
+          }
+          return;
+        }
+        if (wsWindow.count > WS_MSG_LIMIT) {
+          this.send(ws, {
+            type: "error",
+            code: "limit_exceeded",
+            message: `WebSocket message rate limit exceeded (max ${WS_MSG_LIMIT} frames per 10s).`,
+          });
+          return;
+        }
       }
     }
 
-    const byteLength = typeof raw === "string" ? textEncoder.encode(raw).byteLength : raw.byteLength;
-    if (byteLength > this.context.limits.maxPayloadBytes) {
-      this.send(ws, {
-        type: "error",
-        code: "payload_too_large",
-        message: `Frame (${byteLength} bytes) exceeds the ${this.context.limits.maxPayloadBytes} byte limit.`,
-      });
+    const maxBytes = this.context.limits.maxPayloadBytes;
+    const byteLength =
+      typeof raw === "string"
+        ? raw.length * 3 <= maxBytes
+          ? raw.length
+          : textEncoder.encode(raw).byteLength
+        : raw.byteLength;
+    if (byteLength > maxBytes) {
+      const reqId = isRpcFrame ? extractRpcId(raw) : null;
+      if (reqId) {
+        this.send(ws, {
+          type: "rpc_res",
+          id: reqId,
+          ok: false,
+          code: "payload_too_large",
+          status: 413,
+          message: `Frame (${byteLength} bytes) exceeds the ${maxBytes} byte limit.`,
+        });
+      } else {
+        this.send(ws, {
+          type: "error",
+          code: "payload_too_large",
+          message: `Frame (${byteLength} bytes) exceeds the ${maxBytes} byte limit.`,
+        });
+      }
       return;
     }
 
@@ -3517,6 +3581,7 @@ export class StandaloneLiveHubCore {
     const att = ws.getAttachment();
     if (!att) return;
     this.wsMsgWindows.delete(att.connId);
+    this.wsRpcWindows.delete(att.connId);
     this.liveQueries.disconnect(att.connId);
     let attachmentDirty = false;
     if (typeof att.connectedAt === "number" && Number.isFinite(att.connectedAt)) {
