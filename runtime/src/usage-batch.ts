@@ -7,7 +7,7 @@ type Admission = Extract<Operation, { kind: "admit" }>;
 const maxEvents = 2048;
 const maxInFlight = 32;
 type Window = {
-  account: UsageAccount; source: string; report: Report; deadline: number;
+  account: UsageAccount; source: string; report: Report; deadline: number; checkpointed?: boolean;
   last: number; idle: number; remaining: number; count: number; active: number; closed: boolean; growth: number;
 };
 
@@ -29,6 +29,7 @@ export class UsageBatch {
     private send: (account: UsageAccount, source: string, report: Report) => Promise<void>,
     private schedule: (callback: () => Promise<void>, delay: number) => void,
     private now = Date.now,
+    private checkpoint?: (account: UsageAccount, source: string, report: Report) => boolean,
   ) {}
 
   // Only one short idle check per open window. Never pin an idle isolate for
@@ -42,12 +43,22 @@ export class UsageBatch {
     }, delay);
   }
 
+  // A durable wakeup bounds settlement even when a transient idle callback
+  // is delayed or cancelled. Closing is idempotent with respect to the timer.
+  async flushReads() {
+    const batch = this.current;
+    if (batch?.checkpointed) await this.close(batch);
+  }
+
   private async close(batch: Window) {
     if (this.current === batch) this.current = undefined;
     batch.closed = true;
     if (!batch.active && batch.count) {
       batch.count = 0;
-      await this.send(batch.account, batch.source, batch.report);
+      // Checkpointed reads observed an already-acknowledged size. A later
+      // deletion can bypass admission. Never restore the old gauge on idle.
+      const report = batch.checkpointed ? { ...batch.report, snapshot: undefined } : batch.report;
+      await this.send(batch.account, batch.source, report);
     }
   }
 
@@ -107,13 +118,21 @@ export class UsageBatch {
     merge(report.units, delta.units);
     const changed = report.snapshot && report.snapshot.database !== delta.snapshot?.database;
     report.snapshot = { ...report.snapshot, ...delta.snapshot };
-    if (delta.releases?.length) report.releases = [...new Set([...(report.releases ?? []), ...delta.releases])];
+    for (const release of delta.releases ?? []) {
+      const releases = report.releases ??= [];
+      if (!releases.some(r => r === release || (typeof r === "object" && typeof release === "object" &&
+          r.id === release.id && r.day === release.day))) releases.push(release);
+    }
     if (delta.settled?.length) (report.settled ??= []).push(...delta.settled);
     batch.remaining -= price(delta.units);
     batch.active--;
+    batch.checkpointed = false;
     if (batch.closed || batch.count >= maxEvents || batch.remaining <= 0 ||
-        delta.settled?.length || delta.releases?.length || changed || delta.snapshot?.files !== undefined || batch.deadline <= this.now()) {
+        delta.settled?.length || changed || delta.snapshot?.files !== undefined || batch.deadline <= this.now()) {
       await this.close(batch);
+    } else if (report.releases?.length) {
+      batch.checkpointed = !batch.growth && !!this.checkpoint?.(batch.account, batch.source, report);
+      if (!batch.checkpointed) await this.close(batch);
     }
   }
 }

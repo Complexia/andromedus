@@ -1606,7 +1606,7 @@ test("a multi-table hosted commit invalidates each affected query once even with
     fetch: async (_, init) => {
       const table = JSON.parse(String(init?.body)).args.table;
       counts.push(table);
-      return Response.json({ value: table, tables: [table], tableSeq: { [table]: 0 } });
+      return Response.json({ value: table, tables: [table], tableSeq: { [table]: counts.length > 2 ? 2 : 0 } });
     },
   });
   const ref = makeFunctionReference<"query", {table: string}, string>("tasks:summary");
@@ -1632,6 +1632,14 @@ test("a multi-table hosted commit invalidates each affected query once even with
   expect(counts).toEqual(["users","notes","users","notes"]);
   await act(async () => { dirty("users"); await flushUpdates(); });
   expect(counts).toHaveLength(4);
+  const replay = (seq: number) => ws.simulateServerMessage({
+    type: "event", topic: "__fn:dirty:users", seq, kind: "invalidate", event: "invalidate",
+    payload: { commitSeq: 42 + seq, tables: ["users"] }, ts: Date.now(),
+  });
+  await act(async () => { replay(2); await flushUpdates(); });
+  expect(counts).toHaveLength(4);
+  await act(async () => { replay(3); await flushUpdates(); });
+  expect(counts).toEqual(["users","notes","users","notes","users"]);
 });
 
 test("offline persistence rehydrates only a matching principal and project", async () => {

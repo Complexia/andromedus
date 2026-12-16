@@ -2,6 +2,7 @@ import { payerName, updateBudget, type Reservation } from "./payer-budget";
 import { enqueueShard } from "./workflow-shard";
 import { provider } from "./capabilities";
 import { functionsDisabled, previewsDisabled } from "./hosted-budgets";
+import { ReadCheckpoint } from "./read-checkpoint";
 import { UsageBatch } from "./usage-batch";
 import { meter, type Counters, type MeterRequest, type Operation, type UsageAccount } from "./account-usage";
 import { DurableObject } from "cloudflare:workers";
@@ -73,13 +74,26 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
   private settled: string[] = [];
   private sending?: Promise<void>;
   private retryAt = 0;
+  private readWake = 0;
   private socketCheck?: SocketCheck;
   private socketGeneration = 0;
 
   private async scheduleAlarm(business?: number) {
-    const next = Math.min(business ?? Infinity, this.retryAt || Infinity, this.socketCheck?.at ?? Infinity);
+    const next = Math.min(business ?? Infinity, this.readWake || Infinity, this.retryAt || Infinity, this.socketCheck?.at ?? Infinity);
     if (Number.isFinite(next)) await this.ctx.storage.setAlarm(next);
     else await this.ctx.storage.deleteAlarm();
+  }
+
+  private async armReads() {
+    if (this.readWake) return;
+    const at = this.readWake = Date.now() + 300;
+    try {
+      const alarm = await this.ctx.storage.getAlarm();
+      if (!alarm || alarm > at) await this.ctx.storage.setAlarm(at);
+    } catch {
+      this.readWake = 0;
+      await this.batch.flushReads();
+    }
   }
 
   private async armSockets(account: UsageAccount, source: string, delay: number) {
@@ -113,6 +127,7 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
   }
 
   private pending = true;
+  private readonly checkpoint: ReadCheckpoint;
   private batch = new UsageBatch(
     async (account, source, op) => await meter(this.env, account, op, source) ?? {},
     async (account, source, report) => { await this.settle(account, source, report); },
@@ -120,6 +135,8 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
       this.filesDirty = true;
       console.error("Deferred usage settlement failed");
     })),
+    Date.now,
+    (account, source, report) => !this.pending && this.checkpoint.save(account, source, report, this.reportedDatabase),
   );
 
   // One FIFO per hub. Keep a report until the account acknowledges its
@@ -153,6 +170,7 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
         }
         const { account, source, op } = outbox.queue[0]!;
         await meter(this.env, account, op, source);
+        if (op.kind === "report" && source) this.checkpoint.ack(account, source, op);
         if (op.kind === "report" && op.snapshot?.database !== undefined) this.reportedDatabase = op.snapshot.database;
         // New completions can append while awaiting the account.
         const latest = kv.get<Outbox>("outbox")!;
@@ -184,7 +202,10 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
     const outbox = kv.get<Outbox>("outbox") ?? { last: kv.get<number>("lastSequence") ?? 0, queue: [] };
     const sequence = outbox.last = Math.max(Date.now() * 1000, outbox.last + 1);
     outbox.queue.push({ account, source, op: { ...op, sequence } });
-    kv.put("outbox", outbox);
+    this.ctx.storage.transactionSync(() => {
+      kv.put("outbox", outbox);
+      if (op.window && op.releases?.length) this.checkpoint.discard(op.window);
+    });
     this.pending = true;
     await this.flush();
   }
@@ -202,6 +223,7 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
 
   constructor(ctx: DurableObjectState, env: LiveEnv) {
     super(ctx, env);
+    this.checkpoint = new ReadCheckpoint(ctx.storage.kv);
     this.ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
     this.core = new StandaloneLiveHubCore({
       onFile: op => { if (this.active) op === "read" ? this.fileReads++ : this.fileWrites++; },
@@ -277,6 +299,7 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
     });
     this.ctx.blockConcurrencyWhile(async () => {
       this.core.initSchema();
+      this.ctx.storage.transactionSync(() => this.checkpoint.recover());
       const kv = this.ctx.storage.kv;
       this.socketCheck = kv.get<SocketCheck>("socketCheck");
       if (this.socketCheck) {
@@ -375,7 +398,10 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
         const delta = { kind: "report" as const, units: measured, snapshot, releases, settled: this.settled.splice(0) };
         const report = batch ? this.batch.finish(batch, delta) : this.settle(account, source, delta);
         if (preview) this.ctx.waitUntil(report);
-        else await report;
+        else {
+          await report;
+          if (batch?.checkpointed) await this.armReads();
+        }
       } catch {
         this.filesDirty = true;
         console.error("Usage settlement failed", projectId, hub);
@@ -465,7 +491,15 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
     }
   }
 
-  override async webSocketClose(ws: WebSocket): Promise<void> {
+  override async webSocketClose(ws: WebSocket, code = 1006, reason = ""): Promise<void> {
+    // Hibernatable sockets need an explicit response to a peer's Close
+    // frame. Never transmit reserved codes or delay cleanup on a dead peer.
+    if (code !== 1006 && ws.readyState !== WebSocket.CLOSED) {
+      try {
+        if (code === 1005) ws.close();
+        else ws.close(code, reason);
+      } catch { /* The peer may already have gone away. */ }
+    }
     const socket = wrapWebSocket(ws);
     const attachment = socket.getAttachment();
     this.core.onDisconnect(socket);
@@ -501,7 +535,11 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
     try {
       const check = this.socketCheck;
       if (check && check.at <= Date.now()) await this.repairSockets(check);
-      if (this.retryAt || check) {
+      if (this.retryAt || check || this.readWake) {
+        if (this.readWake && this.readWake <= Date.now()) {
+          this.readWake = 0;
+          await this.batch.flushReads();
+        }
         if (this.retryAt) await this.flush();
         const due = await this.core.syncAlarm();
         if (due === null || due > Date.now()) return;

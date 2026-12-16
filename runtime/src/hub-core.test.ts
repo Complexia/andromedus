@@ -2522,3 +2522,115 @@ test("an older bundle cannot commit an unfinished step by returning a fallback",
   expect(h.sql.exec("SELECT * FROM effects")).toHaveLength(0);
   expect(h.core.listJobs()).toHaveLength(0);
 });
+
+test("interleaved event rings survive rollback, eviction, and retention changes", () => {
+  const sql = createSqliteBackend();
+  const hub = (limit: number) => createHarness({ sql, limits: { maxRingEventsPerTopic: limit } }).core;
+  const core = hub(3);
+  const send = (topic: string, n: number) => core.publish(topic, "tick", n);
+  send("a", 1);
+  send("b", 10);
+  expect(() => sql.transactionSync!(() => {
+    send("a", 99);
+    throw new Error("rollback");
+  })).toThrow("rollback");
+  send("a", 2);
+  send("b", 11);
+  send("a", 3);
+  const retained = (topic: string) => sql.exec("SELECT payload FROM _live_events WHERE topic=? ORDER BY seq", topic)
+    .map(r => Number(r.payload));
+  expect(retained("a")).toEqual([1, 2, 3]);
+  send("a", 4);
+  expect(retained("a")).toEqual([2, 3, 4]);
+  hub(2).publish("a", "tick", 5);
+  expect(retained("a")).toEqual([4, 5]);
+  expect(retained("b")).toEqual([10, 11]);
+});
+
+test("cached reads run each handler and preserve the cursor at the point of the read", async () => {
+  const sql = createSqliteBackend();
+  const bounded = sql.execBounded!;
+  let reads = 0, executions = 0;
+  sql.execBounded = (limit, query, ...args) => {
+    if (query.startsWith("SELECT COUNT")) reads++;
+    return bounded(limit, query, ...args);
+  };
+  const functionLoader = {
+    get: () => ({
+      getEntrypoint: () => ({
+        describe: async () => "[]",
+        run: async ({ args }: { args: { allowed: boolean } }, db: (s: string) => string) => {
+          executions++;
+          const count = JSON.parse(db(JSON.stringify({ op: "count", table: "items" })));
+          if (!args.allowed) throw new Error("denied");
+          if (executions === 3) {
+            h.core.dbMutate([{ sql: 'INSERT INTO "items" ("_id","_creationTime") VALUES (?,?)', params: ["a", 1] }]);
+          }
+          return JSON.stringify({ value: count });
+        },
+      }),
+    }),
+  } as unknown as WorkerLoader;
+  const h = createHarness({ functionLoader, sql });
+  const call = (route: string, body: unknown) => h.core.handleRpc(
+    new Request("https://test.invalid/__live/fn/" + route, {
+      method: "POST", headers: { [INTERNAL_SECRET_AUTHED_HEADER]: "1" }, body: JSON.stringify(body),
+    }),
+  );
+  expect((await call("deploy", {
+    version: "v", bundle: "code", manifest: { queries: [], mutations: [], actions: [] },
+    schema: { snapshot: { version: 1, tables: [{ name: "items", indexes: [], columns: [] }] } },
+  })).status).toBe(200);
+  const query = (allowed = true) => call("query", { call: { path: "@snapshot", args: { allowed } }, user: null });
+  const first = await (await query()).json();
+  expect(first).toMatchObject({ value: 0, tables: ["items"] });
+  expect((await query(false)).status).toBe(400);
+  expect(await (await query()).json()).toMatchObject({ value: 0, tableSeq: (first as { tableSeq: object }).tableSeq });
+  expect(reads).toBe(1);
+  const next = await (await query()).json<{value: number; tableSeq: {items: number}}>();
+  expect(next.value).toBe(1);
+  expect(next.tableSeq.items).toBeGreaterThan(0);
+  expect(reads).toBe(2);
+  expect(executions).toBe(4);
+});
+
+test("queued and active readers cannot return results across a deployment change", async () => {
+  let runs = 0;
+  let release!: () => void;
+  const barrier = new Promise<void>(resolve => { release = resolve; });
+  const functionLoader = {
+    get: () => ({
+      getEntrypoint: () => ({
+        describe: async () => "[]",
+        run: async () => {
+          runs++;
+          await barrier;
+          return JSON.stringify({ value: true });
+        },
+      }),
+    }),
+  } as unknown as WorkerLoader;
+  const h = createHarness({ functionLoader });
+  const call = (route: string, body: unknown) => h.core.handleRpc(
+    new Request("https://test.invalid/__live/fn/" + route, {
+      method: "POST", headers: { [INTERNAL_SECRET_AUTHED_HEADER]: "1" }, body: JSON.stringify(body),
+    }),
+  );
+  const deploy = (version: string) => call("deploy", {
+    version, bundle: "code", manifest: { queries: [], mutations: [], actions: [] },
+    schema: { snapshot: { version: 1, tables: [{ name: "items", indexes: [], columns: [] }] } },
+  });
+  const query = () => call("query", { call: { path: "@snapshot" }, user: null });
+  expect((await deploy("1")).status).toBe(200);
+  const readers = Array.from({ length: 17 }, query);
+  await Bun.sleep(0);
+  expect(runs).toBe(16);
+  try {
+    expect((await deploy("2")).status).toBe(200);
+  } finally {
+    release();
+  }
+  for (const result of await Promise.all(readers)) expect(result.status).toBe(409);
+  expect(runs).toBe(16);
+  expect((await query()).status).toBe(200);
+});

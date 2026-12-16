@@ -2152,9 +2152,8 @@ export class StandaloneLiveHubCore {
         impersonated,
       );
       this.sql.exec(
-        `DELETE FROM _live_exec_logs WHERE id <= (
-          SELECT id FROM _live_exec_logs ORDER BY id DESC LIMIT 1 OFFSET ?
-        )`,
+        // Append-only INTEGER PRIMARY KEY. No ignored inserts or interior deletes.
+        `DELETE FROM _live_exec_logs WHERE id <= (SELECT MAX(id) FROM _live_exec_logs) - ?`,
         MAX_EXEC_LOG_ROWS,
       );
       this.analytics.record(ts, kind, durationMs, entry.ok, Boolean(userId));
@@ -2293,6 +2292,10 @@ export class StandaloneLiveHubCore {
     return typeof val === "number" ? val : null;
   }
 
+  // Sequences interleave across topics. Validate the cached count against
+  // SQLite before every append, including after transaction rollback.
+  private ringSizes = new Map<string, { seq: number; size: number }>();
+
   private appendEvent(
     topic: string,
     kind: "delta" | "invalidate",
@@ -2301,6 +2304,10 @@ export class StandaloneLiveHubCore {
   ): { seq: number; ts: number } {
     const ts = this.now();
     const serialized = serializeJsonPayload(payload, "payload", this.context.limits.maxPayloadBytes);
+    const prior = this.ringSizes.get(topic);
+    const previous = this.latestSeq(topic);
+    const size = prior?.seq === previous ? prior.size : previous
+      ? this.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM _live_events WHERE topic = ?", topic)[0]!.n : 0;
     this.sql.exec(
       `INSERT INTO _live_events (topic, kind, event, payload, created_at) VALUES (?, ?, ?, ?, ?)`,
       topic,
@@ -2311,14 +2318,17 @@ export class StandaloneLiveHubCore {
     );
     const seq = this.latestSeq(topic);
     const maxRing = Math.max(1, this.context.limits.maxRingEventsPerTopic);
-    this.sql.exec(
-      `DELETE FROM _live_events WHERE topic = ? AND seq <= (
-        SELECT seq FROM _live_events WHERE topic = ? ORDER BY seq DESC LIMIT 1 OFFSET ?
-      )`,
-      topic,
-      topic,
-      maxRing,
-    );
+    if (size >= maxRing) {
+      this.sql.exec(
+        `DELETE FROM _live_events WHERE seq IN (
+          SELECT seq FROM _live_events WHERE topic = ? ORDER BY seq LIMIT ?
+        )`,
+        topic,
+        size + 1 - maxRing,
+      );
+    }
+    if (this.ringSizes.size >= 256) this.ringSizes.clear();
+    this.ringSizes.set(topic, { seq, size: Math.min(maxRing, size + 1) });
     return { seq, ts };
   }
 
@@ -8274,12 +8284,10 @@ export class StandaloneLiveHubCore {
       );
     }
     const commitSeq = this.latestChangeLogSeq();
-    this.sql.exec(
-      `DELETE FROM _live_change_log WHERE seq <= (
-        SELECT seq FROM _live_change_log ORDER BY seq DESC LIMIT 1 OFFSET ?
-      )`,
-      MAX_CHANGE_LOG_ROWS,
-    );
+    // Only successful appends consume sequence numbers. Rollbacks also
+    // restore sqlite_sequence, and retention removes only a prefix.
+    if (commitSeq > MAX_CHANGE_LOG_ROWS)
+      this.sql.exec("DELETE FROM _live_change_log WHERE seq <= ?", commitSeq - MAX_CHANGE_LOG_ROWS);
     return commitSeq;
   }
 

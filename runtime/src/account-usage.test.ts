@@ -1,6 +1,7 @@
+import { ReadCheckpoint } from "./read-checkpoint";
 import { UsageBatch } from "./usage-batch";
 import { expect, test } from "bun:test";
-import { LiveUsage, allocateSlice, accountOperation, type UsageAccount, type Operation, type AdmissionResult } from "./account-usage";
+import { LiveUsage, meter, allocateSlice, accountOperation, type UsageAccount, type Operation, type AdmissionResult } from "./account-usage";
 
 const start = Date.UTC(2026, 3, 1);
 const day = 24 * 60 * 60 * 1000;
@@ -544,4 +545,90 @@ test("project pages include idle storage after activation without importing prev
   const total = summary(start + day * 2);
   expect(rows.reduce((n, p) => n + p.fileBytes, 0)).toBe(total.fileBytes!);
   expect(rows.reduce((n, p) => n + p.storageCents, 0)).toBeCloseTo(total.storageCents!, 6);
+});
+
+test("hot read recovery bills the latest cumulative grant once without replaying stale gauges", async () => {
+  const { account, kv, run, summary } = ledger("scale");
+  const src = "first:global";
+  const checkpoint = new ReadCheckpoint(kv);
+  const callbacks: (() => Promise<void>)[] = [];
+  let clock = 0, reports = 0;
+  const batch = new UsageBatch(async (_, source, op) => run(op, source) as AdmissionResult,
+    async (a, source, op) => {
+      run({ ...op, sequence: ++reports }, source);
+      if (op.window) checkpoint.discard(op.window);
+      checkpoint.ack(a, source, op);
+    }, cb => callbacks.push(cb), () => clock, (a, source, op) => checkpoint.save(a, source, op, 100));
+  const read = async (id: string, day = 1) => {
+    const window = await batch.begin(account, src, { requests: 1 }, 0);
+    await batch.finish(window, {
+      kind: "report", units: { calls: 1, rowsRead: 2 }, releases: [{ day, id }], snapshot: { database: 100 },
+    });
+  };
+  await read("a");
+  for (let i = 0; i < 50; i++) await read("a");
+  expect(reports).toBe(1);
+  expect(kv.list({ prefix: "readWindow:" })).toHaveLength(1);
+  await read("a", 2);
+  expect(reports).toBe(2);
+  expect(kv.list({ prefix: "readWindow:" })).toHaveLength(0);
+  await read("b", 2);
+  await read("b", 2);
+  await read("b", 2);
+  expect(reports).toBe(3);
+  // A freeing request bypasses admission and can shrink the gauge while
+  // the read window is idle. The eventual read report must leave it alone.
+  run({ kind: "report", units: {}, snapshot: { database: 50 } }, src);
+  // No more foreground calls and a missing idle callback. The durable
+  // wakeup settles first. A late callback cannot deliver a second report.
+  clock += 300;
+  await batch.flushReads();
+  expect(reports).toBe(4);
+  await batch.flushReads();
+  for (const flush of callbacks.splice(0)) await flush();
+  expect(reports).toBe(4);
+  expect(summary().databaseBytes).toBe(50);
+  await read("b", 2);
+  // Simulate eviction without running the pending timer.
+  run({ kind: "report", units: {}, snapshot: { database: 200 } }, src);
+  new ReadCheckpoint(kv).recover();
+  const pending = [...kv.list<{ op: Operation }>({ prefix: "usage:readWindow:" })];
+  expect(pending).toHaveLength(1);
+  run(pending[0]![1].op, src);
+  run(pending[0]![1].op, src);
+  expect(summary().units).toMatchObject({ calls: 56, requests: 56, rowsRead: 112, releases: 3 });
+  expect(summary().databaseBytes).toBe(200);
+});
+
+test("usage RPC deadlines are released on success, failure and transport exceptions", async () => {
+  const { account } = ledger("scale");
+  const schedule = globalThis.setTimeout, cancel = globalThis.clearTimeout;
+  const outstanding = new Set<unknown>();
+  try {
+    globalThis.setTimeout = ((callback: () => void, ms: number) => {
+      const timer = schedule(callback, ms);
+      if (ms === 5000) outstanding.add(timer);
+      return timer;
+    }) as typeof setTimeout;
+    globalThis.clearTimeout = ((timer: ReturnType<typeof setTimeout>) => {
+      outstanding.delete(timer);
+      cancel(timer);
+    }) as typeof clearTimeout;
+    for (const status of [200, 503, 0]) {
+      const env = { LIVE_USAGE: { idFromName: () => 1, get: () => ({
+        fetch: async () => {
+          expect(outstanding.size).toBe(1);
+          if (!status) throw new Error("transport");
+          return Response.json({}, { status });
+        },
+      }) } } as unknown as Parameters<typeof meter>[0];
+      const call = meter(env, account, { kind: "summary" });
+      if (status === 200) await call;
+      else await expect(call).rejects.toThrow();
+      expect(outstanding.size).toBe(0);
+    }
+  } finally {
+    globalThis.setTimeout = schedule;
+    globalThis.clearTimeout = cancel;
+  }
 });

@@ -501,12 +501,18 @@ function refreshHosted(
   if (!seen) handledByCache.set(msg, seen = new WeakSet());
   seen.add(qc);
   const tables = new Set(payload.tables);
-  tables.add(msg.topic.slice("__fn:dirty:".length));
+  const topicTable = msg.topic.slice("__fn:dirty:".length);
+  tables.add(topicTable);
   const affected = new Set<object>();
   for (const query of qc.getQueryCache().getAll()) {
     if (query.queryKey[1] !== scope || lastDirtyCommit.get(query) === commit) continue;
     const meta = liveMeta.get(query);
     if (!meta?.tableSeq || !meta.tables.some(name => tables.has(name))) continue;
+    // A refresh can overtake reconnect replay or a later live frame. Only
+    // compare sequences within the same topic. Other observers may still need
+    // this commit even when this query has already read through it.
+    const through = meta.tableSeq[topicTable];
+    if (typeof through === "number" && msg.seq <= through) continue;
     lastDirtyCommit.set(query, commit!);
     affected.add(query);
   }

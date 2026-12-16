@@ -783,11 +783,16 @@ export class LiveUsage {
 
 export async function meter(env: LiveEnv, account: UsageAccount | undefined, op: Operation, source?: string) {
   if (!account) return;
+  // AbortSignal.timeout leaves a timer behind even on fast successful RPCs.
+  // The hub shares a finite timer budget across admissions and guest calls.
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
   try {
+    timer = setTimeout(() => controller.abort(), 5000);
     const ns = env.LIVE_USAGE;
     if (!ns) throw new Error("Missing usage binding");
     const response = await ns.get(ns.idFromName("account:" + account.owner)).fetch("https://usage.internal/", {
-      method: "POST", body: JSON.stringify({ account, op, source }), signal: AbortSignal.timeout(5000),
+      method: "POST", body: JSON.stringify({ account, op, source }), signal: controller.signal,
     });
     const body = await response.json<AdmissionResult & { message?: string; socketsPending?: boolean }>();
     if (!response.ok) throw new LiveError(response.status === 429 ? "limit_exceeded" : "unavailable",
@@ -800,5 +805,7 @@ export async function meter(env: LiveEnv, account: UsageAccount | undefined, op:
     }
     if (error instanceof LiveError) throw error;
     throw new LiveError("unavailable", "Account usage unavailable.", 503);
+  } finally {
+    clearTimeout(timer);
   }
 }

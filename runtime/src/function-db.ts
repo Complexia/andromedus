@@ -84,6 +84,28 @@ function column(table: SchemaTableSpec, field: unknown): SchemaColumnSpec {
 
 /** The only capability available to a hosted function. Never accept SQL, identifiers
  * or binding names directly from a guest. The schema has already been validated. */
+// Scoped to one hub and one committed database revision. Cache only the
+// serialized result of an exact database operation, never application code,
+// identities, storage capabilities, or the result of an authorized handler.
+export class ReadCache {
+  private items = new Map<string, string>();
+  private size = 0;
+  clear() {
+    this.items.clear();
+    this.size = 0;
+  }
+  get(request: string) {
+    return this.items.get(request);
+  }
+  put(request: string, value: string) {
+    const size = request.length + value.length;
+    if (size > 32768) return;
+    if (this.size + size > 512 * 1024 || this.items.size >= 128) this.clear();
+    this.items.set(request, value);
+    this.size += size;
+  }
+}
+
 export class FunctionDatabase {
   readonly reads = new Set<string>();
   readonly writes: Write[] = [];
@@ -101,6 +123,7 @@ export class FunctionDatabase {
     private readonly writable: boolean,
     private readonly maxPayload: number,
     private readonly search: SearchOperations,
+    private readonly cache?: ReadCache,
   ) {}
 
   private read(query: string, params: unknown[]) {
@@ -121,8 +144,16 @@ export class FunctionDatabase {
     check(table, "Unknown application table.");
     const read =
       req.op === "search" || req.op === "vector" || req.op === "read" || req.op === "count" || req.op === "page";
-    const result = read ? this.preview(() => this.select(table, req)) : this.stage(table, req);
-    const response = JSON.stringify(result);
+    const cache = !this.writable && (req.op === "read" || req.op === "page" || req.op === "count")
+      ? this.cache : undefined;
+    let response = cache?.get(payload);
+    if (response === undefined) {
+      const result = read ? this.preview(() => this.select(table, req)) : this.stage(table, req);
+      response = JSON.stringify(result);
+      cache?.put(payload, response);
+    } else {
+      this.reads.add(table.name);
+    }
     this.remainingBytes -= new TextEncoder().encode(response).length + requestBytes;
     check(this.remainingBytes >= 0, "Function database byte limit exceeded.");
     return response;

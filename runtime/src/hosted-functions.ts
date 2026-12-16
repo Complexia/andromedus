@@ -1,6 +1,7 @@
 import type { CapabilityRequest } from "./capabilities";
 import { sha256Hex } from "./auth";
-import { FunctionDatabase, type SearchOperations } from "./function-db";
+import { InvocationSlots } from "./invocation-slots";
+import { FunctionDatabase, ReadCache, type SearchOperations } from "./function-db";
 import type { LiveSql } from "./hub-core";
 import type { SchemaSnapshot } from "./schema-sql";
 import { LiveError, type LiveUser } from "./types";
@@ -148,12 +149,14 @@ export class HostedFunctions {
   // isolated, network-disabled handler before committing its staged writes.
   private revision = 0;
   private generation = 0;
-  private inFlight = 0;
+  private readonly slots = new InvocationSlots();
+  private readonly cache = new ReadCache();
 
   constructor(private readonly deps: Dependencies) {}
 
   changed(replaced = false) {
     this.revision++;
+    this.cache.clear();
     if (replaced) this.generation++;
   }
 
@@ -373,8 +376,9 @@ export class HostedFunctions {
       trace.subscription = body.subscription;
     const args = body.args ?? {};
     const maxPayload = this.deps.maxPayload();
-    bounded(JSON.stringify(args), maxPayload, "arguments");
-    const input = { kind, path, args, user, server, env: JSON.parse(current.vars) };
+    const serialized = JSON.stringify(args);
+    bounded(serialized, maxPayload, "arguments");
+
     let key: string | undefined;
     let fingerprint: string | undefined;
     if (body.idempotencyKey !== undefined) {
@@ -405,10 +409,10 @@ export class HostedFunctions {
     check();
     const prior = receipt();
     if (prior) return prior;
-    const schema = sql.exec<{ snapshot_json: string }>("SELECT snapshot_json FROM _live_app_schema WHERE id = 1")[0];
-    const snapshot: SchemaSnapshot = schema ? JSON.parse(schema.snapshot_json) : { tables: [], version: 0 };
-    if (this.inFlight >= 16) throw new LiveError("limit_exceeded", "Too many active function calls.");
-    this.inFlight++;
+    const wait = this.slots.acquire(
+      (serialized.length + current.vars.length) * 2,
+      kind === "query" || kind === "mutation",
+    );
     let db: FunctionDatabase | undefined;
     const measure = () => {
       if (!db) return;
@@ -418,6 +422,15 @@ export class HostedFunctions {
       trace.writtenTables = [...new Set(db.writes.map((w) => w.table.name))];
     };
     try {
+      if (wait) {
+        await wait;
+        check();
+        const replay = receipt();
+        if (replay) return replay;
+      }
+      const input = { kind, path, args, user, server, env: JSON.parse(current.vars) };
+      const schema = sql.exec<{ snapshot_json: string }>("SELECT snapshot_json FROM _live_app_schema WHERE id = 1")[0];
+      const snapshot: SchemaSnapshot = schema ? JSON.parse(schema.snapshot_json) : { tables: [], version: 0 };
       for (let attempt = 0; attempt < 4; attempt++) {
         this.deps.charge("attempts");
         trace.retries = attempt;
@@ -429,8 +442,15 @@ export class HostedFunctions {
           kind !== "query",
           maxPayload,
           this.deps.search,
+          kind === "query" ? this.cache : undefined,
         ));
-        const revision = this.revision;
+        let revision = this.revision;
+        // A pure query can linearize at its first DB read. Capture the replay
+        // cursors in that same turn. A subsequent read at a new revision still
+        // requires a retry, as does interleaving with another capability.
+        const cursors = new Map<string, number>();
+        let pure = kind === "query";
+        let split = false;
         const intents: Array<() => void> = [];
         const enqueued: string[] = [];
         let checkpoints = 0;
@@ -448,7 +468,15 @@ export class HostedFunctions {
                 if (!active || failed) throw new Error("Closed invocation.");
                 try {
                   check();
-                  return session.call(request);
+                  if (pure && !session.reads.size) revision = this.revision;
+                  const response = session.call(request);
+                  if (pure) {
+                    if (revision !== this.revision) split = true;
+                    for (const table of session.reads) {
+                      if (!cursors.has(table)) cursors.set(table, this.deps.latestSeq("__fn:dirty:" + table));
+                    }
+                  }
+                  return response;
                 } catch {
                   failed = true;
                   throw new Error("Database operation failed.");
@@ -458,6 +486,7 @@ export class HostedFunctions {
                 if (!active || failed) throw new Error("Storage capability exhausted.");
                 try {
                   check();
+                  pure = false;
                   bounded(request, 384 * 1024, "storage request");
                   const operation = JSON.parse(request);
                   const op = operation?.op;
@@ -560,7 +589,7 @@ export class HostedFunctions {
         check();
         const replay = receipt();
         if (replay) return replay;
-        if (revision !== this.revision && db.reads.size) {
+        if (revision !== this.revision && db.reads.size && (!pure || split)) {
           if (storageWrite)
             throw new LiveError("conflict", "Database changed during action. External effects may have completed.");
           continue;
@@ -571,7 +600,7 @@ export class HostedFunctions {
         if (kind === "query") {
           const tables = [...db.reads];
           const tableSeq = Object.fromEntries(
-            tables.map((table) => [table, this.deps.latestSeq("__fn:dirty:" + table)]),
+            tables.map((table) => [table, cursors.get(table) ?? this.deps.latestSeq("__fn:dirty:" + table)]),
           );
           return { value: parsed.value, tables, tableSeq };
         }
@@ -620,7 +649,7 @@ export class HostedFunctions {
       throw new LiveError("conflict", "Concurrent application updates, please retry.");
     } finally {
       measure();
-      this.inFlight--;
+      this.slots.release();
     }
   }
 }
