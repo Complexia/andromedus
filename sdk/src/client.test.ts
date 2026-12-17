@@ -94,6 +94,10 @@ class MockWebSocket implements WebSocketLike {
     for (const fn of this.closeListeners) fn({ code, reason, wasClean: false });
   }
 
+  simulateError(event: unknown): void {
+    for (const fn of this.errorListeners) fn(event);
+  }
+
   sentJson(): unknown[] {
     return this.sent.filter((s) => s !== "ping").map((s) => JSON.parse(s));
   }
@@ -1323,7 +1327,7 @@ describe("Client-side query_delta reactive applier", () => {
     client.disconnect();
   });
 
-  test("handles asc ordering (with null sortKey last), _id matching, and resync fallback when delta arrives before initial snapshot", async () => {
+  test("handles asc ordering (with SQLite null-first sortKey), _id matching, and resync fallback when delta arrives before initial snapshot", async () => {
     resetMocks();
     const client = createAndromedusClient({
       url: "https://api.andromedus.dev",
@@ -1359,18 +1363,18 @@ describe("Client-side query_delta reactive applier", () => {
       { type: "query_subscribe", subId, path: "tasks:list", args: { board: "b1" } },
     ]);
 
-    // 2. Initial query_data with _id fields arrives
+    // 2. Initial query_data with _id fields arrives (SQLite ASC order: NULL first)
     ws.simulateServerMessage({
       type: "query_data",
       subId,
       version: 3,
       value: [
-        { _id: "t2", rank: 20, title: "Second" },
         { _id: "t3", rank: null, title: "Unranked" },
+        { _id: "t2", rank: 20, title: "Second" },
       ],
     });
 
-    // 3. Delta with asc ordering: inserts rank 5 first, updates t2 in-place via _id match, keeps null last
+    // 3. Delta with asc ordering: keeps null first (SQLite ASC), inserts rank 5 before updated rank 10
     ws.simulateServerMessage({
       type: "query_delta",
       subId,
@@ -1382,9 +1386,9 @@ describe("Client-side query_delta reactive applier", () => {
       ],
     });
     expect(snapshots[1]).toEqual([
+      { _id: "t3", rank: null, title: "Unranked" },
       { _id: "t1", rank: 5, title: "First" },
       { _id: "t2", rank: 10, title: "Second Updated" },
-      { _id: "t3", rank: null, title: "Unranked" },
     ]);
 
     // 4. Delete t2 via _id match
@@ -1396,11 +1400,351 @@ describe("Client-side query_delta reactive applier", () => {
       ops: [{ op: "delete", id: "t2" }],
     });
     expect(snapshots[2]).toEqual([
-      { _id: "t1", rank: 5, title: "First" },
       { _id: "t3", rank: null, title: "Unranked" },
+      { _id: "t1", rank: 5, title: "First" },
     ]);
 
     unsub();
+    client.disconnect();
+  });
+});
+
+describe("Track 5 hardening: AppError parity, WS RPC timeout, WS auth errors & sign-out reconnect", () => {
+  test("normalizes AppError payloads identically across HTTP (flat, canonical, wrapped), WS rpc_res, and watchQuery query_error", async () => {
+    resetMocks();
+    const expected = {
+      code: "forbidden" as const,
+      status: 403,
+      message: "Custom room policy denied",
+      details: { data: { reason: "custom_policy", field: "room" } },
+    };
+
+    const httpPayloads = [
+      // Hosted runtime flat HTTP wire format (`hub-core.ts`)
+      { error: "forbidden", message: expected.message, data: expected.details.data, traceId: "tr_1" },
+      // Dev-server flat HTTP wire format (`dev-server.ts`)
+      { error: "forbidden", message: expected.message, details: expected.details },
+      // Canonical HTTP wire format
+      { code: "forbidden", message: expected.message, details: expected.details },
+      // Wrapped HTTP wire format `{ error: { code, message, details } }`
+      { error: { code: "forbidden", message: expected.message, details: expected.details } },
+    ];
+
+    for (const body of httpPayloads) {
+      const httpClient = createAndromedusClient({
+        url: "https://api.andromedus.dev",
+        project: "acme",
+        transport: "http",
+        fetch: async () =>
+          new Response(JSON.stringify(body), {
+            status: 403,
+            headers: { "content-type": "application/json" },
+          }),
+        lifecycle: { subscribe: () => () => {} },
+      });
+      try {
+        await httpClient.query(anyApi.chat.boom, {});
+        throw new Error("Expected HTTP query to fail");
+      } catch (err) {
+        expect(err).toBeInstanceOf(AndromedusError);
+        const e = err as AndromedusError;
+        expect(e.code).toBe(expected.code);
+        expect(e.status).toBe(expected.status);
+        expect(e.message).toBe(expected.message);
+        expect(e.details).toEqual(expected.details);
+      }
+    }
+
+    // WS rpc_res + watchQuery query_error
+    const wsClient = createAndromedusClient({
+      url: "https://api.andromedus.dev",
+      project: "acme",
+      transport: "ws",
+      WebSocket: MockWebSocket,
+      lifecycle: { subscribe: () => () => {} },
+      pingIntervalMs: 0,
+    });
+
+    const pRpc = wsClient.query(anyApi.chat.boom, {});
+    const watchErrors: AndromedusError[] = [];
+    const unsub = wsClient.watchQuery(
+      anyApi.chat.boom,
+      {},
+      () => {},
+      (err) => watchErrors.push(err),
+    );
+    await flushMicrotasks();
+    const ws = MockWebSocket.instances[0]!;
+    ws.simulateOpen();
+    await flushMicrotasks();
+
+    const sent = ws.sentJson() as Array<{ type: string; id?: string; subId?: string }>;
+    const rpcReq = sent.find((m) => m.type === "rpc_req")!;
+    const subReq = sent.find((m) => m.type === "query_subscribe")!;
+
+    ws.simulateServerMessage({
+      type: "rpc_res",
+      id: rpcReq.id!,
+      ok: false,
+      code: "forbidden",
+      status: 403,
+      message: expected.message,
+      details: expected.details,
+    });
+    ws.simulateServerMessage({
+      type: "query_error",
+      subId: subReq.subId!,
+      code: "forbidden",
+      status: 403,
+      message: expected.message,
+      details: expected.details,
+    });
+
+    try {
+      await pRpc;
+      throw new Error("Expected WS rpc_res to fail");
+    } catch (err) {
+      expect(err).toBeInstanceOf(AndromedusError);
+      const e = err as AndromedusError;
+      expect(e.code).toBe(expected.code);
+      expect(e.status).toBe(expected.status);
+      expect(e.message).toBe(expected.message);
+      expect(e.details).toEqual(expected.details);
+    }
+
+    expect(watchErrors).toHaveLength(1);
+    expect(watchErrors[0]!.code).toBe(expected.code);
+    expect(watchErrors[0]!.status).toBe(expected.status);
+    expect(watchErrors[0]!.message).toBe(expected.message);
+    expect(watchErrors[0]!.details).toEqual(expected.details);
+
+    unsub();
+    wsClient.disconnect();
+  });
+
+  test("enforces rpcTimeoutMs on non-responsive WS RPCs and stalled socket connects", async () => {
+    resetMocks();
+    const client = createAndromedusClient({
+      url: "https://api.andromedus.dev",
+      project: "acme",
+      transport: "ws",
+      rpcTimeoutMs: 40,
+      WebSocket: MockWebSocket,
+      lifecycle: { subscribe: () => () => {} },
+      pingIntervalMs: 0,
+    });
+
+    // 1. Stalled before socket ever opens
+    const stalledConnect = client.query(anyApi.tasks.list, { room: "stalled" });
+    await expect(stalledConnect).rejects.toMatchObject({
+      code: "timeout",
+      status: 408,
+    });
+
+    // 2. Socket opens, rpc_req is sent, but server never replies
+    const ws = MockWebSocket.instances[0]!;
+    ws.simulateOpen();
+    await flushMicrotasks();
+
+    const stalledRpc = client.mutation(anyApi.tasks.create, { title: "never-replied" });
+    await expect(stalledRpc).rejects.toMatchObject({
+      code: "timeout",
+      status: 408,
+    });
+
+    // Late response after timeout is safely ignored
+    const sent = ws.sentJson() as Array<{ type: string; id?: string }>;
+    const rpcReq = sent.find((m) => m.type === "rpc_req")!;
+    ws.simulateServerMessage({ type: "rpc_res", id: rpcReq.id!, ok: true, value: { ok: true } });
+
+    client.disconnect();
+  });
+
+  test("classifies expired/invalid JWT WebSocket failures as unauthorized instead of network", async () => {
+    resetMocks();
+
+    // Case 1: Close code 4001 / 4401 on an open or connecting socket
+    for (const closeCode of [4001, 4401]) {
+      resetMocks();
+      const errors: AndromedusError[] = [];
+      const client = createAndromedusClient({
+        url: "https://api.andromedus.dev",
+        project: "acme",
+        transport: "ws",
+        token: makeUnsignedJwt({ sub: "u1", exp: Math.floor(Date.now() / 1000) + 60 }),
+        WebSocket: MockWebSocket,
+        lifecycle: { subscribe: () => () => {} },
+        pingIntervalMs: 0,
+      });
+      client.onError((e) => errors.push(e));
+
+      const pRpc = client.query(anyApi.tasks.list, {});
+      await flushMicrotasks();
+      const ws = MockWebSocket.instances[0]!;
+      ws.simulateOpen();
+      ws.simulateServerMessage({
+        type: "hello",
+        connId: "c1",
+        project: "acme",
+        hub: "global",
+        user: { id: "u1" },
+        expiresAt: Date.now() + 60_000,
+        rpc: true,
+      });
+      await flushMicrotasks();
+      expect(client.getAuthState().authenticated).toBe(true);
+
+      ws.simulateDrop(closeCode, "Token expired");
+      await expect(pRpc).rejects.toMatchObject({
+        code: "unauthorized",
+        status: 401,
+      });
+      expect(errors).toHaveLength(1);
+      expect(errors[0]!.code).toBe("unauthorized");
+      expect(client.getAuthState().authenticated).toBe(false);
+      client.disconnect();
+    }
+
+    // Case 2: HTTP 401 upgrade rejection surfaced via error event before close(1006)
+    resetMocks();
+    const upgradeErrors: AndromedusError[] = [];
+    const client401 = createAndromedusClient({
+      url: "https://api.andromedus.dev",
+      project: "acme",
+      transport: "ws",
+      token: "invalid-token",
+      WebSocket: MockWebSocket,
+      lifecycle: { subscribe: () => () => {} },
+      pingIntervalMs: 0,
+    });
+    client401.onError((e) => upgradeErrors.push(e));
+    const p401 = client401.query(anyApi.tasks.list, {});
+    await flushMicrotasks();
+    const ws401 = MockWebSocket.instances[0]!;
+    ws401.simulateError({ message: "Unexpected server response: 401" });
+    ws401.simulateDrop(1006, "");
+    await expect(p401).rejects.toMatchObject({ code: "unauthorized", status: 401 });
+    expect(upgradeErrors).toHaveLength(1);
+    expect(upgradeErrors[0]!.code).toBe("unauthorized");
+    client401.disconnect();
+
+    // Case 3: Opaque browser pre-open close(1006) when upgrade JWT is already expired
+    resetMocks();
+    const expiredErrors: AndromedusError[] = [];
+    const expiredJwt = makeUnsignedJwt({ sub: "u1", exp: Math.floor(Date.now() / 1000) - 30 });
+    const clientExp = createAndromedusClient({
+      url: "https://api.andromedus.dev",
+      project: "acme",
+      transport: "ws",
+      token: expiredJwt,
+      WebSocket: MockWebSocket,
+      lifecycle: { subscribe: () => () => {} },
+      pingIntervalMs: 0,
+    });
+    clientExp.onError((e) => expiredErrors.push(e));
+    const pExp = clientExp.query(anyApi.tasks.list, {});
+    await flushMicrotasks();
+    const wsExp = MockWebSocket.instances[0]!;
+    wsExp.simulateDrop(1006, "");
+    await expect(pExp).rejects.toMatchObject({ code: "unauthorized", status: 401 });
+    expect(expiredErrors).toHaveLength(1);
+    expect(expiredErrors[0]!.code).toBe("unauthorized");
+    clientExp.disconnect();
+  });
+
+  test("sign-out (getToken() => null) tears down and reconnects an open WS so subsequent RPCs run anonymously", async () => {
+    resetMocks();
+    const validJwt = makeUnsignedJwt({ sub: "u_alice", exp: Math.floor(Date.now() / 1000) + 3600 });
+    let activeToken: string | null = validJwt;
+
+    const client = createAndromedusClient({
+      url: "https://api.andromedus.dev",
+      project: "acme",
+      transport: "ws",
+      getToken: async () => activeToken,
+      WebSocket: MockWebSocket,
+      lifecycle: { subscribe: () => () => {} },
+      pingIntervalMs: 0,
+    });
+
+    // 1. Authenticated RPC on WS #1
+    const p1 = client.query(anyApi.profile.me, {});
+    await flushMicrotasks();
+    expect(MockWebSocket.instances).toHaveLength(1);
+    const ws1 = MockWebSocket.instances[0]!;
+    expect(ws1.protocols).toContain(`${WS_SUBPROTOCOL_AUTH_PREFIX}${validJwt}`);
+
+    ws1.simulateOpen();
+    ws1.simulateServerMessage({
+      type: "hello",
+      connId: "c_alice",
+      project: "acme",
+      hub: "global",
+      user: { id: "u_alice" },
+      expiresAt: Date.now() + 3_600_000,
+      rpc: true,
+    });
+    await flushMicrotasks();
+    const req1 = ws1.sentJson().find((m: any) => m.type === "rpc_req") as { id: string };
+    ws1.simulateServerMessage({ type: "rpc_res", id: req1.id, ok: true, value: { user: "u_alice" } });
+    expect(await p1).toEqual({ user: "u_alice" });
+    expect(client.getAuthState().authenticated).toBe(true);
+
+    // 2. User signs out -> getToken() now returns null while WS #1 is still open
+    activeToken = null;
+
+    // 3. Subsequent RPC MUST tear down WS #1 and open a fresh anonymous WS #2!
+    const p2 = client.query(anyApi.profile.me, {});
+    await flushMicrotasks(10);
+
+    expect(ws1.readyState).toBe(3); // Old authenticated socket was immediately closed!
+    expect(ws1.sentJson().filter((m: any) => m.type === "rpc_req")).toHaveLength(1); // Never sent on old socket!
+    expect(client.getAuthState().authenticated).toBe(false);
+    expect(client.getAuthState().user).toBeNull();
+
+    expect(MockWebSocket.instances).toHaveLength(2);
+    const ws2 = MockWebSocket.instances[1]!;
+    expect(ws2.protocols).toEqual([WS_SUBPROTOCOL_V1]); // No auth subprotocol!
+
+    ws2.simulateOpen();
+    ws2.simulateServerMessage({
+      type: "hello",
+      connId: "c_anon",
+      project: "acme",
+      hub: "global",
+      user: null,
+      expiresAt: null,
+      rpc: true,
+    });
+    await flushMicrotasks();
+
+    const req2 = ws2.sentJson().find((m: any) => m.type === "rpc_req") as { id: string; path: string };
+    expect(req2).toMatchObject({ type: "rpc_req", path: "profile:me" });
+    ws2.simulateServerMessage({ type: "rpc_res", id: req2.id, ok: true, value: { user: null } });
+    expect(await p2).toEqual({ user: null });
+
+    // 4. Sign back in and verify refreshAuth() -> sign-out via refreshAuth() also tears down WS #2
+    activeToken = validJwt;
+    const p3 = client.query(anyApi.profile.me, {});
+    await flushMicrotasks();
+    expect(ws2.sentJson().at(-1)).toEqual({ type: "auth", token: validJwt });
+    ws2.simulateServerMessage({
+      type: "auth_ok",
+      user: { id: "u_alice" },
+      expiresAt: Date.now() + 3_600_000,
+    });
+    await flushMicrotasks();
+    const req3 = ws2.sentJson().at(-1) as { id: string };
+    ws2.simulateServerMessage({ type: "rpc_res", id: req3.id, ok: true, value: { user: "u_alice" } });
+    expect(await p3).toEqual({ user: "u_alice" });
+
+    activeToken = null;
+    await client.refreshAuth();
+    await flushMicrotasks(10);
+    expect(ws2.readyState).toBe(3);
+    expect(MockWebSocket.instances).toHaveLength(3);
+    expect(MockWebSocket.instances[2]!.protocols).toEqual([WS_SUBPROTOCOL_V1]);
+
     client.disconnect();
   });
 });

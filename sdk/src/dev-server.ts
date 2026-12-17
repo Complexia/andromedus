@@ -11,6 +11,7 @@ import { pathToFileURL } from "node:url";
 import { resolveFunctionsDir, runCodegen } from "./codegen.js";
 import {
   createBackendRuntime,
+  normalizeFunctionError,
   queryPrincipal,
   ingestCdcChanges,
   stageAndLoadFunctions,
@@ -174,6 +175,8 @@ export interface LocalDevServerOptions {
   functionEnv?: Record<string, string | undefined>;
   /** Optional module specifier overrides when staging backend functions. */
   moduleAliases?: Record<string, string>;
+  /** Optional explicit CORS / WebSocket allowed origins in addition to loopback origins. */
+  allowedOrigins?: string[];
 }
 
 export type DevStartupCacheStatus = "memory" | "disk" | "miss";
@@ -808,19 +811,61 @@ function getHeader(req: IncomingMessage, name: string): string | null {
   return typeof val === "string" && val.trim() ? val.trim() : null;
 }
 
-function buildCorsHeaders(origin: string | null): Record<string, string> {
+const ALT_WS_SUBPROTOCOL_PK_PREFIX = "andromedus.pk.";
+const ALT_WS_SUBPROTOCOL_AUTH_PREFIX = "andromedus.auth.";
+
+function isAllowedDevOrigin(origin: string, allowedOrigins?: readonly string[]): boolean {
+  const trimmed = origin.trim();
+  if (!trimmed || trimmed === "null") return false;
+  if (allowedOrigins) {
+    for (const allowed of allowedOrigins) {
+      if (allowed === "*" || allowed.trim() === trimmed) return true;
+    }
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+  if (parsed.username || parsed.password) return false;
+  if (parsed.origin !== trimmed) return false;
+  const host = parsed.hostname.toLowerCase();
+  return host === "localhost" || host === "127.0.0.1" || host === "[::1]" || host === "::1";
+}
+
+function buildCorsHeaders(origin: string | null, allowedOrigins?: readonly string[]): Record<string, string> {
   const headers: Record<string, string> = {
-    "access-control-allow-origin": origin ?? "*",
     "access-control-allow-methods": "GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS",
     "access-control-allow-headers":
       "Authorization, Content-Type, X-Andromedus-Key, X-Andromedus-Publishable-Key, X-Andromedus-Callback-Token, X-Durango-Live-Key, X-Durango-Publishable-Key",
     "access-control-max-age": "86400",
     "cache-control": "no-store",
+    vary: "Origin",
   };
-  if (origin) {
-    headers["vary"] = "Origin";
+  if (origin && isAllowedDevOrigin(origin, allowedOrigins)) {
+    headers["access-control-allow-origin"] = origin.trim();
   }
   return headers;
+}
+
+function safeDecodeURIComponent(value: string): string {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    throw new DurangoLiveError("invalid", "Malformed percent-encoding in URL.", { status: 400 });
+  }
+}
+
+function parseSafeRequestUrl(rawUrl: string | undefined, fallbackHost: string): URL | null {
+  try {
+    const parsed = new URL(rawUrl ?? "/", `http://${fallbackHost}`);
+    decodeURIComponent(parsed.pathname);
+    return parsed;
+  } catch {
+    return null;
+  }
 }
 
 function signDevToken(payload: Record<string, unknown>, secret: string): string {
@@ -949,6 +994,16 @@ interface DevSocketTransport {
   close(code?: number, reason?: string): void;
 }
 
+interface LocalQuerySub {
+  subId: string;
+  path: string;
+  args: Record<string, unknown>;
+  tables: Set<string>;
+  version: number;
+  lastValueJson: string | null;
+  generation: number;
+}
+
 interface ConnectedSocket {
   ws: DevSocketTransport;
   connId: string;
@@ -957,6 +1012,8 @@ interface ConnectedSocket {
   expiresAt: number | null;
   topics: string[];
   presence: Record<string, { data: Record<string, unknown>; updatedAt: number }>;
+  querySubs: Map<string, LocalQuerySub>;
+  querySubGen: Map<string, number>;
 }
 
 function rowToJob(row: StoredJobRow): ScheduledJob {
@@ -2051,15 +2108,39 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
       maxShards: limits.maxShards,
     });
 
+  const allowedOrigins = options.allowedOrigins;
+
+  const extractChangedTablesFromTopics = (topics: readonly string[]): Set<string> => {
+    const tables = new Set<string>();
+    for (const topic of topics) {
+      if (topic.startsWith(TABLE_TOPIC_PREFIX)) {
+        const tableName = topic.slice(TABLE_TOPIC_PREFIX.length);
+        if (tableName) tables.add(tableName);
+      }
+    }
+    return tables;
+  };
+
+  let pushWatchedQueriesFn: (changedTables: Set<string> | null) => Promise<void> = async () => {};
+
   const liveBridge: BackendLiveBridge = {
     async publish(topic, input, opts) {
       const hub = resolveRoutingHub(opts);
-      return publishToHub(hub, topic, input.event, input.payload ?? null);
+      const res = publishToHub(hub, topic, input.event, input.payload ?? null);
+      if (topic === "__fn:reload") {
+        await pushWatchedQueriesFn(null);
+      }
+      return res;
     },
     async invalidate(topics, opts) {
       const hub = resolveRoutingHub(opts);
       const list = Array.isArray(topics) ? topics : [topics];
-      return invalidateInHub(hub, list);
+      const res = invalidateInHub(hub, list);
+      const changedTables = extractChangedTablesFromTopics(list);
+      if (changedTables.size > 0) {
+        await pushWatchedQueriesFn(changedTables);
+      }
+      return res;
     },
     async presence(topic, opts) {
       const hub = resolveRoutingHub(opts);
@@ -2548,6 +2629,450 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
     return Boolean(sub && (!sub.principal || sub.principal === queryPrincipal(user)));
   };
 
+  // -------------------------------------------------------------------------
+  // Local dev mutation idempotency receipts & reactive `watchQuery` fanout
+  // -------------------------------------------------------------------------
+
+  interface MutationReceipt {
+    fingerprint: string;
+    value: unknown;
+    invalidatedTables: string[];
+    commitSeq: number;
+    deltaCount: number;
+    invalidationCount: number;
+  }
+
+  const MAX_MUTATION_RECEIPTS = 2_000;
+  const mutationReceipts = new Map<string, MutationReceipt>();
+
+  const executeMutationWithIdempotency = async (
+    fnPath: string,
+    fnArgs: unknown,
+    opts: { user: LiveUser | null; allowInternal: boolean; idempotencyKey?: string },
+  ): Promise<{
+    value: unknown;
+    invalidatedTables: string[];
+    commitSeq: number;
+    deltaCount: number;
+    invalidationCount: number;
+    deduplicated: boolean;
+  }> => {
+    if (!backend) {
+      throw new DurangoLiveError("not_found", "No backend functions loaded.", { status: 404 });
+    }
+    let receiptKey: string | undefined;
+    let fingerprint: string | undefined;
+    if (opts.idempotencyKey !== undefined) {
+      if (
+        typeof opts.idempotencyKey !== "string" ||
+        opts.idempotencyKey.trim().length === 0 ||
+        opts.idempotencyKey.length > 256
+      ) {
+        throw new DurangoLiveError("invalid", "idempotencyKey must be a non-empty string (max 256 chars).");
+      }
+      receiptKey = createHash("sha256")
+        .update(JSON.stringify([opts.allowInternal, opts.user?.id ?? null, opts.idempotencyKey]))
+        .digest("hex");
+      fingerprint = createHash("sha256")
+        .update(JSON.stringify([fnPath, canonicalizeArgsKey(fnArgs ?? {})]))
+        .digest("hex");
+      const existing = mutationReceipts.get(receiptKey);
+      if (existing) {
+        if (existing.fingerprint !== fingerprint) {
+          throw new DurangoLiveError(
+            "conflict",
+            "Idempotency key already used with different function path or arguments.",
+            { status: 409 },
+          );
+        }
+        return {
+          value: existing.value,
+          invalidatedTables: existing.invalidatedTables,
+          commitSeq: existing.commitSeq,
+          deltaCount: existing.deltaCount,
+          invalidationCount: existing.invalidationCount,
+          deduplicated: true,
+        };
+      }
+    }
+
+    const result = await backend.runMutation(fnPath, fnArgs, {
+      user: opts.user,
+      allowInternal: opts.allowInternal,
+    });
+
+    if (receiptKey && fingerprint) {
+      mutationReceipts.set(receiptKey, {
+        fingerprint,
+        value: result.value,
+        invalidatedTables: result.invalidatedTables,
+        commitSeq: result.commitSeq,
+        deltaCount: result.deltaCount,
+        invalidationCount: result.invalidationCount,
+      });
+      if (mutationReceipts.size > MAX_MUTATION_RECEIPTS) {
+        const oldest = mutationReceipts.keys().next().value;
+        if (oldest !== undefined) mutationReceipts.delete(oldest);
+      }
+    }
+
+    return {
+      value: result.value,
+      invalidatedTables: result.invalidatedTables,
+      commitSeq: result.commitSeq,
+      deltaCount: result.deltaCount,
+      invalidationCount: result.invalidationCount,
+      deduplicated: false,
+    };
+  };
+
+  const sendQueryError = (
+    ws: DevSocketTransport,
+    subId: string,
+    code: string,
+    message: string,
+    details?: unknown,
+  ): void => {
+    const frame: ServerLiveMessage & { details?: unknown } = {
+      type: "query_error",
+      subId,
+      code,
+      message,
+      ...(details !== undefined ? { details } : {}),
+    };
+    sendWs(ws, frame);
+  };
+
+  const evaluateWatchedQuerySub = async (
+    conn: ConnectedSocket,
+    sub: LocalQuerySub,
+    forceSend: boolean,
+  ): Promise<void> => {
+    if (!backend) {
+      sendQueryError(conn.ws, sub.subId, "not_found", "No backend functions loaded.");
+      return;
+    }
+    if (!connections.has(conn) || conn.querySubs.get(sub.subId) !== sub) return;
+
+    const { user, expired } = effectiveUser(conn);
+    if (expired) {
+      conn.querySubs.delete(sub.subId);
+      sendQueryError(conn.ws, sub.subId, "unauthorized", "Authentication token expired.");
+      return;
+    }
+
+    try {
+      const result = await backend.runQuery(sub.path, sub.args, { user, allowInternal: false });
+      if (!connections.has(conn) || conn.querySubs.get(sub.subId) !== sub) return;
+      sub.tables = new Set(result.tables);
+      const nextValue = result.value === undefined ? null : result.value;
+      const nextJson = JSON.stringify(nextValue);
+      if (forceSend || nextJson !== sub.lastValueJson) {
+        sub.lastValueJson = nextJson;
+        sub.version += 1;
+        sendWs(conn.ws, {
+          type: "query_data",
+          subId: sub.subId,
+          value: nextValue,
+          version: sub.version,
+        });
+      }
+    } catch (err) {
+      if (!connections.has(conn) || conn.querySubs.get(sub.subId) !== sub) return;
+      sub.lastValueJson = null;
+      const norm = normalizeFunctionError(err);
+      sendQueryError(conn.ws, sub.subId, norm.code, norm.message, norm.details);
+    }
+  };
+
+  let watchPushInFlight: Promise<void> | null = null;
+  let queuedWatchTables: Set<string> | null | undefined = undefined;
+
+  const pushWatchedQueries = async (changedTables: Set<string> | null): Promise<void> => {
+    if (!backend) return;
+
+    if (queuedWatchTables === undefined) {
+      queuedWatchTables = changedTables === null ? null : new Set(changedTables);
+    } else if (queuedWatchTables !== null) {
+      if (changedTables === null) {
+        queuedWatchTables = null;
+      } else {
+        for (const t of changedTables) queuedWatchTables.add(t);
+      }
+    }
+
+    if (watchPushInFlight) {
+      await watchPushInFlight;
+      return;
+    }
+
+    const drain = async () => {
+      while (queuedWatchTables !== undefined) {
+        const batch = queuedWatchTables;
+        queuedWatchTables = undefined;
+
+        const targets: Array<{ conn: ConnectedSocket; sub: LocalQuerySub }> = [];
+        for (const conn of connections) {
+          if (conn.querySubs.size === 0) continue;
+          for (const sub of conn.querySubs.values()) {
+            if (batch === null) {
+              targets.push({ conn, sub });
+              continue;
+            }
+            for (const table of batch) {
+              if (sub.tables.has(table)) {
+                targets.push({ conn, sub });
+                break;
+              }
+            }
+          }
+        }
+
+        for (const { conn, sub } of targets) {
+          await evaluateWatchedQuerySub(conn, sub, false);
+        }
+      }
+    };
+
+    watchPushInFlight = drain().finally(() => {
+      watchPushInFlight = null;
+    });
+    await watchPushInFlight;
+  };
+
+  pushWatchedQueriesFn = pushWatchedQueries;
+
+  const subscribeWatchedQuery = async (
+    conn: ConnectedSocket,
+    subId: string,
+    path: string,
+    args: Record<string, unknown>,
+  ): Promise<void> => {
+    if (!backend) {
+      sendQueryError(conn.ws, subId, "not_found", "No backend functions loaded.");
+      return;
+    }
+
+    const alreadyExists = conn.querySubs.has(subId);
+    if (!alreadyExists && conn.topics.length + conn.querySubs.size >= limits.maxTopicsPerSocket) {
+      sendQueryError(
+        conn.ws,
+        subId,
+        "limit_exceeded",
+        `Too many active subscriptions (max ${limits.maxTopicsPerSocket}).`,
+      );
+      return;
+    }
+
+    const { user, expired } = effectiveUser(conn);
+    if (expired) {
+      sendQueryError(conn.ws, subId, "unauthorized", "Authentication token expired.");
+      return;
+    }
+
+    try {
+      serializePayload(args, "arguments", limits.maxPayloadBytes);
+    } catch (err) {
+      const norm = normalizeFunctionError(err);
+      sendQueryError(conn.ws, subId, norm.code, norm.message, norm.details);
+      return;
+    }
+
+    const gen = (conn.querySubGen.get(subId) ?? 0) + 1;
+    conn.querySubGen.set(subId, gen);
+
+    try {
+      const result = await backend.runQuery(path, args, { user, allowInternal: false });
+      if (!connections.has(conn) || conn.querySubGen.get(subId) !== gen) return;
+      const value = result.value === undefined ? null : result.value;
+      const sub: LocalQuerySub = {
+        subId,
+        path,
+        args,
+        tables: new Set(result.tables),
+        version: 1,
+        lastValueJson: JSON.stringify(value),
+        generation: gen,
+      };
+      conn.querySubs.set(subId, sub);
+      sendWs(conn.ws, {
+        type: "query_data",
+        subId,
+        value,
+        version: sub.version,
+      });
+    } catch (err) {
+      if (!connections.has(conn) || conn.querySubGen.get(subId) !== gen) return;
+      conn.querySubs.delete(subId);
+      const norm = normalizeFunctionError(err);
+      sendQueryError(conn.ws, subId, norm.code, norm.message, norm.details);
+    }
+  };
+
+  const handleWsRpc = async (
+    conn: ConnectedSocket,
+    msg: Extract<ClientLiveMessage, { type: "rpc_req" }>,
+  ): Promise<void> => {
+    const rawId = typeof msg.id === "string" ? msg.id : "";
+    const id = rawId.trim();
+    const kind = msg.kind;
+    const rawPath = typeof msg.path === "string" ? msg.path : "";
+    const path = rawPath.trim();
+
+    if (
+      !id ||
+      rawId.length > 64 ||
+      (kind !== "query" && kind !== "mutation" && kind !== "action") ||
+      !path ||
+      rawPath.length > 256
+    ) {
+      sendWs(conn.ws, {
+        type: "rpc_res",
+        id: rawId.slice(0, 64),
+        ok: false,
+        code: "invalid",
+        message: "rpc_req requires valid id, kind (query|mutation|action), and path.",
+        status: 400,
+      });
+      return;
+    }
+
+    if (
+      msg.args !== undefined &&
+      (typeof msg.args !== "object" || msg.args === null || Array.isArray(msg.args))
+    ) {
+      sendWs(conn.ws, {
+        type: "rpc_res",
+        id: rawId,
+        ok: false,
+        code: "invalid",
+        message: "rpc_req args must be a plain object.",
+        status: 400,
+      });
+      return;
+    }
+
+    const args = (msg.args as Record<string, unknown> | undefined) ?? {};
+    const { user, expired } = effectiveUser(conn);
+    if (expired) {
+      sendWs(conn.ws, {
+        type: "rpc_res",
+        id: rawId,
+        ok: false,
+        code: "unauthorized",
+        message: "Authentication token expired.",
+        status: 401,
+      });
+      return;
+    }
+
+    if (msg.expectedSubject !== undefined && msg.expectedSubject !== (user?.id ?? null)) {
+      sendWs(conn.ws, {
+        type: "rpc_res",
+        id: rawId,
+        ok: false,
+        code: "unauthorized",
+        message: "Queued function belongs to a different session.",
+        status: 401,
+      });
+      return;
+    }
+
+    if (!backend) {
+      sendWs(conn.ws, {
+        type: "rpc_res",
+        id: rawId,
+        ok: false,
+        code: "not_found",
+        message: "No backend functions loaded.",
+        status: 404,
+      });
+      return;
+    }
+
+    if (msg.expectedVersion !== undefined && msg.expectedVersion !== backend.getManifest().version) {
+      sendWs(conn.ws, {
+        type: "rpc_res",
+        id: rawId,
+        ok: false,
+        code: "conflict",
+        message: "Deployment changed. Reload functions.",
+        status: 409,
+      });
+      return;
+    }
+
+    if (msg.idempotencyKey !== undefined && kind !== "mutation") {
+      sendWs(conn.ws, {
+        type: "rpc_res",
+        id: rawId,
+        ok: false,
+        code: "invalid",
+        message: "Only mutations accept idempotency keys.",
+        status: 400,
+      });
+      return;
+    }
+
+    try {
+      if (kind === "query") {
+        const result = await backend.runQuery(path, args, { user, allowInternal: false });
+        if (!connections.has(conn)) return;
+        const tableSeq = Object.fromEntries(
+          result.tables.map((t) => [t, storage.latestSeq(DEFAULT_HUB, `${TABLE_TOPIC_PREFIX}${t}`)]),
+        );
+        sendWs(conn.ws, {
+          type: "rpc_res",
+          id: rawId,
+          ok: true,
+          value: result.value === undefined ? null : result.value,
+          tables: result.tables,
+          tableSeq,
+        });
+        return;
+      }
+
+      if (kind === "mutation") {
+        const result = await executeMutationWithIdempotency(path, args, {
+          user,
+          allowInternal: false,
+          ...(msg.idempotencyKey !== undefined ? { idempotencyKey: msg.idempotencyKey } : {}),
+        });
+        if (!connections.has(conn)) return;
+        sendWs(conn.ws, {
+          type: "rpc_res",
+          id: rawId,
+          ok: true,
+          value: result.value === undefined ? null : result.value,
+          commitSeq: result.commitSeq,
+          ...(result.deduplicated ? { deduplicated: true } : {}),
+        });
+        return;
+      }
+
+      const result = await backend.runAction(path, args, { user, allowInternal: false });
+      if (!connections.has(conn)) return;
+      sendWs(conn.ws, {
+        type: "rpc_res",
+        id: rawId,
+        ok: true,
+        value: result.value === undefined ? null : result.value,
+      });
+    } catch (err) {
+      if (!connections.has(conn)) return;
+      const norm = normalizeFunctionError(err);
+      sendWs(conn.ws, {
+        type: "rpc_res",
+        id: rawId,
+        ok: false,
+        code: norm.code,
+        message: norm.message,
+        status: norm.status,
+        ...(norm.details !== undefined ? { details: norm.details } : {}),
+      });
+    }
+  };
+
   const handleWsMessage = (conn: ConnectedSocket, raw: string | Uint8Array): void => {
     const byteLength = typeof raw === "string" ? textEncoder.encode(raw).byteLength : raw.byteLength;
     if (byteLength > limits.maxPayloadBytes) {
@@ -2620,6 +3145,11 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
           user: verified.user,
           expiresAt: verified.expiresAt,
         });
+
+        // Re-evaluate active watched queries under the updated user principal
+        for (const sub of [...conn.querySubs.values()]) {
+          void evaluateWatchedQuerySub(conn, sub, false);
+        }
       } catch (err) {
         const code = err instanceof DurangoLiveError ? err.code : "unauthorized";
         const message = err instanceof Error ? err.message : "Authentication failed.";
@@ -2775,6 +3305,38 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
 
       conn.presence[topic] = { data, updatedAt: Date.now() };
       broadcastPresence(conn.hub, topic);
+      return;
+    }
+
+    if (msg.type === "query_subscribe") {
+      const subId = typeof msg.subId === "string" ? msg.subId.trim() : "";
+      const path = typeof msg.path === "string" ? msg.path.trim() : "";
+      if (!subId || subId.length > 64 || !path || path.length > 256) {
+        sendQueryError(conn.ws, subId || "", "invalid", "query_subscribe requires valid subId and path.");
+        return;
+      }
+      if (
+        msg.args !== undefined &&
+        (typeof msg.args !== "object" || msg.args === null || Array.isArray(msg.args))
+      ) {
+        sendQueryError(conn.ws, subId, "invalid", "query_subscribe args must be a plain object.");
+        return;
+      }
+      const args = (msg.args as Record<string, unknown> | undefined) ?? {};
+      void subscribeWatchedQuery(conn, subId, path, args);
+      return;
+    }
+
+    if (msg.type === "query_unsubscribe") {
+      const subId = typeof msg.subId === "string" ? msg.subId.trim() : "";
+      if (!subId) return;
+      conn.querySubGen.set(subId, (conn.querySubGen.get(subId) ?? 0) + 1);
+      conn.querySubs.delete(subId);
+      return;
+    }
+
+    if (msg.type === "rpc_req") {
+      void handleWsRpc(conn, msg);
       return;
     }
 
@@ -3059,7 +3621,7 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
   const parseRoute = (pathname: string): { slug: string; subpath: string } | null => {
     const match = /^\/v1\/projects\/([^/]+)(\/.*)?$/.exec(pathname);
     if (match) {
-      const slug = decodeURIComponent(match[1]!).trim().toLowerCase();
+      const slug = safeDecodeURIComponent(match[1]!).trim().toLowerCase();
       const subpath = match[2] && match[2].length > 0 ? match[2] : "/";
       return { slug, subpath };
     }
@@ -3079,7 +3641,7 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
     readBytes: () => Promise<Uint8Array>,
     res: HttpResponseSink,
   ): Promise<void> => {
-    const cors = buildCorsHeaders(getHdr("origin"));
+    const cors = buildCorsHeaders(getHdr("origin"), allowedOrigins);
 
     if (method === "OPTIONS") {
       res.send(204, cors);
@@ -3263,7 +3825,12 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
           return;
         }
         if (route.subpath === "/fn/mutation") {
-          const result = await backend.runMutation(fnPath, fnArgs, { user, allowInternal });
+          const idempotencyKey = typeof body.idempotencyKey === "string" ? body.idempotencyKey : undefined;
+          const result = await executeMutationWithIdempotency(fnPath, fnArgs, {
+            user,
+            allowInternal,
+            ...(idempotencyKey !== undefined ? { idempotencyKey } : {}),
+          });
           sendJson(
             res,
             200,
@@ -3273,6 +3840,7 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
               commitSeq: result.commitSeq,
               deltaCount: result.deltaCount,
               invalidationCount: result.invalidationCount,
+              ...(result.deduplicated ? { deduplicated: true } : {}),
             },
             cors,
           );
@@ -3282,21 +3850,17 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
         sendJson(res, 200, { value: result.value }, cors);
         return;
       } catch (err) {
-        if (err instanceof DurangoLiveError) {
-          sendJson(
-            res,
-            err.status || 400,
-            {
-              error: err.code,
-              message: err.message,
-              ...(err.details !== undefined ? { details: err.details } : {}),
-            },
-            cors,
-          );
-          return;
-        }
-        const message = err instanceof Error ? err.message : "Backend function execution failed.";
-        sendJson(res, 500, { error: "internal", message }, cors);
+        const norm = normalizeFunctionError(err);
+        sendJson(
+          res,
+          norm.status,
+          {
+            error: norm.code,
+            message: norm.message,
+            ...(norm.details !== undefined ? { details: norm.details } : {}),
+          },
+          cors,
+        );
         return;
       }
     }
@@ -3385,7 +3949,7 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
       // GET /storage/files/:id (?token=... OR secret key OR public access)
       const publicStorageFileMatch = /^\/storage\/files\/([^/]+)$/.exec(route.subpath);
       if (publicStorageFileMatch && method === "GET") {
-        const storageId = decodeURIComponent(publicStorageFileMatch[1]!);
+        const storageId = safeDecodeURIComponent(publicStorageFileMatch[1]!);
         const downloadToken = url.searchParams.get("token")?.trim() || null;
 
         let tokenVerified = false;
@@ -3440,8 +4004,8 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
       // POST /workflows/:id/callback/:stepName (?token=... / X-Andromedus-Callback-Token / Bearer OR secret key)
       const wfCallbackMatch = /^\/workflows\/([^/]+)\/callback\/([^/]+)$/.exec(route.subpath);
       if (wfCallbackMatch && method === "POST") {
-        const workflowId = decodeURIComponent(wfCallbackMatch[1]!);
-        const stepName = decodeURIComponent(wfCallbackMatch[2]!);
+        const workflowId = safeDecodeURIComponent(wfCallbackMatch[1]!);
+        const stepName = safeDecodeURIComponent(wfCallbackMatch[2]!);
         const maxBodyBytes = Math.max(limits.maxPayloadBytes * 2, 1024 * 1024);
         const cbBody = parseJsonBodyText(await readText(), maxBodyBytes);
         const callbackToken =
@@ -3659,7 +4223,7 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
 
       const storageMetaMatch = /^\/storage\/files\/([^/]+)\/metadata$/.exec(route.subpath);
       if (storageMetaMatch && method === "GET") {
-        const storageId = decodeURIComponent(storageMetaMatch[1]!);
+        const storageId = safeDecodeURIComponent(storageMetaMatch[1]!);
         const meta = storage.storageGetMetadata(storageId);
         if (!meta) {
           throw new DurangoLiveError("not_found", `Storage file ${JSON.stringify(storageId)} not found.`, {
@@ -3673,7 +4237,7 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
       // Phase 4 secret-key PUT route: multipart part upload
       const mpPartMatch = /^\/storage\/multipart\/([^/]+)\/part\/(\d+)$/.exec(route.subpath);
       if (mpPartMatch && method === "PUT") {
-        const uploadId = decodeURIComponent(mpPartMatch[1]!);
+        const uploadId = safeDecodeURIComponent(mpPartMatch[1]!);
         const partNumber = Number(mpPartMatch[2]);
         const bytes = await readBytes();
         const partResult = storage.storageUploadPart(uploadId, partNumber, bytes, maxStorageBytes);
@@ -3684,7 +4248,7 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
       // Phase 4 secret-key DELETE routes: storage file & multipart abort
       const storageDeleteMatch = /^\/storage\/files\/([^/]+)$/.exec(route.subpath);
       if (storageDeleteMatch && method === "DELETE") {
-        const storageId = decodeURIComponent(storageDeleteMatch[1]!);
+        const storageId = safeDecodeURIComponent(storageDeleteMatch[1]!);
         const deleted = storage.storageDeleteFile(storageId);
         sendJson(res, 200, { deleted, storageId }, cors);
         return;
@@ -3692,7 +4256,7 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
 
       const mpAbortMatch = /^\/storage\/multipart\/([^/]+)$/.exec(route.subpath);
       if (mpAbortMatch && method === "DELETE") {
-        const uploadId = decodeURIComponent(mpAbortMatch[1]!);
+        const uploadId = safeDecodeURIComponent(mpAbortMatch[1]!);
         const aborted = storage.storageAbortMultipart(uploadId);
         sendJson(res, 200, { aborted, uploadId }, cors);
         return;
@@ -3772,7 +4336,7 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
       const snapshotRestoreMatch = /^\/snapshots\/([^/]+)\/restore$/.exec(route.subpath);
       if (snapshotRestoreMatch || route.subpath === "/snapshots/restore") {
         const snapshotId = snapshotRestoreMatch
-          ? decodeURIComponent(snapshotRestoreMatch[1]!)
+          ? safeDecodeURIComponent(snapshotRestoreMatch[1]!)
           : typeof body.snapshotId === "string"
             ? body.snapshotId
             : "";
@@ -3793,6 +4357,7 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
             DEFAULT_HUB,
             restored.restoredTables.map((t) => `${TABLE_TOPIC_PREFIX}${t}`),
           );
+          await pushWatchedQueries(new Set(restored.restoredTables));
         }
 
         sendJson(
@@ -3881,7 +4446,7 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
 
       const storageUrlMatch = /^\/storage\/files\/([^/]+)\/url$/.exec(route.subpath);
       if (storageUrlMatch) {
-        const storageId = decodeURIComponent(storageUrlMatch[1]!);
+        const storageId = safeDecodeURIComponent(storageUrlMatch[1]!);
         const result = generateSignedDownloadUrl(
           storageId,
           typeof body.expiresInSeconds === "number" ? body.expiresInSeconds : undefined,
@@ -3920,7 +4485,7 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
 
       const mpCompleteMatch = /^\/storage\/multipart\/([^/]+)\/complete$/.exec(route.subpath);
       if (mpCompleteMatch) {
-        const uploadId = decodeURIComponent(mpCompleteMatch[1]!);
+        const uploadId = safeDecodeURIComponent(mpCompleteMatch[1]!);
         const parts = Array.isArray(body.parts)
           ? (body.parts as Array<{ partNumber: number; etag: string }>)
           : [];
@@ -3932,7 +4497,7 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
       // Phase 4: Heavy-compute workflow external dispatch
       const wfDispatchMatch = /^\/workflows\/([^/]+)\/dispatch-external$/.exec(route.subpath);
       if (wfDispatchMatch) {
-        const workflowId = decodeURIComponent(wfDispatchMatch[1]!);
+        const workflowId = safeDecodeURIComponent(wfDispatchMatch[1]!);
         const dispatched = await dispatchExternalWorkflowStep(
           workflowId,
           {
@@ -4088,6 +4653,7 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
             DEFAULT_HUB,
             sortedTouchedTables.map((t) => `${TABLE_TOPIC_PREFIX}${t}`),
           );
+          await pushWatchedQueries(allTouchedTables);
         }
 
         sendJson(
@@ -4930,7 +5496,28 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
   ):
     | { ok: true; hub: string; user: LiveUser | null; expiresAt: number | null }
     | { ok: false; status: number; body: Record<string, unknown> } => {
-    const route = parseRoute(url.pathname);
+    const origin = getHdr("origin");
+    if (origin && !isAllowedDevOrigin(origin, allowedOrigins)) {
+      return {
+        ok: false,
+        status: 403,
+        body: { error: "forbidden", message: "WebSocket origin not allowed." },
+      };
+    }
+
+    let route: { slug: string; subpath: string } | null;
+    try {
+      route = parseRoute(url.pathname);
+    } catch (err) {
+      return {
+        ok: false,
+        status: 400,
+        body: {
+          error: "invalid",
+          message: err instanceof Error ? err.message : "Malformed request URL.",
+        },
+      };
+    }
 
     if (!route || route.subpath !== "/ws") {
       return { ok: false, status: 404, body: { error: "not_found", message: "WebSocket route not found." } };
@@ -4950,6 +5537,7 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
 
     let publishableKey =
       url.searchParams.get("publishableKey")?.trim() ||
+      url.searchParams.get("pk")?.trim() ||
       getHdr("x-andromedus-publishable-key") ||
       getHdr("x-durango-publishable-key");
     let token = url.searchParams.get("token")?.trim() || extractBearer(getHdr("authorization") ?? undefined);
@@ -4959,14 +5547,24 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
       if (proto.startsWith(WS_SUBPROTOCOL_PK_PREFIX)) {
         const value = proto.slice(WS_SUBPROTOCOL_PK_PREFIX.length).trim();
         if (value && !publishableKey) publishableKey = value;
+      } else if (proto.startsWith(ALT_WS_SUBPROTOCOL_PK_PREFIX)) {
+        const value = proto.slice(ALT_WS_SUBPROTOCOL_PK_PREFIX.length).trim();
+        if (value && !publishableKey) publishableKey = value;
       } else if (proto.startsWith(WS_SUBPROTOCOL_AUTH_PREFIX)) {
         const value = proto.slice(WS_SUBPROTOCOL_AUTH_PREFIX.length).trim();
+        if (value && !token) token = value;
+      } else if (proto.startsWith(ALT_WS_SUBPROTOCOL_AUTH_PREFIX)) {
+        const value = proto.slice(ALT_WS_SUBPROTOCOL_AUTH_PREFIX.length).trim();
         if (value && !token) token = value;
       }
     }
 
-    if (publishableKey && !constantTimeStringEqual(publishableKey, credentials.publishableKey)) {
-      return { ok: false, status: 401, body: { error: "unauthorized", message: "Invalid publishable key." } };
+    let hasValidKey = false;
+    if (publishableKey) {
+      if (!constantTimeStringEqual(publishableKey, credentials.publishableKey)) {
+        return { ok: false, status: 401, body: { error: "unauthorized", message: "Invalid publishable key." } };
+      }
+      hasValidKey = true;
     }
 
     let user: LiveUser | null = null;
@@ -4976,10 +5574,19 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
         const verified = verifyLocalHs256Jwt(token, credentials.signingSecret);
         user = verified.user;
         expiresAt = verified.expiresAt;
+        hasValidKey = true;
       } catch (err) {
         const message = err instanceof Error ? err.message : "Invalid authentication token.";
         return { ok: false, status: 401, body: { error: "unauthorized", message } };
       }
+    }
+
+    if (credentials.publishableKey && !hasValidKey) {
+      return {
+        ok: false,
+        status: 401,
+        body: { error: "unauthorized", message: "Valid publishable key or auth token required." },
+      };
     }
 
     let hub: string;
@@ -5015,6 +5622,8 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
       expiresAt: info.expiresAt,
       topics: [],
       presence: {},
+      querySubs: new Map(),
+      querySubGen: new Map(),
     };
     connections.add(conn);
 
@@ -5026,6 +5635,7 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
       user: conn.user,
       expiresAt: conn.expiresAt,
       serverTime: Date.now(),
+      rpc: true,
     });
 
     let closedOnce = false;
@@ -5036,6 +5646,8 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
         if (closedOnce) return;
         closedOnce = true;
         connections.delete(conn);
+        conn.querySubs.clear();
+        conn.querySubGen.clear();
         const topicsWithPresence = Object.keys(conn.presence);
         conn.presence = {};
         conn.topics = [];
@@ -5095,13 +5707,23 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
             hostname: host,
             port,
             async fetch(req, srv) {
-              const url = new URL(req.url);
+              const cors = buildCorsHeaders(req.headers.get("origin"), allowedOrigins);
+              const url = parseSafeRequestUrl(req.url, `${host}:${requestedPort}`);
+              if (!url) {
+                return new Response(
+                  JSON.stringify({ error: "invalid", message: "Malformed request URL." }),
+                  {
+                    status: 400,
+                    headers: { ...cors, "content-type": "application/json" },
+                  },
+                );
+              }
               if (req.headers.get("upgrade")?.toLowerCase() === "websocket") {
                 const validated = validateWsUpgrade(url, (n) => req.headers.get(n));
                 if (!validated.ok) {
                   return new Response(JSON.stringify(validated.body), {
                     status: validated.status,
-                    headers: { ...buildCorsHeaders(req.headers.get("origin")), "content-type": "application/json" },
+                    headers: { ...cors, "content-type": "application/json" },
                   });
                 }
                 const upgraded = srv.upgrade(req, {
@@ -5114,7 +5736,7 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
                 if (upgraded) return undefined;
                 return new Response(JSON.stringify({ error: "invalid", message: "WebSocket upgrade failed." }), {
                   status: 400,
-                  headers: { "content-type": "application/json" },
+                  headers: { ...cors, "content-type": "application/json" },
                 });
               }
 
@@ -5138,11 +5760,15 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
                   sink,
                 );
               } catch (err) {
-                const cors = buildCorsHeaders(req.headers.get("origin"));
+                const norm = normalizeFunctionError(err);
                 sendJson(
                   sink,
-                  500,
-                  { error: "internal", message: err instanceof Error ? err.message : "Internal server error." },
+                  norm.status,
+                  {
+                    error: norm.code,
+                    message: norm.message,
+                    ...(norm.details !== undefined ? { details: norm.details } : {}),
+                  },
                   cors,
                 );
               }
@@ -5196,7 +5822,12 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
           res.end(body);
         },
       };
-      const url = new URL(req.url ?? "/", `http://${req.headers.host ?? `${host}:${requestedPort}`}`);
+      const cors = buildCorsHeaders(getHeader(req, "origin"), allowedOrigins);
+      const url = parseSafeRequestUrl(req.url, req.headers.host ?? `${host}:${requestedPort}`);
+      if (!url) {
+        sendJson(sink, 400, { error: "invalid", message: "Malformed request URL." }, cors);
+        return;
+      }
       const maxBodyBytes = Math.max(limits.maxPayloadBytes * 2, 1024 * 1024);
       const maxBinaryBodyBytes = Math.min(Math.max(maxStorageBytes, 50 * 1024 * 1024), 100 * 1024 * 1024);
       const buildNodeHeaders = (): Headers => {
@@ -5221,33 +5852,49 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
         sink,
       ).catch((err) => {
         if (!res.headersSent) {
+          const norm = normalizeFunctionError(err);
           sendJson(
             sink,
-            500,
-            { error: "internal", message: err instanceof Error ? err.message : "Internal server error." },
-            buildCorsHeaders(getHeader(req, "origin")),
+            norm.status,
+            {
+              error: norm.code,
+              message: norm.message,
+              ...(norm.details !== undefined ? { details: norm.details } : {}),
+            },
+            cors,
           );
         }
       });
     });
 
     server.on("upgrade", (req: IncomingMessage, socket: Duplex, head: Buffer) => {
-      const url = new URL(req.url ?? "/", `http://${req.headers.host ?? `${host}:${requestedPort}`}`);
-      const validated = validateWsUpgrade(url, (name) => getHeader(req, name));
-      if (!validated.ok) {
-        rejectWebSocketUpgrade(socket, validated.status, validated.body);
-        return;
+      try {
+        const url = parseSafeRequestUrl(req.url, req.headers.host ?? `${host}:${requestedPort}`);
+        if (!url) {
+          rejectWebSocketUpgrade(socket, 400, { error: "invalid", message: "Malformed request URL." });
+          return;
+        }
+        const validated = validateWsUpgrade(url, (name) => getHeader(req, name));
+        if (!validated.ok) {
+          rejectWebSocketUpgrade(socket, validated.status, validated.body);
+          return;
+        }
+
+        const ws = upgradeWebSocket(req, socket, head, {
+          maxFrameBytes: Math.max(limits.maxPayloadBytes * 2, 4 * 1024 * 1024),
+          selectProtocol: (offered) => (offered.includes(WS_SUBPROTOCOL_V1) ? WS_SUBPROTOCOL_V1 : null),
+        });
+        if (!ws) return;
+
+        const registered = registerConnection(ws, validated);
+        ws.onMessage(registered.onMessage);
+        ws.onClose(registered.onClose);
+      } catch (err) {
+        rejectWebSocketUpgrade(socket, 400, {
+          error: "invalid",
+          message: err instanceof Error ? err.message : "Malformed WebSocket upgrade request.",
+        });
       }
-
-      const ws = upgradeWebSocket(req, socket, head, {
-        maxFrameBytes: Math.max(limits.maxPayloadBytes * 2, 4 * 1024 * 1024),
-        selectProtocol: (offered) => (offered.includes(WS_SUBPROTOCOL_V1) ? WS_SUBPROTOCOL_V1 : null),
-      });
-      if (!ws) return;
-
-      const registered = registerConnection(ws, validated);
-      ws.onMessage(registered.onMessage);
-      ws.onClose(registered.onClose);
     });
 
     nodeServer = server;

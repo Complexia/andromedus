@@ -9,7 +9,11 @@ import {
   WEBHOOK_TIMESTAMP_HEADER,
 } from "./auth";
 import {
+  decodeWsFrame,
+  defaultTopicAllowed,
   estimateSqlRowBytes,
+  isInternalBookkeepingSql,
+  isWriteWsFrame,
   MAX_DB_QUERY_RESULT_BYTES,
   NonRetryableError,
   parseCron,
@@ -21,6 +25,8 @@ import {
   type StandaloneSocketAttachment,
 } from "./hub-core";
 import { resolveProjectLimits } from "./limits";
+import { ReadCheckpoint } from "./read-checkpoint";
+import { UsageBatch } from "./usage-batch";
 import { INTERNAL_SECRET_AUTHED_HEADER, LiveError, type LiveHubRuntimeContext, type LiveUser, type ServerLiveMessage, type WorkflowHandler } from "./types";
 
 function createSqliteBackend(opts?: { omitExecBounded?: boolean }): LiveSql {
@@ -356,7 +362,7 @@ describe("Tier limit enforcement", () => {
     // A fresh HTTP snapshot has sequence zero before the first write.
     const fresh = createHarness();
     fresh.core.invalidate(["__fn:dirty:tasks"]);
-    const first = new MockSocket(fresh.core.createAttachment(null, null));
+    const first = new MockSocket(fresh.core.createAttachment({ id: "u1" }, null));
     await fresh.core.onMessage(first, JSON.stringify({ type: "subscribe", topic: "__fn:dirty:tasks", since: 0 }));
     expect(first.messages().map((msg) => msg.type)).toEqual(["event", "subscribed"]);
 
@@ -1801,7 +1807,7 @@ describe("Hosted handler lifetime and atomic notifications", () => {
       ] }],
     });
     sql.exec("INSERT INTO _live_fn_code VALUES (1, 'release', 'code', '{}')");
-    const ws = connect();
+    const ws = connect({ id: "u1" });
     await core.onMessage(ws, JSON.stringify({ type: "subscribe", topic: "__fn:dirty:Tasks" }));
     ws.clear();
     core.dbMutate([{ sql: "INSERT INTO tasks (_id, _creationTime, title) VALUES ('id', 1, 'before')" }]);
@@ -1862,7 +1868,7 @@ describe("Hosted handler lifetime and atomic notifications", () => {
       })) } },
     });
     expect((await deploy("v1")).status).toBe(200);
-    const ws = h.connect();
+    const ws = h.connect({ id: "u1" });
     for (const table of ["tasks", "other"]) {
       await h.core.onMessage(ws, JSON.stringify({ type: "subscribe", topic: "__fn:dirty:" + table }));
     }
@@ -2633,4 +2639,312 @@ test("queued and active readers cannot return results across a deployment change
   for (const result of await Promise.all(readers)) expect(result.status).toBe(409);
   expect(runs).toBe(16);
   expect((await query()).status).toBe(200);
+});
+
+describe("Track 2 Hardening: WS frame decoding, WITHOUT ROWID snapshots, internal topic auth, multiline metering, and ReadCheckpoint", () => {
+  test("WS frame decode checks size before encoding, parses once, and blocks control-frame rate-limit & write-admission bypasses", async () => {
+    const h = createHarness({ limits: { maxPayloadBytes: 256 } });
+    const ws = h.connect({ id: "u1" });
+    ws.clear();
+
+    // 1. O(1) oversized text check & exact UTF-8 multibyte check & binary ArrayBuffer check
+    const hugeAscii = "a".repeat(257);
+    expect(decodeWsFrame(hugeAscii, 256)).toEqual({
+      ok: false,
+      code: "payload_too_large",
+      byteLength: 257,
+      maxBytes: 256,
+    });
+    // 100 emoji = 200 UTF-16 code units (<= 256) but 400 UTF-8 bytes (> 256)
+    const multibyte = "🚀".repeat(100);
+    expect(multibyte.length).toBe(200);
+    expect(decodeWsFrame(multibyte, 256)).toEqual({
+      ok: false,
+      code: "payload_too_large",
+      byteLength: 400,
+      maxBytes: 256,
+    });
+    const oversizedBin = new Uint8Array(257).buffer;
+    expect(decodeWsFrame(oversizedBin, 256)).toEqual({
+      ok: false,
+      code: "payload_too_large",
+      byteLength: 257,
+      maxBytes: 256,
+    });
+
+    // 2. Write admission classifies binary ArrayBuffer and Unicode-escaped JSON identically to plain text
+    const encoder = new TextEncoder();
+    const binMutation = encoder.encode(
+      JSON.stringify({ type: "rpc_req", id: "b1", kind: "mutation", path: "items.create", args: {} }),
+    );
+    expect(isWriteWsFrame(decodeWsFrame(binMutation, 4096))).toBe(true);
+
+    const binAction = encoder.encode(
+      JSON.stringify({ type: "rpc_req", id: "b2", kind: "action", path: "items.sync", args: {} }),
+    );
+    expect(isWriteWsFrame(decodeWsFrame(binAction, 4096))).toBe(true);
+
+    const binQuery = encoder.encode(
+      JSON.stringify({ type: "rpc_req", id: "b3", kind: "query", path: "items.list", args: {} }),
+    );
+    expect(isWriteWsFrame(decodeWsFrame(binQuery, 4096))).toBe(false);
+
+    const unicodeEscapedMutation = '{"type":"\\u0072pc_req","id":"u1","kind":"\\u006dutation","path":"items.create"}';
+    expect(isWriteWsFrame(decodeWsFrame(unicodeEscapedMutation, 4096))).toBe(true);
+
+    const reorderedMutation = '{"kind":"mutation","path":"items.create","id":"r1","type":"rpc_req"}';
+    expect(isWriteWsFrame(decodeWsFrame(reorderedMutation, 4096))).toBe(true);
+
+    // 3. Crafted duplicate-key frame disguised with {"type":"rpc_req" prefix MUST hit the strict 60/10s control-frame limit!
+    const disguisedSubscribe = '{"type":"rpc_req","type":"subscribe","topic":"room:bypass"}';
+    for (let i = 0; i < 65; i++) {
+      await h.core.onMessage(ws, disguisedSubscribe);
+    }
+    expect(ws.messages().some((m) => m.type === "error" && m.code === "limit_exceeded")).toBe(true);
+    for (let i = 0; i < 125; i++) {
+      await h.core.onMessage(ws, disguisedSubscribe);
+    }
+    expect(ws.closed).toBe(true);
+    expect(ws.closeCode).toBe(1008);
+  });
+
+  test("snapshots export and restore multi-page clustered WITHOUT ROWID tables without data loss", () => {
+    const sql = createSqliteBackend();
+    const h = createHarness({ sql, limits: { maxStorageBytes: 64 * 1024 * 1024, maxPayloadBytes: 1024 * 1024 } });
+    h.core.applySchema({
+      version: 1,
+      tables: [
+        {
+          name: "room_messages",
+          clustered: { fields: ["room", "seq"], idIndex: true },
+          columns: [
+            { name: "room", sqlType: "TEXT", optional: false, nullable: false },
+            { name: "seq", sqlType: "INTEGER", optional: false, nullable: false },
+            { name: "body", sqlType: "TEXT", optional: false, nullable: false },
+          ],
+          indexes: [],
+        },
+        {
+          name: "notes",
+          columns: [{ name: "title", sqlType: "TEXT", optional: false, nullable: false }],
+          indexes: [],
+        },
+      ],
+    });
+
+    // Insert 300 rows (> SNAPSHOT_PAGE_ROWS=250) into the clustered WITHOUT ROWID table
+    for (let i = 1; i <= 300; i++) {
+      const room = i <= 150 ? "alpha" : "beta";
+      sql.exec(
+        `INSERT INTO "room_messages" ("_id", "_creationTime", "room", "seq", "body") VALUES (?, ?, ?, ?, ?)`,
+        `msg_${i}`,
+        1_750_000_000_000 + i,
+        room,
+        i,
+        `body-${i}`,
+      );
+    }
+    sql.exec(
+      `INSERT INTO "notes" ("_id", "_creationTime", "title") VALUES ('n1', 1750000000001, 'hello')`,
+    );
+
+    const snap = h.core.createSnapshot("clustered-full");
+    expect(snap.tableCount).toBe(2);
+    expect(snap.rowCount).toBe(301);
+
+    // Wipe both tables completely
+    sql.exec(`DELETE FROM "room_messages"`);
+    sql.exec(`DELETE FROM "notes"`);
+    expect(sql.exec<{ c: number }>(`SELECT COUNT(*) AS c FROM "room_messages"`)[0]!.c).toBe(0);
+
+    // Restore snapshot -> all 300 clustered rows + 1 standard row survive intact
+    const restored = h.core.restoreSnapshot(snap.id);
+    expect(restored.restoredRows).toBe(301);
+    const countRow = sql.exec<{ c: number }>(`SELECT COUNT(*) AS c FROM "room_messages"`)[0]!;
+    expect(countRow.c).toBe(300);
+    const first = sql.exec<{ _id: string; room: string; seq: number; body: string }>(
+      `SELECT _id, room, seq, body FROM "room_messages" WHERE room = 'alpha' AND seq = 1`,
+    )[0];
+    const last = sql.exec<{ _id: string; room: string; seq: number; body: string }>(
+      `SELECT _id, room, seq, body FROM "room_messages" WHERE room = 'beta' AND seq = 300`,
+    )[0];
+    expect(first).toEqual({ _id: "msg_1", room: "alpha", seq: 1, body: "body-1" });
+    expect(last).toEqual({ _id: "msg_300", room: "beta", seq: 300, body: "body-300" });
+    expect(sql.exec<{ title: string }>(`SELECT title FROM "notes"`)[0]?.title).toBe("hello");
+  });
+
+  test("mixed-auth projects block unauthenticated WS clients from __fn:dirty:*, __fn:reload, and __internal:*", async () => {
+    for (const authMode of ["hs256", "jwks", "mixed"] as const) {
+      const h = createHarness({ authMode, allowAnonymous: true });
+      const anon = h.connect(null);
+      const authed = h.connect({ id: "u_ok" }, h.getNow() + 60_000);
+      for (const internalTopic of [
+        "__fn:dirty:messages",
+        "__fn:table:messages",
+        "__fn:sub:sub_123",
+        "__fn:reload",
+        "__internal:admin",
+      ]) {
+        expect(defaultTopicAllowed(internalTopic, null, authMode, true)).toBe(false);
+        expect(defaultTopicAllowed(internalTopic, { id: "u_ok" }, authMode, true)).toBe(true);
+        anon.clear();
+        await h.core.onMessage(anon, JSON.stringify({ type: "subscribe", topic: internalTopic }));
+        expect(anon.messages().at(-1)).toMatchObject({ type: "error", code: "forbidden", topic: internalTopic });
+
+        authed.clear();
+        await h.core.onMessage(authed, JSON.stringify({ type: "subscribe", topic: internalTopic }));
+        expect(authed.messages().at(-1)).toMatchObject({ type: "subscribed", topic: internalTopic });
+      }
+    }
+    // Open mode still allows unauthenticated subscriptions to __fn:*
+    expect(defaultTopicAllowed("__fn:dirty:messages", null, "open", true)).toBe(true);
+    expect(defaultTopicAllowed("__fn:reload", null, "open", true)).toBe(true);
+  });
+
+  test("raw-SQL invalidation events broadcast fresh post-insert sequence numbers (never stale 0)", async () => {
+    const sql = createSqliteBackend();
+    const h = createHarness({ sql, authMode: "open" });
+    h.core.applySchema({
+      version: 1,
+      tables: [
+        {
+          name: "items",
+          columns: [{ name: "title", sqlType: "TEXT", optional: false, nullable: false }],
+          indexes: [],
+        },
+      ],
+    });
+    sql.exec(`INSERT INTO _live_fn_code VALUES (1, 'rel_1', 'code', '{}')`);
+    const ws = h.connect(null);
+    await h.core.onMessage(ws, JSON.stringify({ type: "subscribe", topic: "__fn:dirty:items" }));
+    await h.core.onMessage(ws, JSON.stringify({ type: "subscribe", topic: "__fn:table:items" }));
+    ws.clear();
+
+    // First raw SQL insert -> event seq MUST be >= 1 (not stale 0)
+    h.core.dbMutate([
+      {
+        sql: `INSERT INTO "items" ("_id", "_creationTime", "title") VALUES (?, ?, ?)`,
+        params: ["i1", 1000, "first"],
+      },
+    ]);
+    const ev1 = ws.messages().filter((m) => m.type === "event") as Array<{ topic: string; seq: number }>;
+    expect(ev1.length).toBe(2);
+    for (const e of ev1) {
+      expect(e.seq).toBeGreaterThanOrEqual(1);
+    }
+    const prevDirtySeq = ev1.find((e) => e.topic === "__fn:dirty:items")!.seq;
+    ws.clear();
+
+    // Second raw SQL insert -> event seq MUST strictly increase
+    h.core.dbMutate([
+      {
+        sql: `INSERT INTO "items" ("_id", "_creationTime", "title") VALUES (?, ?, ?)`,
+        params: ["i2", 1001, "second"],
+      },
+    ]);
+    const ev2 = ws.messages().filter((m) => m.type === "event") as Array<{ topic: string; seq: number }>;
+    const nextDirtySeq = ev2.find((e) => e.topic === "__fn:dirty:items")!.seq;
+    expect(nextDirtySeq).toBeGreaterThan(prevDirtySeq);
+  });
+
+  test("isInternalBookkeepingSql excludes multiline internal execution-log queries without matching customer queries", () => {
+    // Multiline SELECT from _live_exec_logs (GET /__live/fn/logs and getObsLogs)
+    expect(
+      isInternalBookkeepingSql(`SELECT id, ts, kind, target AS path, duration_ms AS durationMs, detail_json,
+          CASE WHEN ok THEN 'success' ELSE 'error' END AS status
+        FROM _live_exec_logs WHERE kind IN ('query','mutation') ORDER BY id DESC LIMIT 500`),
+    ).toBe(true);
+    expect(
+      isInternalBookkeepingSql(`SELECT id, ts, kind, target, duration_ms, ok, status, detail_json, user_id, impersonated
+       FROM _live_exec_logs
+       WHERE kind = ?
+       ORDER BY ts DESC, id DESC
+       LIMIT ?`),
+    ).toBe(true);
+    expect(
+      isInternalBookkeepingSql(`INSERT INTO _live_exec_logs
+          (ts, kind, target, duration_ms, ok, status, detail_json, user_id, impersonated)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`),
+    ).toBe(true);
+    expect(
+      isInternalBookkeepingSql(`INSERT OR REPLACE INTO _live_function_hours
+        SELECT ts FROM _live_exec_logs`),
+    ).toBe(true);
+    expect(isInternalBookkeepingSql(`DELETE FROM _live_exec_logs WHERE id <= 10`)).toBe(true);
+    expect(isInternalBookkeepingSql(`SELECT value\n FROM _live_meta WHERE key = ?`)).toBe(true);
+
+    // Customer queries MUST remain metered (return false)
+    expect(isInternalBookkeepingSql(`SELECT * FROM messages WHERE text = 'FROM _live_exec_logs'`)).toBe(false);
+    expect(isInternalBookkeepingSql(`SELECT * FROM users JOIN _live_meta ON 1=1`)).toBe(false);
+    expect(isInternalBookkeepingSql(`INSERT INTO messages (_id, text) VALUES ('1', 'hi')`)).toBe(false);
+  });
+
+  test("ReadCheckpoint stays reachable across repeated settled reads when releases are preserved", async () => {
+    const kvMap = new Map<string, unknown>();
+    let kvPuts = 0;
+    const kv: SyncKvStorage = {
+      get: <T>(k: string) => kvMap.get(k) as T | undefined,
+      put: (k: string, v: unknown) => {
+        kvPuts++;
+        kvMap.set(k, v);
+      },
+      delete: (k: string) => kvMap.delete(k),
+      list: <T>(opts?: { prefix?: string }) => {
+        const out = new Map<string, T>();
+        for (const [k, v] of kvMap) {
+          if (!opts?.prefix || k.startsWith(opts.prefix)) out.set(k, v as T);
+        }
+        return out;
+      },
+    };
+    const cp = new ReadCheckpoint(kv, 16);
+    const account = { owner: "acct_cp", tier: "pro" as const, mode: "enforce" as const, revision: 1 };
+    const source = "proj_1:global";
+    let settledReports = 0;
+    let clock = 1_000;
+    const batch = new UsageBatch(
+      async () => ({ grant: 100_000_000 }),
+      async (acct, src, report) => {
+        settledReports++;
+        cp.ack(acct, src, report);
+        if (report.window && report.releases?.length) cp.discard(report.window);
+      },
+      () => {},
+      () => clock,
+      (acct, src, report) => cp.save(acct, src, report, 8192),
+    );
+
+    const doRead = async () => {
+      clock += 10;
+      const w = await batch.begin(account, source, { requests: 1, hubRequests: 1 }, 0);
+      await batch.finish(w, {
+        kind: "report",
+        units: { calls: 1, rowsRead: 4 },
+        snapshot: { database: 8192 },
+        releases: [{ day: 20438, id: "rel_settled" }],
+      });
+      return w;
+    };
+
+    // 1st read (cold) settles and acks the release
+    const w1 = await doRead();
+    expect(settledReports).toBe(1);
+    expect(w1.checkpointed).toBe(false);
+
+    // Next 20 hot reads MUST hit ReadCheckpoint (stay in one open window, amortize KV writes via stride 16!)
+    let lastWindow = w1;
+    for (let i = 0; i < 20; i++) {
+      lastWindow = await doRead();
+      expect(lastWindow.checkpointed).toBe(true);
+    }
+    expect(settledReports).toBe(1);
+    // 1st read in window + 17th read in window (stride 16) = 2 KV puts instead of 20
+    expect(kvPuts).toBe(2);
+    expect(kvMap.size).toBe(1);
+
+    // Flush settles cleanly and discards checkpoint
+    await batch.flushOpen();
+    expect(settledReports).toBe(2);
+    expect(kvMap.size).toBe(0);
+  });
 });

@@ -168,8 +168,8 @@ describe("Schema identifier and snapshot validation", () => {
     expect(Array.isArray(normalized.tables)).toBe(true);
     expect(normalized.tables.map((t) => t.name)).toEqual(["tasks", "users"]);
     expect(normalized.tables[0]!.columns).toEqual([
-      { name: "title", sqlType: "TEXT", optional: false, nullable: false },
-      { name: "done", sqlType: "BOOLEAN", optional: false, nullable: false },
+      { name: "title", kind: "string", sqlType: "TEXT", optional: false, nullable: false, jsonSchema: { type: "string" } },
+      { name: "done", kind: "boolean", sqlType: "BOOLEAN", optional: false, nullable: false, jsonSchema: { type: "boolean" } },
     ]);
 
     // Works seamlessly with diffAndCompileSqliteSchema directly
@@ -1158,5 +1158,104 @@ describe("Clustered WITHOUT ROWID tables and partitionBy sharding metadata", () 
       "clustered_changed",
       "partition_changed",
     ]);
+
+    // Bug 8b: effectiveSnapshot preserves ACTUAL SQLite table layout when unsupported in-place changes are skipped
+    expect(breakDiff.effectiveSnapshot.tables[0]!.clustered).toEqual(v1.tables[0]!.clustered);
+    expect(breakDiff.effectiveSnapshot.tables[0]!.partitionBy).toBe("room");
+
+    const removedDiff = diffAndCompileSqliteSchema(v1, v2Removed);
+    expect(removedDiff.effectiveSnapshot.tables[0]!.clustered).toEqual(v1.tables[0]!.clustered);
+    expect(removedDiff.effectiveSnapshot.tables[0]!.partitionBy).toBe("room");
+  });
+
+  test("Track 1 Bug 3: blocks parenthesized table lists, NOT INDEXED / INDEXED BY comma-joins, CTE self-shadowing, and apostrophe identifiers", () => {
+    // Parenthesized table lists: FROM (t), FROM ((t)), FROM (_cf_*), FROM (dev_*), FROM (temp.*)
+    expect(extractReferencedTables("SELECT * FROM (todos)")).toEqual(["todos"]);
+    expect(extractReferencedTables("SELECT * FROM ((todos))")).toEqual(["todos"]);
+    expect(extractReferencedTables("SELECT * FROM (todos a, items b)")).toEqual(["todos", "items"]);
+    expect(extractReferencedTables("SELECT * FROM ((todos a) JOIN (items b) ON a._id = b._id)")).toEqual(["todos", "items"]);
+
+    const bypassReads = [
+      "SELECT * FROM (_cf_KV)",
+      "SELECT * FROM ((_cf_KV))",
+      "SELECT * FROM (main._cf_KV)",
+      "SELECT * FROM (dev_secret)",
+      "SELECT * FROM ((temp.todos))",
+      "SELECT * FROM (sqlite_master)",
+      "SELECT * FROM todos NOT INDEXED, _cf_KV",
+      "SELECT * FROM todos t NOT INDEXED, dev_secret",
+      "SELECT * FROM todos INDEXED BY idx_a, _cf_KV",
+      "SELECT * FROM todos AS t INDEXED BY idx_a, temp.todos",
+      "SELECT * FROM todos NOT INDEXED, (dev_secret)",
+      `SELECT * FROM "todos'x" AS t, _cf_KV`,
+      "SELECT * FROM `todos'x`, dev_secret",
+      "SELECT * FROM [todos'x], temp.evil",
+      "SELECT * FROM (SELECT 1) s NOT INDEXED, _cf_KV",
+      "WITH dev_secret AS (SELECT * FROM dev_secret) SELECT * FROM dev_secret",
+      "SELECT group_concat(a.title) FROM (todos a, todos b)",
+      "SELECT group_concat(a.title) FROM (todos a JOIN todos b ON 1=1)",
+      "SELECT group_concat(a.title) FROM todos a NOT INDEXED, todos b",
+      "SELECT group_concat(a.title) FROM todos a INDEXED BY idx_a, todos b",
+      "SELECT * FROM (todos a, todos b, todos c, todos d, todos e, todos f, todos g)",
+    ];
+    for (const q of bypassReads) {
+      expectLiveError(() => validateUserSqlQuery(q, "read"), "forbidden");
+    }
+
+    // Exponential self-doubling writes via parens, NOT INDEXED, INDEXED BY, and CTE self-shadowing
+    const selfDoublingWrites = [
+      "INSERT INTO todos (_id, title) SELECT _id || '_2', title FROM (todos)",
+      "INSERT INTO todos (_id, title) SELECT _id || '_2', title FROM ((todos))",
+      "INSERT INTO todos (_id, title) SELECT _id || '_2', title FROM other NOT INDEXED, todos",
+      "INSERT INTO todos (_id, title) SELECT _id || '_2', title FROM other INDEXED BY idx_o, (todos)",
+      "WITH todos AS (SELECT * FROM todos) INSERT INTO todos (_id, title) SELECT _id || '_2', title FROM todos",
+    ];
+    for (const w of selfDoublingWrites) {
+      expectLiveError(() => validateUserSqlQuery(w, "write"), "forbidden");
+    }
+
+    // Optional allowedTables enforcement rejects non-schema tables
+    expect(validateUserSqlQuery("SELECT * FROM (todos)", "read", ["todos"]).tables).toEqual(["todos"]);
+    expectLiveError(() => validateUserSqlQuery("SELECT * FROM (other_tbl)", "read", ["todos"]), "forbidden");
+  });
+
+  test("Track 1 Bug 8b: breaking migration preserves column sqlType and skips FTS5 searchIndexes when table remains clustered", () => {
+    const v1: SchemaSnapshot = {
+      version: 1,
+      tables: [
+        {
+          name: "events",
+          columns: [
+            { name: "room", sqlType: "TEXT", optional: false, nullable: false },
+            { name: "seq", sqlType: "INTEGER", optional: false, nullable: false },
+            { name: "body", sqlType: "TEXT", optional: false, nullable: false },
+          ],
+          indexes: [],
+          clustered: { fields: ["room", "seq"], idIndex: false },
+        },
+      ],
+    };
+    const v2: SchemaSnapshot = {
+      version: 2,
+      tables: [
+        {
+          name: "events",
+          columns: [
+            { name: "room", sqlType: "TEXT", optional: false, nullable: false },
+            { name: "seq", sqlType: "TEXT", optional: false, nullable: false },
+            { name: "body", sqlType: "TEXT", optional: false, nullable: false },
+          ],
+          indexes: [],
+          searchIndexes: [{ name: "by_body", searchField: "body" }],
+        },
+      ],
+    };
+
+    const diff = diffAndCompileSqliteSchema(v1, v2);
+    const eff = diff.effectiveSnapshot.tables[0]!;
+    expect(eff.clustered).toEqual({ fields: ["room", "seq"], idIndex: false });
+    expect(eff.columns.find((c) => c.name === "seq")!.sqlType).toBe("INTEGER");
+    expect(eff.searchIndexes).toBeUndefined();
+    expect(diff.warnings.some((w) => w.includes("WITHOUT ROWID"))).toBe(true);
   });
 });

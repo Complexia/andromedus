@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
-import type { AddressInfo } from "node:net";
+import { connect as netConnect, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -26,6 +26,9 @@ import {
   LEGACY_WEBHOOK_TIMESTAMP_HEADER,
   WEBHOOK_SIGNATURE_HEADER,
   WEBHOOK_TIMESTAMP_HEADER,
+  WS_SUBPROTOCOL_PK_PREFIX,
+  WS_SUBPROTOCOL_V1,
+  type WebSocketConstructor,
 } from "./types.js";
 
 async function waitFor<T>(fn: () => T | undefined | false, timeoutMs = 3_000): Promise<T> {
@@ -641,12 +644,26 @@ describe("Local Andromedus dev server (E2E with real SDK client & server)", () =
         });
         expect(resLegacy.status).toBe(200);
 
+        // Bun's global WebSocket takes `{ protocols, headers }` as the 2nd arg (ignoring the 3rd arg).
+        const HeaderForwardingWebSocket = class {
+          constructor(url: string, protocols?: string | string[], opts?: { headers?: Record<string, string> }) {
+            if (opts?.headers) {
+              return new (globalThis.WebSocket as any)(url, {
+                ...(protocols ? { protocols } : {}),
+                headers: opts.headers,
+              });
+            }
+            return new (globalThis.WebSocket as any)(url, protocols);
+          }
+        } as unknown as WebSocketConstructor;
+
         // WebSocket upgrade accepts X-Andromedus-Publishable-Key and rejects invalid ones
         const wsNew = createLiveClient({
           url: dev.url,
           project: dev.project,
           authTransport: "header",
           headers: { "X-Andromedus-Publishable-Key": dev.credentials.publishableKey },
+          WebSocket: HeaderForwardingWebSocket,
           pingIntervalMs: 0,
         });
         wsNew.connect();
@@ -659,6 +676,7 @@ describe("Local Andromedus dev server (E2E with real SDK client & server)", () =
           project: dev.project,
           authTransport: "header",
           headers: { "X-Durango-Publishable-Key": dev.credentials.publishableKey },
+          WebSocket: HeaderForwardingWebSocket,
           pingIntervalMs: 0,
         });
         wsLegacy.connect();
@@ -2366,6 +2384,461 @@ export const list = query({
         );
       } finally {
         await s5.close();
+      }
+    } finally {
+      clearDevStartupCache(join(dir, "andromedus"));
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("Track 4 P0: returns 400 on malformed percent-encoded URLs, enforces loopback-only CORS, and guards WS Origin & auth", async () => {
+    const dev = await startLocalDevServer({
+      port: 0,
+      project: "sec-local",
+      dbPath: ":memory:",
+      tickIntervalMs: 0,
+      functionsDir: false,
+      allowedOrigins: ["https://trusted.example.com"],
+    });
+
+    const rawHttpRequest = (raw: string): Promise<string> =>
+      new Promise((resolve, reject) => {
+        const sock = netConnect({ host: "127.0.0.1", port: dev.port });
+        let out = "";
+        sock.on("data", (chunk: Buffer) => {
+          out += chunk.toString("utf8");
+          if (out.includes("\r\n\r\n")) {
+            sock.destroy();
+            resolve(out);
+          }
+        });
+        sock.on("error", reject);
+        sock.write(raw);
+      });
+
+    try {
+      // 1. Malformed percent-encoded paths on WS upgrade and HTTP return 400 cleanly without crashing
+      const malformedWs1 = await rawHttpRequest(
+        [
+          "GET /ws/%E0%A4%A HTTP/1.1",
+          `Host: 127.0.0.1:${dev.port}`,
+          "Upgrade: websocket",
+          "Connection: Upgrade",
+          "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==",
+          "Sec-WebSocket-Version: 13",
+          "",
+          "",
+        ].join("\r\n"),
+      );
+      expect(malformedWs1).toMatch(/^HTTP\/1\.1 400\b/);
+
+      const malformedWs2 = await rawHttpRequest(
+        [
+          "GET /v1/projects/%E0%A4%A/ws HTTP/1.1",
+          `Host: 127.0.0.1:${dev.port}`,
+          "Upgrade: websocket",
+          "Connection: Upgrade",
+          "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==",
+          "Sec-WebSocket-Version: 13",
+          "",
+          "",
+        ].join("\r\n"),
+      );
+      expect(malformedWs2).toMatch(/^HTTP\/1\.1 400\b/);
+
+      const malformedHttp = await rawHttpRequest(
+        `GET /v1/projects/%E0%A4%A/stats HTTP/1.1\r\nHost: 127.0.0.1:${dev.port}\r\nConnection: close\r\n\r\n`,
+      );
+      expect(malformedHttp).toMatch(/^HTTP\/1\.1 400\b/);
+
+      // Server is still alive & healthy after malformed URLs
+      const healthOk = await fetch(`${dev.url}/healthz`);
+      expect(healthOk.status).toBe(200);
+
+      // 2. CORS allows loopback + configured allowedOrigins, and NEVER reflects untrusted origins
+      for (const allowed of [
+        "http://localhost:3000",
+        "https://localhost:8443",
+        "http://127.0.0.1:5173",
+        "http://[::1]:4000",
+        "https://trusted.example.com",
+      ]) {
+        const res = await fetch(`${dev.url}/healthz`, { headers: { Origin: allowed } });
+        expect(res.status).toBe(200);
+        expect(res.headers.get("access-control-allow-origin")).toBe(allowed);
+      }
+
+      for (const blocked of [
+        "https://evil.example.com",
+        "http://localhost.evil.com",
+        "http://127.0.0.1.evil.com",
+        "null",
+      ]) {
+        const res = await fetch(`${dev.url}/healthz`, { headers: { Origin: blocked } });
+        expect(res.status).toBe(200);
+        expect(res.headers.get("access-control-allow-origin")).toBeNull();
+      }
+
+      // 3. Untrusted Origin on WS upgrade is rejected with 403
+      const badOriginWs = await rawHttpRequest(
+        [
+          `GET /v1/projects/${dev.project}/ws?pk=${encodeURIComponent(dev.credentials.publishableKey)} HTTP/1.1`,
+          `Host: 127.0.0.1:${dev.port}`,
+          "Origin: https://evil.example.com",
+          "Upgrade: websocket",
+          "Connection: Upgrade",
+          "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==",
+          "Sec-WebSocket-Version: 13",
+          "",
+          "",
+        ].join("\r\n"),
+      );
+      expect(badOriginWs).toMatch(/^HTTP\/1\.1 403\b/);
+
+      // 4. Unauthenticated WS upgrade (no pk, no token) is rejected with 401
+      const unauthWs = await rawHttpRequest(
+        [
+          `GET /v1/projects/${dev.project}/ws HTTP/1.1`,
+          `Host: 127.0.0.1:${dev.port}`,
+          "Upgrade: websocket",
+          "Connection: Upgrade",
+          "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==",
+          "Sec-WebSocket-Version: 13",
+          "",
+          "",
+        ].join("\r\n"),
+      );
+      expect(unauthWs).toMatch(/^HTTP\/1\.1 401\b/);
+
+      // 5. Valid WS auth paths: ?pk=..., andromedus.pk.* subprotocol, durango-live.pk.* subprotocol, and valid JWT
+      const pkQueryWs = await rawHttpRequest(
+        [
+          `GET /v1/projects/${dev.project}/ws?pk=${encodeURIComponent(dev.credentials.publishableKey)} HTTP/1.1`,
+          `Host: 127.0.0.1:${dev.port}`,
+          "Origin: http://localhost:3000",
+          "Upgrade: websocket",
+          "Connection: Upgrade",
+          "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==",
+          "Sec-WebSocket-Version: 13",
+          "",
+          "",
+        ].join("\r\n"),
+      );
+      expect(pkQueryWs).toMatch(/^HTTP\/1\.1 101\b/);
+
+      const altProtoWs = await rawHttpRequest(
+        [
+          `GET /v1/projects/${dev.project}/ws HTTP/1.1`,
+          `Host: 127.0.0.1:${dev.port}`,
+          "Upgrade: websocket",
+          "Connection: Upgrade",
+          "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==",
+          "Sec-WebSocket-Version: 13",
+          `Sec-WebSocket-Protocol: ${WS_SUBPROTOCOL_V1}, andromedus.pk.${dev.credentials.publishableKey}`,
+          "",
+          "",
+        ].join("\r\n"),
+      );
+      expect(altProtoWs).toMatch(/^HTTP\/1\.1 101\b/);
+
+      const legacyProtoWs = await rawHttpRequest(
+        [
+          `GET /v1/projects/${dev.project}/ws HTTP/1.1`,
+          `Host: 127.0.0.1:${dev.port}`,
+          "Upgrade: websocket",
+          "Connection: Upgrade",
+          "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==",
+          "Sec-WebSocket-Version: 13",
+          `Sec-WebSocket-Protocol: ${WS_SUBPROTOCOL_V1}, ${WS_SUBPROTOCOL_PK_PREFIX}${dev.credentials.publishableKey}`,
+          "",
+          "",
+        ].join("\r\n"),
+      );
+      expect(legacyProtoWs).toMatch(/^HTTP\/1\.1 101\b/);
+    } finally {
+      await dev.close();
+    }
+  });
+
+  test("Track 4 P1: hello.rpc=true, WS RPC (query/mutation/action + idempotency), live watchQuery pushes, and canonical AppError across HTTP/WS/watchQuery", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "andromedus-ws-rpc-watch-"));
+    try {
+      const fnDir = join(dir, "andromedus");
+      mkdirSync(fnDir, { recursive: true });
+
+      writeFileSync(
+        join(fnDir, "schema.ts"),
+        `import { defineSchema, defineTable } from "andromedus/schema";
+import { v } from "andromedus/values";
+
+export default defineSchema({
+  todos: defineTable({
+    title: v.string(),
+    done: v.boolean(),
+    owner: v.string(),
+  }).index("by_owner", ["owner"]),
+  audit: defineTable({
+    note: v.string(),
+  }),
+});
+`,
+      );
+
+      writeFileSync(
+        join(fnDir, "todos.ts"),
+        `import { v } from "andromedus/values";
+import { AppError } from "andromedus/functions";
+import { action, mutation, query } from "./_generated/server";
+
+export const list = query({
+  args: { owner: v.optional(v.string()) },
+  handler: async (ctx, { owner }) => {
+    if (owner) {
+      return ctx.db.query("todos").withIndex("by_owner", (q) => q.eq("owner", owner)).collect();
+    }
+    return ctx.db.query("todos").collect();
+  },
+});
+
+export const whoami = query({
+  args: {},
+  handler: async (ctx) => {
+    const user = ctx.auth.requireUser();
+    return { id: user.id, name: user.name ?? null };
+  },
+});
+
+export const failWithAppError = query({
+  args: {
+    code: v.string(),
+    msg: v.string(),
+    detailKey: v.optional(v.string()),
+  },
+  handler: async (_ctx, { code, msg, detailKey }) => {
+    throw new AppError(msg, {
+      code: code as any,
+      ...(detailKey ? { data: { detailKey, retries: 2 } } : {}),
+    });
+  },
+});
+
+export const add = mutation({
+  args: { title: v.string(), owner: v.optional(v.string()) },
+  handler: async (ctx, { title, owner }) => {
+    const resolvedOwner = owner ?? ctx.auth.getUser()?.id ?? "anon";
+    const id = await ctx.db.insert("todos", { title, done: false, owner: resolvedOwner });
+    return { id, title, owner: resolvedOwner };
+  },
+});
+
+export const addAudit = mutation({
+  args: { note: v.string() },
+  handler: async (ctx, { note }) => {
+    return ctx.db.insert("audit", { note });
+  },
+});
+
+export const createViaAction = action({
+  args: { title: v.string() },
+  handler: async (ctx, { title }) => {
+    const user = ctx.auth.requireUser();
+    return ctx.runMutation("todos:add" as any, { title: "action:" + title, owner: user.id });
+  },
+});
+`,
+      );
+
+      runCodegen(fnDir);
+
+      const dev = await startLocalDevServer({
+        cwd: dir,
+        port: 0,
+        project: "parity-local",
+        dbPath: ":memory:",
+        tickIntervalMs: 0,
+      });
+
+      const base = `${dev.url}/v1/projects/${dev.project}`;
+      const pubHeaders = {
+        "content-type": "application/json",
+        "x-andromedus-publishable-key": dev.credentials.publishableKey,
+      };
+
+      try {
+        // 1. Verify raw `hello` frame advertises `rpc: true`
+        const rawWs = new WebSocket(
+          `${dev.wsUrl}?publishableKey=${encodeURIComponent(dev.credentials.publishableKey)}`,
+          [WS_SUBPROTOCOL_V1],
+        );
+        const rawFrames: Array<Record<string, unknown>> = [];
+        rawWs.addEventListener("message", (ev) => {
+          rawFrames.push(JSON.parse(String(ev.data)) as Record<string, unknown>);
+        });
+        await waitFor(() => rawFrames.some((f) => f.type === "hello"));
+        const hello = rawFrames.find((f) => f.type === "hello")!;
+        expect(hello.rpc).toBe(true);
+
+        // Raw `query_subscribe` receiving canonical AppError in `query_error` (including details.data)
+        rawWs.send(
+          JSON.stringify({
+            type: "query_subscribe",
+            subId: "err_sub_1",
+            path: "todos:failWithAppError",
+            args: { code: "forbidden", msg: "Workspace locked", detailKey: "ws_123" },
+          }),
+        );
+        await waitFor(() => rawFrames.some((f) => f.type === "query_error" && f.subId === "err_sub_1"));
+        const rawQueryErr = rawFrames.find((f) => f.type === "query_error" && f.subId === "err_sub_1")!;
+        expect(rawQueryErr.code).toBe("forbidden");
+        expect(rawQueryErr.message).toBe("Workspace locked");
+        expect(rawQueryErr.details).toEqual({ data: { detailKey: "ws_123", retries: 2 } });
+
+        // Raw `query_subscribe` for `requireUser()` -> unauthorized
+        rawWs.send(
+          JSON.stringify({
+            type: "query_subscribe",
+            subId: "auth_sub_1",
+            path: "todos:whoami",
+            args: {},
+          }),
+        );
+        await waitFor(() => rawFrames.some((f) => f.type === "query_error" && f.subId === "auth_sub_1"));
+        const authQueryErr = rawFrames.find((f) => f.type === "query_error" && f.subId === "auth_sub_1")!;
+        expect(authQueryErr.code).toBe("unauthorized");
+        rawWs.close(1000);
+
+        // 2. Canonical AppError over HTTP `/fn/query` for all error codes + requireUser() 401
+        const httpErrorMatrix: Array<[string, number]> = [
+          ["unauthorized", 401],
+          ["forbidden", 403],
+          ["not_found", 404],
+          ["conflict", 409],
+          ["invalid", 400],
+          ["limit_exceeded", 429],
+        ];
+        for (const [code, expectedStatus] of httpErrorMatrix) {
+          const res = await fetch(`${base}/fn/query`, {
+            method: "POST",
+            headers: pubHeaders,
+            body: JSON.stringify({
+              path: "todos:failWithAppError",
+              args: { code, msg: `err:${code}`, detailKey: `k_${code}` },
+            }),
+          });
+          expect(res.status).toBe(expectedStatus);
+          const body = (await res.json()) as { error: string; message: string; details?: unknown };
+          expect(body.error).toBe(code);
+          expect(body.message).toBe(`err:${code}`);
+          expect(body.details).toEqual({ data: { detailKey: `k_${code}`, retries: 2 } });
+        }
+
+        const httpUnauth = await fetch(`${base}/fn/query`, {
+          method: "POST",
+          headers: pubHeaders,
+          body: JSON.stringify({ path: "todos:whoami", args: {} }),
+        });
+        expect(httpUnauth.status).toBe(401);
+        expect((await httpUnauth.json()) as { error: string }).toMatchObject({ error: "unauthorized" });
+
+        // 3. Full SDK client over WS RPC (`transport: "ws"`) + `watchQuery` live updates
+        const tokenAda = await createClientToken({
+          secret: dev.credentials.signingSecret,
+          user: { id: "usr_ada", name: "Ada" },
+          expiresInSeconds: 3600,
+        });
+
+        const client = createLiveClient({
+          url: dev.url,
+          project: dev.project,
+          publishableKey: dev.credentials.publishableKey,
+          token: tokenAda,
+          transport: "ws",
+          pingIntervalMs: 0,
+        });
+
+        try {
+          // WS RPC query with auth session
+          const me = await client.query("todos:whoami" as any, {});
+          expect(me).toEqual({ id: "usr_ada", name: "Ada" });
+
+          // Subscribe with watchQuery -> receives initial snapshot immediately
+          const snapshots: Array<Array<{ _id: string; title: string }>> = [];
+          const unwatch = client.watchQuery(
+            "todos:list" as any,
+            { owner: "usr_ada" },
+            (val: any) => {
+              snapshots.push(val);
+            },
+          );
+          await waitFor(() => snapshots.length === 1);
+          expect(snapshots[0]).toEqual([]);
+
+          // WS RPC mutation with idempotencyKey -> creates 1 row AND triggers watchQuery push!
+          const created1 = await client.mutationWithId("op_create_1", "todos:add" as any, {
+            title: "first task",
+          });
+          expect(created1).toMatchObject({ title: "first task", owner: "usr_ada" });
+
+          await waitFor(() => snapshots.length === 2);
+          expect(snapshots[1]!.map((t) => t.title)).toEqual(["first task"]);
+
+          // Replaying same idempotencyKey + same args returns cached receipt without inserting a duplicate!
+          const replay1 = await client.mutationWithId("op_create_1", "todos:add" as any, {
+            title: "first task",
+          });
+          expect(replay1).toEqual(created1);
+          const allAfterReplay = (await client.query("todos:list" as any, { owner: "usr_ada" })) as any[];
+          expect(allAfterReplay).toHaveLength(1);
+
+          // Reusing same idempotencyKey with DIFFERENT args -> 409 conflict
+          try {
+            await client.mutationWithId("op_create_1", "todos:add" as any, { title: "different" });
+            throw new Error("expected conflict");
+          } catch (err) {
+            expect(err).toBeInstanceOf(AndromedusError);
+            expect((err as AndromedusError).code).toBe("conflict");
+            expect((err as AndromedusError).status).toBe(409);
+          }
+
+          // Writing to unrelated table `audit` must NOT push a spurious update to `todos:list` watcher
+          await client.mutation("todos:addAudit" as any, { note: "unrelated" });
+          await new Promise((r) => setTimeout(r, 50));
+          expect(snapshots).toHaveLength(2);
+
+          // WS RPC action calling ctx.runMutation -> triggers watchQuery push!
+          const fromAction = await client.action("todos:createViaAction" as any, { title: "second" });
+          expect(fromAction).toMatchObject({ title: "action:second", owner: "usr_ada" });
+          await waitFor(() => snapshots.length === 3);
+          expect(snapshots[2]!.map((t) => t.title)).toEqual(["first task", "action:second"]);
+
+          // WS RPC AppError preserves code, status, message, and details.data!
+          try {
+            await client.query("todos:failWithAppError" as any, {
+              code: "not_found",
+              msg: "Coupon missing",
+              detailKey: "SAVE20",
+            });
+            throw new Error("expected AppError");
+          } catch (err) {
+            expect(err).toBeInstanceOf(AndromedusError);
+            const ae = err as AndromedusError;
+            expect(ae.code).toBe("not_found");
+            expect(ae.status).toBe(404);
+            expect(ae.message).toBe("Coupon missing");
+            expect(ae.details).toEqual({ data: { detailKey: "SAVE20", retries: 2 } });
+          }
+
+          // Unwatch stops receiving further updates
+          unwatch();
+          await new Promise((r) => setTimeout(r, 30));
+          await client.mutation("todos:add" as any, { title: "after unwatch" });
+          await new Promise((r) => setTimeout(r, 50));
+          expect(snapshots).toHaveLength(3);
+        } finally {
+          client.disconnect();
+        }
+      } finally {
+        await dev.close();
       }
     } finally {
       clearDevStartupCache(join(dir, "andromedus"));

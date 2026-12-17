@@ -11,6 +11,9 @@ export interface SchemaColumnSpec {
   sqlType: SqlColumnType;
   optional: boolean;
   nullable: boolean;
+  kind?: string;
+  refTable?: string;
+  jsonSchema?: Record<string, unknown>;
 }
 
 export interface SchemaIndexSpec {
@@ -62,6 +65,12 @@ export interface SchemaDiffResult {
   warnings: string[];
   destructiveChanges: string[];
   tables: string[];
+  /**
+   * Reconciled schema snapshot matching the actual SQLite table layout after
+   * applying `statements` (e.g. preserving `prevTable.clustered` when an
+   * unsupported in-place WITHOUT ROWID clustering change was skipped).
+   */
+  effectiveSnapshot: SchemaSnapshot;
 }
 
 export type SchemaCompatibilityLevel = "safe" | "requires_backfill" | "breaking";
@@ -138,7 +147,7 @@ const RESERVED_TABLE_WORDS = new Set([
 const SYSTEM_COLUMNS = new Set(["_id", "_creationTime"]);
 const SYSTEM_COLUMNS_LOWER = new Set(["_id", "_creationtime"]);
 
-const INTERNAL_TABLE_PREFIXES_ANYWHERE = ["_live_", "live_queue_", "live_workflow_", "sqlite_", "pragma_"] as const;
+const INTERNAL_TABLE_PREFIXES_ANYWHERE = ["_live_", "_cf_", "live_queue_", "live_workflow_", "sqlite_", "pragma_"] as const;
 
 export function isInternalTableName(name: string): boolean {
   const lower = name.toLowerCase();
@@ -302,6 +311,11 @@ export function normalizeSchemaSnapshot(input: unknown): SchemaSnapshot {
         sqlType: c.sqlType as SqlColumnType,
         optional: c.optional,
         nullable: c.nullable,
+        ...(typeof c.kind === "string" && c.kind.length > 0 ? { kind: c.kind } : {}),
+        ...(typeof c.refTable === "string" && c.refTable.length > 0 ? { refTable: c.refTable } : {}),
+        ...(c.jsonSchema && typeof c.jsonSchema === "object" && !Array.isArray(c.jsonSchema)
+          ? { jsonSchema: c.jsonSchema as Record<string, unknown> }
+          : {}),
       };
       seenCols.set(colLower, colName);
       colsByLower.set(colLower, colSpec);
@@ -1021,6 +1035,7 @@ export function diffAndCompileSqliteSchema(
   const statements: string[] = [];
   const warnings: string[] = [];
   const destructiveChanges: string[] = [];
+  const effectiveTables: SchemaTableSpec[] = [];
 
   const prevTables = new Map<string, SchemaTableSpec>();
   if (prev) {
@@ -1065,20 +1080,25 @@ export function diffAndCompileSqliteSchema(
         const filterDdl = compileFilterIndexDdl(table.name, "vector", vi.name, vi.filterFields);
         if (filterDdl) statements.push(filterDdl);
       }
+      effectiveTables.push(table);
       continue;
     }
 
-    if (!clusteredSpecsMatch(prevTable.clustered, table.clustered)) {
+    const clusteredChanged = !clusteredSpecsMatch(prevTable.clustered, table.clustered);
+    if (clusteredChanged) {
       destructiveChanges.push(
         `Table "${table.name}" changed clustered primary key configuration; existing table layout was preserved (in-place WITHOUT ROWID migration is not supported).`,
       );
     }
+    const effectiveClustered = clusteredChanged ? prevTable.clustered : table.clustered;
 
-    if (prevTable.partitionBy?.toLowerCase() !== table.partitionBy?.toLowerCase()) {
+    const partitionChanged = prevTable.partitionBy?.toLowerCase() !== table.partitionBy?.toLowerCase();
+    if (partitionChanged) {
       destructiveChanges.push(
         `Table "${table.name}" changed partitionBy from ${prevTable.partitionBy ? `"${prevTable.partitionBy}"` : "none"} to ${table.partitionBy ? `"${table.partitionBy}"` : "none"}; in-place repartitioning is not supported.`,
       );
     }
+    const effectivePartitionBy = partitionChanged ? prevTable.partitionBy : table.partitionBy;
 
     const prevCols = new Map<string, SchemaColumnSpec>();
     for (const col of prevTable.columns) {
@@ -1097,6 +1117,7 @@ export function diffAndCompileSqliteSchema(
       }
     }
 
+    const effectiveColumns: SchemaColumnSpec[] = [];
     for (const nextCol of table.columns) {
       const prevCol = prevCols.get(nextCol.name.toLowerCase());
       if (!prevCol) {
@@ -1107,6 +1128,7 @@ export function diffAndCompileSqliteSchema(
             `Added required column "${table.name}.${nextCol.name}" with safe default ${usedDefault} for existing rows.`,
           );
         }
+        effectiveColumns.push(nextCol);
         continue;
       }
 
@@ -1114,6 +1136,7 @@ export function diffAndCompileSqliteSchema(
         destructiveChanges.push(
           `Column "${table.name}.${nextCol.name}" changed type from ${prevCol.sqlType} to ${nextCol.sqlType}; in-place column type migration is not supported.`,
         );
+        effectiveColumns.push({ ...nextCol, sqlType: prevCol.sqlType });
         continue;
       }
 
@@ -1128,6 +1151,7 @@ export function diffAndCompileSqliteSchema(
           `Column "${table.name}.${nextCol.name}" changed from required to optional/nullable; existing SQLite NOT NULL constraint remains in place without a table rebuild.`,
         );
       }
+      effectiveColumns.push(nextCol);
     }
 
     const prevIndexes = new Map<string, SchemaIndexSpec>();
@@ -1147,30 +1171,43 @@ export function diffAndCompileSqliteSchema(
       }
     }
 
-    const existingPkFields = prevTable.clustered ? getClusteredPrimaryKeyFields(prevTable.clustered) : null;
+    const existingPkFields = effectiveClustered ? getClusteredPrimaryKeyFields(effectiveClustered) : null;
+    const effectiveIndexes: SchemaIndexSpec[] = [];
 
     for (const nextIdx of table.indexes) {
       const prevIdx = prevIndexes.get(nextIdx.name.toLowerCase());
       if (!prevIdx) {
         if (existingPkFields && isIndexRedundantWithClusteredPk(nextIdx, existingPkFields)) {
+          effectiveIndexes.push(nextIdx);
           continue;
         }
         statements.push(compileIndexDdl(table.name, nextIdx));
+        effectiveIndexes.push(nextIdx);
       } else if (!indexesMatch(prevIdx, nextIdx)) {
         destructiveChanges.push(
           `Index "${table.name}.${nextIdx.name}" definition changed; existing index was preserved (in-place index modification is not supported).`,
         );
+        effectiveIndexes.push(prevIdx);
+      } else {
+        effectiveIndexes.push(nextIdx);
       }
     }
 
-    // Search index filter indexes
-    const prevSearch = new Map<string, SchemaSearchIndexSpec>();
-    for (const si of prevTable.searchIndexes ?? []) prevSearch.set(si.name.toLowerCase(), si);
-    for (const nextSi of table.searchIndexes ?? []) {
-      const prevSi = prevSearch.get(nextSi.name.toLowerCase());
-      if (!prevSi || !stringListsMatch(prevSi.filterFields, nextSi.filterFields)) {
-        const filterDdl = compileFilterIndexDdl(table.name, "search", nextSi.name, nextSi.filterFields);
-        if (filterDdl) statements.push(filterDdl);
+    // Search index filter indexes (skip if table remained clustered WITHOUT ROWID)
+    const effectiveSearchIndexes = effectiveClustered ? prevTable.searchIndexes : table.searchIndexes;
+    if (effectiveClustered && table.searchIndexes && table.searchIndexes.length > 0) {
+      warnings.push(
+        `Table "${table.name}" preserved WITHOUT ROWID clustered layout; declared searchIndexes were skipped (FTS5 requires rowid).`,
+      );
+    } else {
+      const prevSearch = new Map<string, SchemaSearchIndexSpec>();
+      for (const si of prevTable.searchIndexes ?? []) prevSearch.set(si.name.toLowerCase(), si);
+      for (const nextSi of table.searchIndexes ?? []) {
+        const prevSi = prevSearch.get(nextSi.name.toLowerCase());
+        if (!prevSi || !stringListsMatch(prevSi.filterFields, nextSi.filterFields)) {
+          const filterDdl = compileFilterIndexDdl(table.name, "search", nextSi.name, nextSi.filterFields);
+          if (filterDdl) statements.push(filterDdl);
+        }
       }
     }
 
@@ -1184,6 +1221,16 @@ export function diffAndCompileSqliteSchema(
         if (filterDdl) statements.push(filterDdl);
       }
     }
+
+    effectiveTables.push({
+      name: table.name,
+      columns: effectiveColumns,
+      indexes: effectiveIndexes,
+      ...(effectiveSearchIndexes ? { searchIndexes: effectiveSearchIndexes } : {}),
+      ...(table.vectorIndexes ? { vectorIndexes: table.vectorIndexes } : {}),
+      ...(effectiveClustered ? { clustered: effectiveClustered } : {}),
+      ...(effectivePartitionBy !== undefined ? { partitionBy: effectivePartitionBy } : {}),
+    });
   }
 
   return {
@@ -1191,6 +1238,10 @@ export function diffAndCompileSqliteSchema(
     warnings,
     destructiveChanges,
     tables: next.tables.map((t) => t.name),
+    effectiveSnapshot: {
+      version: next.version,
+      tables: effectiveTables,
+    },
   };
 }
 
@@ -1561,6 +1612,7 @@ const CLAUSE_STOP_WORDS = new Set([
   "LEFT",
   "RIGHT",
   "FULL",
+  "OUTER",
   "CROSS",
   "NATURAL",
   "ON",
@@ -1578,7 +1630,33 @@ const CLAUSE_STOP_WORDS = new Set([
   "RETURNING",
   "WINDOW",
   "INDEXED",
+  "BY",
   "NOT",
+]);
+
+const JOIN_MODIFIER_WORDS = new Set(["NATURAL", "LEFT", "RIGHT", "FULL", "OUTER", "INNER", "CROSS"]);
+const ON_STOP_WORDS = new Set([
+  "WHERE",
+  "JOIN",
+  "INNER",
+  "LEFT",
+  "RIGHT",
+  "FULL",
+  "OUTER",
+  "CROSS",
+  "NATURAL",
+  "GROUP",
+  "ORDER",
+  "HAVING",
+  "LIMIT",
+  "OFFSET",
+  "UNION",
+  "INTERSECT",
+  "EXCEPT",
+  "SET",
+  "VALUES",
+  "RETURNING",
+  "WINDOW",
 ]);
 
 function isNameToken(tok: SqlToken | undefined): tok is SqlToken {
@@ -1589,10 +1667,20 @@ function upperWord(tok: SqlToken | undefined): string {
   return tok && tok.type === "word" ? tok.value.toUpperCase() : "";
 }
 
-function collectCteNames(tokens: SqlToken[]): { cteNames: Set<string>; mainKeywordIndex: number } {
+interface CteDefinitionRange {
+  nameLower: string;
+  bodyEnd: number;
+}
+
+function collectCteNames(tokens: SqlToken[]): {
+  cteNames: Set<string>;
+  ctes: CteDefinitionRange[];
+  mainKeywordIndex: number;
+} {
   const cteNames = new Set<string>();
+  const ctes: CteDefinitionRange[] = [];
   if (upperWord(tokens[0]) !== "WITH") {
-    return { cteNames, mainKeywordIndex: 0 };
+    return { cteNames, ctes, mainKeywordIndex: 0 };
   }
 
   let i = 1;
@@ -1603,7 +1691,8 @@ function collectCteNames(tokens: SqlToken[]): { cteNames: Set<string>; mainKeywo
   while (i < tokens.length) {
     const nameTok = tokens[i];
     if (!isNameToken(nameTok)) break;
-    cteNames.add(nameTok.value.toLowerCase());
+    const nameLower = nameTok.value.toLowerCase();
+    cteNames.add(nameLower);
     i += 1;
 
     // Optional column list: cte(a, b)
@@ -1635,6 +1724,9 @@ function collectCteNames(tokens: SqlToken[]): { cteNames: Set<string>; mainKeywo
       }
     }
 
+    // In non-recursive SQLite WITH queries, a CTE is only in scope AFTER its own body closes.
+    ctes.push({ nameLower, bodyEnd: i });
+
     if (tokens[i]?.type === "punct" && tokens[i]!.value === ",") {
       i += 1;
       continue;
@@ -1642,7 +1734,7 @@ function collectCteNames(tokens: SqlToken[]): { cteNames: Set<string>; mainKeywo
     break;
   }
 
-  return { cteNames, mainKeywordIndex: i };
+  return { cteNames, ctes, mainKeywordIndex: i };
 }
 
 interface ExtractedTablesInfo {
@@ -1655,7 +1747,7 @@ interface ExtractedTablesInfo {
 }
 
 function analyzeTableReferences(tokens: SqlToken[]): ExtractedTablesInfo {
-  const { cteNames } = collectCteNames(tokens);
+  const { ctes } = collectCteNames(tokens);
   const referenced: string[] = [];
   const referencedSeen = new Set<string>();
   const readTables: string[] = [];
@@ -1666,9 +1758,21 @@ function analyzeTableReferences(tokens: SqlToken[]): ExtractedTablesInfo {
   const forbiddenFunctionRefs: string[] = [];
   let tableSourceCount = 0;
 
-  const addRef = (name: string, isWrite: boolean, isSchemaQualified = false) => {
+  const isVisibleCte = (lower: string, tokenIdx: number): boolean => {
+    // Never let a CTE shadow an internal/reserved table name.
+    if (isInternalTableName(lower)) return false;
+    for (let c = 0; c < ctes.length; c++) {
+      const cte = ctes[c]!;
+      if (cte.nameLower === lower && tokenIdx >= cte.bodyEnd) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const addRef = (name: string, isWrite: boolean, isSchemaQualified = false, tokenIdx = 0) => {
     const lower = name.toLowerCase();
-    if (!isWrite && !isSchemaQualified && cteNames.has(lower)) return;
+    if (!isWrite && !isSchemaQualified && isVisibleCte(lower, tokenIdx)) return;
     if (!referencedSeen.has(lower)) {
       referencedSeen.add(lower);
       referenced.push(name);
@@ -1700,51 +1804,63 @@ function analyzeTableReferences(tokens: SqlToken[]): ExtractedTablesInfo {
   };
 
   const skipOptionalAlias = (idx: number, limit: number): number => {
-    const cursor = idx;
+    let cursor = idx;
     if (cursor >= limit) return cursor;
     if (upperWord(tokens[cursor]) === "AS" && cursor + 1 < limit && isNameToken(tokens[cursor + 1])) {
-      return cursor + 2;
-    }
-    const next = tokens[cursor];
-    if (next && next.type === "ident") {
-      return cursor + 1;
-    }
-    if (next && next.type === "word" && !CLAUSE_STOP_WORDS.has(next.value.toUpperCase())) {
-      return cursor + 1;
+      cursor += 2;
+    } else {
+      const next = tokens[cursor];
+      if (next && next.type === "ident") {
+        cursor += 1;
+      } else if (next && next.type === "word" && !CLAUSE_STOP_WORDS.has(next.value.toUpperCase())) {
+        cursor += 1;
+      }
     }
     return cursor;
   };
 
+  const skipIndexHint = (idx: number, limit: number): number => {
+    if (idx >= limit) return idx;
+    const w0 = upperWord(tokens[idx]);
+    if (w0 === "NOT" && idx + 1 < limit && upperWord(tokens[idx + 1]) === "INDEXED") {
+      return idx + 2;
+    }
+    if (
+      w0 === "INDEXED" &&
+      idx + 2 < limit &&
+      upperWord(tokens[idx + 1]) === "BY" &&
+      isNameToken(tokens[idx + 2])
+    ) {
+      return idx + 3;
+    }
+    return idx;
+  };
+
+  const skipAliasAndIndexHint = (idx: number, limit: number): number => {
+    let cursor = skipOptionalAlias(idx, limit);
+    cursor = skipIndexHint(cursor, limit);
+    return cursor;
+  };
+
+  const consumeJoinOperator = (idx: number, limit: number): number => {
+    let cursor = idx;
+    while (cursor < limit && JOIN_MODIFIER_WORDS.has(upperWord(tokens[cursor]))) {
+      cursor += 1;
+    }
+    if (cursor < limit && upperWord(tokens[cursor]) === "JOIN") {
+      return cursor + 1;
+    }
+    return idx;
+  };
+
   /**
-   * Parses `[schema.]table`, subquery `(...)`, or table-valued function `fn(...)` starting at `idx`.
-   * Returns next index after the table source.
+   * Parses a single write target (`[schema.]table`) starting at `idx`.
    */
-  const readTableTarget = (idx: number, limit: number, isWrite: boolean): number => {
+  const readWriteTarget = (idx: number, limit: number): number => {
     if (idx >= limit) return idx;
     const tok = tokens[idx];
-    if (!tok) return idx;
-
-    // Subquery in FROM/JOIN: scan inside balanced parens and advance past ')'
-    if (!isWrite && tok.type === "punct" && tok.value === "(") {
-      const closeIdx = findMatchingCloseParen(idx, limit);
-      scanRange(idx + 1, closeIdx);
-      return closeIdx < limit ? closeIdx + 1 : limit;
-    }
     if (!isNameToken(tok)) return idx;
 
-    // Table-valued function in FROM/JOIN (e.g. json_each(...) or pragma_table_info(...)).
-    // Note: In write contexts like `INSERT INTO todos (col1, col2)`, `(` is a column list!
-    if (!isWrite && idx + 1 < limit && tokens[idx + 1]?.type === "punct" && tokens[idx + 1]!.value === "(") {
-      const fnLower = tok.value.toLowerCase();
-      if (fnLower.startsWith("pragma_") || fnLower.startsWith("sqlite_")) {
-        forbiddenFunctionRefs.push(tok.value);
-      }
-      const closeIdx = findMatchingCloseParen(idx + 1, limit);
-      scanRange(idx + 2, closeIdx);
-      return closeIdx < limit ? closeIdx + 1 : limit;
-    }
-
-    // Schema-qualified: schema.table
     if (
       idx + 2 < limit &&
       tokens[idx + 1]?.type === "punct" &&
@@ -1756,12 +1872,146 @@ function analyzeTableReferences(tokens: SqlToken[]): ExtractedTablesInfo {
       if (schemaName.toLowerCase() !== "main") {
         forbiddenSchemaRefs.push(`${schemaName}.${tableName}`);
       }
-      addRef(tableName, isWrite, true);
+      addRef(tableName, true, true, idx + 2);
       return idx + 3;
     }
 
-    addRef(tok.value, isWrite, false);
+    addRef(tok.value, true, false, idx);
     return idx + 1;
+  };
+
+  /**
+   * Parses a SQLite `table-or-subquery` starting at `idx` (handling arbitrarily
+   * nested parenthesized table expressions `(t)`, `((t))`, `(a, b)`, `(a JOIN b)`,
+   * subqueries `(SELECT ...)`, `[schema.]fn(...)`, and `[schema.]table`).
+   */
+  const readTableSource = (idx: number, limit: number, isWrite: boolean): number => {
+    if (idx >= limit) return idx;
+    const tok = tokens[idx];
+    if (!tok) return idx;
+
+    if (!isWrite && tok.type === "punct" && tok.value === "(") {
+      const closeIdx = findMatchingCloseParen(idx, limit);
+      const innerStart = idx + 1;
+      const firstInnerWord = upperWord(tokens[innerStart]);
+      if (firstInnerWord === "SELECT" || firstInnerWord === "WITH" || firstInnerWord === "VALUES") {
+        // Subquery in FROM/JOIN
+        scanRange(innerStart, closeIdx);
+        tableSourceCount += 1;
+      } else {
+        // Parenthesized table-or-subquery / join-clause: e.g. `FROM (todos)`, `FROM ((todos))`,
+        // `FROM (todos a, todos b)`, `FROM (todos a JOIN todos b ON ...)`, `FROM ((SELECT 1) s)`.
+        const consumed = parseTableSourceList(innerStart, closeIdx, false);
+        if (consumed < closeIdx) {
+          // Defense-in-depth: scan any trailing tokens inside parens
+          scanRange(consumed, closeIdx);
+        }
+      }
+      return closeIdx < limit ? closeIdx + 1 : limit;
+    }
+
+    if (isWrite) {
+      return readWriteTarget(idx, limit);
+    }
+
+    if (!isNameToken(tok)) return idx;
+
+    // Schema-qualified: `schema.table` or `schema.fn(...)`
+    if (
+      idx + 2 < limit &&
+      tokens[idx + 1]?.type === "punct" &&
+      tokens[idx + 1]!.value === "." &&
+      isNameToken(tokens[idx + 2])
+    ) {
+      const schemaName = tok.value;
+      const targetName = tokens[idx + 2]!.value;
+      if (schemaName.toLowerCase() !== "main") {
+        forbiddenSchemaRefs.push(`${schemaName}.${targetName}`);
+      }
+      if (idx + 3 < limit && tokens[idx + 3]?.type === "punct" && tokens[idx + 3]!.value === "(") {
+        const fnLower = targetName.toLowerCase();
+        if (fnLower.startsWith("pragma_") || fnLower.startsWith("sqlite_") || fnLower.startsWith("_")) {
+          forbiddenFunctionRefs.push(`${schemaName}.${targetName}`);
+        }
+        addRef(targetName, false, true, idx + 2);
+        const closeIdx = findMatchingCloseParen(idx + 3, limit);
+        scanRange(idx + 4, closeIdx);
+        tableSourceCount += 1;
+        return closeIdx < limit ? closeIdx + 1 : limit;
+      }
+      addRef(targetName, false, true, idx + 2);
+      tableSourceCount += 1;
+      return idx + 3;
+    }
+
+    // Table-valued function: `fn(...)` (e.g. `json_each(...)` or `pragma_table_info(...)`)
+    if (idx + 1 < limit && tokens[idx + 1]?.type === "punct" && tokens[idx + 1]!.value === "(") {
+      const fnLower = tok.value.toLowerCase();
+      if (fnLower.startsWith("pragma_") || fnLower.startsWith("sqlite_") || fnLower.startsWith("_")) {
+        forbiddenFunctionRefs.push(tok.value);
+      }
+      const closeIdx = findMatchingCloseParen(idx + 1, limit);
+      scanRange(idx + 2, closeIdx);
+      tableSourceCount += 1;
+      return closeIdx < limit ? closeIdx + 1 : limit;
+    }
+
+    addRef(tok.value, false, false, idx);
+    tableSourceCount += 1;
+    return idx + 1;
+  };
+
+  /**
+   * Parses a full FROM/JOIN table-source list including aliases, `INDEXED BY` / `NOT INDEXED`,
+   * comma-joins, explicit JOINs, and `ON` / `USING` join constraints.
+   */
+  const parseTableSourceList = (startIdx: number, limit: number, isWrite: boolean): number => {
+    let cursor = startIdx;
+    while (cursor < limit) {
+      const nextCursor = readTableSource(cursor, limit, isWrite);
+      if (nextCursor === cursor) break;
+      cursor = skipAliasAndIndexHint(nextCursor, limit);
+      if (isWrite) break;
+
+      // Consume any join constraints (`ON <expr>` or `USING (...)`)
+      while (cursor < limit) {
+        const w = upperWord(tokens[cursor]);
+        if (w === "USING" && cursor + 1 < limit && tokens[cursor + 1]?.type === "punct" && tokens[cursor + 1]!.value === "(") {
+          const closeIdx = findMatchingCloseParen(cursor + 1, limit);
+          cursor = closeIdx < limit ? closeIdx + 1 : limit;
+          continue;
+        }
+        if (w === "ON") {
+          cursor += 1;
+          while (cursor < limit) {
+            const ct = tokens[cursor]!;
+            if (ct.type === "punct" && ct.value === "(") {
+              const closeIdx = findMatchingCloseParen(cursor, limit);
+              scanRange(cursor + 1, closeIdx);
+              cursor = closeIdx < limit ? closeIdx + 1 : limit;
+              continue;
+            }
+            if (ct.type === "punct" && ct.value === ",") break;
+            if (ct.type === "word" && ON_STOP_WORDS.has(ct.value.toUpperCase())) break;
+            cursor += 1;
+          }
+          continue;
+        }
+        break;
+      }
+
+      if (cursor < limit && tokens[cursor]?.type === "punct" && tokens[cursor]!.value === ",") {
+        cursor += 1;
+        continue;
+      }
+      const afterJoin = consumeJoinOperator(cursor, limit);
+      if (afterJoin > cursor) {
+        cursor = afterJoin;
+        continue;
+      }
+      break;
+    }
+    return cursor;
   };
 
   const scanRange = (startIdx: number, endIdx: number): void => {
@@ -1789,29 +2039,15 @@ function analyzeTableReferences(tokens: SqlToken[]): ExtractedTablesInfo {
           continue;
         }
         const isDeleteFrom = i > startIdx && upperWord(tokens[i - 1]) === "DELETE";
-        let cursor = i + 1;
-        while (cursor < endIdx) {
-          const nextCursor = readTableTarget(cursor, endIdx, isDeleteFrom);
-          if (nextCursor === cursor) break;
-          if (!isDeleteFrom) {
-            tableSourceCount += 1;
-          }
-          cursor = skipOptionalAlias(nextCursor, endIdx);
-          if (cursor < endIdx && tokens[cursor]?.type === "punct" && tokens[cursor]!.value === ",") {
-            cursor += 1;
-            continue;
-          }
-          break;
-        }
+        const cursor = parseTableSourceList(i + 1, endIdx, isDeleteFrom);
         i = Math.max(i, cursor - 1);
         continue;
       }
 
       if (upper === "JOIN") {
-        const nextCursor = readTableTarget(i + 1, endIdx, false);
-        if (nextCursor > i + 1) {
-          tableSourceCount += 1;
-          i = nextCursor - 1;
+        const cursor = parseTableSourceList(i + 1, endIdx, false);
+        if (cursor > i + 1) {
+          i = cursor - 1;
         }
         continue;
       }
@@ -1825,7 +2061,7 @@ function analyzeTableReferences(tokens: SqlToken[]): ExtractedTablesInfo {
           prev1 === "REPLACE" ||
           (CONFLICT_MODIFIERS.has(prev1) && i - 2 >= startIdx && upperWord(tokens[i - 2]) === "OR" && prev3 === "INSERT");
         if (isInsertInto) {
-          const nextCursor = readTableTarget(i + 1, endIdx, true);
+          const nextCursor = readWriteTarget(i + 1, endIdx);
           if (nextCursor > i + 1) {
             i = nextCursor - 1;
           }
@@ -1847,9 +2083,9 @@ function analyzeTableReferences(tokens: SqlToken[]): ExtractedTablesInfo {
         ) {
           cursor += 2;
         }
-        const nextCursor = readTableTarget(cursor, endIdx, true);
+        const nextCursor = readWriteTarget(cursor, endIdx);
         if (nextCursor > cursor) {
-          i = nextCursor - 1;
+          i = skipAliasAndIndexHint(nextCursor, endIdx) - 1;
         }
         continue;
       }
@@ -1873,7 +2109,11 @@ export function extractMutatedTables(sql: string): string[] {
   return analyzeTableReferences(tokens).mutated;
 }
 
-export function validateUserSqlQuery(sql: string, mode: SqlValidationMode): ValidatedSqlQuery {
+export function validateUserSqlQuery(
+  sql: string,
+  mode: SqlValidationMode,
+  allowedTables?: ReadonlySet<string> | readonly string[],
+): ValidatedSqlQuery {
   if (typeof sql !== "string") {
     throw new LiveError("invalid", "SQL query must be a string.");
   }
@@ -2159,11 +2399,23 @@ export function validateUserSqlQuery(sql: string, mode: SqlValidationMode): Vali
     );
   }
 
+  const allowedLower =
+    allowedTables !== undefined
+      ? new Set(Array.from(allowedTables, (t) => t.toLowerCase()))
+      : null;
+
   for (const table of analysis.referenced) {
     if (isInternalTableName(table)) {
       throw new LiveError(
         "forbidden",
         `Access to internal or reserved table ${JSON.stringify(table)} is not allowed.`,
+        403,
+      );
+    }
+    if (allowedLower !== null && !allowedLower.has(table.toLowerCase())) {
+      throw new LiveError(
+        "forbidden",
+        `Access to non-schema table ${JSON.stringify(table)} is not allowed.`,
         403,
       );
     }

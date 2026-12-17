@@ -6,11 +6,13 @@ import { join } from "node:path";
 import { runCodegen, scaffoldBackendProject } from "./codegen.js";
 import {
   createBackendRuntime,
+  normalizeFunctionError,
   type BackendLiveBridge,
   type BackendReloadInfo,
 } from "./dev-functions.js";
 import {
   createDevStorage,
+  isReadOnlyAppSql,
   suppressNodeSqliteExperimentalWarning,
   type DevStorage,
 } from "./dev-storage.js";
@@ -22,6 +24,7 @@ import {
   type RowDiffPayload,
 } from "./reactivity.js";
 import {
+  AppError,
   createFilterBuilder,
   createIndexRangeBuilder,
   cronJobs,
@@ -1761,6 +1764,244 @@ describe("Phase 4: Search, Vector Search, Storage, Schema History, Snapshots & E
       } else {
         proc[sym] = prevFlag;
       }
+    }
+  });
+});
+
+describe("Track 4 Hardening: SQL sandbox bypasses, native SQLite aggregate(), and AppError", () => {
+  test("blocks quoted-identifier apostrophe bypasses, parenthesized table lists, INDEXED BY, schema-qualified refs, and FTS shadow tables", async () => {
+    const storage = await createDevStorage({ dbPath: ":memory:", backend: "sqlite" });
+    try {
+      const schema = defineSchema({
+        todos: defineTable({
+          title: v.string(),
+          done: v.boolean(),
+        })
+          .index("by_done", ["done"])
+          .searchIndex("search_title", { searchField: "title" }),
+      });
+      storage.appApplySchema(schema.toSnapshot());
+      storage.appInsert("todos", { title: "ship security fix", done: false });
+
+      // 1. Quoted identifiers containing apostrophes MUST NOT toggle literal mode
+      const quotedIdentifierBypasses = [
+        `SELECT "foo'bar", * FROM dev_kv WHERE 'x' = "a'b"`,
+        `SELECT "a'b" FROM dev_kv -- '`,
+        `SELECT "x' FROM todos WHERE '1'='1" FROM dev_kv`,
+        `SELECT \`foo'bar\` FROM dev_kv WHERE 'x' = \`a'b\``,
+        `SELECT \`a'b\` FROM sqlite_master`,
+        `SELECT [foo'bar] FROM dev_kv`,
+        `SELECT [a'b] FROM sqlite_schema`,
+        `SELECT "foo""'bar" FROM dev_kv`,
+        `SELECT "a'b" FROM todos; DROP TABLE todos`,
+      ];
+      for (const sql of quotedIdentifierBypasses) {
+        expect(() => storage.appSqlQuery(sql)).toThrow(AndromedusError);
+      }
+
+      // 2. Parenthesized table lists, INDEXED BY / NOT INDEXED, schema-qualified refs, FTS shadow tables
+      const advancedBypasses = [
+        `SELECT * FROM (dev_kv)`,
+        `SELECT * FROM ((sqlite_master))`,
+        `SELECT * FROM (todos, dev_kv)`,
+        `SELECT * FROM (todos JOIN dev_kv ON 1=1)`,
+        `SELECT * FROM todos NOT INDEXED, dev_kv`,
+        `SELECT * FROM todos INDEXED BY idx_todos_by_done, sqlite_master`,
+        `SELECT * FROM temp.sqlite_master`,
+        `SELECT * FROM temp.todos`,
+        `SELECT * FROM "temp"."todos"`,
+        `SELECT * FROM main.dev_kv`,
+        `SELECT * FROM main."dev_kv"`,
+        `SELECT * FROM main.sqlite_master`,
+        `SELECT * FROM fts_todos_search_title`,
+        `SELECT * FROM fts_todos_search_title_data`,
+        `SELECT * FROM todos_fts_content`,
+        `SELECT * FROM todos_fts_idx`,
+        `SELECT * FROM pragma_table_info('todos')`,
+        `SELECT sqlite_version()`,
+        `SELECT load_extension('evil')`,
+        `SELECT 'unterminated`,
+        `SELECT "unterminated FROM todos`,
+        `SELECT [unterminated FROM todos`,
+        `SELECT /* unterminated */ * FROM dev_kv`,
+        `SELECT /* unterminated`,
+      ];
+      for (const sql of advancedBypasses) {
+        expect(() => storage.appSqlQuery(sql)).toThrow(AndromedusError);
+      }
+
+      // 3. Valid queries with parenthesized table, NOT INDEXED, main.todos, and string literal containing keywords
+      const validParen = storage.appSqlQuery("SELECT title FROM (todos)");
+      expect(validParen.tables).toEqual(["todos"]);
+      expect(validParen.rows).toHaveLength(1);
+
+      const validNotIndexed = storage.appSqlQuery("SELECT title FROM todos NOT INDEXED");
+      expect(validNotIndexed.tables).toEqual(["todos"]);
+      expect(validNotIndexed.rows).toHaveLength(1);
+
+      const validMain = storage.appSqlQuery("SELECT title FROM main.todos");
+      expect(validMain.tables).toEqual(["todos"]);
+      expect(validMain.rows).toHaveLength(1);
+
+      // String literal containing 'DELETE' must not confuse read-only SQL classification
+      expect(isReadOnlyAppSql("WITH t AS (SELECT 'DELETE' AS verb) SELECT * FROM t")).toBe(true);
+      expect(isReadOnlyAppSql(`SELECT "DELETE'ME" FROM todos`)).toBe(true);
+      expect(isReadOnlyAppSql("WITH t AS (SELECT 1) DELETE FROM todos")).toBe(false);
+    } finally {
+      storage.close();
+    }
+  });
+
+  test("pushes aggregate() to native SQLite with exact empty-table, null, index, where, and filter parity across SQLite and JSON", async () => {
+    const schema = defineSchema({
+      orders: defineTable({
+        room: v.string(),
+        amount: v.optional(v.number()),
+        label: v.string(),
+      }).index("by_room", ["room"]),
+    });
+
+    for (const backend of ["sqlite", "json"] as const) {
+      const dir = mkdtempSync(join(tmpdir(), `andromedus-agg-${backend}-`));
+      const storage = await createDevStorage({
+        dbPath: backend === "sqlite" ? ":memory:" : join(dir, "state.json"),
+        backend,
+      });
+      const mock = createMockLiveBridge();
+      const rt = createBackendRuntime({
+        cwd: dir,
+        functionsDir: join(dir, "andromedus"),
+        storage,
+        liveBridge: mock.bridge,
+      });
+
+      const aggByRoom = query({
+        args: { room: v.string(), minAmount: v.optional(v.number()) },
+        handler: async (ctx, { room, minAmount }) => {
+          let q = ctx.db.query("orders").withIndex("by_room", (idx) => idx.eq("room", room));
+          if (minAmount !== undefined) {
+            q = q.filter((f) => f.gte(f.field("amount"), minAmount));
+          }
+          return q.aggregate({
+            count: true,
+            sum: "amount",
+            avg: "amount",
+            min: "amount",
+            max: "label",
+          });
+        },
+      });
+
+      const aggBadCol = query({
+        args: {},
+        handler: async (ctx) =>
+          ctx.db.query("orders").aggregate({ sum: "label" as any }),
+      });
+
+      const aggMissingCol = query({
+        args: {},
+        handler: async (ctx) =>
+          ctx.db.query("orders").aggregate({ sum: "nonexistent; DROP TABLE orders" as any }),
+      });
+
+      rt.registerModulesInMemory({
+        schema,
+        modules: {
+          orders: { aggByRoom, aggBadCol, aggMissingCol },
+        },
+      });
+
+      try {
+        // 1. Empty table -> count: 0, sum/avg/min/max: null
+        const emptyRes = await rt.runQuery("orders:aggByRoom", { room: "A" });
+        expect(emptyRes.value).toEqual({ count: 0, sum: null, avg: null, min: null, max: null });
+        expect(emptyRes.tables).toEqual(["orders"]);
+
+        // 2. Rows with NULL optional numeric column -> count reflects all rows, numeric ops null
+        storage.appInsert("orders", { room: "NULLS", label: "alpha" });
+        storage.appInsert("orders", { room: "NULLS", label: "zeta" });
+        const nullRes = await rt.runQuery("orders:aggByRoom", { room: "NULLS" });
+        expect(nullRes.value).toEqual({ count: 2, sum: null, avg: null, min: null, max: "zeta" });
+
+        // 3. Populated rows with index + where + filter
+        storage.appInsert("orders", { room: "A", amount: 10, label: "alpha" });
+        storage.appInsert("orders", { room: "A", amount: 20, label: "beta" });
+        storage.appInsert("orders", { room: "A", amount: 30, label: "gamma" });
+        storage.appInsert("orders", { room: "B", amount: 100, label: "omega" });
+
+        const roomARes = await rt.runQuery("orders:aggByRoom", { room: "A" });
+        expect(roomARes.value).toEqual({ count: 3, sum: 60, avg: 20, min: 10, max: "gamma" });
+
+        const filteredRes = await rt.runQuery("orders:aggByRoom", { room: "A", minAmount: 20 });
+        expect(filteredRes.value).toEqual({ count: 2, sum: 50, avg: 25, min: 20, max: "gamma" });
+
+        // 4. Rejects non-numeric sum() and unknown / injection column names
+        await expect(rt.runQuery("orders:aggBadCol", {})).rejects.toThrow(AndromedusError);
+        await expect(rt.runQuery("orders:aggMissingCol", {})).rejects.toThrow(AndromedusError);
+      } finally {
+        rt.close();
+        storage.close();
+        rmSync(dir, { recursive: true, force: true });
+      }
+    }
+  });
+
+  test("normalizeFunctionError serializes AppError codes, statuses, and details.data canonically", () => {
+    const cases: Array<[AppError, number, AndromedusError["code"]]> = [
+      [new AppError("Login required", { code: "unauthorized", data: { step: "mfa" } }), 401, "unauthorized"],
+      [new AppError("Admins only", { code: "forbidden", data: { role: "guest" } }), 403, "forbidden"],
+      [new AppError("Missing item", { code: "not_found", data: { id: "x1" } }), 404, "not_found"],
+      [new AppError("Already exists", { code: "conflict", data: { slug: "dup" } }), 409, "conflict"],
+      [new AppError("Bad input", { code: "invalid", data: { field: "email" } }), 400, "invalid"],
+      [new AppError("Slow down", { code: "limit_exceeded", data: { retryAfter: 30 } }), 429, "limit_exceeded"],
+    ];
+
+    for (const [err, expectedStatus, expectedCode] of cases) {
+      const norm = normalizeFunctionError(err);
+      expect(norm.status).toBe(expectedStatus);
+      expect(norm.code).toBe(expectedCode);
+      expect(norm.message).toBe(err.message);
+      expect(norm.details).toEqual({ data: err.data });
+    }
+
+    // Plain Error still maps to 500 internal without details
+    const plain = normalizeFunctionError(new Error("boom"));
+    expect(plain).toEqual({ code: "internal", status: 500, message: "boom" });
+  });
+
+  test("SQL sandbox blocks self-referential INSERT/REPLACE ... SELECT self-doubling mutations", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "andromedus-self-double-"));
+    const storage = await createDevStorage({ dbPath: ":memory:", backend: "sqlite" });
+    try {
+      const schema = defineSchema({
+        todos: defineTable({ title: v.string() }),
+      });
+      storage.appApplySchema(schema.toSnapshot());
+      storage.appInsert("todos", { title: "one" });
+
+      const selfDoublingQueries = [
+        `INSERT INTO todos (_id, _creationTime, title) SELECT _id || '_2', _creationTime, title FROM todos`,
+        `INSERT INTO todos (_id, _creationTime, title) SELECT _id || '_2', _creationTime, title FROM (todos)`,
+        `REPLACE INTO todos (_id, _creationTime, title) SELECT _id || '_2', _creationTime, title FROM (todos)`,
+        `WITH x AS (SELECT * FROM (todos)) INSERT INTO todos (_id, _creationTime, title) SELECT _id || '_2', _creationTime, title FROM x`,
+        `WITH todos AS (SELECT * FROM todos) INSERT INTO todos (_id, _creationTime, title) SELECT _id || '_2', _creationTime, title FROM todos`,
+      ];
+
+      for (const sql of selfDoublingQueries) {
+        let threw: unknown = null;
+        try {
+          storage.appSqlMutate(sql, []);
+        } catch (err) {
+          threw = err;
+        }
+        expect(threw).toBeInstanceOf(AndromedusError);
+        expect((threw as AndromedusError).code).toBe("forbidden");
+        expect((threw as AndromedusError).status).toBe(403);
+      }
+      expect(storage.appSqlQuery(`SELECT COUNT(*) AS c FROM todos`, []).rows[0]?.c).toBe(1);
+    } finally {
+      storage.close();
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });

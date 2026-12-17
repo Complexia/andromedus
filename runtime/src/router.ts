@@ -20,6 +20,7 @@ import {
   validateProjectId,
 } from "./sharding";
 import {
+  INTERNAL_BASE_URL_HEADER,
   INTERNAL_CONTEXT_HEADER,
   INTERNAL_SECRET_AUTHED_HEADER,
   INTERNAL_SUBPROTOCOL_HEADER,
@@ -202,7 +203,7 @@ type HubRpcStub = DurableObjectStub & {
   syncDeploymentRpc?: (
     context: ReturnType<typeof buildRuntimeContext>,
     payload: ExportedDeployment,
-  ) => Promise<{ ok: true; synced: boolean; release: string }>;
+  ) => Promise<{ ok: true; synced: boolean; release: string; deploymentEpoch?: number; stale?: boolean }>;
 };
 
 const EDGE_CACHE_MAX_ENTRIES = 512;
@@ -328,9 +329,22 @@ const recentlyBilledEdgeHubs = new Map<
   { project: LiveProjectConfig; hub: string; at: number }
 >();
 
-const projectGlobalRelease = new Map<string, string>();
-const projectGlobalDeployment = new Map<string, ExportedDeployment>();
-const syncedShardRelease = new Map<string, string>();
+const SHARD_SYNC_META_TTL_MS = 5_000;
+const MAX_SHARD_SYNC_CACHE_ENTRIES = 1024;
+
+const projectGlobalRelease = new Map<string, { release: string; deploymentEpoch: number; cachedAt: number }>();
+const projectGlobalDeployment = new Map<string, { deployment: ExportedDeployment; cachedAt: number }>();
+const syncedShardRelease = new Map<string, { release: string; deploymentEpoch: number; cachedAt: number }>();
+
+function setBoundedMapEntry<V>(map: Map<string, V>, key: string, value: V, maxEntries: number): void {
+  if (map.has(key)) {
+    map.delete(key);
+  } else if (map.size >= maxEntries) {
+    const oldest = map.keys().next().value;
+    if (oldest !== undefined) map.delete(oldest);
+  }
+  map.set(key, value);
+}
 
 export function resetRouterEdgeState(): void {
   edgeQueryCache.clear();
@@ -510,9 +524,14 @@ async function flushAllEdgeHits(env: LiveEnv, forceFlushBatch = false): Promise<
   await Promise.all([...keys].map((k) => flushEdgeHitsForKey(env, k, forceFlushBatch)));
 }
 
-function onProjectDeploymentChanged(projectId: string, release?: string | null): void {
+function onProjectDeploymentChanged(projectId: string, release?: string | null, nowMs = Date.now()): void {
   if (release) {
-    projectGlobalRelease.set(projectId, release);
+    setBoundedMapEntry(
+      projectGlobalRelease,
+      projectId,
+      { release, deploymentEpoch: 0, cachedAt: nowMs },
+      MAX_SHARD_SYNC_CACHE_ENTRIES,
+    );
   } else {
     projectGlobalRelease.delete(projectId);
   }
@@ -551,11 +570,17 @@ async function pushDeploymentToShard(
   project: LiveProjectConfig,
   hub: string,
   deployment: ExportedDeployment,
-): Promise<boolean> {
+): Promise<{ ok: boolean; synced?: boolean; release?: string; deploymentEpoch?: number; stale?: boolean }> {
   const shardStub = getHubStub(env, project, hub) as HubRpcStub;
   if (typeof shardStub.syncDeploymentRpc === "function") {
     const out = await shardStub.syncDeploymentRpc(cachedRuntimeContext(project, hub), deployment);
-    return Boolean(out?.ok);
+    return {
+      ok: Boolean(out?.ok),
+      synced: out?.synced,
+      release: out?.release,
+      deploymentEpoch: out?.deploymentEpoch,
+      stale: out?.stale,
+    };
   }
   const res = await forwardRpc(
     env,
@@ -566,40 +591,110 @@ async function pushDeploymentToShard(
     deployment,
     { [INTERNAL_SECRET_AUTHED_HEADER]: "1" },
   );
-  return res.ok;
+  if (!res.ok) return { ok: false };
+  const body = (await res.json().catch(() => null)) as {
+    ok?: boolean;
+    synced?: boolean;
+    release?: string;
+    deploymentEpoch?: number;
+    stale?: boolean;
+  } | null;
+  return {
+    ok: body?.ok ?? true,
+    synced: body?.synced,
+    release: body?.release,
+    deploymentEpoch: body?.deploymentEpoch,
+    stale: body?.stale,
+  };
 }
 
 async function ensureShardSynced(
   env: LiveEnv,
   project: LiveProjectConfig,
   hub: string,
+  nowMs: number,
   forceRefresh = false,
 ): Promise<void> {
   if (hub === "global") return;
   const shardKey = edgeHubKey(project.id, hub);
-  if (!forceRefresh) {
-    const knownGlobal = projectGlobalRelease.get(project.id);
-    if (knownGlobal && syncedShardRelease.get(shardKey) === knownGlobal) {
-      return;
-    }
+
+  let knownGlobal = projectGlobalRelease.get(project.id);
+  if (knownGlobal && nowMs - knownGlobal.cachedAt > SHARD_SYNC_META_TTL_MS) {
+    projectGlobalRelease.delete(project.id);
+    knownGlobal = undefined;
+  }
+  let knownShard = syncedShardRelease.get(shardKey);
+  if (knownShard && nowMs - knownShard.cachedAt > SHARD_SYNC_META_TTL_MS) {
+    syncedShardRelease.delete(shardKey);
+    knownShard = undefined;
   }
 
-  let deployment = forceRefresh ? undefined : projectGlobalDeployment.get(project.id);
-  const knownGlobal = projectGlobalRelease.get(project.id);
-  if (!deployment || (knownGlobal && deployment.release !== knownGlobal)) {
+  if (!forceRefresh && knownGlobal && knownShard && knownShard.release === knownGlobal.release) {
+    return;
+  }
+
+  let cachedDep = projectGlobalDeployment.get(project.id);
+  if (cachedDep && nowMs - cachedDep.cachedAt > SHARD_SYNC_META_TTL_MS) {
+    projectGlobalDeployment.delete(project.id);
+    cachedDep = undefined;
+  }
+
+  let deployment = forceRefresh ? undefined : cachedDep?.deployment;
+  if (!deployment || !knownGlobal || deployment.release !== knownGlobal.release) {
     const exported = await fetchGlobalDeployment(env, project);
     if (!exported) return;
     deployment = exported;
-    projectGlobalRelease.set(project.id, exported.release);
-    projectGlobalDeployment.set(project.id, exported);
+    const epoch = typeof exported.deploymentEpoch === "number" ? exported.deploymentEpoch : 0;
+    setBoundedMapEntry(
+      projectGlobalRelease,
+      project.id,
+      { release: exported.release, deploymentEpoch: epoch, cachedAt: nowMs },
+      MAX_SHARD_SYNC_CACHE_ENTRIES,
+    );
+    setBoundedMapEntry(
+      projectGlobalDeployment,
+      project.id,
+      { deployment: exported, cachedAt: nowMs },
+      MAX_SHARD_SYNC_CACHE_ENTRIES,
+    );
   }
-  if (!forceRefresh && syncedShardRelease.get(shardKey) === deployment.release) {
+  if (!forceRefresh && knownShard && knownShard.release === deployment.release) {
+    knownShard.cachedAt = nowMs;
     return;
   }
-  const ok = await pushDeploymentToShard(env, project, hub, deployment);
-  if (ok) {
-    syncedShardRelease.set(shardKey, deployment.release);
-    invalidateEdgeCacheForHub(project.id, hub);
+  const pushed = await pushDeploymentToShard(env, project, hub, deployment);
+  if (pushed.ok) {
+    if (pushed.stale || (pushed.release && pushed.release !== deployment.release)) {
+      // Shard is already on a newer release than this isolate's cached metadata.
+      // Drop stale isolate-local global release/deployment cache immediately.
+      projectGlobalRelease.delete(project.id);
+      projectGlobalDeployment.delete(project.id);
+      if (pushed.release) {
+        setBoundedMapEntry(
+          syncedShardRelease,
+          shardKey,
+          { release: pushed.release, deploymentEpoch: pushed.deploymentEpoch ?? 0, cachedAt: nowMs },
+          MAX_SHARD_SYNC_CACHE_ENTRIES,
+        );
+      } else {
+        syncedShardRelease.delete(shardKey);
+      }
+      invalidateEdgeCacheForHub(project.id, hub);
+      return;
+    }
+    setBoundedMapEntry(
+      syncedShardRelease,
+      shardKey,
+      {
+        release: deployment.release,
+        deploymentEpoch: typeof deployment.deploymentEpoch === "number" ? deployment.deploymentEpoch : 0,
+        cachedAt: nowMs,
+      },
+      MAX_SHARD_SYNC_CACHE_ENTRIES,
+    );
+    if (pushed.synced !== false) {
+      invalidateEdgeCacheForHub(project.id, hub);
+    }
   }
 }
 
@@ -1349,7 +1444,7 @@ async function handleInternalProjectProxy(
       }
       if (["/fn/query", "/fn/mutation", "/fn/action"].includes(subpath)) {
         if (hub !== "global") {
-          await ensureShardSynced(env, project, hub);
+          await ensureShardSynced(env, project, hub, deps.now());
         }
         const isMutationOrAction = subpath !== "/fn/query";
         if (isMutationOrAction) {
@@ -1375,7 +1470,7 @@ async function handleInternalProjectProxy(
         const res = await forwardRpc(env, project, "global", "POST", "/__live/fn/rollback", body, secretHeaders);
         if (res.ok) {
           const out = (await res.clone().json().catch(() => null)) as { release?: string } | null;
-          onProjectDeploymentChanged(project.id, out?.release ?? null);
+          onProjectDeploymentChanged(project.id, out?.release ?? null, deps.now());
         } else {
           invalidateEdgeCacheForProject(project.id);
         }
@@ -1490,10 +1585,13 @@ export async function handleWorkerFetch(
     if (slug) {
       const cached = getCachedProjectConfig(slug, now());
       if (cached) {
-        invalidateEdgeCacheForProject(cached.id);
+        onProjectDeploymentChanged(cached.id, null, now());
       }
     } else {
       edgeQueryCache.clear();
+      projectGlobalRelease.clear();
+      projectGlobalDeployment.clear();
+      syncedShardRelease.clear();
     }
     invalidateProjectConfig(slug);
     return jsonWithCors({ ok: true, invalidated: slug ?? "*" }, 200);
@@ -1598,7 +1696,7 @@ export async function handleWorkerFetch(
           : 1;
       const reason = typeof body.reason === "string" && body.reason.trim() ? body.reason.trim() : "Project suspended";
       if (slug) invalidateProjectConfig(slug);
-      invalidateEdgeCacheForProject(projectId);
+      onProjectDeploymentChanged(projectId, null, now());
       // Fence requests already authorized from another isolate's positive cache.
       // A control lookup failure must not prevent the socket disconnect itself.
       const latest = slug ? await getProjectConfig(slug, env, { fetchImpl, now, bypassCache: true }).catch(() => null) : null;
@@ -1849,6 +1947,7 @@ export async function handleWorkerFetch(
       }
     }
     forwardHeaders.set(INTERNAL_CONTEXT_HEADER, JSON.stringify(buildRuntimeContext(project, resolvedHub)));
+    forwardHeaders.set(INTERNAL_BASE_URL_HEADER, projectBaseUrl(url, route, project));
     // Header values are bytes. Escape UTF-16 code units in profile names
     // and claims, including surrogate pairs, for JSON.parse on the hub.
     const serialized = JSON.stringify({ user, expiresAt }).replace(/[^\x20-\x7e]/g,
@@ -1862,7 +1961,7 @@ export async function handleWorkerFetch(
       invalidateEdgeCacheForHub(project.id, resolvedHub);
       wsActiveUntil.set(edgeHubKey(project.id, resolvedHub), now() + EDGE_WS_SUPPRESS_MS);
       if (resolvedHub !== "global") {
-        await ensureShardSynced(env, project, resolvedHub);
+        await ensureShardSynced(env, project, resolvedHub, now());
       }
       const stub = getHubStub(env, project, resolvedHub);
       const forwardUrl = new URL("https://durango-live.internal/__live/ws");
@@ -1978,7 +2077,7 @@ export async function handleWorkerFetch(
         maxShards: project.limits.maxShards,
       });
       if (targetHub !== "global") {
-        await ensureShardSynced(env, project, targetHub);
+        await ensureShardSynced(env, project, targetHub, now());
       }
       const kind = route.subpath.slice("/fn/".length) as "query" | "mutation" | "action";
       const isServer = Boolean(matchedServerKey);
@@ -2062,7 +2161,7 @@ export async function handleWorkerFetch(
           rpc.status === 404 &&
           rpc.json.includes("No executable deployment found")
         ) {
-          await ensureShardSynced(env, project, targetHub, true);
+          await ensureShardSynced(env, project, targetHub, now(), true);
           rpc = await stub.fnInvokeRpc!(
             cachedRuntimeContext(project, targetHub),
             kind,
@@ -2113,7 +2212,7 @@ export async function handleWorkerFetch(
       if (targetHub !== "global" && res.status === 404) {
         const text = await res.clone().text().catch(() => "");
         if (text.includes("No executable deployment found")) {
-          await ensureShardSynced(env, project, targetHub, true);
+          await ensureShardSynced(env, project, targetHub, now(), true);
           res = await forwardRpc(env, project, targetHub, "POST", "/__live" + route.subpath, {
             call: body,
             user,
@@ -2364,7 +2463,7 @@ export async function handleWorkerFetch(
       });
       if (res.ok) {
         const out = (await res.clone().json().catch(() => null)) as { release?: string } | null;
-        onProjectDeploymentChanged(project.id, out?.release ?? null);
+        onProjectDeploymentChanged(project.id, out?.release ?? null, now());
       } else {
         invalidateEdgeCacheForProject(project.id);
       }

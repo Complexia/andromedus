@@ -14,6 +14,10 @@ export interface RowChange {
   before?: Record<string, unknown> | null;
   after?: Record<string, unknown> | null;
   ts?: number;
+  /** True when `before`/`after` have already been decoded via table schema (booleans/JSON/optional fields). */
+  decoded?: boolean;
+  /** Origin of the row change (e.g. `"raw_sql"` when captured from SQLite directly without schema decoding). */
+  source?: "function" | "raw_sql";
 }
 
 export type IndexRangeOp =
@@ -240,6 +244,10 @@ export function subscriptionTopicForId(subscriptionId: string): string {
 // Value equality, comparison & field path lookup (aligned with SDK)
 // ---------------------------------------------------------------------------
 
+function normalizeNullable(value: unknown): unknown {
+  return value === undefined ? null : value;
+}
+
 function deepEqual(a: unknown, b: unknown, depth = 0): boolean {
   if (a === b) return true;
   if (depth > MAX_VALUE_RECURSION_DEPTH) return false;
@@ -367,9 +375,9 @@ export function matchesFilterExpression(
 
   switch (kind) {
     case "eq":
-      return deepEqual(resolveLeft(), resolveRight());
+      return deepEqual(normalizeNullable(resolveLeft()), normalizeNullable(resolveRight()));
     case "neq":
-      return !deepEqual(resolveLeft(), resolveRight());
+      return !deepEqual(normalizeNullable(resolveLeft()), normalizeNullable(resolveRight()));
     case "gt":
       return matchesComparison("gt", resolveLeft(), resolveRight());
     case "gte":
@@ -379,9 +387,9 @@ export function matchesFilterExpression(
     case "lte":
       return matchesComparison("lte", resolveLeft(), resolveRight());
     case "in": {
-      const lhs = resolveLeft();
+      const lhs = normalizeNullable(resolveLeft());
       const values = Array.isArray(raw.values) ? raw.values : Array.isArray(raw.value) ? raw.value : [];
-      return values.some((v) => deepEqual(lhs, v));
+      return values.some((v) => deepEqual(lhs, normalizeNullable(v)));
     }
     case "contains": {
       const lhs = resolveLeft();
@@ -439,7 +447,7 @@ export function matchesIndexClauses(row: Record<string, unknown>, clauses: reado
   for (const clause of clauses) {
     const val = getFieldPath(row, clause.field);
     if (clause.op === "eq") {
-      if (!deepEqual(val, clause.value)) return false;
+      if (!deepEqual(normalizeNullable(val), normalizeNullable(clause.value))) return false;
     } else if (!matchesComparison(clause.op, val, clause.value)) {
       return false;
     }
@@ -449,7 +457,7 @@ export function matchesIndexClauses(row: Record<string, unknown>, clauses: reado
 
 export function matchesWhere(row: Record<string, unknown>, where: Record<string, unknown>): boolean {
   for (const [key, expected] of Object.entries(where)) {
-    if (!deepEqual(getFieldPath(row, key), expected)) return false;
+    if (!deepEqual(normalizeNullable(getFieldPath(row, key)), normalizeNullable(expected))) return false;
   }
   return true;
 }
@@ -571,7 +579,7 @@ function normalizeDependency(raw: unknown, index: number): ReadDependency {
         return {
           op: co.op as IndexRangeOp["op"],
           field: co.field,
-          value: co.value,
+          value: co.value === undefined ? null : co.value,
         };
       });
     }
@@ -581,7 +589,10 @@ function normalizeDependency(raw: unknown, index: number): ReadDependency {
       if (!obj.where || typeof obj.where !== "object" || Array.isArray(obj.where)) {
         throw new LiveError("invalid", `Scan dependency at index ${index} where must be a plain object.`);
       }
-      where = { ...(obj.where as Record<string, unknown>) };
+      where = {};
+      for (const [k, v] of Object.entries(obj.where as Record<string, unknown>)) {
+        where[k] = v === undefined ? null : v;
+      }
     }
 
     let filter: FilterExpression | undefined;

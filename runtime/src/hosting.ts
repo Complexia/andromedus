@@ -1,4 +1,5 @@
 import { meter } from "./account-usage";
+import { UsageBatch } from "./usage-batch";
 import { previewShell, previewPolicy, reportLink, screenUpload, checkPreviewFiles } from "./preview-policy";
 import { sha256Hex, sha256HexBytes } from "./auth";
 import { DEFAULT_CONFIG_CACHE_TTL_MS, getProjectConfig } from "./config-store";
@@ -203,9 +204,58 @@ async function chargeRead(env: LiveEnv, project: LiveProjectConfig, bytes: numbe
 // collection. Only state.json switches the live release.
 export class LiveHosting {
   private readonly bucket: R2Bucket;
+  private readonly readBatch: UsageBatch;
+  private readUsageLock: Promise<void> = Promise.resolve();
 
   constructor(private readonly ctx: DurableObjectState, private readonly env: LiveEnv) {
     this.bucket = env.STORAGE_BUCKET!;
+    this.readBatch = new UsageBatch(
+      async (account, source, op) => (await meter(this.env, account, op, source)) ?? {},
+      async (account, source, report) => {
+        if (
+          !report.window &&
+          !Object.keys(report.units).length &&
+          !report.snapshot &&
+          !report.settled?.length &&
+          !report.releases?.length
+        ) {
+          return;
+        }
+        await meter(this.env, account, { ...report, direct: !!report.window }, source);
+      },
+      (flush, delay) => {
+        const task = new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, delay);
+          if (typeof this.ctx.waitUntil !== "function" && typeof timer === "object" && timer && "unref" in timer) {
+            (timer as { unref?: () => void }).unref?.();
+          }
+        })
+          .then(flush)
+          .catch(() => {});
+        if (typeof this.ctx.waitUntil === "function") {
+          this.ctx.waitUntil(task);
+        }
+      },
+    );
+  }
+
+  /** Flushes any open batched static-read usage window to the account ledger. */
+  async flushReadUsage(): Promise<void> {
+    await this.readBatch.flushOpen();
+  }
+
+  private async commitReadUsage(owner: Owner, bytes: number): Promise<void> {
+    const prev = this.readUsageLock;
+    let release!: () => void;
+    this.readUsageLock = new Promise<void>((resolve) => { release = resolve; });
+    await prev;
+    try {
+      const previous = await this.ctx.storage.get<DailyUsage>("readUsage");
+      const next = reserveRead(previous, owner, bytes, Date.now());
+      await this.ctx.storage.put("readUsage", next);
+    } finally {
+      release();
+    }
   }
 
   async fetch(request: Request): Promise<Response> {
@@ -213,20 +263,23 @@ export class LiveHosting {
       const path = new URL(request.url).pathname;
       const owner = JSON.parse(request.headers.get("x-owner")!) as Owner;
       if (path === "/charge" && request.method === "POST") {
+        // Static asset metering runs OUTSIDE blockConcurrencyWhile so concurrent
+        // GET/HEAD requests never serialize on a remote account usage RPC.
         const bytes = Number(request.headers.get("x-bytes") ?? NaN);
-        return await this.ctx.blockConcurrencyWhile(async () => {
-          try {
-            const previous = await this.ctx.storage.get<DailyUsage>("readUsage");
-            const next = reserveRead(previous, owner, bytes, Date.now());
-            await meter(this.env, owner.account, { kind: "admit", units: {
-              requests: 1, hubRequests: 1, fileReads: 2,
-            } }, owner.id + ":site");
-            await this.ctx.storage.put("readUsage", next);
-            return new Response(null, { status: 204 });
-          } catch (err) {
-            return this.error(err);
-          }
-        });
+        const now = Date.now();
+        const previewUsage = await this.ctx.storage.get<DailyUsage>("readUsage");
+        reserveRead(previewUsage, owner, bytes, now);
+        if (owner.account) {
+          const batch = await this.readBatch.begin(
+            owner.account,
+            owner.id + ":site",
+            { requests: 1, hubRequests: 1, fileReads: 2 },
+            0,
+          );
+          await this.readBatch.finish(batch, { kind: "report", units: {} });
+        }
+        await this.commitReadUsage(owner, bytes);
+        return new Response(null, { status: 204 });
       }
       const site = await siteLabel(owner.id);
       const preview = request.headers.get("x-preview") === "1";
@@ -265,7 +318,7 @@ export class LiveHosting {
     const now = Date.now();
     let used = await this.ctx.storage.get<{ start: number; operations: number; bytes: number }>("usage");
     if (!used || now - used.start >= 86_400_000) used = { start: now, operations: 0, bytes: 0 };
-    const factor = owner.isAnonymous ? 1 : owner.tier === "scale" ? 256 : owner.tier === "pro" ? 32 : 4;
+    const factor = owner.isAnonymous ? 1 : owner.tier === "scale" ? 256 : owner.tier === "pro" ? 32 : owner.tier === "payg" ? 16 : 4;
     if (used.operations >= factor * 12_000 || used.bytes + bytes > factor * 256 * MIB) {
       throw new LiveError("limit_exceeded", "Hosting upload budget exhausted. Retry tomorrow.");
     }
@@ -279,6 +332,7 @@ export class LiveHosting {
     if (path === "/purge") {
       // Purging permanently fences an in-flight upload or a cached project key.
       await this.ctx.storage.put("purged", true);
+      await this.ctx.storage.delete("clearOwner");
       await this.ctx.storage.put("site", site);
       await this.ctx.storage.setAlarm(Date.now() + 60_000);
       await this.clear(site);
@@ -332,13 +386,16 @@ export class LiveHosting {
     if (path === "/suspend") {
       const pausedAt = Date.now();
       await this.ctx.storage.put("pausedUntil", pausedAt + DEFAULT_CONFIG_CACHE_TTL_MS);
-      if (state) await this.save(site, { ...state, pausedAt, pending: undefined });
+      if (state) {
+        const suspended: State = { ...state, pausedAt, pending: undefined };
+        await this.save(site, suspended);
+        if (state.pending) await this.collect(site, suspended);
+      }
       return result(site, owner, state);
     }
     if (expired(owner)) throw new LiveError("project_expired", "Project expired.");
     if (path === "/hosting/delete") {
-      await this.clear(site);
-      await meter(this.env, owner.account, { kind: "report", units: {}, snapshot: { files: 0 } }, owner.id + ":site");
+      await this.clear(site, owner);
       return result(site, owner, null);
     }
     if (path === "/hosting/reserve") {
@@ -387,12 +444,20 @@ export class LiveHosting {
       const reservation = crypto.randomUUID();
       const existing = account && await this.ctx.storage.get<Record<string, number>>("meterFiles") || {};
       const growth = existing[hash] === bytes.length ? 0 : bytes.length;
-      if (account && growth && account.mode !== "shadow") {
+      const reserved = !!(account && growth && account.mode !== "shadow");
+      if (reserved) {
         await meter(this.env, account, { kind: "reserve", bytes: growth, id: reservation }, source);
       }
-      await this.bucket.put(blob, bytes, {
-        customMetadata: pending.ownerPublished ? { secretPolicy: "1" } : { previewPolicy: "1" },
-      });
+      try {
+        await this.bucket.put(blob, bytes, {
+          customMetadata: pending.ownerPublished ? { secretPolicy: "1" } : { previewPolicy: "1" },
+        });
+      } catch (err) {
+        if (reserved) {
+          await meter(this.env, account, { kind: "report", units: {}, settled: [reservation] }, source).catch(() => {});
+        }
+        throw err;
+      }
       if (account) {
         existing[hash] = bytes.length;
         await this.ctx.storage.put("meterFiles", existing);
@@ -484,22 +549,40 @@ export class LiveHosting {
     return found;
   }
 
-  private async clear(site: string) {
+  private async clear(site: string, owner?: Owner) {
+    await this.readBatch.flushOpen().catch(() => {});
+    const pendingOwner = owner ?? await this.ctx.storage.get<Owner>("clearOwner");
+    if (pendingOwner?.account) {
+      await this.ctx.storage.put("clearOwner", pendingOwner);
+    }
     await this.bucket.delete(prefix(site) + "state.json");
     await this.collect(site, null);
+    await this.ctx.storage.delete("meterFiles");
+    if (pendingOwner?.account) {
+      try {
+        await meter(this.env, pendingOwner.account, { kind: "report", units: {}, snapshot: { files: 0 } }, pendingOwner.id + ":site");
+      } catch (err) {
+        // Keep site + clearOwner and retry via alarm so abandoned uploads
+        // never leak ghost R2 storage billing on a transient usage RPC failure.
+        await this.ctx.storage.put("site", site);
+        await this.ctx.storage.setAlarm(Date.now() + 60_000);
+        throw err;
+      }
+      await this.ctx.storage.delete("clearOwner");
+    }
     await this.ctx.storage.deleteAlarm();
     await this.ctx.storage.delete("site");
-    await this.ctx.storage.delete("meterFiles");
   }
 
   async alarm() {
+    await this.readBatch.flushOpen().catch(() => {});
     await this.ctx.blockConcurrencyWhile(async () => {
       const site = await this.ctx.storage.get<string>("site");
       if (!site) return;
       const state = await readState(this.bucket, site);
       if (!state || await this.ctx.storage.get("purged")) return this.clear(site);
       if (state.pending && state.pending.until <= Date.now()) delete state.pending;
-      if (!state.active && !state.pending && (state.reservedUntil ?? 0) <= Date.now()) return this.clear(site);
+      if (!state.active && !state.pending && (state.reservedUntil ?? 0) <= Date.now()) return this.clear(site, state.owner);
       if (expired(state.owner)) {
         // Serving stops immediately, but a claim started before expiry can still
         // be committing. Only a fresh, matching sandbox may authorize deletion.
@@ -511,7 +594,7 @@ export class LiveHosting {
           return;
         }
         if (current.isAnonymous && expiresAt <= Date.now()) {
-          if (expiresAt + CLAIM_GRACE_MS <= Date.now()) return this.clear(site);
+          if (expiresAt + CLAIM_GRACE_MS <= Date.now()) return this.clear(site, state.owner);
           await this.ctx.storage.setAlarm(expiresAt + CLAIM_GRACE_MS);
           return;
         }

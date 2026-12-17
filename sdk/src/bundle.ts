@@ -1,10 +1,20 @@
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { resolve } from "node:path";
+import { dirname, resolve } from "node:path";
 import { discoverFunctionFiles } from "./codegen.js";
 import type { BackendManifest } from "./dev-functions.js";
 
 const NONDETERMINISTIC_RE = /\b(?:Date|Math\.random|crypto|performance)\b/;
+const TRUSTED_BUILDER_MODULES = new Set(["andromedus", "andromedus/functions", "andromedus/server"]);
+const TRUSTED_VALIDATOR_MODULES = new Set(["andromedus", "andromedus/values", "andromedus/server"]);
+const PURE_SDK_MODULES = new Set([
+  "andromedus",
+  "andromedus/functions",
+  "andromedus/server",
+  "andromedus/schema",
+  "andromedus/values",
+  "andromedus/reactivity",
+]);
 
 // ---------------------------------------------------------------------------
 // Bundle-time declarative FastPlan types & conservative static analyzer
@@ -65,7 +75,11 @@ export interface FastQueryPlan {
   limit?: FastValueRef;
   projection?: FastProjectionField[];
   countFromCollect?: boolean;
-  fieldExtract?: { field: string; defaultValue: string | number | boolean | null };
+  fieldExtract?: {
+    field: string;
+    defaultValue: string | number | boolean | null;
+    mode?: "nullish" | "rowExists";
+  };
 }
 
 export interface FastInsertPlan {
@@ -85,7 +99,11 @@ export type FastPatchFieldOp =
 export type FastRmwReturn =
   | FastValueRef
   | { kind: "rowField"; field: string }
-  | { kind: "object"; fields: Record<string, FastValueRef | { kind: "rowField"; field: string }> };
+  | { kind: "preRowField"; field: string }
+  | {
+      kind: "object";
+      fields: Record<string, FastValueRef | { kind: "rowField"; field: string } | { kind: "preRowField"; field: string }>;
+    };
 
 export interface FastRmwPatchPlan {
   kind: "mutation";
@@ -341,23 +359,47 @@ interface GuardHelperSpec {
   errorCode?: string;
 }
 
+interface TrustedModuleBindings {
+  directBuilders: Map<string, "query" | "mutation">;
+  builderNamespaces: Set<string>;
+  appErrorNames: Set<string>;
+  appErrorNamespaces: Set<string>;
+  validatorNames: Set<string>;
+  validatorNamespaces: Set<string>;
+}
+
 function parseThrowSpec(
   toks: Tok[],
   consts: Map<string, string | number | boolean | null>,
+  bindings?: TrustedModuleBindings,
 ): { errorKind: "error" | "appError"; errorMessage?: string; errorCode?: string } | null {
   if (toks[0]?.kind !== "id" || toks[0].value !== "throw") return null;
   let i = 1;
   if (toks[i]?.kind === "id" && toks[i]!.value === "new") i++;
   const ctor = toks[i];
   if (!ctor || ctor.kind !== "id") return null;
-  const open = i + 1;
+  let isAppErrorCtor = false;
+  let isPlainErrorCtor = false;
+  let open = i + 1;
+  if (toks[i + 1]?.value === "." && toks[i + 2]?.kind === "id") {
+    if (toks[i + 2]!.value === "AppError" && bindings?.appErrorNamespaces.has(ctor.value)) {
+      isAppErrorCtor = true;
+      open = i + 3;
+    } else {
+      return null;
+    }
+  } else if (ctor.value === "Error") {
+    isPlainErrorCtor = true;
+  } else if (bindings ? bindings.appErrorNames.has(ctor.value) : ctor.value === "AppError") {
+    isAppErrorCtor = true;
+  }
   const close = findMatching(toks, open, "(", ")");
   if (close !== toks.length - 1) return null;
   const args = splitTopLevel(toks.slice(open + 1, close));
-  if (ctor.value === "Error") {
+  if (isPlainErrorCtor) {
     return { errorKind: "error" };
   }
-  if (ctor.value === "AppError") {
+  if (isAppErrorCtor) {
     if (args.length === 0) return null;
     const msgLit = parseLiteral(args[0]!, consts);
     if (!msgLit || typeof msgLit.value !== "string") return null;
@@ -390,6 +432,7 @@ function parseSimpleGuardStmt(
   stmt: Tok[],
   ctxName: string | null,
   consts: Map<string, string | number | boolean | null>,
+  bindings?: TrustedModuleBindings,
 ): {
   lhsToks: Tok[];
   literal?: string | number | boolean;
@@ -428,7 +471,7 @@ function parseSimpleGuardStmt(
     if (inner.length !== 1) return null;
     bodyToks = inner[0]!;
   }
-  const throwSpec = parseThrowSpec(bodyToks, consts);
+  const throwSpec = parseThrowSpec(bodyToks, consts, bindings);
   if (!throwSpec) return null;
 
   // Check rhs is literal/const or ctx.env.KEY
@@ -452,45 +495,47 @@ function parseSimpleGuardStmt(
   return null;
 }
 
-function parseValidatorSpec(toks: Tok[]): FastArgSpec | null {
-  const t = unwrapParens(toks);
-  // v.optional(inner)
+function parseValidatorSpec(toks: Tok[], bindings?: TrustedModuleBindings): FastArgSpec | null {
+  let t = unwrapParens(toks);
+  // Support `ns.v.string()` as well as `v.string()` / aliased `val.string()`
   if (
-    t.length >= 5 &&
+    bindings &&
+    t.length >= 7 &&
     t[0]!.kind === "id" &&
-    t[0]!.value === "v" &&
+    bindings.validatorNamespaces.has(t[0]!.value) &&
     t[1]!.value === "." &&
     t[2]!.kind === "id" &&
-    t[2]!.value === "optional" &&
-    t[3]!.value === "("
+    t[2]!.value === "v" &&
+    t[3]!.value === "."
   ) {
-    const close = findMatching(t, 3, "(", ")");
-    if (close !== t.length - 1) return null;
-    const inner = parseValidatorSpec(t.slice(4, close));
+    t = t.slice(2);
+  }
+  const isVRoot =
+    t.length >= 5 &&
+    t[0]!.kind === "id" &&
+    (bindings ? bindings.validatorNames.has(t[0]!.value) : t[0]!.value === "v") &&
+    t[1]!.value === "." &&
+    t[2]!.kind === "id" &&
+    t[3]!.value === "(";
+  if (!isVRoot) return null;
+  const close = findMatching(t, 3, "(", ")");
+  if (close !== t.length - 1) return null;
+  const kind = t[2]!.value;
+  // v.optional(inner)
+  if (kind === "optional") {
+    const inner = parseValidatorSpec(t.slice(4, close), bindings);
     if (!inner || inner.optional) return null;
     return { type: inner.type, optional: true };
   }
-  if (
-    t.length >= 5 &&
-    t[0]!.kind === "id" &&
-    t[0]!.value === "v" &&
-    t[1]!.value === "." &&
-    t[2]!.kind === "id" &&
-    t[3]!.value === "("
-  ) {
-    const close = findMatching(t, 3, "(", ")");
-    if (close !== t.length - 1) return null;
-    const innerArgs = t.slice(4, close);
-    const kind = t[2]!.value;
-    if (innerArgs.length === 0) {
-      if (kind === "string") return { type: "string" };
-      if (kind === "number") return { type: "number" };
-      if (kind === "int" || kind === "int64") return { type: "integer" };
-      if (kind === "boolean") return { type: "boolean" };
-    }
-    if (kind === "id" && innerArgs.length === 1 && innerArgs[0]!.kind === "str") {
-      return { type: "id" };
-    }
+  const innerArgs = t.slice(4, close);
+  if (innerArgs.length === 0) {
+    if (kind === "string") return { type: "string" };
+    if (kind === "number") return { type: "number" };
+    if (kind === "int" || kind === "int64") return { type: "integer" };
+    if (kind === "boolean") return { type: "boolean" };
+  }
+  if (kind === "id" && innerArgs.length === 1 && innerArgs[0]!.kind === "str") {
+    return { type: "id" };
   }
   return null;
 }
@@ -789,6 +834,14 @@ function parseObjectToValueRefs(
   idVarName?: string,
 ): Record<string, FastValueRef> | null {
   const t = unwrapParens(toks);
+  // Whole args object reference (e.g. `ctx.db.insert("messages", args)`)
+  if (t.length === 1 && t[0]!.kind === "id" && scope.argsObjName && t[0]!.value === scope.argsObjName) {
+    const out: Record<string, FastValueRef> = {};
+    for (const k of scope.allArgNames) {
+      out[k] = { kind: "arg", name: k };
+    }
+    return out;
+  }
   // Rest object reference (e.g. `message` from `const { token, ...message } = args`)
   if (t.length === 1 && t[0]!.kind === "id" && scope.restObjName && t[0]!.value === scope.restObjName) {
     const out: Record<string, FastValueRef> = {};
@@ -936,6 +989,7 @@ function parseRmwPatchMutation(
   consts: Map<string, string | number | boolean | null>,
   declaredArgs: Record<string, FastArgSpec>,
   guards: FastGuard[],
+  bindings?: TrustedModuleBindings,
 ): FastRmwPatchPlan | null {
   if (stmts.length < 3 || stmts.length > 5) return null;
   // Stmt 0: const row = await ctx.db.query(...).withIndex(...).first()   OR   const row = await ctx.db.get(...)
@@ -980,7 +1034,7 @@ function parseRmwPatchMutation(
     }
     if (innerStmts.length === 1) {
       const only = innerStmts[0]!;
-      const th = parseThrowSpec(only, consts);
+      const th = parseThrowSpec(only, consts, bindings);
       if (th) {
         onMissing = { kind: "throw", ...th };
       } else if (only[0]?.kind === "id" && only[0].value === "return" && only.length === 2 && only[1]!.value === "null") {
@@ -1075,6 +1129,7 @@ function parseRmwPatchMutation(
     } else {
       return null;
     }
+    if (Object.hasOwn(patches, key)) return null;
     const vt = unwrapParens(valToks);
     if (vt.length === 1 && vt[0]!.kind === "id" && computedLocals.has(vt[0]!.value)) {
       const comp = computedLocals.get(vt[0]!.value)!;
@@ -1096,10 +1151,12 @@ function parseRmwPatchMutation(
   const retStmt = stmts[idx + 1]!;
   if (retStmt[0]?.kind !== "id" || retStmt[0].value !== "return") return null;
   const retExpr = unwrapParens(retStmt.slice(1));
-  const resolveRmwAtom = (toks: Tok[]): FastValueRef | { kind: "rowField"; field: string } | null => {
+  const resolveRmwAtom = (
+    toks: Tok[],
+  ): FastValueRef | { kind: "rowField"; field: string } | { kind: "preRowField"; field: string } | null => {
     const u = unwrapParens(toks);
     if (u.length === 1 && u[0]!.kind === "id" && computedLocals.has(u[0]!.value)) {
-      // Find which patched field has the same computed local (or its own field if patched in place)
+      // Find which patched field has the same computed local (post-patch value)
       const comp = computedLocals.get(u[0]!.value)!;
       for (const [pk, pv] of Object.entries(patches)) {
         if (pv.kind === "add" && pv.field === comp.field && JSON.stringify(pv.delta) === JSON.stringify(comp.delta)) {
@@ -1109,7 +1166,11 @@ function parseRmwPatchMutation(
       return null;
     }
     if (u.length === 3 && u[0]!.value === rowVar && u[1]!.value === "." && u[2]!.kind === "id") {
-      return { kind: "rowField", field: u[2]!.value };
+      // `row.<field>` in JS always reads the pre-patch row snapshot (ctx.db.patch does not mutate `row`).
+      const fieldName = u[2]!.value;
+      return Object.hasOwn(patches, fieldName)
+        ? { kind: "preRowField", field: fieldName }
+        : { kind: "rowField", field: fieldName };
     }
     return resolveValueRef(u, scope, consts);
   };
@@ -1119,7 +1180,10 @@ function parseRmwPatchMutation(
   if (atom) {
     returnValue = atom;
   } else if (retExpr[0]?.value === "{" && findMatching(retExpr, 0, "{", "}") === retExpr.length - 1) {
-    const objFields: Record<string, FastValueRef | { kind: "rowField"; field: string }> = {};
+    const objFields: Record<
+      string,
+      FastValueRef | { kind: "rowField"; field: string } | { kind: "preRowField"; field: string }
+    > = {};
     for (const prop of splitTopLevel(retExpr.slice(1, -1))) {
       let key: string;
       let valToks: Tok[];
@@ -1180,6 +1244,7 @@ function analyzeHandlerConfig(
   configToks: Tok[],
   consts: Map<string, string | number | boolean | null>,
   guardHelpers: Map<string, GuardHelperSpec>,
+  bindings?: TrustedModuleBindings,
 ): FastPlan | null {
   const t = unwrapParens(configToks);
   if (t[0]?.value !== "{" || findMatching(t, 0, "{", "}") !== t.length - 1) return null;
@@ -1221,7 +1286,7 @@ function analyzeHandlerConfig(
       const parsed: Record<string, FastArgSpec> = {};
       for (const ap of argProps) {
         if (ap[0]?.kind !== "id" || ap[1]?.value !== ":") return null;
-        const spec = parseValidatorSpec(ap.slice(2));
+        const spec = parseValidatorSpec(ap.slice(2), bindings);
         if (!spec) return null;
         parsed[ap[0]!.value] = spec;
       }
@@ -1323,10 +1388,11 @@ function analyzeHandlerConfig(
   while (stmtIdx < stmts.length) {
     const s = stmts[stmtIdx]!;
     // Inline guard: if (token !== "...") throw ...
-    const inlineGuard = parseSimpleGuardStmt(s, ctxName, consts);
+    const inlineGuard = parseSimpleGuardStmt(s, ctxName, consts, bindings);
     if (inlineGuard) {
       const lhsRef = resolveValueRef(inlineGuard.lhsToks, scope, consts);
-      if (!lhsRef || lhsRef.kind !== "arg") return null;
+      // Bail out if the guarded arg has a destructured or nullish default (e.g. `const { a = 1 } = args`)
+      if (!lhsRef || lhsRef.kind !== "arg" || lhsRef.defaultValue !== undefined) return null;
       if (inlineGuard.envKey !== undefined) {
         guards.push({
           kind: "argEqEnv",
@@ -1369,7 +1435,8 @@ function analyzeHandlerConfig(
         const argToks = callArgs[helper.paramIdx];
         if (!argToks) return null;
         const argRef = resolveValueRef(argToks, scope, consts);
-        if (!argRef || argRef.kind !== "arg") return null;
+        // Bail out if the guarded arg has a destructured or nullish default
+        if (!argRef || argRef.kind !== "arg" || argRef.defaultValue !== undefined) return null;
         if (helper.envKey !== undefined) {
           guards.push({
             kind: "argEqEnv",
@@ -1413,7 +1480,7 @@ function analyzeHandlerConfig(
   if (kind === "query") {
     return analyzeQueryBody(remaining, ctxName, scope, consts, declaredArgs, guards);
   }
-  return analyzeMutationBody(remaining, ctxName, scope, consts, declaredArgs, guards);
+  return analyzeMutationBody(remaining, ctxName, scope, consts, declaredArgs, guards, bindings);
 }
 
 function analyzeQueryBody(
@@ -1512,7 +1579,7 @@ function analyzeQueryBody(
         const def = parseLiteral(ret.slice(4), consts);
         if (def) {
           return buildFastQueryPlan(declaredArgs, guards, chain, {
-            fieldExtract: { field: ret[2]!.value, defaultValue: def.value },
+            fieldExtract: { field: ret[2]!.value, defaultValue: def.value, mode: "nullish" },
           });
         }
       }
@@ -1530,7 +1597,7 @@ function analyzeQueryBody(
         const def = parseLiteral(ret.slice(6), consts);
         if (def) {
           return buildFastQueryPlan(declaredArgs, guards, chain, {
-            fieldExtract: { field: ret[4]!.value, defaultValue: def.value },
+            fieldExtract: { field: ret[4]!.value, defaultValue: def.value, mode: "rowExists" },
           });
         }
       }
@@ -1563,7 +1630,11 @@ function buildFastQueryPlan(
   extra?: {
     projection?: FastProjectionField[];
     countFromCollect?: boolean;
-    fieldExtract?: { field: string; defaultValue: string | number | boolean | null };
+    fieldExtract?: {
+    field: string;
+    defaultValue: string | number | boolean | null;
+    mode?: "nullish" | "rowExists";
+  };
   },
 ): FastQueryPlan {
   return {
@@ -1591,6 +1662,7 @@ function analyzeMutationBody(
   consts: Map<string, string | number | boolean | null>,
   declaredArgs: Record<string, FastArgSpec>,
   guards: FastGuard[],
+  bindings?: TrustedModuleBindings,
 ): FastInsertPlan | FastRmwPatchPlan | null {
   // Pattern 1: single `return await ctx.db.insert("table", { ... })`
   if (stmts.length === 1) {
@@ -1667,7 +1739,457 @@ function analyzeMutationBody(
   }
 
   // Pattern 3: RMW counter/patch mutation
-  return parseRmwPatchMutation(stmts, ctxName, scope, consts, declaredArgs, guards);
+  return parseRmwPatchMutation(stmts, ctxName, scope, consts, declaredArgs, guards, bindings);
+}
+
+function collectPatternIdentifiers(toks: Tok[], out: Set<string>): void {
+  if (toks.length === 0) return;
+  const t = unwrapParens(toks);
+  if (t.length === 1 && t[0]!.kind === "id") {
+    out.add(t[0]!.value);
+    return;
+  }
+  if (t[0]?.value === "{" && findMatching(t, 0, "{", "}") === t.length - 1) {
+    for (const part of splitTopLevel(t.slice(1, -1))) {
+      if (part[0]?.value === "..." && part[1]?.kind === "id") {
+        out.add(part[1]!.value);
+      } else if (part.length >= 3 && (part[0]?.kind === "id" || part[0]?.kind === "str") && part[1]?.value === ":") {
+        let end = part.length;
+        for (let k = 2; k < part.length; k++) {
+          if (part[k]!.value === "=") {
+            end = k;
+            break;
+          }
+        }
+        collectPatternIdentifiers(part.slice(2, end), out);
+      } else if (part[0]?.kind === "id") {
+        out.add(part[0]!.value);
+      }
+    }
+    return;
+  }
+  if (t[0]?.value === "[" && findMatching(t, 0, "[", "]") === t.length - 1) {
+    for (const part of splitTopLevel(t.slice(1, -1))) {
+      if (part[0]?.value === "..." && part[1]?.kind === "id") {
+        out.add(part[1]!.value);
+      } else {
+        let end = part.length;
+        for (let k = 0; k < part.length; k++) {
+          if (part[k]!.value === "=") {
+            end = k;
+            break;
+          }
+        }
+        collectPatternIdentifiers(part.slice(0, end), out);
+      }
+    }
+  }
+}
+
+async function resolveTrustedLocalBuilderExports(
+  spec: string,
+  fromFilePath: string,
+): Promise<Map<string, "query" | "mutation"> | null> {
+  if (!spec.startsWith("./") && !spec.startsWith("../")) return null;
+  const resolved = resolveLocalModulePath(fromFilePath, spec);
+  if (!resolved) return null;
+  let rawSrc: string;
+  try {
+    rawSrc = readFileSync(resolved, "utf8");
+  } catch {
+    return null;
+  }
+  const loader: "ts" | "tsx" | "js" = resolved.endsWith(".tsx")
+    ? "tsx"
+    : resolved.endsWith(".ts") || resolved.endsWith(".mts") || resolved.endsWith(".cts")
+      ? "ts"
+      : "js";
+  const { transform } = await import("esbuild");
+  let jsCode: string;
+  try {
+    jsCode = (await transform(rawSrc, { loader, format: "esm", target: "es2022" })).code;
+  } catch {
+    return null;
+  }
+
+  const toks = tokenizeJs(jsCode);
+  const createFns = new Set<string>();
+  const trustedNamespaces = new Set<string>();
+  const directBuilders = new Map<string, "query" | "mutation">();
+  const builderObjects = new Set<string>();
+  const localVerified = new Map<string, "query" | "mutation">();
+  const exported = new Map<string, "query" | "mutation">();
+  const tainted = new Set<string>();
+
+  const builderKind = (name: string): "query" | "mutation" | null => {
+    if (name === "query" || name === "internalQuery") return "query";
+    if (name === "mutation" || name === "internalMutation") return "mutation";
+    return null;
+  };
+
+  // Detect any reassignment or property mutation anywhere in the file so wrappers/monkey-patches fail closed.
+  for (let i = 0; i < toks.length; i++) {
+    const tk = toks[i]!;
+    if (tk.kind === "id" && toks[i + 1]?.value === "=") {
+      const prev = toks[i - 1];
+      if (!(prev?.kind === "id" && prev.value === "const")) {
+        tainted.add(tk.value);
+      }
+    }
+    if (tk.kind === "id" && toks[i + 1]?.value === "." && toks[i + 2]?.kind === "id" && toks[i + 3]?.value === "=") {
+      tainted.add(tk.value);
+    }
+  }
+
+  let depth = 0;
+  for (let i = 0; i < toks.length; i++) {
+    const tk = toks[i]!;
+    if (tk.kind === "punc") {
+      if (tk.value === "(" || tk.value === "{" || tk.value === "[") depth++;
+      else if (tk.value === ")" || tk.value === "}" || tk.value === "]") depth--;
+      continue;
+    }
+    if (depth !== 0) continue;
+
+    if (tk.kind === "id" && tk.value === "import") {
+      let fromIdx = -1;
+      let d = 0;
+      for (let j = i + 1; j < toks.length; j++) {
+        const cur = toks[j]!;
+        if (cur.kind === "punc") {
+          if (cur.value === "(" || cur.value === "{" || cur.value === "[") d++;
+          else if (cur.value === ")" || cur.value === "}" || cur.value === "]") d--;
+          else if (d === 0 && cur.value === ";") break;
+        } else if (d === 0 && cur.kind === "id" && cur.value === "from") {
+          fromIdx = j;
+          break;
+        }
+      }
+      if (fromIdx === -1 || toks[fromIdx + 1]?.kind !== "str") continue;
+      const modSpec = toks[fromIdx + 1]!.value;
+      if (TRUSTED_BUILDER_MODULES.has(modSpec)) {
+        const clause = toks.slice(i + 1, fromIdx);
+        let c = 0;
+        if (clause[c]?.kind === "id" && clause[c + 1]?.value === ",") c += 2;
+        if (clause[c]?.value === "*" && clause[c + 1]?.value === "as" && clause[c + 2]?.kind === "id") {
+          trustedNamespaces.add(clause[c + 2]!.value);
+        } else if (clause[c]?.value === "{") {
+          const close = findMatching(clause, c, "{", "}");
+          if (close !== -1) {
+            for (const sp of splitTopLevel(clause.slice(c + 1, close))) {
+              const orig = sp.length === 1 ? sp[0]?.value : sp.length === 3 && sp[1]?.value === "as" ? sp[0]?.value : null;
+              const local = sp.length === 1 ? sp[0]?.value : sp.length === 3 && sp[1]?.value === "as" ? sp[2]?.value : null;
+              if (!orig || !local) continue;
+              if (orig === "createFunctionBuilders") createFns.add(local);
+              else {
+                const k = builderKind(orig);
+                if (k) directBuilders.set(local, k);
+              }
+            }
+          }
+        }
+      }
+      i = fromIdx + 1;
+      continue;
+    }
+
+    if (tk.kind === "id" && (tk.value === "let" || tk.value === "var" || tk.value === "function" || tk.value === "class")) {
+      if (toks[i + 1]?.kind === "id") tainted.add(toks[i + 1]!.value);
+      continue;
+    }
+
+    const isExportConst = tk.kind === "id" && tk.value === "export" && toks[i + 1]?.kind === "id" && toks[i + 1]!.value === "const";
+    const isPlainConst = tk.kind === "id" && tk.value === "const" && !(toks[i - 1]?.kind === "id" && toks[i - 1]!.value === "export");
+    if (isExportConst || isPlainConst) {
+      const constIdx = isExportConst ? i + 1 : i;
+      const nameTok = toks[constIdx + 1];
+      if (nameTok?.kind === "id" && toks[constIdx + 2]?.value === "=") {
+        const rhsStart = constIdx + 3;
+        let rhsEnd = rhsStart;
+        let d = 0;
+        while (rhsEnd < toks.length) {
+          const cur = toks[rhsEnd]!;
+          if (cur.kind === "punc") {
+            if (cur.value === "(" || cur.value === "{" || cur.value === "[") d++;
+            else if (cur.value === ")" || cur.value === "}" || cur.value === "]") d--;
+            else if (d === 0 && (cur.value === ";" || cur.value === ",")) break;
+          } else if (
+            d === 0 &&
+            rhsEnd > rhsStart &&
+            cur.kind === "id" &&
+            (cur.value === "export" || cur.value === "const" || cur.value === "let" || cur.value === "var" || cur.value === "import")
+          ) {
+            break;
+          }
+          rhsEnd++;
+        }
+        const rhs = toks.slice(rhsStart, rhsEnd);
+        const varName = nameTok.value;
+        const isZeroArgFactory =
+          (rhs.length === 3 &&
+            rhs[0]!.kind === "id" &&
+            createFns.has(rhs[0]!.value) &&
+            !tainted.has(rhs[0]!.value) &&
+            rhs[1]!.value === "(" &&
+            rhs[2]!.value === ")") ||
+          (rhs.length === 5 &&
+            rhs[0]!.kind === "id" &&
+            trustedNamespaces.has(rhs[0]!.value) &&
+            !tainted.has(rhs[0]!.value) &&
+            rhs[1]!.value === "." &&
+            rhs[2]!.kind === "id" &&
+            rhs[2]!.value === "createFunctionBuilders" &&
+            rhs[3]!.value === "(" &&
+            rhs[4]!.value === ")");
+
+        const isMemberBuilder =
+          rhs.length === 3 &&
+          rhs[0]!.kind === "id" &&
+          (builderObjects.has(rhs[0]!.value) || trustedNamespaces.has(rhs[0]!.value)) &&
+          !tainted.has(rhs[0]!.value) &&
+          rhs[1]!.value === "." &&
+          rhs[2]!.kind === "id" &&
+          builderKind(rhs[2]!.value) !== null;
+
+        const isDirectAlias =
+          rhs.length === 1 &&
+          rhs[0]!.kind === "id" &&
+          !tainted.has(rhs[0]!.value) &&
+          (directBuilders.has(rhs[0]!.value) || localVerified.has(rhs[0]!.value));
+
+        if (!tainted.has(varName)) {
+          if (isZeroArgFactory) {
+            builderObjects.add(varName);
+          } else if (isMemberBuilder) {
+            const k = builderKind(rhs[2]!.value)!;
+            localVerified.set(varName, k);
+            if (isExportConst) exported.set(varName, k);
+          } else if (isDirectAlias) {
+            const k = (directBuilders.get(rhs[0]!.value) ?? localVerified.get(rhs[0]!.value))!;
+            localVerified.set(varName, k);
+            if (isExportConst) exported.set(varName, k);
+          } else {
+            tainted.add(varName);
+          }
+        }
+        i = rhsEnd > constIdx ? rhsEnd - 1 : i;
+      }
+      continue;
+    }
+
+    if (tk.kind === "id" && tk.value === "export" && toks[i + 1]?.value === "{") {
+      const close = findMatching(toks, i + 1, "{", "}");
+      if (close !== -1) {
+        const isReexport = toks[close + 1]?.kind === "id" && toks[close + 1]!.value === "from" && toks[close + 2]?.kind === "str";
+        const fromMod = isReexport ? toks[close + 2]!.value : null;
+        for (const sp of splitTopLevel(toks.slice(i + 2, close))) {
+          const orig = sp.length === 1 ? sp[0]?.value : sp.length === 3 && sp[1]?.value === "as" ? sp[0]?.value : null;
+          const exp = sp.length === 1 ? sp[0]?.value : sp.length === 3 && sp[1]?.value === "as" ? sp[2]?.value : null;
+          if (!orig || !exp) continue;
+          if (fromMod) {
+            if (TRUSTED_BUILDER_MODULES.has(fromMod)) {
+              const k = builderKind(orig);
+              if (k) exported.set(exp, k);
+            }
+          } else if (!tainted.has(orig)) {
+            const k = localVerified.get(orig) ?? directBuilders.get(orig);
+            if (k) exported.set(exp, k);
+          }
+        }
+        i = isReexport ? close + 2 : close;
+      }
+    }
+  }
+
+  return exported.size > 0 ? exported : null;
+}
+
+async function collectTrustedBindings(toks: Tok[], sourceFilePath?: string): Promise<TrustedModuleBindings> {
+  const directBuilders = new Map<string, "query" | "mutation">();
+  const builderNamespaces = new Set<string>();
+  const appErrorNames = new Set<string>();
+  const appErrorNamespaces = new Set<string>();
+  const validatorNames = new Set<string>();
+  const validatorNamespaces = new Set<string>();
+  const localDeclared = new Set<string>();
+
+  let depth = 0;
+  for (let i = 0; i < toks.length; i++) {
+    const tk = toks[i]!;
+    if (tk.kind === "punc") {
+      if (tk.value === "(" || tk.value === "{" || tk.value === "[") depth++;
+      else if (tk.value === ")" || tk.value === "}" || tk.value === "]") depth--;
+      continue;
+    }
+    if (depth !== 0) continue;
+
+    // Parse top-level `import ... from "..."`
+    if (tk.kind === "id" && tk.value === "import") {
+      // Side-effect import `import "mod"` or dynamic `import(...)`
+      if (toks[i + 1]?.kind === "str" || toks[i + 1]?.value === "(") continue;
+      // Find `from` at depth 0
+      let fromIdx = -1;
+      let d = 0;
+      for (let j = i + 1; j < toks.length; j++) {
+        const cur = toks[j]!;
+        if (cur.kind === "punc") {
+          if (cur.value === "(" || cur.value === "{" || cur.value === "[") d++;
+          else if (cur.value === ")" || cur.value === "}" || cur.value === "]") d--;
+          else if (d === 0 && cur.value === ";") break;
+        } else if (d === 0 && cur.kind === "id" && cur.value === "from") {
+          fromIdx = j;
+          break;
+        }
+      }
+      if (fromIdx === -1 || toks[fromIdx + 1]?.kind !== "str") continue;
+      const spec = toks[fromIdx + 1]!.value;
+      const isBuilderMod = TRUSTED_BUILDER_MODULES.has(spec);
+      const isValidatorMod = TRUSTED_VALIDATOR_MODULES.has(spec);
+      const localVerifiedExports =
+        !isBuilderMod && sourceFilePath && (spec.startsWith("./") || spec.startsWith("../"))
+          ? await resolveTrustedLocalBuilderExports(spec, sourceFilePath)
+          : null;
+      if (isBuilderMod || isValidatorMod || localVerifiedExports) {
+        const clause = toks.slice(i + 1, fromIdx);
+        let c = 0;
+        // Skip optional default import (`import def, ...`)
+        if (clause[c]?.kind === "id" && clause[c + 1]?.value === ",") {
+          c += 2;
+        }
+        // Namespace import: `* as ns`
+        if (
+          clause[c]?.value === "*" &&
+          clause[c + 1]?.kind === "id" &&
+          clause[c + 1]!.value === "as" &&
+          clause[c + 2]?.kind === "id"
+        ) {
+          const ns = clause[c + 2]!.value;
+          if (isBuilderMod) {
+            builderNamespaces.add(ns);
+            appErrorNamespaces.add(ns);
+          } else if (
+            localVerifiedExports &&
+            localVerifiedExports.get("query") === "query" &&
+            localVerifiedExports.get("mutation") === "mutation"
+          ) {
+            builderNamespaces.add(ns);
+          }
+          if (isValidatorMod) {
+            validatorNamespaces.add(ns);
+          }
+        } else if (clause[c]?.value === "{") {
+          const close = findMatching(clause, c, "{", "}");
+          if (close !== -1) {
+            for (const sp of splitTopLevel(clause.slice(c + 1, close))) {
+              let orig: string | null = null;
+              let local: string | null = null;
+              if (sp.length === 1 && sp[0]!.kind === "id") {
+                orig = sp[0]!.value;
+                local = sp[0]!.value;
+              } else if (
+                sp.length === 3 &&
+                (sp[0]!.kind === "id" || sp[0]!.kind === "str") &&
+                sp[1]!.kind === "id" &&
+                sp[1]!.value === "as" &&
+                sp[2]!.kind === "id"
+              ) {
+                orig = sp[0]!.value;
+                local = sp[2]!.value;
+              }
+              if (!orig || !local) continue;
+              if (isBuilderMod) {
+                if (orig === "query" || orig === "internalQuery") {
+                  directBuilders.set(local, "query");
+                } else if (orig === "mutation" || orig === "internalMutation") {
+                  directBuilders.set(local, "mutation");
+                } else if (orig === "AppError") {
+                  appErrorNames.add(local);
+                }
+              } else if (localVerifiedExports) {
+                const verifiedKind = localVerifiedExports.get(orig);
+                if (verifiedKind) {
+                  directBuilders.set(local, verifiedKind);
+                }
+              }
+              if (isValidatorMod && orig === "v") {
+                validatorNames.add(local);
+              }
+            }
+          }
+        }
+      }
+      i = fromIdx + 1;
+      continue;
+    }
+
+    // Track top-level local declarations so shadowed variables can never be mistaken for trusted imports
+    if (tk.kind === "id" && (tk.value === "const" || tk.value === "let" || tk.value === "var")) {
+      let j = i + 1;
+      let d = 0;
+      let lhsStart = j;
+      while (j < toks.length) {
+        const cur = toks[j]!;
+        if (cur.kind === "punc") {
+          if (cur.value === "(" || cur.value === "{" || cur.value === "[") d++;
+          else if (cur.value === ")" || cur.value === "}" || cur.value === "]") d--;
+          else if (d === 0 && cur.value === "=") {
+            collectPatternIdentifiers(toks.slice(lhsStart, j), localDeclared);
+            // Skip initializer until `,` or `;` at depth 0
+            j++;
+            while (j < toks.length) {
+              const initTok = toks[j]!;
+              if (initTok.kind === "punc") {
+                if (initTok.value === "(" || initTok.value === "{" || initTok.value === "[") d++;
+                else if (initTok.value === ")" || initTok.value === "}" || initTok.value === "]") d--;
+                else if (d === 0 && (initTok.value === "," || initTok.value === ";")) break;
+              }
+              j++;
+            }
+            if (toks[j]?.value === ",") {
+              lhsStart = j + 1;
+              j++;
+              continue;
+            }
+            break;
+          } else if (d === 0 && cur.value === ";") {
+            collectPatternIdentifiers(toks.slice(lhsStart, j), localDeclared);
+            break;
+          } else if (d === 0 && cur.value === ",") {
+            collectPatternIdentifiers(toks.slice(lhsStart, j), localDeclared);
+            lhsStart = j + 1;
+          }
+        }
+        j++;
+      }
+      continue;
+    }
+    if (tk.kind === "id" && (tk.value === "function" || tk.value === "class")) {
+      let nameIdx = i + 1;
+      if (tk.value === "function" && toks[nameIdx]?.value === "*") nameIdx++;
+      if (toks[nameIdx]?.kind === "id") {
+        localDeclared.add(toks[nameIdx]!.value);
+      }
+    }
+  }
+
+  // Remove any shadowed local bindings from trusted imports
+  for (const name of localDeclared) {
+    directBuilders.delete(name);
+    builderNamespaces.delete(name);
+    appErrorNames.delete(name);
+    appErrorNamespaces.delete(name);
+    validatorNames.delete(name);
+    validatorNamespaces.delete(name);
+  }
+
+  return {
+    directBuilders,
+    builderNamespaces,
+    appErrorNames,
+    appErrorNamespaces,
+    validatorNames,
+    validatorNamespaces,
+  };
 }
 
 /**
@@ -1678,6 +2200,7 @@ export async function extractFastPlansFromSource(
   sourceCode: string,
   modulePath: string,
   loader: "ts" | "tsx" | "js" = "ts",
+  sourceFilePath?: string,
 ): Promise<Record<string, FastPlan>> {
   const { transform } = await import("esbuild");
   let jsCode: string;
@@ -1693,6 +2216,7 @@ export async function extractFastPlansFromSource(
   }
 
   const toks = tokenizeJs(jsCode);
+  const bindings = await collectTrustedBindings(toks, sourceFilePath);
   const consts = new Map<string, string | number | boolean | null>();
   const guardHelpers = new Map<string, GuardHelperSpec>();
   const exportedLocals = new Map<string, string>(); // localName -> exportedName
@@ -1713,6 +2237,10 @@ export async function extractFastPlansFromSource(
     if (tk.kind === "id" && tk.value === "export" && toks[i + 1]?.value === "{") {
       const close = findMatching(toks, i + 1, "{", "}");
       if (close !== -1) {
+        // Ignore re-exports `export { a } from "..."`
+        if (toks[close + 1]?.kind === "id" && toks[close + 1]!.value === "from") {
+          continue;
+        }
         const specs = splitTopLevel(toks.slice(i + 2, close));
         for (const sp of specs) {
           if (sp.length === 1 && sp[0]!.kind === "id") {
@@ -1746,7 +2274,7 @@ export async function extractFastPlansFromSource(
         consts.set(name, lit.value);
       } else {
         // Check arrow guard helper: const member = (token) => { if (token !== "...") throw ...; };
-        const arrowHelper = tryParseArrowGuardHelper(valToks, consts);
+        const arrowHelper = tryParseArrowGuardHelper(valToks, consts, bindings);
         if (arrowHelper) guardHelpers.set(name, arrowHelper);
       }
     }
@@ -1762,6 +2290,7 @@ export async function extractFastPlansFromSource(
             toks.slice(i + 3, pClose),
             toks.slice(pClose + 2, bClose),
             consts,
+            bindings,
           );
           if (helper) guardHelpers.set(fnName, helper);
         }
@@ -1769,7 +2298,10 @@ export async function extractFastPlansFromSource(
     }
   }
 
-  // Pass 2: Inspect exported `const <name> = [obj.]query|internalQuery|mutation|internalMutation({ ... })`
+  // Pass 2: Inspect exported `const <name> = <trustedBuilder>({ ... })`
+  // Only direct calls to query/internalQuery/mutation/internalMutation imported from
+  // "andromedus", "andromedus/functions", or "andromedus/server" (direct, aliased, or
+  // namespace imports) are eligible — custom auth/RBAC wrappers are never fast-pathed.
   depth = 0;
   for (let i = 0; i < toks.length; i++) {
     const tk = toks[i]!;
@@ -1811,22 +2343,44 @@ export async function extractFastPlansFromSource(
 
     if (!localName || !exportName || fnIdx === -1) continue;
 
-    // Optional `typed.` prefix
-    if (toks[fnIdx]?.kind === "id" && toks[fnIdx + 1]?.value === ".") {
-      fnIdx += 2;
+    let kind: "query" | "mutation" | null = null;
+    let openParenIdx = -1;
+    if (toks[fnIdx]?.kind === "id" && toks[fnIdx + 1]?.value === "(") {
+      kind = bindings.directBuilders.get(toks[fnIdx]!.value) ?? null;
+      openParenIdx = fnIdx + 1;
+    } else if (
+      toks[fnIdx]?.kind === "id" &&
+      toks[fnIdx + 1]?.value === "." &&
+      toks[fnIdx + 2]?.kind === "id" &&
+      toks[fnIdx + 3]?.value === "("
+    ) {
+      const ns = toks[fnIdx]!.value;
+      const prop = toks[fnIdx + 2]!.value;
+      if (bindings.builderNamespaces.has(ns)) {
+        kind =
+          prop === "query" || prop === "internalQuery"
+            ? "query"
+            : prop === "mutation" || prop === "internalMutation"
+              ? "mutation"
+              : null;
+        openParenIdx = fnIdx + 3;
+      }
     }
-    const builderName = toks[fnIdx]?.kind === "id" ? toks[fnIdx]!.value : "";
-    const kind: "query" | "mutation" | null =
-      builderName === "query" || builderName === "internalQuery"
-        ? "query"
-        : builderName === "mutation" || builderName === "internalMutation"
-          ? "mutation"
-          : null;
-    if (!kind || toks[fnIdx + 1]?.value !== "(") continue;
-    const callClose = findMatching(toks, fnIdx + 1, "(", ")");
+    if (!kind || openParenIdx === -1) continue;
+    const callClose = findMatching(toks, openParenIdx, "(", ")");
     if (callClose === -1) continue;
+    // Reject chained/compound expressions after the call (e.g. `query({...}).withAuth()`).
+    const afterCall = toks[callClose + 1];
+    if (
+      afterCall &&
+      afterCall.kind === "punc" &&
+      afterCall.value !== ";" &&
+      afterCall.value !== ","
+    ) {
+      continue;
+    }
     try {
-      const plan = analyzeHandlerConfig(kind, toks.slice(fnIdx + 2, callClose), consts, guardHelpers);
+      const plan = analyzeHandlerConfig(kind, toks.slice(openParenIdx + 1, callClose), consts, guardHelpers, bindings);
       if (plan) {
         plans[`${modulePath}:${exportName}`] = plan;
       }
@@ -1841,6 +2395,7 @@ export async function extractFastPlansFromSource(
 function tryParseArrowGuardHelper(
   toks: Tok[],
   consts: Map<string, string | number | boolean | null>,
+  bindings?: TrustedModuleBindings,
 ): GuardHelperSpec | null {
   const t = unwrapParens(toks);
   let params: Tok[];
@@ -1860,13 +2415,14 @@ function tryParseArrowGuardHelper(
   if (rest[0]?.value !== "{") return null;
   const bClose = findMatching(rest, 0, "{", "}");
   if (bClose !== rest.length - 1) return null;
-  return tryParseGuardHelperBody(params, rest.slice(1, bClose), consts);
+  return tryParseGuardHelperBody(params, rest.slice(1, bClose), consts, bindings);
 }
 
 function tryParseGuardHelperBody(
   paramsToks: Tok[],
   bodyToks: Tok[],
   consts: Map<string, string | number | boolean | null>,
+  bindings?: TrustedModuleBindings,
 ): GuardHelperSpec | null {
   const params = splitTopLevel(paramsToks);
   if (params.length < 1 || params.length > 2) return null;
@@ -1881,7 +2437,7 @@ function tryParseGuardHelperBody(
   // Try matching with no ctx param first (1 param), or with ctx param (2 params)
   for (let ctxIdx = params.length === 2 ? 0 : -1; ctxIdx < (params.length === 2 ? 2 : 0); ctxIdx++) {
     const ctxName = ctxIdx >= 0 ? paramNames[ctxIdx]! : null;
-    const guard = parseSimpleGuardStmt(stmts[0]!, ctxName, consts);
+    const guard = parseSimpleGuardStmt(stmts[0]!, ctxName, consts, bindings);
     if (!guard) continue;
     if (guard.lhsToks.length !== 1 || guard.lhsToks[0]!.kind !== "id") continue;
     const pIdx = paramNames.indexOf(guard.lhsToks[0]!.value);
@@ -1914,9 +2470,10 @@ export async function extractFastPlans(
   const allPlans: Record<string, FastPlan> = {};
   for (const mod of modules) {
     try {
-      const src = readFileSync(resolve(functionsDir, mod.relPath), "utf8");
+      const filePath = resolve(functionsDir, mod.relPath);
+      const src = readFileSync(filePath, "utf8");
       const loader = mod.relPath.endsWith(".tsx") ? "tsx" : mod.relPath.endsWith(".ts") ? "ts" : "js";
-      const modPlans = await extractFastPlansFromSource(src, mod.modulePath, loader);
+      const modPlans = await extractFastPlansFromSource(src, mod.modulePath, loader, filePath);
       for (const [path, plan] of Object.entries(modPlans)) {
         if (validPaths.has(path)) {
           allPlans[path] = plan;
@@ -1927,6 +2484,208 @@ export async function extractFastPlans(
     }
   }
   return allPlans;
+}
+
+function extractRuntimeImportSpecifiers(source: string): { specifiers: string[]; dynamicUnknown: boolean } {
+  const toks = tokenizeJs(source);
+  const specifiers: string[] = [];
+  let dynamicUnknown = false;
+  let depth = 0;
+
+  for (let i = 0; i < toks.length; i++) {
+    const tk = toks[i]!;
+    if (tk.kind === "punc") {
+      if (tk.value === "(" || tk.value === "{" || tk.value === "[") depth++;
+      else if (tk.value === ")" || tk.value === "}" || tk.value === "]") depth--;
+      continue;
+    }
+
+    // Dynamic `import(...)` at any depth
+    if (tk.kind === "id" && tk.value === "import" && toks[i + 1]?.value === "(") {
+      const close = findMatching(toks, i + 1, "(", ")");
+      if (close === -1) {
+        dynamicUnknown = true;
+        continue;
+      }
+      const inner = toks.slice(i + 2, close);
+      if (inner.length === 1 && inner[0]!.kind === "str") {
+        specifiers.push(inner[0]!.value);
+      } else {
+        dynamicUnknown = true;
+      }
+      continue;
+    }
+
+    // `require(...)` at any depth (not member access `obj.require(...)`)
+    if (
+      tk.kind === "id" &&
+      tk.value === "require" &&
+      toks[i + 1]?.value === "(" &&
+      toks[i - 1]?.value !== "."
+    ) {
+      const close = findMatching(toks, i + 1, "(", ")");
+      if (close === -1) {
+        dynamicUnknown = true;
+        continue;
+      }
+      const inner = toks.slice(i + 2, close);
+      if (inner.length === 1 && inner[0]!.kind === "str") {
+        specifiers.push(inner[0]!.value);
+      } else {
+        dynamicUnknown = true;
+      }
+      continue;
+    }
+
+    if (depth !== 0) continue;
+
+    // Top-level `import ...`
+    if (tk.kind === "id" && tk.value === "import") {
+      // Skip TypeScript `import type ...` (unless `import type from "..."` or `import type, ...`)
+      if (
+        toks[i + 1]?.kind === "id" &&
+        toks[i + 1]!.value === "type" &&
+        toks[i + 2]?.value !== "from" &&
+        toks[i + 2]?.value !== ","
+      ) {
+        continue;
+      }
+      if (toks[i + 1]?.kind === "str") {
+        specifiers.push(toks[i + 1]!.value);
+        i += 1;
+        continue;
+      }
+      let d = 0;
+      for (let j = i + 1; j < toks.length; j++) {
+        const cur = toks[j]!;
+        if (cur.kind === "punc") {
+          if (cur.value === "(" || cur.value === "{" || cur.value === "[") d++;
+          else if (cur.value === ")" || cur.value === "}" || cur.value === "]") d--;
+          else if (d === 0 && cur.value === ";") break;
+        } else if (d === 0 && cur.kind === "id" && cur.value === "from" && toks[j + 1]?.kind === "str") {
+          specifiers.push(toks[j + 1]!.value);
+          i = j + 1;
+          break;
+        }
+      }
+      continue;
+    }
+
+    // Top-level re-exports: `export * [as ns] from "..."` or `export { ... } from "..."`
+    if (tk.kind === "id" && tk.value === "export") {
+      if (toks[i + 1]?.kind === "id" && toks[i + 1]!.value === "type") continue;
+      if (toks[i + 1]?.value === "*") {
+        let j = i + 2;
+        if (toks[j]?.kind === "id" && toks[j]!.value === "as" && toks[j + 1]?.kind === "id") {
+          j += 2;
+        }
+        if (toks[j]?.kind === "id" && toks[j]!.value === "from" && toks[j + 1]?.kind === "str") {
+          specifiers.push(toks[j + 1]!.value);
+          i = j + 1;
+        }
+      } else if (toks[i + 1]?.value === "{") {
+        const close = findMatching(toks, i + 1, "{", "}");
+        if (close !== -1 && toks[close + 1]?.kind === "id" && toks[close + 1]!.value === "from" && toks[close + 2]?.kind === "str") {
+          specifiers.push(toks[close + 2]!.value);
+          i = close + 2;
+        }
+      }
+    }
+  }
+
+  return { specifiers, dynamicUnknown };
+}
+
+function resolveLocalModulePath(fromFile: string, spec: string): string | null {
+  const baseDir = dirname(fromFile);
+  const raw = resolve(baseDir, spec);
+  const candidates: string[] = [raw];
+  if (/\.(?:js|mjs|cjs)$/.test(raw)) {
+    const stem = raw.replace(/\.(?:js|mjs|cjs)$/, "");
+    candidates.push(`${stem}.ts`, `${stem}.tsx`, `${stem}.mts`, `${stem}.cts`);
+  } else if (raw.endsWith(".jsx")) {
+    candidates.push(raw.replace(/\.jsx$/, ".tsx"));
+  }
+  candidates.push(
+    `${raw}.ts`,
+    `${raw}.tsx`,
+    `${raw}.js`,
+    `${raw}.mjs`,
+    `${raw}.cjs`,
+    resolve(raw, "index.ts"),
+    resolve(raw, "index.tsx"),
+    resolve(raw, "index.js"),
+    resolve(raw, "index.mjs"),
+  );
+  for (const cand of candidates) {
+    try {
+      if (existsSync(cand) && statSync(cand).isFile()) {
+        return cand;
+      }
+    } catch {
+      // continue
+    }
+  }
+  return null;
+}
+
+/**
+ * Transitively verifies whether a function module and all of its runtime imports
+ * are free of nondeterministic primitives (`Date`, `Math.random`, `crypto`, `performance`).
+ * Conservatively returns `false` on unreadable files, unresolved relative imports,
+ * dynamic imports/requires, or unknown third-party package imports.
+ */
+export function isModuleDeterministic(
+  entryFilePath: string,
+  cache?: Map<string, boolean>,
+): boolean {
+  const normalizedEntry = resolve(entryFilePath);
+  const cached = cache?.get(normalizedEntry);
+  if (cached !== undefined) return cached;
+
+  const visited = new Set<string>([normalizedEntry]);
+  const queue: string[] = [normalizedEntry];
+
+  while (queue.length > 0) {
+    const current = queue.shift()!;
+    let src: string;
+    try {
+      src = readFileSync(current, "utf8");
+    } catch {
+      cache?.set(normalizedEntry, false);
+      return false;
+    }
+    if (NONDETERMINISTIC_RE.test(src)) {
+      cache?.set(normalizedEntry, false);
+      return false;
+    }
+    const { specifiers, dynamicUnknown } = extractRuntimeImportSpecifiers(src);
+    if (dynamicUnknown) {
+      cache?.set(normalizedEntry, false);
+      return false;
+    }
+    for (const spec of specifiers) {
+      if (PURE_SDK_MODULES.has(spec)) continue;
+      if (spec.startsWith("./") || spec.startsWith("../")) {
+        const resolved = resolveLocalModulePath(current, spec);
+        if (!resolved) {
+          cache?.set(normalizedEntry, false);
+          return false;
+        }
+        if (!visited.has(resolved)) {
+          visited.add(resolved);
+          queue.push(resolved);
+        }
+      } else {
+        // Unknown external package may call Date.now() / Math.random() / crypto internally
+        cache?.set(normalizedEntry, false);
+        return false;
+      }
+    }
+  }
+
+  cache?.set(normalizedEntry, true);
+  return true;
 }
 
 /** Build the hosted entrypoint in the user's project. No env values or source maps are embedded. */
@@ -1953,16 +2712,7 @@ export async function bundleFunctions(functionsDir: string, manifest: BackendMan
     imports.push(`import { ${quote(exportName)} as ${alias} } from ${quote("./" + module.relPath)};`);
     registry.push(`[${quote(entry.path)}, ${alias}]`);
     if ("kind" in entry && entry.kind === "query") {
-      let det = moduleDeterminism.get(module.relPath);
-      if (det === undefined) {
-        try {
-          const src = readFileSync(resolve(functionsDir, module.relPath), "utf8");
-          det = !NONDETERMINISTIC_RE.test(src);
-        } catch {
-          det = false;
-        }
-        moduleDeterminism.set(module.relPath, det);
-      }
+      const det = isModuleDeterministic(resolve(functionsDir, module.relPath), moduleDeterminism);
       if (det) deterministicQueries.push(quote(entry.path));
     }
   }

@@ -259,6 +259,7 @@ function LiveProvider(props: DurangoLiveProviderProps): ReactNode {
       tokenRefreshLeadMs: configProps.tokenRefreshLeadMs,
       WebSocket: configProps.WebSocket,
       fetch: stableFetch,
+      transport: configProps.transport,
       headers: configProps.headers,
       authTransport: configProps.authTransport,
       lifecycle: configProps.lifecycle,
@@ -267,6 +268,7 @@ function LiveProvider(props: DurangoLiveProviderProps): ReactNode {
       baseBackoffMs: configProps.baseBackoffMs,
       maxBackoffMs: configProps.maxBackoffMs,
       authTimeoutMs: configProps.authTimeoutMs,
+      rpcTimeoutMs: configProps.rpcTimeoutMs,
       disconnectOnBackground: configProps.disconnectOnBackground,
     });
     // Recreate pool only when core endpoint identity changes.
@@ -276,6 +278,7 @@ function LiveProvider(props: DurangoLiveProviderProps): ReactNode {
     configProps?.project,
     configProps?.publishableKey,
     configProps?.authTransport,
+    configProps?.transport,
     configProps?.hub,
     configProps?.shardKey,
   ]);
@@ -463,17 +466,23 @@ interface LiveQueryMeta {
 // with that same Query so a second observer still receives updates after the first leaves.
 const liveMeta = new WeakMap<object, LiveQueryMeta>();
 function useQueryMeta(qc: ReturnType<typeof useQueryClient>, key: QueryKey) {
+  const keyHash = hashKey(key);
   const get = useCallback(() => {
-    const q = qc.getQueryCache().find({ queryKey: key });
+    const q = qc.getQueryCache().get(keyHash);
     return q ? liveMeta.get(q) : undefined;
-  }, [qc, key]);
+  }, [qc, keyHash]);
   const listen = useCallback((change: () => void) => {
     const cache = qc.getQueryCache();
-    const query = cache.find({ queryKey: key });
     return cache.subscribe(event => {
-      if (event.query === query && event.type === "updated" && event.action.type === "success") change();
+      if (event.query.queryHash !== keyHash) return;
+      if (
+        (event.type === "updated" && event.action.type === "success") ||
+        event.type === "removed"
+      ) {
+        change();
+      }
     });
-  }, [qc, key]);
+  }, [qc, keyHash]);
   return useSyncExternalStore(listen, get, get);
 }
 
@@ -638,7 +647,7 @@ export function useLiveQuery(
           throw error;
         });
         if (!signal.aborted && client.getCacheScope() === scope) {
-          const q = queryClient.getQueryCache().find({ queryKey: fnQueryKey });
+          const q = queryClient.getQueryCache().get(hashKey(fnQueryKey));
           if (q) liveMeta.set(q, { reactivity: res.reactivity, tables: res.tables, tableSeq: res.tableSeq });
           cache?.save(res.value);
         }
@@ -695,6 +704,7 @@ export function useLiveQuery(
   const activeSubsRef = useRef<{
     client: DurangoLiveClient | null;
     key?: QueryKey;
+    scope?: number;
     subs: Map<string, () => void>;
   }>({ client: null, subs: new Map() });
 
@@ -711,13 +721,19 @@ export function useLiveQuery(
     if (!enabled || !topicKey) {
       clearAll();
       state.client = client;
+      state.scope = scope;
       return;
     }
 
     const subscribedKey = queryKeyRef.current;
-    if (state.client !== client || state.key !== subscribedKey) {
+    const staleSubs: Array<() => void> = [];
+    if (state.client !== client || state.key !== subscribedKey || state.scope !== scope) {
+      for (const unsub of state.subs.values()) {
+        staleSubs.push(unsub);
+      }
+      state.subs.clear();
       state.key = subscribedKey;
-      clearAll();
+      state.scope = scope;
       state.client = client;
     }
 
@@ -778,6 +794,10 @@ export function useLiveQuery(
         },
       });
       state.subs.set(t, unsub);
+    }
+
+    for (const unsub of staleSubs) {
+      unsub();
     }
 
     for (const [t, unsub] of state.subs.entries()) {
@@ -1047,7 +1067,7 @@ export function useLivePaginatedQuery<
       }
 
       if (!signal.aborted && firstMeta && client.getCacheScope() === scope && latestIdentityRef.current === expectedIdentity) {
-        const q = queryClient.getQueryCache().find({ queryKey });
+        const q = queryClient.getQueryCache().get(hashKey(queryKey));
         if (q) liveMeta.set(q, firstMeta);
         pageLimitsRef.current = limits.slice(0, Math.max(1, refreshedPages.length));
         if (mountedRef.current) {
@@ -1088,6 +1108,7 @@ export function useLivePaginatedQuery<
   const activeSubsRef = useRef<{
     client: DurangoLiveClient | null;
     key?: QueryKey;
+    scope?: number;
     subs: Map<string, () => void>;
   }>({ client: null, subs: new Map() });
 
@@ -1104,13 +1125,19 @@ export function useLivePaginatedQuery<
     if (!enabled || !topicKey) {
       clearAll();
       state.client = client;
+      state.scope = scope;
       return;
     }
 
     const subscribedKey = queryKeyRef.current;
-    if (state.client !== client || state.key !== subscribedKey) {
+    const staleSubs: Array<() => void> = [];
+    if (state.client !== client || state.key !== subscribedKey || state.scope !== scope) {
+      for (const unsub of state.subs.values()) {
+        staleSubs.push(unsub);
+      }
+      state.subs.clear();
       state.key = subscribedKey;
-      clearAll();
+      state.scope = scope;
       state.client = client;
     }
 
@@ -1165,6 +1192,10 @@ export function useLivePaginatedQuery<
         },
       });
       state.subs.set(t, unsub);
+    }
+
+    for (const unsub of staleSubs) {
+      unsub();
     }
 
     for (const [t, unsub] of state.subs.entries()) {
@@ -1770,6 +1801,7 @@ export type {
   LiveAuthState,
   LiveConnectionStatus,
   LiveEventMessage,
+  LiveFunctionTransport,
   LivePresencePeer,
   LiveRoutingOptions,
   LiveUser,

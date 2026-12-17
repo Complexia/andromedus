@@ -2,6 +2,7 @@
 // Database access is a per-invocation RPC capability, revoked when the handler settles.
 import { hostedServices, runHandler } from "./hosted-handlers.js";
 import {
+  createFunctionAuthCtx,
   readSnapshot,
   createIndexRangeBuilder,
   createSearchQueryBuilder,
@@ -271,13 +272,7 @@ export async function runHosted(
   storage: Database,
   deterministicQueries?: Set<string>,
 ): Promise<string> {
-  const auth = {
-    getUser: () => input.user,
-    requireUser() {
-      if (!input.user) throw new Error("Authentication required.");
-      return input.user;
-    },
-  };
+  const auth = createFunctionAuthCtx(input.user);
   let allDeterministic = input.kind === "query";
   async function execute(kind: typeof input.kind, path: string, args: unknown, depth: number): Promise<unknown> {
     if (depth > 8) throw new Error("Nested function limit exceeded.");

@@ -6,7 +6,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
-import type { FilterExpression, FilterValueExpr, IndexRangeOp } from "./functions.js";
+import type { AggregateResult, AggregateSpec, FilterExpression, FilterValueExpr, IndexRangeOp } from "./functions.js";
 import type { RowChange } from "./reactivity.js";
 import {
   computeVectorSimilarity,
@@ -423,6 +423,11 @@ export interface DevStorage {
   appDelete(table: string, id: string): boolean;
   appDeleteWithBefore(table: string, id: string): Record<string, unknown> | null;
   appQuery(table: string, plan?: AppQueryPlan): AppQueryResult;
+  appAggregate(
+    table: string,
+    spec: AggregateSpec<Record<string, unknown>>,
+    plan?: AppQueryPlan,
+  ): AggregateResult;
   appSqlQuery(sql: string, params?: readonly unknown[]): AppSqlQueryResult;
   appSqlMutate(sql: string, params?: readonly unknown[]): AppSqlMutateResult;
   appRunRead<T>(fn: () => Promise<T>): Promise<T>;
@@ -1235,58 +1240,616 @@ function applyOrderAndPagination(
   };
 }
 
-function stripSqlCommentsAndLiterals(sql: string): string {
-  let out = "";
+type AppSqlTokenType = "word" | "ident" | "string" | "number" | "punct" | "semicolon";
+
+interface AppSqlToken {
+  type: AppSqlTokenType;
+  value: string;
+  start: number;
+}
+
+function tokenizeAppSql(sql: string): AppSqlToken[] {
+  const tokens: AppSqlToken[] = [];
   let i = 0;
   const len = sql.length;
+
   while (i < len) {
     const ch = sql[i]!;
     const next = i + 1 < len ? sql[i + 1] : "";
-    // Line comment
+
+    // Whitespace
+    if (ch === " " || ch === "\t" || ch === "\n" || ch === "\r" || ch === "\f") {
+      i += 1;
+      continue;
+    }
+
+    // Line comment: -- ... \n
     if (ch === "-" && next === "-") {
       i += 2;
       while (i < len && sql[i] !== "\n") i += 1;
-      out += " ";
       continue;
     }
-    // Block comment
+
+    // Block comment: /* ... */
     if (ch === "/" && next === "*") {
       i += 2;
-      while (i + 1 < len && !(sql[i] === "*" && sql[i + 1] === "/")) i += 1;
-      i = Math.min(len, i + 2);
-      out += " ";
-      continue;
-    }
-    // Single-quoted string literal
-    if (ch === "'") {
-      i += 1;
-      while (i < len) {
-        if (sql[i] === "'" && sql[i + 1] === "'") {
+      let closed = false;
+      while (i + 1 < len) {
+        if (sql[i] === "*" && sql[i + 1] === "/") {
           i += 2;
-          continue;
-        }
-        if (sql[i] === "'") {
-          i += 1;
+          closed = true;
           break;
         }
         i += 1;
       }
-      out += " '' ";
+      if (!closed) {
+        throw new AndromedusError("invalid", "Unterminated SQL block comment.");
+      }
       continue;
     }
-    out += ch;
+
+    // Single-quoted string literal ('...' with '' escapes)
+    if (ch === "'") {
+      const start = i;
+      i += 1;
+      let value = "";
+      let closed = false;
+      while (i < len) {
+        if (sql[i] === "'") {
+          if (sql[i + 1] === "'") {
+            value += "'";
+            i += 2;
+            continue;
+          }
+          i += 1;
+          closed = true;
+          break;
+        }
+        value += sql[i];
+        i += 1;
+      }
+      if (!closed) {
+        throw new AndromedusError("invalid", "Unterminated SQL string literal.");
+      }
+      tokens.push({ type: "string", value, start });
+      continue;
+    }
+
+    // Double-quoted ("..." with "" escapes) or backtick-quoted (`...` with `` escapes) identifier
+    if (ch === '"' || ch === "`") {
+      const start = i;
+      const quote = ch;
+      i += 1;
+      let value = "";
+      let closed = false;
+      while (i < len) {
+        if (sql[i] === quote) {
+          if (sql[i + 1] === quote) {
+            value += quote;
+            i += 2;
+            continue;
+          }
+          i += 1;
+          closed = true;
+          break;
+        }
+        value += sql[i];
+        i += 1;
+      }
+      if (!closed) {
+        throw new AndromedusError("invalid", "Unterminated quoted SQL identifier.");
+      }
+      tokens.push({ type: "ident", value, start });
+      continue;
+    }
+
+    // Bracket-quoted identifier: [...]
+    if (ch === "[") {
+      const start = i;
+      i += 1;
+      let value = "";
+      let closed = false;
+      while (i < len) {
+        if (sql[i] === "]") {
+          i += 1;
+          closed = true;
+          break;
+        }
+        value += sql[i];
+        i += 1;
+      }
+      if (!closed) {
+        throw new AndromedusError("invalid", "Unterminated bracketed SQL identifier.");
+      }
+      tokens.push({ type: "ident", value, start });
+      continue;
+    }
+
+    // Semicolon
+    if (ch === ";") {
+      tokens.push({ type: "semicolon", value: ";", start: i });
+      i += 1;
+      continue;
+    }
+
+    // Numeric literal
+    if (ch >= "0" && ch <= "9") {
+      const start = i;
+      i += 1;
+      while (i < len && /[0-9._eE+-]/.test(sql[i]!)) {
+        if ((sql[i] === "+" || sql[i] === "-") && sql[i - 1] !== "e" && sql[i - 1] !== "E") {
+          break;
+        }
+        i += 1;
+      }
+      tokens.push({ type: "number", value: sql.slice(start, i), start });
+      continue;
+    }
+
+    // Unquoted word / keyword / identifier
+    if ((ch >= "a" && ch <= "z") || (ch >= "A" && ch <= "Z") || ch === "_") {
+      const start = i;
+      i += 1;
+      while (i < len && /[a-zA-Z0-9_$]/.test(sql[i]!)) i += 1;
+      tokens.push({ type: "word", value: sql.slice(start, i), start });
+      continue;
+    }
+
+    // Punctuation / operator
+    tokens.push({ type: "punct", value: ch, start: i });
     i += 1;
   }
-  return out;
+
+  return tokens;
 }
 
-const INTERNAL_TABLE_RE = /["'`\[]?\b(?:dev_[a-zA-Z0-9_]*|sqlite_[a-zA-Z0-9_]*|_live_[a-zA-Z0-9_]*)\b["'`\]]?/i;
-const ADMIN_SQL_KEYWORDS_RE = /\b(PRAGMA|ATTACH|DETACH|VACUUM|REINDEX|LOAD_EXTENSION)\b/i;
-const DDL_OR_TX_KEYWORDS_RE = /\b(CREATE|DROP|ALTER|TRUNCATE|BEGIN|COMMIT|ROLLBACK|SAVEPOINT|RELEASE)\b/i;
-const WRITE_SQL_KEYWORDS_RE = /\b(INSERT|UPDATE|DELETE|REPLACE|UPSERT)\b/i;
+const ADMIN_SQL_KEYWORDS = new Set([
+  "PRAGMA",
+  "ATTACH",
+  "DETACH",
+  "VACUUM",
+  "REINDEX",
+  "LOAD_EXTENSION",
+  "ANALYZE",
+  "EXPLAIN",
+]);
 
-function normalizeExtractedTableIdent(raw: string): string {
-  return raw.replace(/^["'`\[]|["'`\]]$/g, "");
+const DDL_OR_TX_KEYWORDS = new Set([
+  "CREATE",
+  "DROP",
+  "ALTER",
+  "TRUNCATE",
+  "TRIGGER",
+  "BEGIN",
+  "COMMIT",
+  "ROLLBACK",
+  "SAVEPOINT",
+  "RELEASE",
+]);
+
+const FORBIDDEN_SQL_FUNCTIONS = new Set([
+  "randomblob",
+  "zeroblob",
+  "load_extension",
+  "fts3_tokenizer",
+  "printf",
+  "format",
+]);
+
+const INTERNAL_PREFIXES_ANYWHERE = [
+  "dev_",
+  "sqlite_",
+  "_live_",
+  "live_queue_",
+  "live_workflow_",
+  "pragma_",
+] as const;
+
+const FROM_EXPR_FUNCTIONS = new Set(["TRIM", "EXTRACT", "SUBSTRING"]);
+const CONFLICT_MODIFIERS = new Set(["ABORT", "FAIL", "IGNORE", "REPLACE", "ROLLBACK"]);
+const CLAUSE_STOP_WORDS = new Set([
+  "WHERE",
+  "JOIN",
+  "INNER",
+  "LEFT",
+  "RIGHT",
+  "FULL",
+  "CROSS",
+  "NATURAL",
+  "ON",
+  "USING",
+  "GROUP",
+  "ORDER",
+  "HAVING",
+  "LIMIT",
+  "OFFSET",
+  "UNION",
+  "INTERSECT",
+  "EXCEPT",
+  "SET",
+  "VALUES",
+  "RETURNING",
+  "WINDOW",
+  "INDEXED",
+  "NOT",
+]);
+
+function isSqlNameToken(tok: AppSqlToken | undefined): tok is AppSqlToken {
+  return Boolean(tok && (tok.type === "word" || tok.type === "ident"));
+}
+
+function upperSqlWord(tok: AppSqlToken | undefined): string {
+  return tok && tok.type === "word" ? tok.value.toUpperCase() : "";
+}
+
+function isInternalOrShadowTableName(name: string, knownTables: Set<string>): boolean {
+  const lower = name.toLowerCase();
+  if (lower.startsWith("_")) return true;
+  for (const prefix of INTERNAL_PREFIXES_ANYWHERE) {
+    if (lower.startsWith(prefix)) return true;
+  }
+  if (!knownTables.has(name)) {
+    // Reject local FTS5 virtual tables (`fts_<table>_<index>`) and FTS shadow tables (`*_fts_*`, `*_fts`)
+    if (lower.startsWith("fts_")) return true;
+    if (/_fts(?:_(?:data|idx|content|docsize|config))?$/i.test(lower) || /_fts_/i.test(lower)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+interface SqlCteDef {
+  name: string;
+  bodyStart: number;
+  bodyEnd: number;
+}
+
+function collectSqlCteNames(tokens: AppSqlToken[]): {
+  cteNames: Set<string>;
+  cteDefs: SqlCteDef[];
+  isRecursive: boolean;
+  mainKeywordIndex: number;
+} {
+  const cteNames = new Set<string>();
+  const cteDefs: SqlCteDef[] = [];
+  if (upperSqlWord(tokens[0]) !== "WITH") {
+    return { cteNames, cteDefs, isRecursive: false, mainKeywordIndex: 0 };
+  }
+
+  let i = 1;
+  let isRecursive = false;
+  if (upperSqlWord(tokens[i]) === "RECURSIVE") {
+    isRecursive = true;
+    i += 1;
+  }
+
+  while (i < tokens.length) {
+    const nameTok = tokens[i];
+    if (!isSqlNameToken(nameTok)) break;
+    const cteLower = nameTok.value.toLowerCase();
+    cteNames.add(cteLower);
+    i += 1;
+
+    if (tokens[i]?.type === "punct" && tokens[i]!.value === "(") {
+      let depth = 1;
+      i += 1;
+      while (i < tokens.length && depth > 0) {
+        if (tokens[i]?.type === "punct" && tokens[i]!.value === "(") depth += 1;
+        else if (tokens[i]?.type === "punct" && tokens[i]!.value === ")") depth -= 1;
+        i += 1;
+      }
+    }
+
+    if (upperSqlWord(tokens[i]) !== "AS") break;
+    i += 1;
+
+    if (upperSqlWord(tokens[i]) === "NOT") i += 1;
+    if (upperSqlWord(tokens[i]) === "MATERIALIZED") i += 1;
+
+    let bodyStart = i;
+    let bodyEnd = i;
+    if (tokens[i]?.type === "punct" && tokens[i]!.value === "(") {
+      bodyStart = i + 1;
+      let depth = 1;
+      i += 1;
+      while (i < tokens.length && depth > 0) {
+        if (tokens[i]?.type === "punct" && tokens[i]!.value === "(") depth += 1;
+        else if (tokens[i]?.type === "punct" && tokens[i]!.value === ")") depth -= 1;
+        i += 1;
+      }
+      bodyEnd = i - 1;
+    }
+    cteDefs.push({ name: cteLower, bodyStart, bodyEnd });
+
+    if (tokens[i]?.type === "punct" && tokens[i]!.value === ",") {
+      i += 1;
+      continue;
+    }
+    break;
+  }
+
+  return { cteNames, cteDefs, isRecursive, mainKeywordIndex: i };
+}
+
+function analyzeAppSqlTables(tokens: AppSqlToken[]): {
+  referenced: string[];
+  readTables: string[];
+  mutated: string[];
+  forbiddenSchemaRefs: string[];
+  forbiddenFunctionRefs: string[];
+} {
+  const { cteNames, cteDefs, isRecursive } = collectSqlCteNames(tokens);
+  const referenced: string[] = [];
+  const referencedSeen = new Set<string>();
+  const readTables: string[] = [];
+  const readTablesSeen = new Set<string>();
+  const mutated: string[] = [];
+  const mutatedSeen = new Set<string>();
+  const forbiddenSchemaRefs: string[] = [];
+  const forbiddenFunctionRefs: string[] = [];
+
+  const isVisibleCteAt = (lower: string, tokIdx: number): boolean => {
+    if (!cteNames.has(lower)) return false;
+    // Check if tokIdx lies inside a CTE definition body: a non-recursive CTE cannot shadow
+    // a real table of the same name inside its own definition, nor can later CTEs shadow earlier ones.
+    for (let k = 0; k < cteDefs.length; k++) {
+      const def = cteDefs[k]!;
+      if (tokIdx >= def.bodyStart && tokIdx <= def.bodyEnd) {
+        if (def.name === lower) return isRecursive;
+        // Only CTEs declared strictly earlier (or recursive) are visible here
+        for (let p = 0; p < k; p++) {
+          if (cteDefs[p]!.name === lower) return true;
+        }
+        return false;
+      }
+    }
+    return true;
+  };
+
+  const addRef = (name: string, isWrite: boolean, isSchemaQualified = false, tokIdx = Number.MAX_SAFE_INTEGER) => {
+    const lower = name.toLowerCase();
+    if (!isWrite && !isSchemaQualified && isVisibleCteAt(lower, tokIdx)) return;
+    if (!referencedSeen.has(lower)) {
+      referencedSeen.add(lower);
+      referenced.push(name);
+    }
+    if (isWrite) {
+      if (!mutatedSeen.has(lower)) {
+        mutatedSeen.add(lower);
+        mutated.push(name);
+      }
+    } else if (!readTablesSeen.has(lower)) {
+      readTablesSeen.add(lower);
+      readTables.push(name);
+    }
+  };
+
+  const findMatchingCloseParen = (openIdx: number, limit: number): number => {
+    let depth = 1;
+    let cursor = openIdx + 1;
+    while (cursor < limit && depth > 0) {
+      const t = tokens[cursor]!;
+      if (t.type === "punct" && t.value === "(") depth += 1;
+      else if (t.type === "punct" && t.value === ")") {
+        depth -= 1;
+        if (depth === 0) return cursor;
+      }
+      cursor += 1;
+    }
+    return limit;
+  };
+
+  const skipOptionalAliasAndIndexHint = (idx: number, limit: number): number => {
+    let cursor = idx;
+    if (cursor < limit) {
+      if (upperSqlWord(tokens[cursor]) === "AS" && cursor + 1 < limit && isSqlNameToken(tokens[cursor + 1])) {
+        cursor += 2;
+      } else {
+        const next = tokens[cursor];
+        if (next && next.type === "ident") {
+          cursor += 1;
+        } else if (next && next.type === "word" && !CLAUSE_STOP_WORDS.has(next.value.toUpperCase())) {
+          cursor += 1;
+        }
+      }
+    }
+    // Skip optional SQLite `INDEXED BY <index-name>` or `NOT INDEXED`
+    if (
+      cursor + 2 < limit &&
+      upperSqlWord(tokens[cursor]) === "INDEXED" &&
+      upperSqlWord(tokens[cursor + 1]) === "BY" &&
+      isSqlNameToken(tokens[cursor + 2])
+    ) {
+      cursor += 3;
+    } else if (
+      cursor + 1 < limit &&
+      upperSqlWord(tokens[cursor]) === "NOT" &&
+      upperSqlWord(tokens[cursor + 1]) === "INDEXED"
+    ) {
+      cursor += 2;
+    }
+    return cursor;
+  };
+
+  const readTableTarget = (idx: number, limit: number, isWrite: boolean): number => {
+    if (idx >= limit) return idx;
+    const tok = tokens[idx];
+    if (!tok) return idx;
+
+    // Parenthesized subquery OR parenthesized table/join list: `FROM (SELECT ...)` or `FROM (todos)` / `FROM (todos, other)`
+    if (!isWrite && tok.type === "punct" && tok.value === "(") {
+      const closeIdx = findMatchingCloseParen(idx, limit);
+      const innerStart = idx + 1;
+      const firstInner = upperSqlWord(tokens[innerStart]);
+      if (firstInner === "SELECT" || firstInner === "WITH" || firstInner === "VALUES") {
+        scanRange(innerStart, closeIdx);
+      } else {
+        // Parenthesized table-or-subquery / join-clause (e.g. `FROM (todos)`, `FROM ((todos))`, `FROM (a, b)`, `FROM (a JOIN b ON ...)`)
+        parseFromSourceList(innerStart, closeIdx, false);
+        scanRange(innerStart, closeIdx);
+      }
+      return closeIdx < limit ? closeIdx + 1 : limit;
+    }
+
+    if (!isSqlNameToken(tok)) return idx;
+
+    // Table-valued function in FROM/JOIN (e.g. json_each(...) or pragma_table_info(...))
+    if (!isWrite && idx + 1 < limit && tokens[idx + 1]?.type === "punct" && tokens[idx + 1]!.value === "(") {
+      const fnLower = tok.value.toLowerCase();
+      if (fnLower.startsWith("pragma_") || fnLower.startsWith("sqlite_") || FORBIDDEN_SQL_FUNCTIONS.has(fnLower)) {
+        forbiddenFunctionRefs.push(tok.value);
+      }
+      const closeIdx = findMatchingCloseParen(idx + 1, limit);
+      scanRange(idx + 2, closeIdx);
+      return closeIdx < limit ? closeIdx + 1 : limit;
+    }
+
+    // Schema-qualified: schema.table
+    if (
+      idx + 2 < limit &&
+      tokens[idx + 1]?.type === "punct" &&
+      tokens[idx + 1]!.value === "." &&
+      isSqlNameToken(tokens[idx + 2])
+    ) {
+      const schemaName = tok.value;
+      const tableName = tokens[idx + 2]!.value;
+      if (schemaName.toLowerCase() !== "main") {
+        forbiddenSchemaRefs.push(`${schemaName}.${tableName}`);
+      }
+      addRef(tableName, isWrite, true, idx);
+      return idx + 3;
+    }
+
+    addRef(tok.value, isWrite, false, idx);
+    return idx + 1;
+  };
+
+  const parseFromSourceList = (startIdx: number, endIdx: number, isDeleteFrom: boolean): number => {
+    let cursor = startIdx;
+    while (cursor < endIdx) {
+      const nextCursor = readTableTarget(cursor, endIdx, isDeleteFrom);
+      if (nextCursor === cursor) break;
+      cursor = skipOptionalAliasAndIndexHint(nextCursor, endIdx);
+      if (cursor < endIdx && tokens[cursor]?.type === "punct" && tokens[cursor]!.value === ",") {
+        cursor += 1;
+        continue;
+      }
+      break;
+    }
+    return cursor;
+  };
+
+  const scanRange = (startIdx: number, endIdx: number): void => {
+    const parenIsFromExprFunc: boolean[] = [];
+
+    for (let i = startIdx; i < endIdx; i++) {
+      const tok = tokens[i]!;
+
+      if (tok.type === "punct" && tok.value === "(") {
+        const prevW = i > startIdx ? upperSqlWord(tokens[i - 1]) : "";
+        parenIsFromExprFunc.push(FROM_EXPR_FUNCTIONS.has(prevW));
+        continue;
+      }
+      if (tok.type === "punct" && tok.value === ")") {
+        parenIsFromExprFunc.pop();
+        continue;
+      }
+
+      if (tok.type !== "word") continue;
+      const upper = tok.value.toUpperCase();
+
+      if (upper === "FROM") {
+        if (parenIsFromExprFunc.length > 0 && parenIsFromExprFunc[parenIsFromExprFunc.length - 1]) {
+          continue;
+        }
+        const isDeleteFrom = i > startIdx && upperSqlWord(tokens[i - 1]) === "DELETE";
+        const nextIdx = parseFromSourceList(i + 1, endIdx, isDeleteFrom);
+        i = Math.max(i, nextIdx - 1);
+        continue;
+      }
+
+      if (upper === "JOIN") {
+        const nextCursor = readTableTarget(i + 1, endIdx, false);
+        if (nextCursor > i + 1) {
+          const afterAlias = skipOptionalAliasAndIndexHint(nextCursor, endIdx);
+          i = afterAlias - 1;
+        }
+        continue;
+      }
+
+      if (upper === "INTO") {
+        const prev1 = i > startIdx ? upperSqlWord(tokens[i - 1]) : "";
+        const prev3 = i - 3 >= startIdx ? upperSqlWord(tokens[i - 3]) : "";
+        const isInsertInto =
+          prev1 === "INSERT" ||
+          prev1 === "REPLACE" ||
+          (CONFLICT_MODIFIERS.has(prev1) && i - 2 >= startIdx && upperSqlWord(tokens[i - 2]) === "OR" && prev3 === "INSERT");
+        if (isInsertInto) {
+          const nextCursor = readTableTarget(i + 1, endIdx, true);
+          if (nextCursor > i + 1) {
+            i = nextCursor - 1;
+          }
+        }
+        continue;
+      }
+
+      if (upper === "UPDATE") {
+        const prev = i > startIdx ? upperSqlWord(tokens[i - 1]) : "";
+        if (prev === "DO" || prev === "ON" || prev === "FOR") {
+          continue;
+        }
+        let cursor = i + 1;
+        if (
+          cursor + 1 < endIdx &&
+          upperSqlWord(tokens[cursor]) === "OR" &&
+          CONFLICT_MODIFIERS.has(upperSqlWord(tokens[cursor + 1]))
+        ) {
+          cursor += 2;
+        }
+        const nextCursor = readTableTarget(cursor, endIdx, true);
+        if (nextCursor > cursor) {
+          i = nextCursor - 1;
+        }
+        continue;
+      }
+    }
+  };
+
+  scanRange(0, tokens.length);
+  return { referenced, readTables, mutated, forbiddenSchemaRefs, forbiddenFunctionRefs };
+}
+
+export function isReadOnlyAppSql(sql: string): boolean {
+  if (typeof sql !== "string" || !sql.trim()) return false;
+  let rawTokens: AppSqlToken[];
+  try {
+    rawTokens = tokenizeAppSql(sql);
+  } catch {
+    return false;
+  }
+  if (rawTokens.length === 0) return false;
+  const last = rawTokens[rawTokens.length - 1]!;
+  const tokens = last.type === "semicolon" ? rawTokens.slice(0, -1) : rawTokens;
+  if (tokens.length === 0) return false;
+  const first = upperSqlWord(tokens[0]);
+  if (first !== "SELECT" && first !== "WITH") return false;
+  if (first === "WITH") {
+    const { mainKeywordIndex } = collectSqlCteNames(tokens);
+    if (upperSqlWord(tokens[mainKeywordIndex]) !== "SELECT") return false;
+  }
+  for (let i = 0; i < tokens.length; i++) {
+    const w = upperSqlWord(tokens[i]);
+    if (
+      w === "INSERT" ||
+      w === "UPDATE" ||
+      w === "DELETE" ||
+      w === "UPSERT" ||
+      (w === "REPLACE" && upperSqlWord(tokens[i + 1]) === "INTO")
+    ) {
+      return false;
+    }
+  }
+  return true;
 }
 
 function validateAndAnalyzeAppSql(
@@ -1298,86 +1861,387 @@ function validateAndAnalyzeAppSql(
     throw new AndromedusError("invalid", "SQL statement must be a non-empty string.");
   }
 
-  let trimmed = rawSql.trim();
-  if (trimmed.endsWith(";")) {
-    trimmed = trimmed.slice(0, -1).trim();
-  }
-  if (!trimmed) {
+  const trimmed = rawSql.trim();
+  const rawTokens = tokenizeAppSql(trimmed);
+  if (rawTokens.length === 0) {
     throw new AndromedusError("invalid", "SQL statement must be a non-empty string.");
   }
 
-  const sanitized = stripSqlCommentsAndLiterals(trimmed).trim();
-
-  if (sanitized.includes(";")) {
-    throw new AndromedusError("forbidden", "Multiple SQL statements are not allowed.");
-  }
-  if (ADMIN_SQL_KEYWORDS_RE.test(sanitized)) {
-    throw new AndromedusError("forbidden", "Administrative SQL statements (PRAGMA/ATTACH/VACUUM) are not allowed.");
-  }
-  if (DDL_OR_TX_KEYWORDS_RE.test(sanitized)) {
-    throw new AndromedusError("forbidden", "DDL and explicit transaction statements are not allowed in app SQL.");
-  }
-  if (INTERNAL_TABLE_RE.test(sanitized)) {
-    throw new AndromedusError("forbidden", "Access to internal system tables is not allowed.");
+  // Reject any semicolon except a single trailing one
+  for (let i = 0; i < rawTokens.length; i++) {
+    if (rawTokens[i]!.type === "semicolon" && i !== rawTokens.length - 1) {
+      throw new AndromedusError("forbidden", "Multiple SQL statements are not allowed.", { status: 403 });
+    }
   }
 
-  const firstWord = /^([A-Za-z]+)/.exec(sanitized)?.[1]?.toUpperCase() ?? "";
+  const lastToken = rawTokens[rawTokens.length - 1]!;
+  const hasTrailingSemicolon = lastToken.type === "semicolon";
+  const tokens = hasTrailingSemicolon ? rawTokens.slice(0, -1) : rawTokens;
+  if (tokens.length === 0) {
+    throw new AndromedusError("invalid", "SQL statement must be a non-empty string.");
+  }
+
+  const cleanSql = hasTrailingSemicolon ? trimmed.slice(0, lastToken.start).trim() : trimmed;
+
+  // Token-level checks: admin/DDL/TX keywords, forbidden functions, internal prefixes
+  let hasReturning = false;
+  for (let i = 0; i < tokens.length; i++) {
+    const tok = tokens[i]!;
+    if (tok.type === "word") {
+      const upper = tok.value.toUpperCase();
+      if (ADMIN_SQL_KEYWORDS.has(upper)) {
+        throw new AndromedusError(
+          "forbidden",
+          "Administrative SQL statements (PRAGMA/ATTACH/VACUUM) are not allowed.",
+          { status: 403 },
+        );
+      }
+      if (DDL_OR_TX_KEYWORDS.has(upper)) {
+        throw new AndromedusError(
+          "forbidden",
+          "DDL and explicit transaction statements are not allowed in app SQL.",
+          { status: 403 },
+        );
+      }
+      if (upper === "RETURNING") {
+        hasReturning = true;
+      }
+    }
+    if (tok.type === "word" || tok.type === "ident") {
+      const lower = tok.value.toLowerCase();
+      const nextTok = tokens[i + 1];
+      if (nextTok?.type === "punct" && nextTok.value === "(") {
+        if (FORBIDDEN_SQL_FUNCTIONS.has(lower) || lower.startsWith("pragma_") || lower.startsWith("sqlite_")) {
+          throw new AndromedusError(
+            "forbidden",
+            `SQL function ${JSON.stringify(tok.value)} is not allowed in app SQL.`,
+            { status: 403 },
+          );
+        }
+      }
+      for (const prefix of INTERNAL_PREFIXES_ANYWHERE) {
+        if (lower.startsWith(prefix)) {
+          throw new AndromedusError(
+            "forbidden",
+            `Access to internal system object ${JSON.stringify(tok.value)} is not allowed.`,
+            { status: 403 },
+          );
+        }
+      }
+    }
+  }
+
+  const firstWord = upperSqlWord(tokens[0]);
+  const { mainKeywordIndex } = collectSqlCteNames(tokens);
+  const mainKeyword = upperSqlWord(tokens[mainKeywordIndex]);
 
   if (mode === "query") {
     if (firstWord !== "SELECT" && firstWord !== "WITH") {
-      throw new AndromedusError("forbidden", "Read-only SQL queries must start with SELECT or WITH.");
+      throw new AndromedusError("forbidden", "Read-only SQL queries must start with SELECT or WITH.", {
+        status: 403,
+      });
     }
-    if (WRITE_SQL_KEYWORDS_RE.test(sanitized)) {
-      throw new AndromedusError("forbidden", "Write statements are not allowed in read-only SQL queries.");
+    if (firstWord === "WITH" && mainKeyword !== "SELECT") {
+      throw new AndromedusError("forbidden", "Read-only WITH queries must execute a SELECT statement.", {
+        status: 403,
+      });
+    }
+    for (let i = 0; i < tokens.length; i++) {
+      const upper = upperSqlWord(tokens[i]);
+      if (
+        upper === "INSERT" ||
+        upper === "UPDATE" ||
+        upper === "DELETE" ||
+        upper === "UPSERT" ||
+        (upper === "REPLACE" && upperSqlWord(tokens[i + 1]) === "INTO")
+      ) {
+        throw new AndromedusError("forbidden", "Write statements are not allowed in read-only SQL queries.", {
+          status: 403,
+        });
+      }
     }
   } else {
-    if (
-      firstWord !== "INSERT" &&
-      firstWord !== "UPDATE" &&
-      firstWord !== "DELETE" &&
-      firstWord !== "REPLACE" &&
-      firstWord !== "WITH"
-    ) {
+    const allowedWrite = new Set(["INSERT", "UPDATE", "DELETE", "REPLACE", "WITH"]);
+    if (!allowedWrite.has(firstWord)) {
       throw new AndromedusError(
         "forbidden",
         "SQL mutations must start with INSERT, UPDATE, DELETE, REPLACE, or WITH.",
+        { status: 403 },
+      );
+    }
+    if (firstWord === "WITH" && !allowedWrite.has(mainKeyword)) {
+      throw new AndromedusError(
+        "forbidden",
+        "SQL WITH mutations must execute INSERT, UPDATE, DELETE, or REPLACE.",
+        { status: 403 },
       );
     }
   }
 
-  const foundTables = new Set<string>();
-  const addCandidate = (raw: string | undefined) => {
-    if (!raw) return;
-    const name = normalizeExtractedTableIdent(raw);
-    if (!name || name.startsWith("(")) return;
-    if (INTERNAL_TABLE_RE.test(name)) {
-      throw new AndromedusError("forbidden", `Access to internal table "${name}" is not allowed.`);
+  const analysis = analyzeAppSqlTables(tokens);
+
+  if (analysis.forbiddenSchemaRefs.length > 0) {
+    throw new AndromedusError(
+      "forbidden",
+      `Access to non-main schema reference ${JSON.stringify(analysis.forbiddenSchemaRefs[0])} is not allowed.`,
+      { status: 403 },
+    );
+  }
+  if (analysis.forbiddenFunctionRefs.length > 0) {
+    throw new AndromedusError(
+      "forbidden",
+      `Access to internal SQLite function ${JSON.stringify(analysis.forbiddenFunctionRefs[0])} is not allowed.`,
+      { status: 403 },
+    );
+  }
+
+  for (const name of analysis.referenced) {
+    if (isInternalOrShadowTableName(name, knownTables)) {
+      throw new AndromedusError(
+        "forbidden",
+        `Access to internal or shadow table "${name}" is not allowed.`,
+        { status: 403 },
+      );
     }
+  }
+
+  if (mode === "mutate" && (mainKeyword === "INSERT" || mainKeyword === "REPLACE")) {
+    const readSet = new Set(analysis.readTables.map((t) => t.toLowerCase()));
+    for (const written of analysis.mutated) {
+      if (readSet.has(written.toLowerCase())) {
+        throw new AndromedusError(
+          "forbidden",
+          `Self-referential INSERT/REPLACE ... SELECT on table "${written}" is not allowed.`,
+          { status: 403 },
+        );
+      }
+    }
+  }
+
+  const targetList = mode === "query" ? analysis.readTables : analysis.mutated;
+  const foundTables = new Set<string>();
+  for (const name of targetList) {
     if (knownTables.size === 0 || knownTables.has(name)) {
       foundTables.add(name);
-    }
-  };
-
-  if (mode === "query") {
-    const tableRefRe = /\b(?:FROM|JOIN)\s+(["'`\[]?[A-Za-z_][A-Za-z0-9_]*["'`\]]?)/gi;
-    let m: RegExpExecArray | null;
-    while ((m = tableRefRe.exec(sanitized)) !== null) {
-      addCandidate(m[1]);
-    }
-  } else {
-    const writeTableRe =
-      /\b(?:INTO|UPDATE|DELETE\s+FROM)\s+(["'`\[]?[A-Za-z_][A-Za-z0-9_]*["'`\]]?)/gi;
-    let m: RegExpExecArray | null;
-    while ((m = writeTableRe.exec(sanitized)) !== null) {
-      addCandidate(m[1]);
     }
   }
 
   return {
-    sql: trimmed,
+    sql: cleanSql,
     tables: [...foundTables].sort(),
-    hasReturning: /\bRETURNING\b/i.test(sanitized),
+    hasReturning,
   };
+}
+
+const ALLOWED_AGGREGATE_KEYS = new Set(["count", "sum", "avg", "min", "max"]);
+
+function validateAggregateSpec(
+  spec: AggregateSpec<Record<string, unknown>>,
+  table: string,
+  tableSnap: TableSnapshot | undefined,
+): {
+  colMap: Map<string, ColumnSnapshot>;
+  ops: {
+    count?: true;
+    sum?: string;
+    avg?: string;
+    min?: string;
+    max?: string;
+  };
+} {
+  if (!spec || typeof spec !== "object" || Array.isArray(spec)) {
+    throw new AndromedusError("invalid", "Expected an aggregate spec.");
+  }
+  for (const k of Object.keys(spec)) {
+    if (!ALLOWED_AGGREGATE_KEYS.has(k)) {
+      throw new AndromedusError("invalid", `Invalid aggregate operation: ${k}`);
+    }
+  }
+
+  const colMap = new Map<string, ColumnSnapshot>();
+  if (tableSnap) {
+    for (const col of tableSnap.columns) {
+      colMap.set(col.name, col);
+    }
+  }
+
+  const resolveColumnType = (field: string, op: string): "INTEGER" | "REAL" | "TEXT" | "BOOLEAN" | "JSON" | null => {
+    if (field === "_id") return "TEXT";
+    if (field === "_creationTime") return "REAL";
+    const col = colMap.get(field);
+    if (col) return col.sqlType;
+    if (tableSnap) {
+      throw new AndromedusError("invalid", `${op}() references unknown column "${field}" on table "${table}".`);
+    }
+    return null;
+  };
+
+  const ops: { count?: true; sum?: string; avg?: string; min?: string; max?: string } = {};
+  let hasOp = false;
+
+  if (spec.count !== undefined) {
+    if (spec.count !== true) throw new AndromedusError("invalid", "Invalid count aggregate.");
+    ops.count = true;
+    hasOp = true;
+  }
+  if (spec.sum !== undefined) {
+    if (typeof spec.sum !== "string" || !spec.sum) throw new AndromedusError("invalid", "Invalid sum field.");
+    const sqlType = resolveColumnType(spec.sum, "sum");
+    if (sqlType !== null && sqlType !== "INTEGER" && sqlType !== "REAL") {
+      throw new AndromedusError("invalid", "sum() requires a numeric column.");
+    }
+    ops.sum = spec.sum;
+    hasOp = true;
+  }
+  if (spec.avg !== undefined) {
+    if (typeof spec.avg !== "string" || !spec.avg) throw new AndromedusError("invalid", "Invalid avg field.");
+    const sqlType = resolveColumnType(spec.avg, "avg");
+    if (sqlType !== null && sqlType !== "INTEGER" && sqlType !== "REAL") {
+      throw new AndromedusError("invalid", "avg() requires a numeric column.");
+    }
+    ops.avg = spec.avg;
+    hasOp = true;
+  }
+  if (spec.min !== undefined) {
+    if (typeof spec.min !== "string" || !spec.min) throw new AndromedusError("invalid", "Invalid min field.");
+    const sqlType = resolveColumnType(spec.min, "min");
+    if (sqlType !== null && sqlType !== "INTEGER" && sqlType !== "REAL" && sqlType !== "TEXT") {
+      throw new AndromedusError("invalid", "min() requires a numeric or text column.");
+    }
+    ops.min = spec.min;
+    hasOp = true;
+  }
+  if (spec.max !== undefined) {
+    if (typeof spec.max !== "string" || !spec.max) throw new AndromedusError("invalid", "Invalid max field.");
+    const sqlType = resolveColumnType(spec.max, "max");
+    if (sqlType !== null && sqlType !== "INTEGER" && sqlType !== "REAL" && sqlType !== "TEXT") {
+      throw new AndromedusError("invalid", "max() requires a numeric or text column.");
+    }
+    ops.max = spec.max;
+    hasOp = true;
+  }
+
+  if (!hasOp) {
+    throw new AndromedusError("invalid", "Aggregate requires at least one operation.");
+  }
+
+  return { colMap, ops };
+}
+
+export function computeJsAggregate(
+  rows: readonly Record<string, unknown>[],
+  spec: AggregateSpec<Record<string, unknown>>,
+  table = "",
+  tableSnap?: TableSnapshot,
+): AggregateResult {
+  const { ops } = validateAggregateSpec(spec, table, tableSnap);
+  const out: AggregateResult = {};
+
+  if (ops.count) {
+    out.count = rows.length;
+  }
+  if (ops.sum !== undefined) {
+    let total = 0;
+    let cnt = 0;
+    for (const row of rows) {
+      const val = getFieldPath(row, ops.sum);
+      if (typeof val === "number" && Number.isFinite(val)) {
+        total += val;
+        cnt += 1;
+      }
+    }
+    out.sum = cnt > 0 ? total : null;
+  }
+  if (ops.avg !== undefined) {
+    let total = 0;
+    let cnt = 0;
+    for (const row of rows) {
+      const val = getFieldPath(row, ops.avg);
+      if (typeof val === "number" && Number.isFinite(val)) {
+        total += val;
+        cnt += 1;
+      }
+    }
+    out.avg = cnt > 0 ? total / cnt : null;
+  }
+  if (ops.min !== undefined) {
+    let best: number | string | null = null;
+    for (const row of rows) {
+      const val = getFieldPath(row, ops.min);
+      if (typeof val === "number" || typeof val === "string") {
+        if (best === null || val < best) best = val;
+      }
+    }
+    out.min = best;
+  }
+  if (ops.max !== undefined) {
+    let best: number | string | null = null;
+    for (const row of rows) {
+      const val = getFieldPath(row, ops.max);
+      if (typeof val === "number" || typeof val === "string") {
+        if (best === null || val > best) best = val;
+      }
+    }
+    out.max = best;
+  }
+
+  return out;
+}
+
+function tryCompileFilterToSql(
+  expr: FilterExpression,
+  colMap: Map<string, ColumnSnapshot>,
+  params: unknown[],
+): string | null {
+  const isPushableCol = (field: string): boolean => {
+    if (field === "_id" || field === "_creationTime") return true;
+    const col = colMap.get(field);
+    return Boolean(col && col.sqlType !== "JSON");
+  };
+
+  if (expr.type === "and") {
+    if (expr.clauses.length === 0) return "1";
+    const compiled: string[] = [];
+    for (const c of expr.clauses) {
+      const sub = tryCompileFilterToSql(c, colMap, params);
+      if (sub === null) return null;
+      compiled.push(`(${sub})`);
+    }
+    return compiled.join(" AND ");
+  }
+
+  if (expr.type === "isNull" && expr.expr.type === "field" && isPushableCol(expr.expr.path)) {
+    return `${quoteSqlIdent(expr.expr.path)} IS NULL`;
+  }
+
+  if (expr.type === "isNotNull" && expr.expr.type === "field" && isPushableCol(expr.expr.path)) {
+    return `${quoteSqlIdent(expr.expr.path)} IS NOT NULL`;
+  }
+
+  if (
+    (expr.type === "eq" || expr.type === "gt" || expr.type === "gte" || expr.type === "lt" || expr.type === "lte") &&
+    expr.left.type === "field" &&
+    expr.right.type === "literal" &&
+    isPushableCol(expr.left.path)
+  ) {
+    const field = expr.left.path;
+    const val = expr.right.value;
+    if (expr.type === "eq") {
+      if (val === null || val === undefined) {
+        return `${quoteSqlIdent(field)} IS NULL`;
+      }
+      params.push(serializeColumnValue(val, colMap.get(field)));
+      return `${quoteSqlIdent(field)} = ?`;
+    }
+    if (val === null || val === undefined) {
+      return "0";
+    }
+    const op = expr.type === "gt" ? ">" : expr.type === "gte" ? ">=" : expr.type === "lt" ? "<" : "<=";
+    params.push(serializeColumnValue(val, colMap.get(field)));
+    return `${quoteSqlIdent(field)} ${op} ?`;
+  }
+
+  return null;
 }
 
 function mapSqliteConstraintError(err: unknown, table: string): never {
@@ -3534,6 +4398,121 @@ class SqliteDevStorage implements DevStorage {
     return applyOrderAndPagination(docs, plan, indexFields);
   }
 
+  appAggregate(
+    table: string,
+    spec: AggregateSpec<Record<string, unknown>>,
+    plan?: AppQueryPlan,
+  ): AggregateResult {
+    const tableSnap = this.ensureAppTableExists(table);
+    if (plan?.index) {
+      validateQueryIndex(table, tableSnap, plan.index.name);
+    }
+    const { colMap, ops } = validateAggregateSpec(spec, table, tableSnap);
+
+    const isKnownColumn = (field: string): boolean =>
+      field === "_id" || field === "_creationTime" || colMap.has(field);
+
+    const whereClauses: string[] = [];
+    const params: unknown[] = [];
+    let hasResidualPredicate = false;
+
+    if (plan?.index) {
+      for (const clause of plan.index.clauses) {
+        if (!isKnownColumn(clause.field)) {
+          hasResidualPredicate = true;
+          break;
+        }
+        const col = colMap.get(clause.field);
+        const sqlOp =
+          clause.op === "eq"
+            ? "="
+            : clause.op === "gt"
+              ? ">"
+              : clause.op === "gte"
+                ? ">="
+                : clause.op === "lt"
+                  ? "<"
+                  : "<=";
+        if (clause.op === "eq" && (clause.value === null || clause.value === undefined)) {
+          whereClauses.push(`${quoteSqlIdent(clause.field)} IS NULL`);
+        } else {
+          whereClauses.push(`${quoteSqlIdent(clause.field)} ${sqlOp} ?`);
+          params.push(serializeColumnValue(clause.value, col));
+        }
+      }
+    }
+
+    if (!hasResidualPredicate && plan?.where) {
+      for (const [key, val] of Object.entries(plan.where)) {
+        if (!isKnownColumn(key) || colMap.get(key)?.sqlType === "JSON") {
+          hasResidualPredicate = true;
+          break;
+        }
+        if (val === null || val === undefined) {
+          whereClauses.push(`${quoteSqlIdent(key)} IS NULL`);
+        } else {
+          whereClauses.push(`${quoteSqlIdent(key)} = ?`);
+          params.push(serializeColumnValue(val, colMap.get(key)));
+        }
+      }
+    }
+
+    if (!hasResidualPredicate && plan?.filter) {
+      const filterParams: unknown[] = [];
+      const compiledFilter = tryCompileFilterToSql(plan.filter, colMap, filterParams);
+      if (compiledFilter !== null) {
+        whereClauses.push(`(${compiledFilter})`);
+        params.push(...filterParams);
+      } else {
+        hasResidualPredicate = true;
+      }
+    }
+
+    // Native SQLite pushdown when all predicates and target columns are standard SQLite columns
+    const targetFields = [ops.sum, ops.avg, ops.min, ops.max].filter((f): f is string => f !== undefined);
+    const allTargetsPushable = targetFields.every((f) => isKnownColumn(f) || !tableSnap);
+
+    if (!hasResidualPredicate && allTargetsPushable) {
+      const exprs: string[] = [];
+      if (ops.count) exprs.push("COUNT(*) AS __agg_count");
+      if (ops.sum !== undefined) exprs.push(`SUM(${quoteSqlIdent(ops.sum)}) AS __agg_sum`);
+      if (ops.avg !== undefined) exprs.push(`AVG(${quoteSqlIdent(ops.avg)}) AS __agg_avg`);
+      if (ops.min !== undefined) exprs.push(`MIN(${quoteSqlIdent(ops.min)}) AS __agg_min`);
+      if (ops.max !== undefined) exprs.push(`MAX(${quoteSqlIdent(ops.max)}) AS __agg_max`);
+
+      const sqlWhere = whereClauses.length > 0 ? ` WHERE ${whereClauses.join(" AND ")}` : "";
+      const row =
+        this.all<Record<string, unknown>>(
+          `SELECT ${exprs.join(", ")} FROM ${quoteSqlIdent(table)}${sqlWhere}`,
+          ...params,
+        )[0] ?? {};
+
+      const out: AggregateResult = {};
+      if (ops.count) {
+        out.count = Number(row.__agg_count ?? 0);
+      }
+      if (ops.sum !== undefined) {
+        out.sum = row.__agg_sum === undefined || row.__agg_sum === null ? null : Number(row.__agg_sum);
+      }
+      if (ops.avg !== undefined) {
+        out.avg = row.__agg_avg === undefined || row.__agg_avg === null ? null : Number(row.__agg_avg);
+      }
+      if (ops.min !== undefined) {
+        const v = row.__agg_min;
+        out.min = v === undefined || v === null ? null : (v as number | string);
+      }
+      if (ops.max !== undefined) {
+        const v = row.__agg_max;
+        out.max = v === undefined || v === null ? null : (v as number | string);
+      }
+      return out;
+    }
+
+    // Fallback for JS-only residual predicates (nested JSON fields, complex filters)
+    const rows = this.appQuery(table, plan).items;
+    return computeJsAggregate(rows, spec, table, tableSnap);
+  }
+
   appSqlQuery(sql: string, params: readonly unknown[] = []): AppSqlQueryResult {
     const rec = this.readSchemaRecord();
     const knownTables = new Set(rec.snapshot ? Object.keys(rec.snapshot.tables) : []);
@@ -5514,6 +6493,17 @@ class JsonDevStorage implements DevStorage {
     }
 
     return applyOrderAndPagination(docs, plan, indexFields);
+  }
+
+  appAggregate(
+    table: string,
+    spec: AggregateSpec<Record<string, unknown>>,
+    plan?: AppQueryPlan,
+  ): AggregateResult {
+    const { snap } = this.ensureJsonTable(table);
+    validateAggregateSpec(spec, table, snap);
+    const rows = this.appQuery(table, plan).items;
+    return computeJsAggregate(rows, spec, table, snap);
   }
 
   appSqlQuery(sql: string, _params: readonly unknown[] = []): AppSqlQueryResult {

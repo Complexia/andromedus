@@ -873,3 +873,518 @@ describe("v3 upgrade 4: zero-isolate-hop fast plans in HostedFunctions", () => {
     expect(h.getAttemptsCharged() - beforeAttempts).toBe(1);
   });
 });
+
+describe("Track 1 hardening: fast-path schema validation, requireUser 401, IS NULL cache/OCC, deltaSpec & clustered idIndex: false", () => {
+  test("Bug 2: fast-path insert & rmw_patch enforce strict table schema validators (union, literal, id, nested object/array, optional vs nullable)", async () => {
+    const strictSchema: SchemaSnapshot = {
+      version: 1,
+      tables: [
+        {
+          name: "tickets",
+          columns: [
+            {
+              name: "status",
+              kind: "union",
+              sqlType: "TEXT",
+              optional: false,
+              nullable: false,
+              jsonSchema: { anyOf: [{ const: "open" }, { const: "closed" }] },
+            },
+            {
+              name: "ownerId",
+              kind: "id",
+              refTable: "users",
+              sqlType: "TEXT",
+              optional: false,
+              nullable: false,
+              jsonSchema: { type: "string", minLength: 1, "x-andromedus-id": "users" },
+            },
+            {
+              name: "note",
+              kind: "optional",
+              sqlType: "TEXT",
+              optional: true,
+              nullable: false,
+              jsonSchema: { type: "string" },
+            },
+            {
+              name: "meta",
+              kind: "optional",
+              sqlType: "JSON",
+              optional: true,
+              nullable: false,
+              jsonSchema: {
+                type: "object",
+                properties: {
+                  priority: { type: "integer" },
+                  tags: { type: "array", items: { type: "string" } },
+                },
+                required: ["priority"],
+                additionalProperties: false,
+              },
+            },
+          ],
+          indexes: [{ name: "by_owner", fields: ["ownerId"] }],
+        },
+      ],
+    };
+
+    const plansPayload = {
+      "tickets:create": {
+        kind: "mutation",
+        op: "insert",
+        args: {
+          status: { type: "string" },
+          ownerId: { type: "string" },
+          note: { type: "string", optional: true },
+        },
+        table: "tickets",
+        fields: {
+          status: { kind: "arg", name: "status" },
+          ownerId: { kind: "arg", name: "ownerId" },
+          note: { kind: "arg", name: "note" },
+        },
+        returnValue: { kind: "id" },
+      },
+      "tickets:setStatus": {
+        kind: "mutation",
+        op: "rmw_patch",
+        args: {
+          id: { type: "id" },
+          status: { type: "string" },
+        },
+        table: "tickets",
+        lookup: { kind: "get", id: { kind: "arg", name: "id" } },
+        onMissing: { kind: "returnNull" },
+        patches: {
+          status: { kind: "set", value: { kind: "arg", name: "status" } },
+        },
+        returnValue: { kind: "rowField", field: "status" },
+      },
+      "tickets:nullOutOptionalNote": {
+        kind: "mutation",
+        op: "rmw_patch",
+        args: { id: { type: "id" } },
+        table: "tickets",
+        lookup: { kind: "get", id: { kind: "arg", name: "id" } },
+        onMissing: { kind: "returnNull" },
+        patches: {
+          note: { kind: "set", value: { kind: "literal", value: null } },
+        },
+        returnValue: { kind: "rowField", field: "status" },
+      },
+    };
+
+    let isolateRuns = 0;
+    const entrypoint: MockEntrypoint = {
+      describe: async () =>
+        JSON.stringify([
+          ["tickets:create", "mutation", "public"],
+          ["tickets:setStatus", "mutation", "public"],
+          ["tickets:nullOutOptionalNote", "mutation", "public"],
+        ]),
+      plans: async () => JSON.stringify(plansPayload),
+      run: async () => {
+        isolateRuns++;
+        return JSON.stringify({ value: "should-not-run" });
+      },
+    };
+
+    const h = createHostedHarness({
+      schema: strictSchema,
+      entrypoint,
+      manifest: {
+        queries: [],
+        mutations: [
+          { path: "tickets:create", kind: "mutation", visibility: "public" },
+          { path: "tickets:setStatus", kind: "mutation", visibility: "public" },
+          { path: "tickets:nullOutOptionalNote", kind: "mutation", visibility: "public" },
+        ],
+        actions: [],
+      },
+    });
+    await h.deploy();
+
+    // Valid insert succeeds via fast path
+    const created = await h.hosted.invoke(
+      "mutation",
+      { path: "tickets:create", args: { status: "open", ownerId: "u1" } },
+      null,
+      false,
+      "",
+      makeTrace(),
+    );
+    const ticketId = created.value as string;
+    expect(typeof ticketId).toBe("string");
+
+    // Invalid union value on insert is rejected directly without writing to SQLite
+    await expect(
+      h.hosted.invoke(
+        "mutation",
+        { path: "tickets:create", args: { status: "invalid_status", ownerId: "u1" } },
+        null,
+        false,
+        "",
+        makeTrace(),
+      ),
+    ).rejects.toThrow("Function failed. Check arguments, permissions and deployment.");
+
+    // Empty v.id string on insert is rejected
+    await expect(
+      h.hosted.invoke(
+        "mutation",
+        { path: "tickets:create", args: { status: "open", ownerId: "" } },
+        null,
+        false,
+        "",
+        makeTrace(),
+      ),
+    ).rejects.toThrow("Function failed. Check arguments, permissions and deployment.");
+
+    // Invalid union value on RMW patch is rejected
+    await expect(
+      h.hosted.invoke(
+        "mutation",
+        { path: "tickets:setStatus", args: { id: ticketId, status: "archived" } },
+        null,
+        false,
+        "",
+        makeTrace(),
+      ),
+    ).rejects.toThrow("Function failed. Check arguments, permissions and deployment.");
+
+    // Setting null on optional non-nullable column on RMW patch is rejected
+    await expect(
+      h.hosted.invoke(
+        "mutation",
+        { path: "tickets:nullOutOptionalNote", args: { id: ticketId } },
+        null,
+        false,
+        "",
+        makeTrace(),
+      ),
+    ).rejects.toThrow("Function failed. Check arguments, permissions and deployment.");
+
+    // Direct FunctionDatabase rejects invalid nested object / array in JSON column
+    const directDb = new FunctionDatabase(h.sql, (q, p) => h.sql.exec(q, ...p), strictSchema, true, 1024 * 1024, noopSearch);
+    expect(() =>
+      directDb.exec({ op: "insert", table: "tickets", value: { status: "open", ownerId: "u1", meta: { tags: ["a"] } } }),
+    ).toThrow(LiveError); // missing required meta.priority
+    expect(() =>
+      directDb.exec({ op: "insert", table: "tickets", value: { status: "open", ownerId: "u1", meta: { priority: 1, tags: [123] } } }),
+    ).toThrow(LiveError); // non-string in tags array
+
+    // Valid patch succeeds and zero isolate hops occurred
+    const patched = await h.hosted.invoke(
+      "mutation",
+      { path: "tickets:setStatus", args: { id: ticketId, status: "closed" } },
+      null,
+      false,
+      "",
+      makeTrace(),
+    );
+    expect(patched.value).toBe("closed");
+    expect(isolateRuns).toBe(0);
+    expect(h.sql.exec('SELECT * FROM "tickets"')).toHaveLength(1);
+  });
+
+  test("Bug 4: unauthorized AppError from requireUser() produces HTTP 401 LiveError with canonical envelope", async () => {
+    const entrypoint: MockEntrypoint = {
+      describe: async () => JSON.stringify([["auth:whoami", "query", "public"]]),
+      run: async (input) => {
+        if (!input.user) {
+          return JSON.stringify({
+            appError: { message: "Authentication required.", code: "unauthorized" },
+          });
+        }
+        return JSON.stringify({ value: input.user });
+      },
+    };
+    const h = createHostedHarness({
+      schema: benchSchema,
+      entrypoint,
+      manifest: {
+        queries: [{ path: "auth:whoami", kind: "query", visibility: "public" }],
+        mutations: [],
+        actions: [],
+      },
+    });
+    await h.deploy();
+
+    try {
+      await h.hosted.invoke("query", { path: "auth:whoami", args: {} }, null, false, "", makeTrace());
+      expect.unreachable();
+    } catch (err) {
+      expect(err).toBeInstanceOf(LiveError);
+      const le = err as LiveError;
+      expect(le.code).toBe("unauthorized");
+      expect(le.status).toBe(401);
+      expect(le.message).toBe("Authentication required.");
+    }
+  });
+
+  test("Bug 5: optional non-nullable column queried with IS NULL invalidates QueryResultCache, ReadCache, and triggers OCC", async () => {
+    const optSchema: SchemaSnapshot = {
+      version: 1,
+      tables: [
+        {
+          name: "tasks",
+          columns: [
+            { name: "title", sqlType: "TEXT", optional: false, nullable: false },
+            { name: "deletedAt", sqlType: "REAL", optional: true, nullable: false },
+          ],
+          indexes: [{ name: "by_deleted", fields: ["deletedAt"] }],
+        },
+      ],
+    };
+
+    let queryRuns = 0;
+    const entrypoint: MockEntrypoint = {
+      describe: async () =>
+        JSON.stringify([
+          ["tasks:active", "query", "public"],
+          ["tasks:add", "mutation", "public"],
+        ]),
+      run: async (input, database) => {
+        if (input.path === "tasks:active") {
+          queryRuns++;
+          const rows = JSON.parse(
+            database(JSON.stringify({ op: "read", table: "tasks", where: { deletedAt: null } })),
+          );
+          return JSON.stringify({ value: rows, cacheable: true });
+        }
+        const id = JSON.parse(
+          database(JSON.stringify({ op: "insert", table: "tasks", value: { title: (input.args as any).title } })),
+        );
+        return JSON.stringify({ value: id });
+      },
+    };
+
+    const h = createHostedHarness({
+      schema: optSchema,
+      entrypoint,
+      manifest: {
+        queries: [{ path: "tasks:active", kind: "query", visibility: "public" }],
+        mutations: [{ path: "tasks:add", kind: "mutation", visibility: "public" }],
+        actions: [],
+      },
+    });
+    await h.deploy();
+
+    const r1 = await h.hosted.invoke("query", { path: "tasks:active", args: {} }, null, false, "", makeTrace());
+    expect(r1.value).toEqual([]);
+    expect(queryRuns).toBe(1);
+
+    // Cache hit
+    const r2 = await h.hosted.invoke("query", { path: "tasks:active", args: {} }, null, false, "", makeTrace());
+    expect(r2.value).toEqual([]);
+    expect(queryRuns).toBe(1);
+
+    // Insert row omitting optional `deletedAt` -> MUST invalidate IS NULL cache!
+    await h.hosted.invoke("mutation", { path: "tasks:add", args: { title: "First" } }, null, false, "", makeTrace());
+
+    const r3 = await h.hosted.invoke("query", { path: "tasks:active", args: {} }, null, false, "", makeTrace());
+    expect((r3.value as Array<{ title: string }>).map((x) => x.title)).toEqual(["First"]);
+    expect(queryRuns).toBe(2);
+  });
+
+  test("Bugs 6a/b & 7b/c: single-col index deltaSpec uses _creationTime, omitted sort projection is ineligible, pre/post RMW & ternary vs nullish", async () => {
+    const schema: SchemaSnapshot = {
+      version: 1,
+      tables: [
+        {
+          name: "items",
+          columns: [
+            { name: "room", sqlType: "TEXT", optional: false, nullable: false },
+            { name: "val", sqlType: "INTEGER", optional: false, nullable: true },
+            { name: "label", sqlType: "TEXT", optional: false, nullable: false },
+          ],
+          indexes: [{ name: "by_room", fields: ["room"] }],
+        },
+      ],
+    };
+
+    const plansPayload = {
+      "items:byRoom": {
+        kind: "query",
+        args: { room: { type: "string" } },
+        table: "items",
+        index: "by_room",
+        clauses: [{ op: "eq", field: "room", value: { kind: "arg", name: "room" } }],
+        order: "desc",
+        terminal: "take",
+        limit: { kind: "literal", value: 10 },
+      },
+      "items:byRoomProjectedNoSort": {
+        kind: "query",
+        args: { room: { type: "string" } },
+        table: "items",
+        index: "by_room",
+        clauses: [{ op: "eq", field: "room", value: { kind: "arg", name: "room" } }],
+        order: "desc",
+        terminal: "take",
+        limit: { kind: "literal", value: 10 },
+        projection: [
+          { outKey: "_id", sourceField: "_id" },
+          { outKey: "label", sourceField: "label" },
+        ],
+      },
+      "items:getNullish": {
+        kind: "query",
+        args: { id: { type: "id" } },
+        table: "items",
+        where: { _id: { kind: "arg", name: "id" } },
+        terminal: "first",
+        fieldExtract: { field: "val", defaultValue: 99, mode: "nullish" },
+      },
+      "items:getTernary": {
+        kind: "query",
+        args: { id: { type: "id" } },
+        table: "items",
+        where: { _id: { kind: "arg", name: "id" } },
+        terminal: "first",
+        fieldExtract: { field: "val", defaultValue: 99, mode: "rowExists" },
+      },
+      "items:incBoth": {
+        kind: "mutation",
+        op: "rmw_patch",
+        args: { id: { type: "id" } },
+        table: "items",
+        lookup: { kind: "get", id: { kind: "arg", name: "id" } },
+        onMissing: { kind: "returnNull" },
+        patches: { val: { kind: "add", field: "val", delta: { kind: "literal", value: 5 } } },
+        returnValue: {
+          kind: "object",
+          fields: {
+            prev: { kind: "preRowField", field: "val" },
+            next: { kind: "rowField", field: "val" },
+          },
+        },
+      },
+    };
+
+    const entrypoint: MockEntrypoint = {
+      describe: async () =>
+        JSON.stringify([
+          ["items:byRoom", "query", "public"],
+          ["items:byRoomProjectedNoSort", "query", "public"],
+          ["items:getNullish", "query", "public"],
+          ["items:getTernary", "query", "public"],
+          ["items:incBoth", "mutation", "public"],
+        ]),
+      plans: async () => JSON.stringify(plansPayload),
+      run: async () => JSON.stringify({ value: "fallback" }),
+    };
+
+    const h = createHostedHarness({
+      schema,
+      entrypoint,
+      manifest: {
+        queries: [
+          { path: "items:byRoom", kind: "query", visibility: "public" },
+          { path: "items:byRoomProjectedNoSort", kind: "query", visibility: "public" },
+          { path: "items:getNullish", kind: "query", visibility: "public" },
+          { path: "items:getTernary", kind: "query", visibility: "public" },
+        ],
+        mutations: [{ path: "items:incBoth", kind: "mutation", visibility: "public" }],
+        actions: [],
+      },
+    });
+    await h.deploy();
+
+    h.sql.exec('INSERT INTO "items" VALUES (\'i_null\', 1, \'r1\', NULL, \'null-val\')');
+    h.sql.exec('INSERT INTO "items" VALUES (\'i_zero\', 2, \'r1\', 0, \'zero-val\')');
+    h.sql.exec('INSERT INTO "items" VALUES (\'i_ten\', 3, \'r1\', 10, \'ten-val\')');
+
+    // 6a: single-col index equality query orders by `_creationTime`, NOT constant `room`
+    const byRoom = await h.hosted.invoke("query", { path: "items:byRoom", args: { room: "r1" } }, null, false, "", makeTrace());
+    expect((byRoom as any).deltaSpec.order).toEqual({ field: "_creationTime", dir: "desc" });
+    expect((byRoom as any).deltaSpec.eligible).toBe(true);
+
+    // 6b: projection omitting `_creationTime` marks deltaSpec ineligible
+    const projNoSort = await h.hosted.invoke(
+      "query",
+      { path: "items:byRoomProjectedNoSort", args: { room: "r1" } },
+      null,
+      false,
+      "",
+      makeTrace(),
+    );
+    expect((projNoSort as any).deltaSpec.eligible).toBe(false);
+
+    // 7c: nullish vs ternary on null, 0, and missing row
+    expect((await h.hosted.invoke("query", { path: "items:getNullish", args: { id: "i_null" } }, null, false, "", makeTrace())).value).toBe(99);
+    expect((await h.hosted.invoke("query", { path: "items:getTernary", args: { id: "i_null" } }, null, false, "", makeTrace())).value).toBe(null);
+    expect((await h.hosted.invoke("query", { path: "items:getNullish", args: { id: "i_zero" } }, null, false, "", makeTrace())).value).toBe(0);
+    expect((await h.hosted.invoke("query", { path: "items:getTernary", args: { id: "i_zero" } }, null, false, "", makeTrace())).value).toBe(0);
+    expect((await h.hosted.invoke("query", { path: "items:getTernary", args: { id: "missing" } }, null, false, "", makeTrace())).value).toBe(99);
+
+    // 7b: RMW pre-patch vs post-patch return values
+    const incRes = await h.hosted.invoke("mutation", { path: "items:incBoth", args: { id: "i_ten" } }, null, false, "", makeTrace());
+    expect(incRes.value).toEqual({ prev: 10, next: 15 });
+  });
+
+  test("Bug 8a: clustered idIndex: false table guards against duplicate explicit _id inserts and ambiguous _id-only patch/delete", () => {
+    const sql = createSqlite();
+    sql.exec(
+      'CREATE TABLE "events" ("_id" TEXT NOT NULL, "_creationTime" REAL NOT NULL, "room" TEXT NOT NULL, "seq" INTEGER NOT NULL, "body" TEXT NOT NULL, PRIMARY KEY ("room", "seq", "_id")) WITHOUT ROWID',
+    );
+    const clusteredSchema: SchemaSnapshot = {
+      version: 1,
+      tables: [
+        {
+          name: "events",
+          columns: [
+            { name: "room", sqlType: "TEXT", optional: false, nullable: false },
+            { name: "seq", sqlType: "INTEGER", optional: false, nullable: false },
+            { name: "body", sqlType: "TEXT", optional: false, nullable: false },
+          ],
+          indexes: [],
+          clustered: { fields: ["room", "seq"], idIndex: false },
+        },
+      ],
+    };
+
+    const makeDb = () =>
+      new FunctionDatabase(sql, (q, p) => sql.exec(q, ...p), clusteredSchema, true, 1024 * 1024, noopSearch);
+
+    // 1. Insert with explicit _id succeeds once, duplicate explicit _id across partitions is rejected
+    const db1 = makeDb();
+    db1.exec({ op: "insert", table: "events", id: "e_dup", value: { room: "r1", seq: 1, body: "one" } });
+    db1.apply();
+
+    const db2 = makeDb();
+    expect(() =>
+      db2.exec({ op: "insert", table: "events", id: "e_dup", value: { room: "r2", seq: 1, body: "two" } }),
+    ).toThrow(/Duplicate _id/);
+
+    // 2. If duplicate _id rows exist (e.g. from raw SQL), _id-only patch/replace and delete MUST reject instead of mutating multiple rows!
+    sql.exec('INSERT INTO "events" ("_id", "_creationTime", "room", "seq", "body") VALUES (\'e_dup\', 2, \'r2\', 1, \'raw-dup\')');
+
+    const dbPatch = makeDb();
+    expect(() =>
+      dbPatch.exec({ op: "replace", table: "events", id: "e_dup", value: { room: "r1", seq: 1, body: "mutated" } }),
+    ).toThrow(/Ambiguous _id/);
+
+    const dbDel = makeDb();
+    expect(() => dbDel.exec({ op: "delete", table: "events", id: "e_dup" })).toThrow(/Ambiguous _id/);
+
+    // Verify neither row was corrupted or deleted!
+    expect(sql.exec('SELECT * FROM "events" WHERE "_id" = ?', "e_dup")).toHaveLength(2);
+
+    // 3. Unique _id row can still be patched and deleted normally
+    const dbUnique = makeDb();
+    const uid = dbUnique.exec({ op: "insert", table: "events", value: { room: "r3", seq: 1, body: "unique" } }) as string;
+    dbUnique.apply();
+
+    const dbUpd = makeDb();
+    dbUpd.exec({ op: "replace", table: "events", id: uid, value: { room: "r3", seq: 1, body: "updated" } });
+    dbUpd.apply();
+    expect(sql.exec<{ body: string }>('SELECT body FROM "events" WHERE "_id" = ?', uid)[0]!.body).toBe("updated");
+
+    const dbRm = makeDb();
+    expect(dbRm.exec({ op: "delete", table: "events", id: uid })).toBe(true);
+    dbRm.apply();
+    expect(sql.exec('SELECT * FROM "events" WHERE "_id" = ?', uid)).toHaveLength(0);
+  });
+});

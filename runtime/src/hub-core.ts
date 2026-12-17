@@ -17,7 +17,7 @@ import { HostedFunctions, type FunctionTrace } from "./hosted-functions";
 import { FunctionAnalytics, initFunctionAnalytics } from "./function-analytics";
 import type { FunctionDatabase } from "./function-db";
 import { computeDelta, LiveQueryRegistry, type LiveQueryDeltaSpec, type SocketQuerySubRecord } from "./live-queries";
-import { resolveProjectLimits } from "./limits";
+import { perHubMonthlyEventsLimit, resolveProjectLimits } from "./limits";
 import { BufferedHubBudget, chargeHub } from "./hosted-budgets";
 import {
   EdgeReactivityRegistry,
@@ -112,7 +112,9 @@ const RETAINED_FINISHED_JOBS = 200;
 const MAX_BACKOFF_MS = 60 * 60_000;
 const META_CONTEXT_KEY = "runtime_context";
 const META_OBS_WS_SECONDS_KEY = "obs_ws_seconds";
+const META_DEPLOYMENT_EPOCH_KEY = "fn_deployment_epoch";
 const MAX_EXEC_LOG_ROWS = 500;
+const TABLE_VERSION_FLUSH_THRESHOLD = 64;
 
 const IDENT_RE = /^[A-Za-z0-9][A-Za-z0-9:_./-]{0,127}$/;
 const TOPIC_RE = /^[A-Za-z0-9_][A-Za-z0-9:_./-]{0,127}$/;
@@ -215,6 +217,60 @@ const FORBIDDEN_TOPIC_NAMES = new Set([
 
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
+
+export function isInternalBookkeepingSql(query: string): boolean {
+  return /^\s*(?:SELECT\s+(?:(?!\bFROM\b)[\s\S])+\bFROM|INSERT\s+(?:OR\s+REPLACE\s+)?INTO|DELETE\s+FROM)\s+_live_(?:meta|exec_logs|function_hours)\b/i.test(
+    query,
+  );
+}
+
+export type DecodedWsFrame =
+  | { ok: true; kind: "ping_text" }
+  | { ok: true; kind: "json"; msg: ClientLiveMessage }
+  | { ok: false; code: "payload_too_large"; byteLength: number; maxBytes: number }
+  | { ok: false; code: "invalid"; message: string };
+
+export function decodeWsFrame(raw: string | ArrayBuffer | Uint8Array, maxBytes: number): DecodedWsFrame {
+  if (typeof raw === "string") {
+    // O(1) length check BEFORE UTF-8 byte counting or JSON decoding (every UTF-16 code unit encodes to >= 1 UTF-8 byte).
+    if (raw.length > maxBytes) {
+      return { ok: false, code: "payload_too_large", byteLength: raw.length, maxBytes };
+    }
+    if (raw.length * 3 > maxBytes) {
+      const byteLength = utf8ByteLength(raw);
+      if (byteLength > maxBytes) {
+        return { ok: false, code: "payload_too_large", byteLength, maxBytes };
+      }
+    }
+  } else {
+    const byteLength = raw.byteLength;
+    if (byteLength > maxBytes) {
+      return { ok: false, code: "payload_too_large", byteLength, maxBytes };
+    }
+  }
+
+  const text = typeof raw === "string" ? raw : textDecoder.decode(raw);
+  if (text === "ping") {
+    return { ok: true, kind: "ping_text" };
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return { ok: false, code: "invalid", message: "Invalid JSON frame." };
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return { ok: false, code: "invalid", message: "WebSocket frame must be a JSON object." };
+  }
+  return { ok: true, kind: "json", msg: parsed as ClientLiveMessage };
+}
+
+export function isWriteWsFrame(decoded: DecodedWsFrame): boolean {
+  if (!decoded.ok || decoded.kind !== "json") return false;
+  const msg = decoded.msg;
+  return msg.type === "rpc_req" && (msg.kind === "mutation" || msg.kind === "action");
+}
 
 function clampInt(value: unknown, fallback: number, min: number, max: number): number {
   if (typeof value !== "number" || !Number.isFinite(value)) {
@@ -627,7 +683,8 @@ export function nextCronTime(expression: string, afterMs = Date.now()): number {
  * Built-in topic authorization rules:
  * - `user:<id>` or `user:<id>:*`: only that signed-in user.
  * - `private:*`, `auth:*`, `workflow:*`: any signed-in user.
- * - `__fn:table:*` and `__fn:sub:*`: unauthenticated allowed only in `open` mode; otherwise requires signed-in user.
+ * - `__fn:*` (including `__fn:dirty:*`, `__fn:table:*`, `__fn:sub:*`, `__fn:reload`) and `__internal:*`:
+ *   unauthenticated allowed only in `open` mode; otherwise requires signed-in user.
  * - Any other topic: public.
  */
 export function defaultTopicAllowed(
@@ -648,7 +705,7 @@ export function defaultTopicAllowed(
   if (topic.startsWith("private:") || topic.startsWith("auth:") || topic.startsWith("workflow:")) {
     return Boolean(user);
   }
-  if (topic.startsWith("__fn:table:") || topic.startsWith("__fn:sub:")) {
+  if (topic.startsWith("__fn:") || topic.startsWith("__internal:")) {
     if (authMode === "open") return true;
     return Boolean(user);
   }
@@ -749,6 +806,7 @@ export interface StandaloneSocketAttachment {
   presence: Record<string, { data: Record<string, unknown>; updatedAt: number }>;
   querySubs?: SocketQuerySubRecord[];
   connectedAt?: number;
+  baseUrl?: string;
 }
 
 export interface LiveSocketHandle {
@@ -1345,6 +1403,9 @@ export interface ExportedDeployment {
   source: string;
   vars: string;
   schema: SchemaSnapshot | null;
+  anonymous: boolean;
+  deploymentEpoch: number;
+  deployedAt: number;
 }
 
 export class StandaloneLiveHubCore {
@@ -1363,15 +1424,26 @@ export class StandaloneLiveHubCore {
   private readonly workflowHandlers: Map<string, WorkflowHandler>;
   private readonly reactivity: EdgeReactivityRegistry;
   private readonly liveQueries: LiveQueryRegistry;
-  private lastCommitChanges: readonly RowChange[] | null = null;
-  private takeLastCommitChanges(): readonly RowChange[] | null {
-    const out = this.lastCommitChanges;
-    this.lastCommitChanges = null;
+  private readonly disabled?: StandaloneHubCoreDeps["disabled"];
+  private readonly pendingCommitChanges = new Map<number, readonly RowChange[]>();
+  private recordCommitChanges(commitSeq: number, changes: readonly RowChange[]): void {
+    if (changes.length === 0) return;
+    if (this.pendingCommitChanges.size >= 256) {
+      const oldest = this.pendingCommitChanges.keys().next().value;
+      if (oldest !== undefined) this.pendingCommitChanges.delete(oldest);
+    }
+    this.pendingCommitChanges.set(commitSeq, changes);
+  }
+  private takeCommitChanges(commitSeq: number | undefined): readonly RowChange[] | null {
+    if (commitSeq === undefined) return null;
+    const out = this.pendingCommitChanges.get(commitSeq) ?? null;
+    if (out !== null) this.pendingCommitChanges.delete(commitSeq);
     return out;
   }
   private readonly hosted: HostedFunctions;
   private readonly analytics: FunctionAnalytics;
   private readonly hubBudget?: BufferedHubBudget;
+  private hasDirtyHubBudget = false;
   private readonly deferObservability: boolean;
   private readonly pendingExecLogs: Array<{
     ts: number;
@@ -1388,6 +1460,9 @@ export class StandaloneLiveHubCore {
   private tableVersions = new Map<string, { seq: number; commitSeq: number; updatedAt: number }>();
   private readonly dirtyTableVersions = new Set<string>();
   private tableVersionWriteCount = 0;
+  private dirtyCommitDelta = 0;
+  private hadExistingSchemaAtBoot = false;
+  private recoveredFromColdStart = false;
   private tableEventFallbackSeq = new Map<string, number>();
   private lastCommitSeq = -1;
   private r2BudgetBytesCache: number | null = null;
@@ -1423,6 +1498,7 @@ export class StandaloneLiveHubCore {
     this.workflowHandlers = deps.workflowHandlers ?? new Map();
     this.reactivity = new EdgeReactivityRegistry(() => this.now());
     this.liveQueries = new LiveQueryRegistry();
+    this.disabled = deps.disabled;
     this.context = deps.context ?? defaultRuntimeContext();
     this.hosted = new HostedFunctions({
       sql: this.sql,
@@ -1446,10 +1522,14 @@ export class StandaloneLiveHubCore {
       checkpoint: (id, pending, startedAt) => this.checkpoint(id, pending, startedAt),
       syncAlarm: () => this.repairHostedAlarm(),
       onIsolate: deps.onIsolate,
-      charge: (kind) =>
-        this.hubBudget
-          ? this.hubBudget.charge(this.context, kind, this.now())
-          : chargeHub(this.sql, this.context, kind, this.now()),
+      charge: (kind) => {
+        if (this.hubBudget) {
+          this.hubBudget.charge(this.context, kind, this.now());
+          if (kind === "attempts") this.hasDirtyHubBudget = true;
+        } else {
+          chargeHub(this.sql, this.context, kind, this.now());
+        }
+      },
       projectId: () => this.context.projectId,
       storage: (request, baseUrl, user) => this.functionStorage(request, baseUrl, user),
       manifest: () => {
@@ -1507,11 +1587,18 @@ export class StandaloneLiveHubCore {
     return Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : 0;
   }
 
+  private effectiveMonthlyEventsLimit(): number {
+    // Single-hub "global" projects keep 100% of their project quota; non-global shards
+    // divide by projectHubSlots(maxShards) so sharding cannot multiply quotas by (maxShards + 1)x.
+    const shardSlots = this.context.hub === "global" ? 1 : this.context.limits.maxShards;
+    return perHubMonthlyEventsLimit(this.context.limits, shardSlots);
+  }
+
   private consumeMonthlyEvents(count = 1): void {
     // The account ledger replaces this per-hub write and hard event ceiling.
     if (this.context.account && this.context.account.mode !== "shadow") return;
     const delta = Math.max(1, Math.floor(count));
-    const limit = this.context.limits.monthlyEvents;
+    const limit = this.effectiveMonthlyEventsLimit();
     const key = this.getMonthlyEventsKey();
     const used = this.getMonthlyEventsUsed();
     if (used + delta > limit) {
@@ -1668,13 +1755,18 @@ export class StandaloneLiveHubCore {
   async purgeAllData(): Promise<{ purged: boolean; closedSockets: number; deletedR2Objects: number }> {
     this.hosted.changed(true);
     this.liveQueries.clear();
+    this.pendingCommitChanges.clear();
     this.pendingExecLogs.length = 0;
     this.analytics.clearPending();
     this.hubBudget?.reset();
+    this.hasDirtyHubBudget = false;
     this.tableVersionsHydrated = false;
     this.tableVersions.clear();
     this.dirtyTableVersions.clear();
     this.tableVersionWriteCount = 0;
+    this.dirtyCommitDelta = 0;
+    this.hadExistingSchemaAtBoot = false;
+    this.recoveredFromColdStart = false;
     this.tableEventFallbackSeq.clear();
     this.lastCommitSeq = -1;
     this.r2BudgetBytesCache = null;
@@ -2138,6 +2230,9 @@ export class StandaloneLiveHubCore {
     }
     initFunctionAnalytics(this.sql, this.now());
     this.hosted.init();
+    this.hadExistingSchemaAtBoot =
+      this.sql.exec<{ c: number }>(`SELECT COUNT(*) AS c FROM _live_app_schema`)[0]!.c > 0 ||
+      this.sql.exec<{ c: number }>(`SELECT COUNT(*) AS c FROM _live_table_versions`)[0]!.c > 0;
     this.schemaInitialized = true;
     this.hydratePersistedContext();
   }
@@ -2322,6 +2417,10 @@ export class StandaloneLiveHubCore {
     return this.dirtyTableVersions.size > 0;
   }
 
+  hasPendingDeferredFlush(): boolean {
+    return this.dirtyTableVersions.size > 0 || this.hasDirtyHubBudget || this.pendingExecLogs.length > 0;
+  }
+
   private flushDirtyTableVersions(): void {
     if (this.dirtyTableVersions.size === 0 || !this.schemaInitialized) return;
     const dirty = [...this.dirtyTableVersions];
@@ -2348,6 +2447,8 @@ export class StandaloneLiveHubCore {
     else write();
     this.dirtyTableVersions.clear();
     this.tableVersionWriteCount = 0;
+    this.dirtyCommitDelta = 0;
+    this.recoveredFromColdStart = false;
   }
 
   flushDeferredObservability(): void {
@@ -2355,6 +2456,7 @@ export class StandaloneLiveHubCore {
     this.flushPendingExecLogs();
     this.analytics.flush();
     this.hubBudget?.flush();
+    this.hasDirtyHubBudget = false;
   }
 
   private runWithExecLog<T>(
@@ -2429,7 +2531,11 @@ export class StandaloneLiveHubCore {
     return this.sockets.list().length < this.context.limits.maxConnectionsPerProject;
   }
 
-  createAttachment(user: LiveUser | null, expiresAt: number | null): StandaloneSocketAttachment {
+  createAttachment(
+    user: LiveUser | null,
+    expiresAt: number | null,
+    baseUrl?: string,
+  ): StandaloneSocketAttachment {
     return {
       connId: crypto.randomUUID(),
       projectId: this.context.projectId,
@@ -2440,6 +2546,7 @@ export class StandaloneLiveHubCore {
       topics: [],
       presence: {},
       connectedAt: this.now(),
+      ...(baseUrl ? { baseUrl } : {}),
     };
   }
 
@@ -2514,11 +2621,15 @@ export class StandaloneLiveHubCore {
       this.tableVersions.set(table, merged);
       if (merged.commitSeq > maxCommit) maxCommit = merged.commitSeq;
     }
-    // On cold DO hydration, guard against abrupt crash before deferred _live_table_versions flush:
-    // if any app table contains rows newer than stored updated_at (or has rows with no version row),
-    // safely bump seq and lastCommitSeq so `since` reconnect cursors never regress.
-    if (isColdHydration) {
+    // On cold DO hydration of a pre-existing database, guard against abrupt crash
+    // before deferred _live_table_versions flush (covering INSERT, UPDATE, and DELETE).
+    // With deferred mode, at most TABLE_VERSION_FLUSH_THRESHOLD - 1 commits (and < 64
+    // commit_seq delta) can exist unflushed in memory before a crash. Advancing by
+    // +TABLE_VERSION_FLUSH_THRESHOLD guarantees seq and commit_seq never regress and
+    // reconnecting clients always observe updates/deletes after restart.
+    if (isColdHydration && this.hadExistingSchemaAtBoot) {
       try {
+        const schemaTables: string[] = [];
         const schemaRow = this.sql.exec<{ snapshot_json: string }>(
           `SELECT snapshot_json FROM _live_app_schema WHERE id = 1`,
         )[0];
@@ -2526,31 +2637,55 @@ export class StandaloneLiveHubCore {
           const snapshot = safeParseJson<SchemaSnapshot | null>(schemaRow.snapshot_json, null);
           if (snapshot && Array.isArray(snapshot.tables)) {
             for (let i = 0; i < snapshot.tables.length; i++) {
-              const table = snapshot.tables[i]!;
-              try {
-                const safeName = validateTableName(table.name);
-                const stat = this.sql.exec<{ max_ct: number | null; cnt: number }>(
-                  `SELECT MAX("_creationTime") AS max_ct, COUNT(*) AS cnt FROM "${safeName}"`,
-                )[0];
-                if (!stat || stat.cnt === 0) continue;
-                const existing = this.tableVersions.get(table.name);
-                const maxCt = typeof stat.max_ct === "number" && Number.isFinite(stat.max_ct) ? stat.max_ct : 0;
-                if (!existing || maxCt > existing.updatedAt) {
-                  maxCommit = Math.max(maxCommit, this.lastCommitSeq) + 1;
-                  const nextSeq = (existing?.seq ?? 0) + 1;
-                  const nextUpdatedAt = Math.max(existing?.updatedAt ?? 0, maxCt, this.now());
-                  this.tableVersions.set(table.name, {
-                    seq: nextSeq,
-                    commitSeq: maxCommit,
-                    updatedAt: nextUpdatedAt,
-                  });
-                  if (this.deferObservability) {
-                    this.dirtyTableVersions.add(table.name);
-                  }
-                }
-              } catch {
-                // Table may not exist yet or lack _creationTime
+              schemaTables.push(snapshot.tables[i]!.name);
+            }
+          }
+        }
+        if (this.deferObservability) {
+          const recoveryTables = new Set<string>([...this.tableVersions.keys(), ...schemaTables]);
+          if (recoveryTables.size > 0) {
+            const baseCommit = Math.max(maxCommit, this.lastCommitSeq, this.latestChangeLogSeq());
+            maxCommit = baseCommit + TABLE_VERSION_FLUSH_THRESHOLD;
+            const nowTs = this.now();
+            for (const tableName of recoveryTables) {
+              const existing = this.tableVersions.get(tableName);
+              const dirtyEv = this.tableEventFallbackSeq.get("__fn:dirty:" + tableName) ?? 0;
+              const legacyEv = this.tableEventFallbackSeq.get("__fn:table:" + tableName) ?? 0;
+              const baseSeq = Math.max(existing?.seq ?? 0, dirtyEv, legacyEv);
+              const nextSeq = baseSeq + TABLE_VERSION_FLUSH_THRESHOLD;
+              const nextUpdatedAt = Math.max(existing?.updatedAt ?? 0, nowTs);
+              this.tableVersions.set(tableName, {
+                seq: nextSeq,
+                commitSeq: maxCommit,
+                updatedAt: nextUpdatedAt,
+              });
+              this.dirtyTableVersions.add(tableName);
+            }
+            this.recoveredFromColdStart = true;
+          }
+        } else {
+          for (let i = 0; i < schemaTables.length; i++) {
+            const tableName = schemaTables[i]!;
+            try {
+              const safeName = validateTableName(tableName);
+              const stat = this.sql.exec<{ max_ct: number | null; cnt: number }>(
+                `SELECT MAX("_creationTime") AS max_ct, COUNT(*) AS cnt FROM "${safeName}"`,
+              )[0];
+              if (!stat || stat.cnt === 0) continue;
+              const existing = this.tableVersions.get(tableName);
+              const maxCt = typeof stat.max_ct === "number" && Number.isFinite(stat.max_ct) ? stat.max_ct : 0;
+              if (!existing || maxCt > existing.updatedAt) {
+                maxCommit = Math.max(maxCommit, this.lastCommitSeq) + TABLE_VERSION_FLUSH_THRESHOLD;
+                const nextSeq = (existing?.seq ?? 0) + TABLE_VERSION_FLUSH_THRESHOLD;
+                const nextUpdatedAt = Math.max(existing?.updatedAt ?? 0, maxCt, this.now());
+                this.tableVersions.set(tableName, {
+                  seq: nextSeq,
+                  commitSeq: maxCommit,
+                  updatedAt: nextUpdatedAt,
+                });
               }
+            } catch {
+              // Table may not exist yet or lack _creationTime
             }
           }
         }
@@ -2608,8 +2743,15 @@ export class StandaloneLiveHubCore {
   ): { seq: number; ts: number } {
     const ts = this.now();
     const serialized = serializeJsonPayload(payload, "payload", this.context.limits.maxPayloadBytes);
+    const latestEventTableSeq = (): number => {
+      const val = this.sql.exec<{ seq: number | null }>(
+        `SELECT MAX(seq) AS seq FROM _live_events WHERE topic = ?`,
+        topic,
+      )[0]?.seq;
+      return typeof val === "number" ? val : 0;
+    };
     const prior = this.ringSizes.get(topic);
-    const previous = this.latestSeq(topic);
+    const previous = latestEventTableSeq();
     const size = prior?.seq === previous ? prior.size : previous
       ? this.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM _live_events WHERE topic = ?", topic)[0]!.n : 0;
     this.sql.exec(
@@ -2620,7 +2762,7 @@ export class StandaloneLiveHubCore {
       serialized,
       ts,
     );
-    const seq = this.latestSeq(topic);
+    const seq = latestEventTableSeq();
     const maxRing = Math.max(1, this.context.limits.maxRingEventsPerTopic);
     if (size >= maxRing) {
       this.sql.exec(
@@ -2728,7 +2870,11 @@ export class StandaloneLiveHubCore {
     return { user: att.user, expired: false };
   }
 
-  async onMessage(ws: LiveSocketHandle, raw: string | ArrayBuffer): Promise<void> {
+  async onMessage(
+    ws: LiveSocketHandle,
+    raw: string | ArrayBuffer,
+    preDecoded?: DecodedWsFrame,
+  ): Promise<void> {
     if (this.context.status === "suspended" || this.isProjectExpired()) {
       const att = ws.getAttachment();
       if (att) {
@@ -2746,16 +2892,14 @@ export class StandaloneLiveHubCore {
     const att = ws.getAttachment();
     if (!att) return;
 
-    // Per-socket WebSocket message rate limit BEFORE full JSON parsing:
-    // - Control frames (subscribe/unsubscribe/presence/auth/unknown): strict 60 frames / 10s (disconnect at 3x burst)
-    // - Function RPC frames (rpc_req): tier-scaled window matching project throughput limits (still metered & budgeted per call)
+    // Decode ONCE with O(1) pre-encode size check, then classify strictly from parsed.type
+    // (never raw string prefix sniffing, which lets duplicate-key frames bypass control limits).
+    const maxBytes = this.context.limits.maxPayloadBytes;
+    const decoded = preDecoded ?? decodeWsFrame(raw, maxBytes);
+
     const wsNow = this.now();
     const WS_MSG_WINDOW_MS = 10_000;
-    const isRpcFrame = typeof raw === "string" && raw.length >= 24 && raw.startsWith('{"type":"rpc_req"');
-    const extractRpcId = (frame: string): string | null => {
-      const m = /"id"\s*:\s*"([^"\\]{1,64})"/.exec(frame.slice(0, 256));
-      return m ? m[1]! : null;
-    };
+    const isRpcFrame = decoded.ok && decoded.kind === "json" && decoded.msg.type === "rpc_req";
     if (isRpcFrame) {
       const tier = this.context.tier;
       const rpcLimit =
@@ -2767,7 +2911,8 @@ export class StandaloneLiveHubCore {
       } else {
         rpcWindow.count += 1;
         if (rpcWindow.count > rpcLimit) {
-          const reqId = extractRpcId(raw);
+          const rawId = decoded.msg.type === "rpc_req" && typeof decoded.msg.id === "string" ? decoded.msg.id : "";
+          const reqId = rawId.trim().length > 0 && rawId.length <= 64 ? rawId : null;
           if (reqId) {
             this.send(ws, {
               type: "rpc_res",
@@ -2816,36 +2961,20 @@ export class StandaloneLiveHubCore {
       }
     }
 
-    const maxBytes = this.context.limits.maxPayloadBytes;
-    const byteLength =
-      typeof raw === "string"
-        ? raw.length * 3 <= maxBytes
-          ? raw.length
-          : textEncoder.encode(raw).byteLength
-        : raw.byteLength;
-    if (byteLength > maxBytes) {
-      const reqId = isRpcFrame ? extractRpcId(raw) : null;
-      if (reqId) {
-        this.send(ws, {
-          type: "rpc_res",
-          id: reqId,
-          ok: false,
-          code: "payload_too_large",
-          status: 413,
-          message: `Frame (${byteLength} bytes) exceeds the ${maxBytes} byte limit.`,
-        });
-      } else {
+    if (!decoded.ok) {
+      if (decoded.code === "payload_too_large") {
         this.send(ws, {
           type: "error",
           code: "payload_too_large",
-          message: `Frame (${byteLength} bytes) exceeds the ${maxBytes} byte limit.`,
+          message: `Frame (${decoded.byteLength} bytes) exceeds the ${decoded.maxBytes} byte limit.`,
         });
+      } else {
+        this.send(ws, { type: "error", code: "invalid", message: decoded.message });
       }
       return;
     }
 
-    const text = typeof raw === "string" ? raw : textDecoder.decode(raw);
-    if (text === "ping") {
+    if (decoded.kind === "ping_text") {
       try {
         ws.send("pong");
       } catch {
@@ -2854,18 +2983,7 @@ export class StandaloneLiveHubCore {
       return;
     }
 
-    let parsedMsg: unknown;
-    try {
-      parsedMsg = JSON.parse(text);
-    } catch {
-      this.send(ws, { type: "error", code: "invalid", message: "Invalid JSON frame." });
-      return;
-    }
-    if (!parsedMsg || typeof parsedMsg !== "object" || Array.isArray(parsedMsg)) {
-      this.send(ws, { type: "error", code: "invalid", message: "WebSocket frame must be a JSON object." });
-      return;
-    }
-    const msg = parsedMsg as ClientLiveMessage;
+    const msg = decoded.msg;
     const authMode = this.context.authConfig.mode;
     const allowAnonymous = this.context.authConfig.allowAnonymous;
 
@@ -3266,6 +3384,17 @@ export class StandaloneLiveHubCore {
         });
         return;
       }
+      if (this.disabled?.(this.context)) {
+        this.send(ws, {
+          type: "rpc_res",
+          id: rawId,
+          ok: false,
+          code: "unavailable",
+          message: "Execution disabled.",
+          status: 503,
+        });
+        return;
+      }
       const args = (msg.args as Record<string, unknown> | undefined) ?? {};
       const authMode = this.context.authConfig.mode;
       const allowAnonymous = this.context.authConfig.allowAnonymous;
@@ -3287,7 +3416,14 @@ export class StandaloneLiveHubCore {
       if (msg.expectedSubject !== undefined) callBody.expectedSubject = msg.expectedSubject;
 
       try {
-        const res = await this.invokeHostedFunctionDirect(this.context, kind, callBody, user, false, "");
+        const res = await this.invokeHostedFunctionDirect(
+          this.context,
+          kind,
+          callBody,
+          user,
+          false,
+          att.baseUrl ?? "",
+        );
         if (res.status === 200) {
           const frame =
             res.json.length > 2 && res.json.charCodeAt(0) === 123
@@ -3334,6 +3470,15 @@ export class StandaloneLiveHubCore {
     path: string,
     args: Record<string, unknown>,
   ): Promise<void> {
+    if (this.disabled?.(this.context)) {
+      this.send(ws, {
+        type: "query_error",
+        subId,
+        code: "unavailable",
+        message: "Execution disabled.",
+      });
+      return;
+    }
     const authMode = this.context.authConfig.mode;
     const allowAnonymous = this.context.authConfig.allowAnonymous;
     const { user, expired } = this.effectiveSocketUser(att);
@@ -3383,7 +3528,7 @@ export class StandaloneLiveHubCore {
     const start = this.measureStart();
     try {
       this.consumeMonthlyEvents(1);
-      const result = await this.hosted.invoke("query", { path, args }, user, false, "", detail);
+      const result = await this.hosted.invoke("query", { path, args }, user, false, att.baseUrl ?? "", detail);
       this.recordExecLog({
         kind: "query",
         target: path,
@@ -3435,6 +3580,7 @@ export class StandaloneLiveHubCore {
         subId,
         code: error.code,
         message: error.message,
+        ...(error.details !== undefined ? { details: error.details } : {}),
       });
     }
   }
@@ -3463,10 +3609,11 @@ export class StandaloneLiveHubCore {
 
     const authMode = this.context.authConfig.mode;
     const allowAnonymous = this.context.authConfig.allowAnonymous;
+    const schema = this.getSchema().snapshot ?? undefined;
 
     for (let i = 0; i < matched.length; i++) {
       const group = matched[i]!;
-      const delta = changes ? computeDelta(group, changes) : null;
+      const delta = changes ? computeDelta(group, changes, schema) : null;
       if (delta?.kind === "noop") continue;
 
       // Re-verify per-socket auth/expiry before evaluating and pushing
@@ -3497,12 +3644,28 @@ export class StandaloneLiveHubCore {
       }
       if (liveTargets.length === 0) continue;
 
+      if (this.disabled?.(this.context)) {
+        for (let t = 0; t < liveTargets.length; t++) {
+          const target = liveTargets[t]!;
+          this.liveQueries.unsubscribe(target.connId, target.subId);
+          this.send(target.ws, {
+            type: "query_error",
+            subId: target.subId,
+            code: "unavailable",
+            message: "Execution disabled.",
+          });
+        }
+        continue;
+      }
+
       // Row-delta fast path: zero isolate/SQLite re-query!
       if (delta?.kind === "delta") {
         this.liveQueries.broadcastDelta(group, delta, liveTargets);
         continue;
       }
 
+      const targetBaseUrl =
+        liveTargets.find((t) => t.ws.getAttachment()?.baseUrl)?.ws.getAttachment()?.baseUrl ?? "";
       const detail: FunctionTrace = {
         traceId: crypto.randomUUID(),
         readTables: [],
@@ -3515,7 +3678,14 @@ export class StandaloneLiveHubCore {
       };
       const start = this.measureStart();
       try {
-        const result = await this.hosted.invoke("query", { path: group.path, args: group.args }, group.user, false, "", detail);
+        const result = await this.hosted.invoke(
+          "query",
+          { path: group.path, args: group.args },
+          group.user,
+          false,
+          targetBaseUrl,
+          detail,
+        );
         this.recordExecLog({
           kind: "query",
           target: group.path,
@@ -3571,6 +3741,7 @@ export class StandaloneLiveHubCore {
             subId: target.subId,
             code: error.code,
             message: error.message,
+            ...(error.details !== undefined ? { details: error.details } : {}),
           });
         }
       }
@@ -4253,6 +4424,11 @@ export class StandaloneLiveHubCore {
     let ok = false;
     try {
       const result = await this.hosted.invoke(kind, { path, args }, null, true, "", detail, acknowledge);
+      const commitSeq = "commitSeq" in result && typeof result.commitSeq === "number" ? result.commitSeq : undefined;
+      const committedChanges = this.takeCommitChanges(commitSeq);
+      if (committedChanges && committedChanges.length > 0) {
+        await this.pushLiveQueries(committedChanges);
+      }
       ok = true;
       return result.value;
     } finally {
@@ -6756,7 +6932,7 @@ export class StandaloneLiveHubCore {
 
     const diff = diffAndCompileSqliteSchema(previousSnapshot, validated);
     const nextVersion = currentVersion + 1;
-    const persistedSnapshot: SchemaSnapshot = { ...validated, version: nextVersion };
+    const persistedSnapshot: SchemaSnapshot = { ...diff.effectiveSnapshot, version: nextVersion };
     const serialized = serializeJsonPayload(
       persistedSnapshot,
       "schema snapshot",
@@ -6775,7 +6951,7 @@ export class StandaloneLiveHubCore {
     }
 
     // Best-effort FTS5 virtual tables & sync triggers for declared searchIndexes
-    this.applyFtsIndexesBestEffort(validated.tables);
+    this.applyFtsIndexesBestEffort(diff.effectiveSnapshot.tables);
 
     const updatedAt = this.now();
     this.sql.exec(
@@ -6909,50 +7085,115 @@ export class StandaloneLiveHubCore {
       for (const table of schemaSnapshot.tables) {
         const safeName = validateTableName(table.name);
         estimatedBytes += safeName.length + 6;
+        const masterRow = this.sql.exec<{ sql: string | null }>(
+          `SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?`,
+          safeName,
+        )[0];
+        if (!masterRow) {
+          tablesData[safeName] = [];
+          tableCount += 1;
+          continue;
+        }
+        const isWithoutRowId =
+          Boolean(table.clustered) ||
+          (typeof masterRow.sql === "string" && /\bWITHOUT\s+ROWID\b/i.test(masterRow.sql));
         const collected: Record<string, unknown>[] = [];
         try {
-          let hasCursor = false;
-          let lastRowId = 0;
-          while (true) {
-            const page = hasCursor
-              ? fetchSnapshotPage(
-                  `SELECT rowid AS __live_rowid, * FROM "${safeName}" WHERE rowid > ? ORDER BY rowid ASC LIMIT ?`,
-                  [lastRowId, SNAPSHOT_PAGE_ROWS],
-                )
-              : fetchSnapshotPage(
-                  `SELECT rowid AS __live_rowid, * FROM "${safeName}" ORDER BY rowid ASC LIMIT ?`,
-                  [SNAPSHOT_PAGE_ROWS],
-                );
-            if (page.length === 0) break;
-            for (const rawRow of page) {
-              const rowIdVal = Number(rawRow.__live_rowid);
-              if (Number.isFinite(rowIdVal)) {
-                lastRowId = rowIdVal;
-                hasCursor = true;
-              }
-              const cleanRow: Record<string, unknown> = {};
-              for (const [k, v] of Object.entries(rawRow)) {
-                if (k !== "__live_rowid") cleanRow[k] = v;
-              }
-              estimatedBytes += estimateSqlRowBytes(cleanRow) + 1;
-              if (estimatedBytes > maxSnapshotBytes) {
-                throw new LiveError(
-                  "payload_too_large",
-                  `Snapshot size (${estimatedBytes} bytes) exceeds maximum allowed snapshot payload (${maxSnapshotBytes} bytes).`,
-                  413,
-                );
-              }
-              collected.push(cleanRow);
+          if (isWithoutRowId) {
+            const tableInfo = this.sql.exec<{ name: string; pk: number }>(`PRAGMA table_info("${safeName}")`);
+            const pkCols = tableInfo
+              .filter((c) => typeof c.pk === "number" && c.pk > 0)
+              .sort((a, b) => a.pk - b.pk)
+              .map((c) => c.name);
+            if (pkCols.length === 0) {
+              throw new LiveError(
+                "unavailable",
+                `Snapshot failed: clustered table ${JSON.stringify(safeName)} has no primary key columns.`,
+                500,
+              );
             }
-            if (page.length < SNAPSHOT_PAGE_ROWS || !hasCursor) break;
+            const quoteCol = (col: string) => `"${col.replace(/"/g, '""')}"`;
+            const orderBy = pkCols.map((c) => `${quoteCol(c)} ASC`).join(", ");
+            const whereClause =
+              pkCols.length === 1
+                ? `${quoteCol(pkCols[0]!)} > ?`
+                : `(${pkCols.map(quoteCol).join(", ")}) > (${pkCols.map(() => "?").join(", ")})`;
+            let lastPkValues: unknown[] | null = null;
+            while (true) {
+              const page: Record<string, unknown>[] =
+                lastPkValues !== null
+                  ? fetchSnapshotPage(
+                      `SELECT * FROM "${safeName}" WHERE ${whereClause} ORDER BY ${orderBy} LIMIT ?`,
+                      [...lastPkValues, SNAPSHOT_PAGE_ROWS],
+                    )
+                  : fetchSnapshotPage(
+                      `SELECT * FROM "${safeName}" ORDER BY ${orderBy} LIMIT ?`,
+                      [SNAPSHOT_PAGE_ROWS],
+                    );
+              if (page.length === 0) break;
+              for (const rawRow of page) {
+                const cleanRow: Record<string, unknown> = { ...rawRow };
+                estimatedBytes += estimateSqlRowBytes(cleanRow) + 1;
+                if (estimatedBytes > maxSnapshotBytes) {
+                  throw new LiveError(
+                    "payload_too_large",
+                    `Snapshot size (${estimatedBytes} bytes) exceeds maximum allowed snapshot payload (${maxSnapshotBytes} bytes).`,
+                    413,
+                  );
+                }
+                collected.push(cleanRow);
+              }
+              const tailRow: Record<string, unknown> = page[page.length - 1]!;
+              lastPkValues = pkCols.map((c: string): unknown => tailRow[c]);
+              if (page.length < SNAPSHOT_PAGE_ROWS) break;
+            }
+          } else {
+            let hasCursor = false;
+            let lastRowId = 0;
+            while (true) {
+              const page = hasCursor
+                ? fetchSnapshotPage(
+                    `SELECT rowid AS __live_rowid, * FROM "${safeName}" WHERE rowid > ? ORDER BY rowid ASC LIMIT ?`,
+                    [lastRowId, SNAPSHOT_PAGE_ROWS],
+                  )
+                : fetchSnapshotPage(
+                    `SELECT rowid AS __live_rowid, * FROM "${safeName}" ORDER BY rowid ASC LIMIT ?`,
+                    [SNAPSHOT_PAGE_ROWS],
+                  );
+              if (page.length === 0) break;
+              for (const rawRow of page) {
+                const rowIdVal = Number(rawRow.__live_rowid);
+                if (Number.isFinite(rowIdVal)) {
+                  lastRowId = rowIdVal;
+                  hasCursor = true;
+                }
+                const cleanRow: Record<string, unknown> = {};
+                for (const [k, v] of Object.entries(rawRow)) {
+                  if (k !== "__live_rowid") cleanRow[k] = v;
+                }
+                estimatedBytes += estimateSqlRowBytes(cleanRow) + 1;
+                if (estimatedBytes > maxSnapshotBytes) {
+                  throw new LiveError(
+                    "payload_too_large",
+                    `Snapshot size (${estimatedBytes} bytes) exceeds maximum allowed snapshot payload (${maxSnapshotBytes} bytes).`,
+                    413,
+                  );
+                }
+                collected.push(cleanRow);
+              }
+              if (page.length < SNAPSHOT_PAGE_ROWS || !hasCursor) break;
+            }
           }
           tablesData[safeName] = collected;
           tableCount += 1;
           rowCount += collected.length;
         } catch (err) {
           if (err instanceof LiveError) throw err;
-          tablesData[safeName] = [];
-          tableCount += 1;
+          throw new LiveError(
+            "unavailable",
+            `Snapshot failed while reading table ${JSON.stringify(safeName)}: ${err instanceof Error ? err.message : String(err)}`,
+            500,
+          );
         }
       }
     }
@@ -8766,6 +9007,25 @@ export class StandaloneLiveHubCore {
     };
   }
 
+  private getDeploymentEpoch(): number {
+    const row = this.sql.exec<{ value: string }>(
+      `SELECT value FROM _live_meta WHERE key = ?`,
+      META_DEPLOYMENT_EPOCH_KEY,
+    )[0];
+    const parsed = row ? Number(row.value) : 0;
+    return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : 0;
+  }
+
+  private setDeploymentEpoch(epoch: number): void {
+    const safe = Number.isSafeInteger(epoch) && epoch > 0 ? epoch : 1;
+    this.sql.exec(
+      `INSERT INTO _live_meta (key, value) VALUES (?, ?)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+      META_DEPLOYMENT_EPOCH_KEY,
+      String(safe),
+    );
+  }
+
   setManifest(
     manifest: Record<string, unknown>,
     version?: string,
@@ -8815,6 +9075,7 @@ export class StandaloneLiveHubCore {
     // A metadata-only deployment must never keep executing an older bundle.
     this.sql.exec("DELETE FROM _live_fn_code");
     this.sql.exec("DELETE FROM _live_jobs WHERE hosted='cron'");
+    this.setDeploymentEpoch(this.getDeploymentEpoch() + 1);
     return {
       version: resolvedVersion,
       updatedAt,
@@ -9382,6 +9643,24 @@ export class StandaloneLiveHubCore {
     deltaCount: number;
     invalidationCount: number;
   } {
+    return this.dbMutateWithChanges(statements, invalidateTables, explicitChanges).result;
+  }
+
+  private dbMutateWithChanges(
+    statements: Array<{ sql: string; params?: unknown[] }>,
+    invalidateTables?: string[],
+    explicitChanges?: RowChange[],
+  ): {
+    result: {
+      results: Array<{ rows: Record<string, unknown>[]; tables: string[] }>;
+      invalidatedTables: string[];
+      commitSeq: number;
+      matchedSubscriptions: number;
+      deltaCount: number;
+      invalidationCount: number;
+    };
+    changes: readonly RowChange[] | null;
+  } {
     const firstSql =
       Array.isArray(statements) && typeof statements[0]?.sql === "string"
         ? statements[0].sql.trim().slice(0, 80)
@@ -9390,7 +9669,7 @@ export class StandaloneLiveHubCore {
       "db_mutate",
       firstSql,
       () => this.dbMutateInner(statements, invalidateTables, explicitChanges),
-      (res) => ({
+      ({ result: res }) => ({
         target: res.invalidatedTables.length > 0 ? res.invalidatedTables.join(",") : firstSql,
         detail: {
           statementCount: Array.isArray(statements) ? statements.length : 0,
@@ -9409,12 +9688,15 @@ export class StandaloneLiveHubCore {
     invalidateTables?: string[],
     explicitChanges?: RowChange[],
   ): {
-    results: Array<{ rows: Record<string, unknown>[]; tables: string[] }>;
-    invalidatedTables: string[];
-    commitSeq: number;
-    matchedSubscriptions: number;
-    deltaCount: number;
-    invalidationCount: number;
+    result: {
+      results: Array<{ rows: Record<string, unknown>[]; tables: string[] }>;
+      invalidatedTables: string[];
+      commitSeq: number;
+      matchedSubscriptions: number;
+      deltaCount: number;
+      invalidationCount: number;
+    };
+    changes: readonly RowChange[] | null;
   } {
     if (!Array.isArray(statements) || statements.length === 0) {
       throw new LiveError("invalid", "db/mutate requires a non-empty statements array.");
@@ -9502,6 +9784,7 @@ export class StandaloneLiveHubCore {
                   before: beforeRow,
                   after: null,
                   ts,
+                  source: "raw_sql",
                 });
               }
             } else {
@@ -9514,6 +9797,7 @@ export class StandaloneLiveHubCore {
                   before: beforeRow,
                   after: afterRow,
                   ts,
+                  source: "raw_sql",
                 });
               }
             }
@@ -9530,6 +9814,7 @@ export class StandaloneLiveHubCore {
                     before: null,
                     after: fullRow,
                     ts,
+                    source: "raw_sql",
                   });
                   capturedInsert = true;
                 }
@@ -9549,6 +9834,7 @@ export class StandaloneLiveHubCore {
                       before: null,
                       after: inserted,
                       ts,
+                      source: "raw_sql",
                     });
                     capturedInsert = true;
                   }
@@ -9640,16 +9926,19 @@ export class StandaloneLiveHubCore {
       }
     }
 
-    this.lastCommitChanges =
+    const changes =
       uncapturedMutatedTables.size === 0 && effectiveChanges.length > 0 ? effectiveChanges : null;
 
     return {
-      results,
-      invalidatedTables,
-      commitSeq,
-      matchedSubscriptions,
-      deltaCount,
-      invalidationCount,
+      result: {
+        results,
+        invalidatedTables,
+        commitSeq,
+        matchedSubscriptions,
+        deltaCount,
+        invalidationCount,
+      },
+      changes,
     };
   }
 
@@ -10063,7 +10352,7 @@ export class StandaloneLiveHubCore {
         estimatedWsHours,
         eventsInRingBuffer,
         monthlyEventsUsed: this.getMonthlyEventsUsed(now),
-        monthlyEventsLimit: this.context.limits.monthlyEvents,
+        monthlyEventsLimit: this.effectiveMonthlyEventsLimit(),
       },
       savings: {
         deltasPushed,
@@ -10160,9 +10449,9 @@ export class StandaloneLiveHubCore {
         if (!Array.isArray(statements) || statements.length === 0) {
           throw new LiveError("invalid", "sql_mutate mode requires statements array or sql string.");
         }
-        this.lastCommitChanges = null;
-        result = this.dbMutate(statements, body.invalidateTables, body.changes);
-        await this.pushLiveQueries(this.takeLastCommitChanges() ?? undefined);
+        const mutated = this.dbMutateWithChanges(statements, body.invalidateTables, body.changes);
+        result = mutated.result;
+        await this.pushLiveQueries(mutated.changes ?? undefined);
       } else if (mode === "search") {
         result = this.dbSearch({
           table: body.table ?? "",
@@ -10591,8 +10880,50 @@ export class StandaloneLiveHubCore {
       for (const table of tables) topics.add("__fn:dirty:" + (names.get(table.toLowerCase()) ?? table));
     }
     if (topics.size) this.consumeMonthlyEvents(topics.size);
+    this.ensureTableVersionsHydrated();
     const events = [...topics].map((topic) => ({ topic, ...this.appendEvent(validateTopic(topic), "invalidate", "invalidate", null) }));
+    const bumpedTableSeqs = new Map<string, number>();
+    for (let i = 0; i < events.length; i++) {
+      const ev = events[i]!;
+      const tableName = this.tableNameFromFnTopic(ev.topic);
+      if (tableName === null) continue;
+      let nextSeq = bumpedTableSeqs.get(tableName);
+      if (nextSeq === undefined) {
+        const tv = this.tableVersions.get(tableName);
+        if (tv && tv.seq >= ev.seq) {
+          nextSeq = tv.seq + 1;
+          const nextCommitSeq = Math.max(tv.commitSeq, this.lastCommitSeq, 0) + 1;
+          this.sql.exec(
+            `INSERT INTO _live_table_versions (table_name, seq, commit_seq, updated_at)
+             VALUES (?, ?, ?, ?)
+             ON CONFLICT(table_name) DO UPDATE SET
+               seq = MAX(_live_table_versions.seq, excluded.seq),
+               commit_seq = MAX(_live_table_versions.commit_seq, excluded.commit_seq),
+               updated_at = MAX(_live_table_versions.updated_at, excluded.updated_at)`,
+            tableName,
+            nextSeq,
+            nextCommitSeq,
+            ev.ts,
+          );
+          bumpedTableSeqs.set(tableName, nextSeq);
+          this.tableVersionsHydrated = false;
+        }
+      }
+      if (nextSeq !== undefined && nextSeq > ev.seq) {
+        ev.seq = nextSeq;
+      }
+    }
     return () => {
+      for (const [tableName, nextSeq] of bumpedTableSeqs) {
+        const existing = this.tableVersions.get(tableName);
+        if (existing) {
+          this.tableVersions.set(tableName, {
+            seq: Math.max(existing.seq, nextSeq),
+            commitSeq: Math.max(existing.commitSeq, this.lastCommitSeq, 0) + 1,
+            updatedAt: Math.max(existing.updatedAt, this.now()),
+          });
+        }
+      }
       for (const event of events) {
         this.broadcastToTopic(event.topic, { type: "event", ...event, kind: "invalidate", event: "invalidate", payload: null });
       }
@@ -10659,13 +10990,18 @@ export class StandaloneLiveHubCore {
     }
     if (this.deferObservability && tableUpdates.length > 0) {
       this.tableVersionWriteCount += 1;
-      if (this.tableVersionWriteCount >= 64) {
+      this.dirtyCommitDelta += changes.length;
+      if (
+        this.recoveredFromColdStart ||
+        this.tableVersionWriteCount >= TABLE_VERSION_FLUSH_THRESHOLD ||
+        this.dirtyCommitDelta >= TABLE_VERSION_FLUSH_THRESHOLD
+      ) {
         this.flushDirtyTableVersions();
       }
     }
     if (tables.size) {
       this.hosted.changed(false, changes);
-      this.lastCommitChanges = changes;
+      this.recordCommitChanges(commitSeq, changes);
     }
     for (let i = 0; i < tableUpdates.length; i++) {
       const u = tableUpdates[i]!;
@@ -10776,6 +11112,7 @@ export class StandaloneLiveHubCore {
       for (let i = 0; i < n; i++) {
         try {
           this.hubBudget.charge(this.context, "attempts", now);
+          this.hasDirtyHubBudget = true;
         } catch {
           break;
         }
@@ -10794,6 +11131,16 @@ export class StandaloneLiveHubCore {
       `SELECT snapshot_json FROM _live_app_schema WHERE id = 1`,
     )[0];
     const schema = schemaRow ? safeParseJson<SchemaSnapshot | null>(schemaRow.snapshot_json, null) : null;
+    const historyRow = this.sql.exec<{ anonymous: number | null }>(
+      `SELECT anonymous FROM _live_fn_history WHERE id = 1 AND active = ?`,
+      codeRow.release,
+    )[0];
+    // Fail closed: preserve pre-claim anonymous origin even after project claim.
+    const anonymous = Boolean(this.context.isAnonymous) || (historyRow ? historyRow.anonymous !== 0 : true);
+    const deploymentEpoch = this.getDeploymentEpoch() || 1;
+    const deployedAt = typeof manifestInfo.updatedAt === "number" && Number.isFinite(manifestInfo.updatedAt)
+      ? manifestInfo.updatedAt
+      : 0;
     return {
       release: codeRow.release,
       version: manifestInfo.version,
@@ -10801,10 +11148,19 @@ export class StandaloneLiveHubCore {
       source: codeRow.source,
       vars: codeRow.vars,
       schema,
+      anonymous,
+      deploymentEpoch,
+      deployedAt,
     };
   }
 
-  async syncDeployment(payload: ExportedDeployment): Promise<{ ok: true; synced: boolean; release: string }> {
+  async syncDeployment(payload: ExportedDeployment): Promise<{
+    ok: true;
+    synced: boolean;
+    release: string;
+    deploymentEpoch?: number;
+    stale?: boolean;
+  }> {
     if (
       !payload ||
       typeof payload.release !== "string" ||
@@ -10816,22 +11172,70 @@ export class StandaloneLiveHubCore {
       typeof payload.vars !== "string" ||
       !payload.manifest ||
       typeof payload.manifest !== "object" ||
-      Array.isArray(payload.manifest)
+      Array.isArray(payload.manifest) ||
+      (payload.anonymous !== undefined && typeof payload.anonymous !== "boolean") ||
+      (payload.deploymentEpoch !== undefined &&
+        (typeof payload.deploymentEpoch !== "number" ||
+          !Number.isSafeInteger(payload.deploymentEpoch) ||
+          payload.deploymentEpoch < 0)) ||
+      (payload.deployedAt !== undefined &&
+        (typeof payload.deployedAt !== "number" || !Number.isFinite(payload.deployedAt) || payload.deployedAt < 0))
     ) {
       throw new LiveError("invalid", "Invalid shard deployment sync payload.");
     }
     const existing = this.sql.exec<{ release: string }>(
       `SELECT release FROM _live_fn_code WHERE id = 1`,
     )[0];
+    const existingEpoch = this.getDeploymentEpoch();
+    const existingDeployedAt = this.getManifest().updatedAt ?? 0;
+    const payloadEpoch = typeof payload.deploymentEpoch === "number" ? payload.deploymentEpoch : 0;
+    const payloadDeployedAt = typeof payload.deployedAt === "number" ? payload.deployedAt : 0;
+
     if (existing?.release === payload.release) {
-      return { ok: true, synced: false, release: payload.release };
+      return { ok: true, synced: false, release: payload.release, deploymentEpoch: existingEpoch };
     }
+    // Monotonic release ordering guard: never let a stale edge isolate downgrade
+    // an upgraded shard or roll back its schema to an older deployment epoch.
+    if (existing?.release) {
+      const isStale =
+        (payloadEpoch > 0 && existingEpoch > 0 && payloadEpoch <= existingEpoch) ||
+        (payloadEpoch === 0 && existingEpoch > 0) ||
+        (payloadEpoch === 0 && existingEpoch === 0 && payloadDeployedAt < existingDeployedAt);
+      if (isStale) {
+        return {
+          ok: true,
+          synced: false,
+          stale: true,
+          release: existing.release,
+          deploymentEpoch: existingEpoch,
+        };
+      }
+    }
+
+    // Fail closed: pre-claim anonymous bundles remain restricted on every shard until owner redeploys.
+    const isAnonymousOrigin = payload.anonymous !== false || Boolean(this.context.isAnonymous);
+    const nextEpoch = payloadEpoch > 0 ? payloadEpoch : Math.max(existingEpoch + 1, 1);
+
     const applySync = () => {
       if (payload.schema) {
-        this.applySchema(payload.schema, { allowBreaking: true });
+        const currentSchemaRow = this.sql.exec<{ snapshot_json: string }>(
+          `SELECT snapshot_json FROM _live_app_schema WHERE id = 1`,
+        )[0];
+        const currentSchema = currentSchemaRow
+          ? safeParseJson<SchemaSnapshot | null>(currentSchemaRow.snapshot_json, null)
+          : null;
+        const incomingValidated = validateSchemaSnapshot(payload.schema);
+        const schemasIdentical =
+          currentSchema !== null &&
+          JSON.stringify(currentSchema.tables) === JSON.stringify(incomingValidated.tables);
+        if (!schemasIdentical) {
+          // Never blindly pass allowBreaking: true during lazy shard sync.
+          this.applySchema(payload.schema);
+        }
       }
-      // setManifest clears _live_fn_code, so apply it before inserting the synced bundle
+      // setManifest clears _live_fn_code and increments epoch, so apply it before inserting code and setting exact epoch.
       this.setManifest({ ...payload.manifest, version: payload.version }, payload.version);
+      this.setDeploymentEpoch(nextEpoch);
       this.sql.exec(
         `INSERT OR REPLACE INTO _live_fn_code (id, release, source, vars) VALUES (1, ?, ?, ?)`,
         payload.release,
@@ -10842,7 +11246,7 @@ export class StandaloneLiveHubCore {
         `INSERT OR REPLACE INTO _live_fn_history (id, active, anonymous, previous, manifest, source, schema_json)
          VALUES (1, ?, ?, NULL, NULL, NULL, NULL)`,
         payload.release,
-        Number(!!this.context.isAnonymous),
+        Number(isAnonymousOrigin),
       );
     };
     if (this.sql.transactionSync) {
@@ -10853,7 +11257,7 @@ export class StandaloneLiveHubCore {
     this.hosted.changed(true);
     this.flushDeferredObservability();
     await this.pushLiveQueries();
-    return { ok: true, synced: true, release: payload.release };
+    return { ok: true, synced: true, release: payload.release, deploymentEpoch: nextEpoch };
   }
 
   async invokeHostedFunctionDirect(
@@ -10866,6 +11270,15 @@ export class StandaloneLiveHubCore {
   ): Promise<DirectInvokeResult> {
     this.applyRuntimeContextForRpc(context);
     const access = this.context;
+    if (this.disabled?.(access)) {
+      const traceId = crypto.randomUUID();
+      return {
+        status: 503,
+        json: JSON.stringify({ error: "unavailable", message: "Execution disabled.", traceId }),
+        errorCode: "unavailable",
+        errorMessage: "Execution disabled.",
+      };
+    }
     if (access.isAnonymous && access.expiresAt) await this.ensureAnonymousExpiryAlarm();
     if (this.alarmRepairPending && access.status === "active") await this.repairHostedAlarm();
     this.assertSameAccess(access);
@@ -10893,9 +11306,10 @@ export class StandaloneLiveHubCore {
         detail,
       });
     try {
-      this.lastCommitChanges = null;
       const result = await this.hosted.invoke(kind, call, user, server === true, baseUrl, detail);
-      const committedChanges = this.takeLastCommitChanges();
+      const resultCommitSeq =
+        "commitSeq" in result && typeof result.commitSeq === "number" ? result.commitSeq : undefined;
+      const committedChanges = this.takeCommitChanges(resultCommitSeq);
       if (kind !== "query" && committedChanges && committedChanges.length > 0) {
         await this.pushLiveQueries(committedChanges);
       }
@@ -11005,9 +11419,10 @@ export class StandaloneLiveHubCore {
             ok: status === 200, userId: user?.id ?? null, status, detail,
           });
           try {
-            this.lastCommitChanges = null;
             const result = await this.hosted.invoke(kind, call, user, server === true, baseUrl, detail);
-            const committedChanges = this.takeLastCommitChanges();
+            const resultCommitSeq =
+              "commitSeq" in result && typeof result.commitSeq === "number" ? result.commitSeq : undefined;
+            const committedChanges = this.takeCommitChanges(resultCommitSeq);
             if (kind !== "query" && committedChanges && committedChanges.length > 0) {
               await this.pushLiveQueries(committedChanges);
             }
@@ -11291,10 +11706,9 @@ export class StandaloneLiveHubCore {
           invalidateTables?: string[];
           changes?: RowChange[];
         }>(request);
-        this.lastCommitChanges = null;
-        const mutated = this.dbMutate(body.statements, body.invalidateTables, body.changes);
-        await this.pushLiveQueries(this.takeLastCommitChanges() ?? undefined);
-        return jsonResponse(mutated);
+        const mutated = this.dbMutateWithChanges(body.statements, body.invalidateTables, body.changes);
+        await this.pushLiveQueries(mutated.changes ?? undefined);
+        return jsonResponse(mutated.result);
       }
       if (pathname === "/__live/db/search" && request.method === "POST") {
         const body = await this.readJsonBody<DbSearchInput>(request);

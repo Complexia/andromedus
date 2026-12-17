@@ -19,6 +19,7 @@ import {
   useLivePaginatedQuery,
   useLiveQuery, useLiveSnapshot,
   useLiveStatus,
+  useLiveClient,
   usePresence,
   type ClientFetchLike,
   type LiveActionHandle,
@@ -1978,4 +1979,258 @@ test("one snapshot observer replaces balance, history and summary together on re
   });
   await act(flushUpdates);
   expect([...seen]).toEqual(["1/1/1", "2/2/2"]);
+});
+
+test("skipped and GC'd queries cleanly re-subscribe and receive live updates when un-skipped or remounted", async () => {
+  const container = setupDom();
+  const qc = new QueryClient({
+    defaultOptions: { queries: { retry: false, staleTime: 60_000, gcTime: 0 } },
+  });
+  const listTasks = makeFunctionReference<
+    "query",
+    { roomId: string },
+    Array<{ _id: string; title: string }>
+  >("tasks:list");
+
+  const items = [{ _id: "t1", title: "Initial" }];
+  let fetchCount = 0;
+  const mockFetch: ClientFetchLike = async () => {
+    fetchCount += 1;
+    return Response.json({ value: [...items], tables: ["tasks"] });
+  };
+
+  let setMode!: (m: "skip" | "active") => void;
+  let setEnabledOuter!: (e: boolean) => void;
+  function View() {
+    const [mode, setM] = useState<"skip" | "active">("skip");
+    const [enabled, setE] = useState(false);
+    setMode = setM;
+    setEnabledOuter = setE;
+    const q = useLiveQuery(listTasks, mode === "skip" ? "skip" : { roomId: "r1" }, { enabled });
+    return <div id="res">{(q.data ?? []).map((t) => t.title).join(",")}</div>;
+  }
+
+  activeRoot = createRoot(container);
+  await act(async () => {
+    activeRoot!.render(
+      <QueryClientProvider client={qc}>
+        <AndromedusProvider
+          url="https://api.andromedus.dev"
+          project="demo"
+          WebSocket={MockReactWebSocket}
+          fetch={mockFetch}
+          lifecycle={{ subscribe: () => () => {} }}
+          pingIntervalMs={0}
+          idleCloseMs={50}
+        >
+          <View />
+        </AndromedusProvider>
+      </QueryClientProvider>,
+    );
+    await flushUpdates();
+  });
+  expect(fetchCount).toBe(0);
+  expect(MockReactWebSocket.instances).toHaveLength(0);
+
+  // 1. Un-skip & enable -> fetches and subscribes to __fn:table:tasks
+  await act(async () => {
+    setMode("active");
+    setEnabledOuter(true);
+    await flushUpdates();
+  });
+  const ws = MockReactWebSocket.instances[0]!;
+  await act(async () => {
+    ws.simulateOpen();
+    await flushUpdates();
+  });
+  expect(fetchCount).toBe(1);
+  expect(container.textContent).toBe("Initial");
+
+  // 2. Disable + GC the query cache entry while component stays mounted, then re-enable!
+  await act(async () => {
+    setEnabledOuter(false);
+    qc.removeQueries();
+    await flushUpdates();
+  });
+  items.push({ _id: "t2", title: "AfterGC" });
+  await act(async () => {
+    setEnabledOuter(true);
+    await flushUpdates();
+  });
+  expect(fetchCount).toBe(2);
+  expect(container.textContent).toBe("Initial,AfterGC");
+
+  // 3. Live invalidation MUST still reach the re-created query after GC!
+  items.push({ _id: "t3", title: "LiveAfterGC" });
+  await act(async () => {
+    const activeWs = MockReactWebSocket.instances.at(-1)!;
+    if (activeWs.readyState !== 1) activeWs.simulateOpen();
+    await flushUpdates();
+    activeWs.simulateServerMessage({
+      type: "event",
+      topic: "__fn:table:tasks",
+      seq: 1,
+      kind: "invalidate",
+      event: "invalidate",
+      payload: null,
+      ts: Date.now(),
+    });
+    await flushUpdates();
+  });
+  expect(fetchCount).toBe(3);
+  expect(container.textContent).toBe("Initial,AfterGC,LiveAfterGC");
+});
+
+test("legacy useLiveQuery continues receiving deltas and invalidations after auth switches", async () => {
+  const container = setupDom();
+  const qc = new QueryClient({
+    defaultOptions: { queries: { retry: false, staleTime: 60_000 } },
+  });
+  const STABLE_KEY = ["todos", "legacy"] as const;
+  let fetchCount = 0;
+  const serverItems = [{ id: "1", title: "One" }];
+
+  const client = new AndromedusClient({
+    url: "https://live.durango.sh",
+    project: "demo",
+    token: "jwt-user-a",
+    WebSocket: MockReactWebSocket,
+    lifecycle: { subscribe: () => () => {} },
+    pingIntervalMs: 0,
+    idleCloseMs: 0,
+  });
+
+  function LegacyTodos() {
+    const q = useLiveQuery<{ id: string; title: string }[]>({
+      client,
+      queryKey: STABLE_KEY,
+      queryFn: async () => {
+        fetchCount += 1;
+        return [...serverItems];
+      },
+      topic: "todos:shared",
+      onEvent: (prev, msg) => {
+        if (msg.event === "todo.added" && prev) {
+          return [...prev, msg.payload as { id: string; title: string }];
+        }
+        return undefined;
+      },
+    });
+    return <div>{(q.data ?? []).map((x) => x.title).join(",")}</div>;
+  }
+
+  activeRoot = createRoot(container);
+  await act(async () => {
+    activeRoot!.render(
+      <QueryClientProvider client={qc}>
+        <LegacyTodos />
+      </QueryClientProvider>,
+    );
+    await flushUpdates();
+  });
+
+  const ws = MockReactWebSocket.instances[0]!;
+  await act(async () => {
+    ws.simulateOpen();
+    await flushUpdates();
+  });
+  expect(fetchCount).toBe(1);
+  expect(container.textContent).toBe("One");
+
+  // Switch auth token in-band (bumps client cacheScope while STABLE_KEY is unchanged)
+  await act(async () => {
+    const change = client.setToken("jwt-user-b");
+    ws.simulateServerMessage({ type: "auth_ok", user: { id: "user-b" }, expiresAt: null });
+    await change;
+    await flushUpdates();
+  });
+  expect(MockReactWebSocket.instances).toHaveLength(1); // Socket stayed open even with idleCloseMs: 0!
+
+  // Direct delta after auth switch MUST NOT be dropped!
+  await act(async () => {
+    ws.simulateServerMessage({
+      type: "event",
+      topic: "todos:shared",
+      seq: 1,
+      kind: "delta",
+      event: "todo.added",
+      payload: { id: "2", title: "AfterAuthSwitch" },
+      ts: Date.now(),
+    });
+    await flushUpdates();
+  });
+  expect(fetchCount).toBe(1);
+  expect(container.textContent).toBe("One,AfterAuthSwitch");
+
+  // Invalidation after auth switch MUST also work!
+  serverItems.push({ id: "2", title: "AfterAuthSwitch" }, { id: "3", title: "Refetched" });
+  await act(async () => {
+    ws.simulateServerMessage({
+      type: "event",
+      topic: "todos:shared",
+      seq: 2,
+      kind: "invalidate",
+      event: "invalidate",
+      payload: null,
+      ts: Date.now(),
+    });
+    await flushUpdates();
+  });
+  expect(fetchCount).toBe(2);
+  expect(container.textContent).toBe("One,AfterAuthSwitch,Refetched");
+});
+
+test("<AndromedusProvider> forwards transport and rpcTimeoutMs options to AndromedusClient", async () => {
+  const container = setupDom();
+  let httpCalls = 0;
+  let capturedClient: AndromedusClient | null = null;
+
+  function Inspector() {
+    capturedClient = useLiveClient();
+    return <span>{capturedClient.transport}</span>;
+  }
+
+  activeRoot = createRoot(container);
+  await act(async () => {
+    activeRoot!.render(
+      <AndromedusProvider
+        url="https://api.andromedus.dev"
+        project="demo"
+        transport="ws"
+        rpcTimeoutMs={35}
+        WebSocket={MockReactWebSocket}
+        fetch={async () => {
+          httpCalls += 1;
+          return Response.json({ value: "http" });
+        }}
+        lifecycle={{ subscribe: () => () => {} }}
+        pingIntervalMs={0}
+      >
+        <Inspector />
+      </AndromedusProvider>,
+    );
+    await flushUpdates();
+  });
+
+  expect(container.textContent).toBe("ws");
+  expect(capturedClient).not.toBeNull();
+  expect(capturedClient!.transport).toBe("ws");
+
+  // Calling query() uses WS rpc_req (zero HTTP fetch calls) and honors forwarded rpcTimeoutMs
+  const p = capturedClient!.query(anyApi.tasks.list, { room: "r1" });
+  await flushUpdates();
+  expect(httpCalls).toBe(0);
+  expect(MockReactWebSocket.instances).toHaveLength(1);
+  const ws = MockReactWebSocket.instances[0]!;
+  ws.simulateOpen();
+  await flushUpdates();
+
+  const req = ws.sentJson().find((m: any) => m.type === "rpc_req") as { id: string };
+  expect(req).toBeDefined();
+  ws.simulateServerMessage({ type: "rpc_res", id: req.id, ok: true, value: ["from-ws"] });
+  expect(await p).toEqual(["from-ws"]);
+
+  // Verify rpcTimeoutMs was forwarded too
+  const pTimeout = capturedClient!.query(anyApi.tasks.list, { room: "stalled" });
+  await expect(pTimeout).rejects.toMatchObject({ code: "timeout", status: 408 });
 });

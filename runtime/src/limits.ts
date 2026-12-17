@@ -2,6 +2,7 @@ import type { LiveProjectLimits, LiveTier } from "./types";
 
 const MIB = 1024 * 1024;
 const GIB = 1024 * MIB;
+const MAX_PROJECT_SHARDS = 1024;
 export const DEFAULT_MAX_STORAGE_BYTES = 256 * MIB;
 export const SANDBOX_MAX_STORAGE_BYTES = 25 * MIB;
 
@@ -77,5 +78,53 @@ export function resolveProjectLimits(
     maxPendingJobs: positiveInt(overrides.maxPendingJobs, base.maxPendingJobs),
     maxShards: positiveInt(overrides.maxShards, base.maxShards),
     maxStorageBytes: positiveInt(overrides.maxStorageBytes, base.maxStorageBytes ?? DEFAULT_MAX_STORAGE_BYTES),
+  };
+}
+
+/**
+ * Total distinct Durable Object hubs a project with `maxShards` can occupy:
+ * 1 ("global") when maxShards <= 1, otherwise maxShards + 1 ("global" + shard-0..shard-(maxShards-1)).
+ */
+export function projectHubSlots(maxShards?: number): number {
+  const safe =
+    typeof maxShards === "number" && Number.isFinite(maxShards) && maxShards >= 1
+      ? Math.min(MAX_PROJECT_SHARDS, Math.floor(maxShards))
+      : 1;
+  return safe <= 1 ? 1 : safe + 1;
+}
+
+/**
+ * Divides a project-wide ceiling fairly across all possible hub slots so total
+ * usage across (maxShards + 1) hubs cannot multiply beyond the project cap.
+ */
+export function dividePerHubCeiling(projectCeiling: number, maxShards?: number): number {
+  if (!Number.isFinite(projectCeiling) || projectCeiling <= 0) return 0;
+  const slots = projectHubSlots(maxShards);
+  if (slots <= 1) return Math.floor(projectCeiling);
+  return Math.max(1, Math.floor(projectCeiling / slots));
+}
+
+/**
+ * Returns the per-hub monthly event quota for a project so multi-shard projects
+ * cannot multiply their monthly event allowance by (maxShards + 1)x.
+ */
+export function perHubMonthlyEventsLimit(
+  limits: Pick<LiveProjectLimits, "monthlyEvents" | "maxShards">,
+  shardCount?: number,
+): number {
+  return dividePerHubCeiling(limits.monthlyEvents, shardCount ?? limits.maxShards);
+}
+
+/**
+ * Resolves per-hub effective limits from project-wide limits (single-hub projects
+ * with maxShards <= 1 keep the full project ceilings unchanged).
+ */
+export function resolvePerHubLimits(
+  limits: LiveProjectLimits,
+  shardCount?: number,
+): LiveProjectLimits {
+  return {
+    ...limits,
+    monthlyEvents: perHubMonthlyEventsLimit(limits, shardCount),
   };
 }

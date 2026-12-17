@@ -669,6 +669,18 @@ export interface FunctionAuthCtx {
   requireUser(): LiveUser;
 }
 
+export function createFunctionAuthCtx(user: LiveUser | null): FunctionAuthCtx {
+  return {
+    getUser: () => user,
+    requireUser() {
+      if (!user) {
+        throw new AppError("Authentication required.", { code: "unauthorized" });
+      }
+      return user;
+    },
+  };
+}
+
 export interface FunctionStateCtx {
   get<T = unknown>(
     key: string,

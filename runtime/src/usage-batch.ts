@@ -22,6 +22,7 @@ function merge(target: Counters, units: Counters) {
 export class UsageBatch {
   private current?: Window;
   private opening?: Promise<void>;
+  private waiters = 0;
   private last = -Infinity;
   private lastGrowthAt = -Infinity;
 
@@ -81,7 +82,12 @@ export class UsageBatch {
     if (growth) this.lastGrowthAt = nowMs;
     for (;;) {
       if (this.opening) {
-        await this.opening;
+        this.waiters++;
+        try {
+          await this.opening;
+        } finally {
+          this.waiters--;
+        }
         continue;
       }
       const batch = this.current;
@@ -114,10 +120,13 @@ export class UsageBatch {
           : await this.admit(account, source, { kind: "admit", units, growth: windowGrowth, window });
         // Exact admission already collected the base cost. The trailing report
         // carries only measured execution, tied to this admission's permit.
+        // Promote a cold window to open when concurrent waiters queued behind
+        // this admission so bursts coalesce into one RPC instead of two.
+        const keepOpen = (hot || this.waiters > 0) && !!grant;
         opened = {
           account, source, remaining: grant - base, deadline: started + 180_000,
-          last: started, idle: hot ? Math.min(3000, Math.max(250, gap * 1.5)) : 0,
-          active: 1, count: 1, closed: !hot || !grant, growth: windowGrowth,
+          last: started, idle: keepOpen ? Math.min(3000, Math.max(250, hot ? gap * 1.5 : 250)) : 0,
+          active: 1, count: 1, closed: !keepOpen, growth: windowGrowth,
           report: { kind: "report", window: grant ? window : undefined, permit,
             units: grant || preview ? { ...units } : {} },
         };

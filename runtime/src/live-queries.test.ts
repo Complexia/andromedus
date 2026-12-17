@@ -10,7 +10,12 @@ import {
   type StandaloneSocketAttachment,
 } from "./hub-core";
 import { BufferedHubBudget } from "./hosted-budgets";
-import { computeDelta, LiveQueryRegistry, type LiveQueryDeltaSpec } from "./live-queries";
+import {
+  compareSqliteSortValues,
+  computeDelta,
+  LiveQueryRegistry,
+  type LiveQueryDeltaSpec,
+} from "./live-queries";
 import { ReadCheckpoint } from "./read-checkpoint";
 import { resolveProjectLimits } from "./limits";
 import {
@@ -908,8 +913,8 @@ describe("_live_table_versions durability, replay, and rollback safety", () => {
     expect(qAfterRestart.tableSeq.messages).toBeGreaterThan(seqAfter2);
     expect(qAfterRestart.value.count).toBe(3);
 
-    // Reconnecting socket with since < latest receives coalesced invalidation replay
-    const ws = h2.connect();
+    // Reconnecting authenticated socket with since < latest receives coalesced invalidation replay
+    const ws = h2.connect({ id: "u1" });
     await h2.core.onMessage(ws, JSON.stringify({ type: "subscribe", topic: "__fn:dirty:messages", since: seqAfter2 }));
     const msgs = ws.messages();
     const dirtyEvents = msgs.filter((m) => m.type === "event" && m.topic === "__fn:dirty:messages");
@@ -1130,5 +1135,288 @@ describe("BufferedHubBudget, deferred observability, and ReadCheckpoint stride",
     expect(puts).toBe(2);
     cp.discard("w1");
     expect(kv.size).toBe(0);
+  });
+});
+
+describe("Track 1 Bugs 5 & 6: IS NULL invalidation, delta ordering, projection safety, NULL sort & raw SQL decoding", () => {
+  test("Bug 5: LiveQueryRegistry.matchChanges and computeDelta match IS NULL predicates against omitted optional columns", () => {
+    const reg = new LiveQueryRegistry();
+    const ws = new MockSocket(null);
+    const group = reg.subscribe({
+      connId: "c1",
+      subId: "q_active",
+      ws,
+      release: "r1",
+      path: "tasks:active",
+      args: {},
+      serializedArgs: "{}",
+      user: null,
+      dependencies: [
+        { kind: "scan", table: "tasks", clauses: [{ op: "eq", field: "deletedAt", value: null }] },
+      ],
+      deltaSpec: {
+        table: "tasks",
+        order: { field: "_creationTime", dir: "desc" },
+        eligible: true,
+      },
+    });
+
+    const insertChange: RowChange[] = [
+      {
+        table: "tasks",
+        op: "insert",
+        id: "t1",
+        before: null,
+        after: { _id: "t1", _creationTime: 100, title: "Active" }, // deletedAt omitted!
+        decoded: true,
+        source: "function",
+      },
+    ];
+    expect(reg.matchChanges(insertChange)).toEqual([group]);
+    expect(computeDelta(group, insertChange)).toEqual({
+      kind: "delta",
+      order: { field: "_creationTime", dir: "desc" },
+      ops: [{ op: "upsert", id: "t1", sortKey: 100, row: { _id: "t1", _creationTime: 100, title: "Active" } }],
+    });
+
+    const softDeleteChange: RowChange[] = [
+      {
+        table: "tasks",
+        op: "update",
+        id: "t1",
+        before: { _id: "t1", _creationTime: 100, title: "Active" },
+        after: { _id: "t1", _creationTime: 100, title: "Active", deletedAt: 200 },
+        decoded: true,
+        source: "function",
+      },
+    ];
+    expect(reg.matchChanges(softDeleteChange)).toEqual([group]);
+    expect(computeDelta(group, softDeleteChange)).toEqual({
+      kind: "delta",
+      order: { field: "_creationTime", dir: "desc" },
+      ops: [{ op: "delete", id: "t1" }],
+    });
+  });
+
+  test("Bug 6a & 6b: computeDelta falls back to refetch on constant equality sort column or projection omitting sort field", () => {
+    const reg = new LiveQueryRegistry();
+    const ws1 = new MockSocket(null);
+    // 6a: sort field === constant eq column ("room")
+    const constSortGroup = reg.subscribe({
+      connId: "c1",
+      subId: "q1",
+      ws: ws1,
+      release: "r1",
+      path: "messages:byRoom",
+      args: { room: "alpha" },
+      serializedArgs: '{"room":"alpha"}',
+      user: null,
+      dependencies: [
+        { kind: "scan", table: "messages", clauses: [{ op: "eq", field: "room", value: "alpha" }] },
+      ],
+      deltaSpec: {
+        table: "messages",
+        order: { field: "room", dir: "desc" },
+        eligible: true,
+      },
+    });
+    expect(
+      computeDelta(constSortGroup, [
+        { table: "messages", op: "insert", id: "m1", before: null, after: { _id: "m1", room: "alpha", _creationTime: 1 } },
+      ]),
+    ).toEqual({ kind: "refetch" });
+
+    // 6b: projection omits sort field ("seq")
+    const ws2 = new MockSocket(null);
+    const omittedSortGroup = reg.subscribe({
+      connId: "c2",
+      subId: "q2",
+      ws: ws2,
+      release: "r1",
+      path: "messages:bodiesOnly",
+      args: { room: "alpha" },
+      serializedArgs: '{"room":"alpha"}',
+      user: null,
+      dependencies: [
+        { kind: "scan", table: "messages", clauses: [{ op: "eq", field: "room", value: "alpha" }] },
+      ],
+      deltaSpec: {
+        table: "messages",
+        order: { field: "seq", dir: "desc" },
+        projection: ["_id", "body"], // omits "seq"!
+        eligible: true,
+      },
+    });
+    expect(
+      computeDelta(omittedSortGroup, [
+        { table: "messages", op: "insert", id: "m1", before: null, after: { _id: "m1", room: "alpha", seq: 10, body: "hi" } },
+      ]),
+    ).toEqual({ kind: "refetch" });
+  });
+
+  test("Bug 6c: NULL ordering matches SQLite (NULL before non-null in ASC, after non-null in DESC)", () => {
+    expect(compareSqliteSortValues(null, 10, "asc")).toBe(-1);
+    expect(compareSqliteSortValues(10, null, "asc")).toBe(1);
+    expect(compareSqliteSortValues(null, 10, "desc")).toBe(1);
+    expect(compareSqliteSortValues(10, null, "desc")).toBe(-1);
+    expect(compareSqliteSortValues(null, undefined, "asc")).toBe(0);
+    expect(compareSqliteSortValues(null, undefined, "desc")).toBe(0);
+
+    const reg = new LiveQueryRegistry();
+    const wsAsc = new MockSocket(null);
+    const ascGroup = reg.subscribe({
+      connId: "c1",
+      subId: "q_asc",
+      ws: wsAsc,
+      release: "r1",
+      path: "tasks:byPriorityAsc",
+      args: {},
+      serializedArgs: "{}",
+      user: null,
+      dependencies: [{ kind: "scan", table: "tasks" }],
+      deltaSpec: {
+        table: "tasks",
+        order: { field: "priority", dir: "asc" },
+        limit: 10,
+        eligible: true,
+      },
+    });
+
+    // In ASC: NULL -> 5 moves row DOWN (demotion) -> refetch
+    expect(
+      computeDelta(ascGroup, [
+        { table: "tasks", op: "update", id: "t1", before: { _id: "t1", priority: null }, after: { _id: "t1", priority: 5 } },
+      ]),
+    ).toEqual({ kind: "refetch" });
+
+    // In ASC: 5 -> NULL moves row UP (promotion, NULL sorts first) -> delta
+    expect(
+      computeDelta(ascGroup, [
+        { table: "tasks", op: "update", id: "t1", before: { _id: "t1", priority: 5 }, after: { _id: "t1", priority: null } },
+      ]),
+    ).toEqual({
+      kind: "delta",
+      order: { field: "priority", dir: "asc" },
+      limit: 10,
+      ops: [{ op: "upsert", id: "t1", sortKey: null, row: { _id: "t1", priority: null } }],
+    });
+
+    const wsDesc = new MockSocket(null);
+    const descGroup = reg.subscribe({
+      connId: "c2",
+      subId: "q_desc",
+      ws: wsDesc,
+      release: "r1",
+      path: "tasks:byPriorityDesc",
+      args: {},
+      serializedArgs: "{}",
+      user: null,
+      dependencies: [{ kind: "scan", table: "tasks" }],
+      deltaSpec: {
+        table: "tasks",
+        order: { field: "priority", dir: "desc" },
+        limit: 10,
+        eligible: true,
+      },
+    });
+
+    // In DESC: 5 -> NULL moves row DOWN (demotion, NULL sorts last) -> refetch
+    expect(
+      computeDelta(descGroup, [
+        { table: "tasks", op: "update", id: "t1", before: { _id: "t1", priority: 5 }, after: { _id: "t1", priority: null } },
+      ]),
+    ).toEqual({ kind: "refetch" });
+
+    // In DESC: NULL -> 5 moves row UP (promotion) -> delta
+    expect(
+      computeDelta(descGroup, [
+        { table: "tasks", op: "update", id: "t1", before: { _id: "t1", priority: null }, after: { _id: "t1", priority: 5 } },
+      ]),
+    ).toEqual({
+      kind: "delta",
+      order: { field: "priority", dir: "desc" },
+      limit: 10,
+      ops: [{ op: "upsert", id: "t1", sortKey: 5, row: { _id: "t1", priority: 5 } }],
+    });
+  });
+
+  test("Bug 6d: raw SQL mutations decode BOOLEAN/JSON columns per schema or fall back to refetch when schema unavailable", () => {
+    const reg = new LiveQueryRegistry();
+    const ws = new MockSocket(null);
+    const tableColumns = [
+      { name: "done", sqlType: "BOOLEAN" as const, optional: false, nullable: false },
+      {
+        name: "tags",
+        sqlType: "JSON" as const,
+        optional: false,
+        nullable: false,
+        kind: "array",
+        jsonSchema: { type: "array", items: { type: "string" } },
+      },
+      { name: "note", sqlType: "TEXT" as const, optional: true, nullable: false },
+    ];
+
+    const groupWithSchema = reg.subscribe({
+      connId: "c1",
+      subId: "q_todos",
+      ws,
+      release: "r1",
+      path: "todos:done",
+      args: { done: true },
+      serializedArgs: '{"done":true}',
+      user: null,
+      dependencies: [{ kind: "scan", table: "todos", clauses: [{ op: "eq", field: "done", value: true }] }],
+      deltaSpec: {
+        table: "todos",
+        order: { field: "_creationTime", dir: "desc" },
+        columns: tableColumns,
+        eligible: true,
+      },
+    });
+
+    const rawSqlChange: RowChange[] = [
+      {
+        table: "todos",
+        op: "insert",
+        id: "todo_1",
+        before: null,
+        after: { _id: "todo_1", _creationTime: 50, done: 1, tags: '["urgent","v1"]', note: null },
+        source: "raw_sql",
+      },
+    ];
+    expect(reg.matchChanges(rawSqlChange)).toEqual([groupWithSchema]);
+    const res = computeDelta(groupWithSchema, rawSqlChange);
+    expect(res).toEqual({
+      kind: "delta",
+      order: { field: "_creationTime", dir: "desc" },
+      ops: [
+        {
+          op: "upsert",
+          id: "todo_1",
+          sortKey: 50,
+          row: { _id: "todo_1", _creationTime: 50, done: true, tags: ["urgent", "v1"] },
+        },
+      ],
+    });
+
+    // Without schema columns, raw SQL change must conservatively fall back to refetch
+    const ws2 = new MockSocket(null);
+    const groupNoSchema = reg.subscribe({
+      connId: "c2",
+      subId: "q_todos_noschema",
+      ws: ws2,
+      release: "r1",
+      path: "todos:all",
+      args: {},
+      serializedArgs: "{}",
+      user: null,
+      dependencies: [{ kind: "scan", table: "todos" }],
+      deltaSpec: {
+        table: "todos",
+        order: { field: "_creationTime", dir: "desc" },
+        eligible: true,
+      },
+    });
+    expect(computeDelta(groupNoSchema, rawSqlChange)).toEqual({ kind: "refetch" });
   });
 });

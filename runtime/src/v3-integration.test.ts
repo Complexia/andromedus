@@ -14,6 +14,7 @@ import {
 import { resolveProjectLimits } from "./limits";
 import { handleWorkerFetch, resetProjectRateLimits, resetRouterEdgeState } from "./router";
 import {
+  INTERNAL_BASE_URL_HEADER,
   INTERNAL_CONTEXT_HEADER,
   INTERNAL_SECRET_AUTHED_HEADER,
   INTERNAL_USER_HEADER,
@@ -586,7 +587,8 @@ async function createRouterHarness(opts?: {
             const parsedUser = rawUser
               ? (JSON.parse(rawUser) as { user: LiveUser | null; expiresAt: number | null })
               : { user: null, expiresAt: null };
-            const ws = new MockSocket(node.core.createAttachment(parsedUser.user, parsedUser.expiresAt));
+            const baseUrl = request.headers.get(INTERNAL_BASE_URL_HEADER) ?? undefined;
+            const ws = new MockSocket(node.core.createAttachment(parsedUser.user, parsedUser.expiresAt, baseUrl));
             node.sockets.push(ws);
             node.core.onConnect(ws);
             return Response.json({
@@ -1397,6 +1399,7 @@ describe("V3 Integration: Hosted Function Sharding & Lazy Shard Sync", () => {
     const shard5Hub = h.hubs.get(`proj:${h.project.id}:hub:shard-5`)!;
     expect(shard5Hub.syncCount).toBe(1);
     const shard5Ws = shard5Hub.sockets[0]!;
+    expect(shard5Ws.getAttachment()?.baseUrl).toBe(`https://api.andromedus.dev/v1/projects/${h.project.slug}`);
     shard5Ws.clear();
     await shard5Hub.core.onMessage(
       shard5Ws,
@@ -1408,5 +1411,726 @@ describe("V3 Integration: Hosted Function Sharding & Lazy Shard Sync", () => {
       ok: true,
       value: { version: "v1", secretPresent: true },
     });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 6. Track 2 Hardening Regression Tests
+// ---------------------------------------------------------------------------
+
+describe("Track 2 Hardening: Shard Sync Security, Monotonicity, Concurrency, Crash Recovery, Kill Switches, BaseURL & Pure-Read Flush", () => {
+  test("pre-claim anonymous bundle cannot escalate to owner capabilities via shard sync after claim", async () => {
+    const createLoaderWithOwnerCap = () =>
+      ({
+        get(_id: string, factory: () => { modules?: Record<string, string> }) {
+          const spec = factory();
+          const source = String(spec.modules?.["handlers.js"] ?? "");
+          const versionTag = /VERSION:([A-Za-z0-9_.-]+)/.exec(source)?.[1] ?? "v1";
+          return {
+            getEntrypoint() {
+              return {
+                async describe() {
+                  return JSON.stringify([
+                    ["jobs.scheduleOne", "mutation", "public"],
+                    ["ai.run", "action", "public"],
+                  ]);
+                },
+                async run(
+                  input: { kind: string; path: string },
+                  _db: (req: string) => string,
+                  storage: (req: string) => Promise<string>,
+                ) {
+                  if (input.path === "jobs.scheduleOne") {
+                    const res = await storage(
+                      JSON.stringify({ op: "schedule", name: "t1", path: "jobs.scheduleOne", delayMs: 1000, args: {} }),
+                    );
+                    return JSON.stringify({ value: { version: versionTag, scheduled: JSON.parse(res) } });
+                  }
+                  if (input.path === "ai.run") {
+                    const res = await storage(JSON.stringify({ op: "ai", input: { prompt: "hi" } }));
+                    return JSON.stringify({ value: { version: versionTag, ai: JSON.parse(res) } });
+                  }
+                  throw new Error(`Unexpected ${input.path}`);
+                },
+              };
+            },
+          } as unknown as WorkerStub;
+        },
+      }) as unknown as WorkerLoader;
+
+    const manifestFor = (version: string) => ({
+      version,
+      queries: [],
+      mutations: [{ path: "jobs.scheduleOne", kind: "mutation", visibility: "public" }],
+      actions: [{ path: "ai.run", kind: "action", visibility: "public" }],
+    });
+
+    const anonCtx: LiveHubRuntimeContext = {
+      projectId: "proj_claim_sec",
+      projectSlug: "claimsec",
+      hub: "global",
+      tier: "free",
+      status: "active",
+      isAnonymous: true,
+      expiresAt: new Date(1_750_000_000_000 + 86_400_000).toISOString(),
+      limits: resolveProjectLimits("free"),
+      authConfig: { mode: "open", allowAnonymous: true },
+      signingSecret: "anon-secret",
+    };
+
+    const globalSql = createSqliteBackend();
+    const globalCore = new StandaloneLiveHubCore({
+      sql: globalSql,
+      sockets: { list: () => [] },
+      alarm: { set: async () => {}, delete: async () => {} },
+      now: () => 1_750_000_000_000,
+      context: anonCtx,
+      functionLoader: createLoaderWithOwnerCap(),
+      provider: async () => JSON.stringify({ ok: true }),
+    });
+    globalCore.initSchema();
+
+    // 1. Deploy pre-claim bundle while project is anonymous
+    const depAnon = await globalCore.handleRpc(
+      new Request("https://test.invalid/__live/fn/deploy", {
+        method: "POST",
+        headers: {
+          [INTERNAL_CONTEXT_HEADER]: JSON.stringify(anonCtx),
+          [INTERNAL_SECRET_AUTHED_HEADER]: "1",
+        },
+        body: JSON.stringify({
+          version: "v1-anon",
+          bundle: "// VERSION:v1-anon",
+          manifest: manifestFor("v1-anon"),
+          schema: MESSAGES_SCHEMA,
+        }),
+      }),
+    );
+    expect(depAnon.status).toBe(200);
+
+    // 2. Project is now CLAIMED (isAnonymous: false, new signingSecret)
+    const claimedGlobalCtx: LiveHubRuntimeContext = {
+      ...anonCtx,
+      isAnonymous: false,
+      expiresAt: null,
+      signingSecret: "owner-secret",
+      configVersion: 2,
+    };
+    const claimedShardCtx: LiveHubRuntimeContext = {
+      ...claimedGlobalCtx,
+      hub: "shard-1",
+    };
+    globalCore.applyRuntimeContextForRpc(claimedGlobalCtx);
+
+    // Export from claimed global MUST preserve anonymous: true for pre-claim release!
+    const exportedPreClaim = globalCore.exportDeployment();
+    expect(exportedPreClaim).not.toBeNull();
+    expect(exportedPreClaim!.anonymous).toBe(true);
+
+    // 3. Sync pre-claim bundle onto claimed shard-1
+    const shardSql = createSqliteBackend();
+    const shardCore = new StandaloneLiveHubCore({
+      sql: shardSql,
+      sockets: { list: () => [] },
+      alarm: { set: async () => {}, delete: async () => {} },
+      now: () => 1_750_000_000_000,
+      context: claimedShardCtx,
+      functionLoader: createLoaderWithOwnerCap(),
+      provider: async () => JSON.stringify({ ok: true }),
+    });
+    shardCore.initSchema();
+
+    const syncRes = await shardCore.syncDeployment(exportedPreClaim!);
+    expect(syncRes.synced).toBe(true);
+    const histRow = shardSql.exec<{ anonymous: number }>(`SELECT anonymous FROM _live_fn_history WHERE id = 1`)[0];
+    expect(histRow?.anonymous).toBe(1);
+
+    // Owner-only scheduling AND AI capability MUST STILL BE BLOCKED on shard-1!
+    const schedBlocked = await shardCore.invokeHostedFunctionDirect(
+      claimedShardCtx,
+      "mutation",
+      { path: "jobs.scheduleOne", args: {} },
+      null,
+      false,
+      "",
+    );
+    expect(schedBlocked.status).toBe(400);
+
+    const aiBlocked = await shardCore.invokeHostedFunctionDirect(
+      claimedShardCtx,
+      "action",
+      { path: "ai.run", args: {} },
+      null,
+      false,
+      "",
+    );
+    expect(aiBlocked.status).toBe(400);
+
+    // 4. Fail-closed if a legacy payload omits `anonymous`
+    const legacyPayload = {
+      ...exportedPreClaim!,
+      release: "rel-legacy-missing-anon",
+      deploymentEpoch: exportedPreClaim!.deploymentEpoch + 1,
+    } as Record<string, unknown>;
+    delete legacyPayload.anonymous;
+    await shardCore.syncDeployment(legacyPayload as unknown as ExportedDeployment);
+    expect(shardSql.exec<{ anonymous: number }>(`SELECT anonymous FROM _live_fn_history WHERE id = 1`)[0]?.anonymous).toBe(1);
+
+    // 5. Once owner redeploys on global, exported.anonymous becomes false and shard unlocks owner capabilities
+    const depOwner = await globalCore.handleRpc(
+      new Request("https://test.invalid/__live/fn/deploy", {
+        method: "POST",
+        headers: {
+          [INTERNAL_CONTEXT_HEADER]: JSON.stringify(claimedGlobalCtx),
+          [INTERNAL_SECRET_AUTHED_HEADER]: "1",
+        },
+        body: JSON.stringify({
+          version: "v2-owner",
+          bundle: "// VERSION:v2-owner",
+          manifest: manifestFor("v2-owner"),
+          schema: MESSAGES_SCHEMA,
+        }),
+      }),
+    );
+    expect(depOwner.status).toBe(200);
+    const exportedOwner = globalCore.exportDeployment()!;
+    expect(exportedOwner.anonymous).toBe(false);
+    expect(exportedOwner.deploymentEpoch).toBeGreaterThan(exportedPreClaim!.deploymentEpoch);
+
+    // Ensure shard epoch is behind owner redeploy before syncing
+    shardSql.exec(`UPDATE _live_meta SET value = ? WHERE key = 'fn_deployment_epoch'`, String(exportedOwner.deploymentEpoch - 1));
+    await shardCore.syncDeployment(exportedOwner);
+    expect(shardSql.exec<{ anonymous: number }>(`SELECT anonymous FROM _live_fn_history WHERE id = 1`)[0]?.anonymous).toBe(0);
+
+    const aiAllowed = await shardCore.invokeHostedFunctionDirect(
+      claimedShardCtx,
+      "action",
+      { path: "ai.run", args: {} },
+      null,
+      false,
+      "",
+    );
+    expect(aiAllowed.status).toBe(200);
+  });
+
+  test("multi-isolate shard sync enforces monotonic release epochs, TTL refresh, and blocks breaking schema downgrades", async () => {
+    const h = await createRouterHarness({ maxShards: 8 });
+    const globalHub = () => h.hubs.get(`proj:${h.project.id}:hub:global`)!;
+    const shard1Hub = () => h.hubs.get(`proj:${h.project.id}:hub:shard-1`)!;
+
+    // 1. Deploy v1 and sync shard-1
+    await h.deploy("v1");
+    const q1 = await h.query("chat.version", {}, { hub: "shard-1" });
+    expect(((await q1.json()) as { value: { version: string } }).value.version).toBe("v1");
+    const staleV1Export = globalHub().core.exportDeployment()!;
+    expect(staleV1Export.deploymentEpoch).toBe(1);
+
+    // 2. Deploy v2 with an additive column via global directly (simulating deploy hitting a DIFFERENT Worker isolate!)
+    const schemaV2 = {
+      version: 2,
+      tables: [
+        {
+          ...MESSAGES_SCHEMA.tables[0]!,
+          columns: [
+            ...MESSAGES_SCHEMA.tables[0]!.columns,
+            { name: "edited", sqlType: "INTEGER", optional: true, nullable: true },
+          ],
+        },
+      ],
+    };
+    const depV2 = await globalHub().core.handleRpc(
+      new Request("https://test.invalid/__live/fn/deploy", {
+        method: "POST",
+        headers: {
+          [INTERNAL_SECRET_AUTHED_HEADER]: "1",
+        },
+        body: JSON.stringify({
+          version: "v2",
+          bundle: "// VERSION:v2",
+          manifest: buildManifest("v2"),
+          schema: schemaV2,
+          env: { API_SECRET: "shard-secret" },
+        }),
+      }),
+    );
+    expect(depV2.status).toBe(200);
+    const v2Export = globalHub().core.exportDeployment()!;
+    expect(v2Export.deploymentEpoch).toBe(2);
+
+    // Advance past router shard-sync metadata TTL (> 5000ms) -> isolate refreshes from global and upgrades shard-1!
+    h.advanceNow(6_000);
+    const q2 = await h.query("chat.version", {}, { hub: "shard-1" });
+    expect(((await q2.json()) as { value: { version: string } }).value.version).toBe("v2");
+
+    // 3. Stale isolate pushing v1 (epoch 1) onto upgraded shard-1 (epoch 2) MUST be rejected as stale!
+    const downgradeAttempt = await shard1Hub().core.syncDeployment(staleV1Export);
+    expect(downgradeAttempt.synced).toBe(false);
+    expect(downgradeAttempt.stale).toBe(true);
+    expect(downgradeAttempt.release).toBe(v2Export.release);
+    expect(downgradeAttempt.deploymentEpoch).toBe(2);
+
+    // shard-1 STILL runs v2 and still has the `edited` column!
+    const qAfterStale = await h.query("chat.version", {}, { hub: "shard-1" });
+    expect(((await qAfterStale.json()) as { value: { version: string } }).value.version).toBe("v2");
+    const shardCols = shard1Hub().core.getSchema().snapshot!.tables[0]!.columns.map((c) => c.name);
+    expect(shardCols).toContain("edited");
+
+    // 4. Even a higher-epoch sync payload with a BREAKING schema migration (dropping table `messages`) is rejected!
+    const breakingPayload: ExportedDeployment = {
+      ...v2Export,
+      release: "rel-breaking-3",
+      version: "v3",
+      deploymentEpoch: 3,
+      schema: { version: 3, tables: [] },
+    };
+    await expect(shard1Hub().core.syncDeployment(breakingPayload)).rejects.toThrow(/Breaking schema migration blocked/i);
+    // Shard remains cleanly on v2
+    expect(shard1Hub().core.exportDeployment()?.release).toBe(v2Export.release);
+  });
+
+  test("concurrent overlapping mutations isolate commit changes and deliver live query deltas to every subscriber", async () => {
+    let releaseFirstAlarm!: () => void;
+    let firstAlarmEntered!: () => void;
+    const firstAlarmReady = new Promise<void>((r) => {
+      firstAlarmEntered = r;
+    });
+    const firstAlarmGate = new Promise<void>((r) => {
+      releaseFirstAlarm = r;
+    });
+    let alarmSetCount = 0;
+
+    const sql = createSqliteBackend();
+    const sockets: MockSocket[] = [];
+    const context: LiveHubRuntimeContext = {
+      projectId: "proj_race",
+      projectSlug: "raceapp",
+      hub: "global",
+      tier: "pro",
+      status: "active",
+      limits: resolveProjectLimits("pro"),
+      authConfig: { mode: "open", allowAnonymous: true },
+      signingSecret: "race-secret",
+    };
+
+    const raceLoader = {
+      get() {
+        return {
+          getEntrypoint() {
+            return {
+              async describe() {
+                return JSON.stringify([
+                  ["chat.fastList", "query", "public"],
+                  ["chat.sendWithJob", "mutation", "public"],
+                ]);
+              },
+              async plans() {
+                return JSON.stringify({ "chat.fastList": FAST_PLANS["chat.fastList"] });
+              },
+              async run(
+                input: { kind: string; path: string; args: Record<string, unknown> },
+                database: (req: string) => string,
+                storage: (req: string) => Promise<string>,
+              ) {
+                if (input.path === "chat.sendWithJob") {
+                  const room = String(input.args.room);
+                  const text = String(input.args.text);
+                  const seq = Number(input.args.seq);
+                  const id = JSON.parse(
+                    database(JSON.stringify({ op: "insert", table: "messages", value: { room, text, seq } })),
+                  ) as string;
+                  if (input.args.scheduleJob === true) {
+                    // Staging a job forces `await this.deps.syncAlarm()` AFTER commitFunction()!
+                    await storage(
+                      JSON.stringify({ op: "schedule", name: "chat.sendWithJob", runAt: 1_750_000_060_000, args: {} }),
+                    );
+                  }
+                  return JSON.stringify({ value: { id, room, text, seq } });
+                }
+                throw new Error(`Unexpected ${input.path}`);
+              },
+            };
+          },
+        } as unknown as WorkerStub;
+      },
+    } as unknown as WorkerLoader;
+
+    const core = new StandaloneLiveHubCore({
+      sql,
+      sockets: { list: () => sockets },
+      alarm: {
+        set: async () => {
+          alarmSetCount++;
+          if (alarmSetCount === 1) {
+            firstAlarmEntered();
+            await firstAlarmGate;
+          }
+        },
+        delete: async () => {},
+      },
+      now: () => 1_750_000_000_000,
+      context,
+      functionLoader: raceLoader,
+    });
+    core.initSchema();
+
+    const depRes = await core.handleRpc(
+      new Request("https://test.invalid/__live/fn/deploy", {
+        method: "POST",
+        headers: { [INTERNAL_CONTEXT_HEADER]: JSON.stringify(context), [INTERNAL_SECRET_AUTHED_HEADER]: "1" },
+        body: JSON.stringify({
+          version: "v1",
+          bundle: "// race",
+          manifest: {
+            version: "v1",
+            queries: [{ path: "chat.fastList", kind: "query", visibility: "public" }],
+            mutations: [{ path: "chat.sendWithJob", kind: "mutation", visibility: "public" }],
+            actions: [],
+          },
+          schema: MESSAGES_SCHEMA,
+        }),
+      }),
+    );
+    expect(depRes.status).toBe(200);
+    // Reset alarmSetCount after deploy's syncAlarm
+    alarmSetCount = 0;
+
+    const wsAlpha = new MockSocket(core.createAttachment(null, null));
+    const wsBeta = new MockSocket(core.createAttachment(null, null));
+    sockets.push(wsAlpha, wsBeta);
+    await core.onMessage(
+      wsAlpha,
+      JSON.stringify({ type: "query_subscribe", subId: "sub_a", path: "chat.fastList", args: { room: "alpha", limit: 5 } }),
+    );
+    await core.onMessage(
+      wsBeta,
+      JSON.stringify({ type: "query_subscribe", subId: "sub_b", path: "chat.fastList", args: { room: "beta", limit: 5 } }),
+    );
+    wsAlpha.clear();
+    wsBeta.clear();
+
+    // Mutation 1 commits write to room "alpha", then yields inside `await this.deps.syncAlarm()`
+    const m1Promise = core.invokeHostedFunctionDirect(
+      context,
+      "mutation",
+      { path: "chat.sendWithJob", args: { room: "alpha", text: "from-m1", seq: 1, scheduleJob: true } },
+      null,
+      false,
+      "",
+    );
+    await firstAlarmReady;
+
+    // While M1 is paused post-commit, Mutation 2 runs and commits a write to room "beta"
+    const m2Res = await core.invokeHostedFunctionDirect(
+      context,
+      "mutation",
+      { path: "chat.sendWithJob", args: { room: "beta", text: "from-m2", seq: 1, scheduleJob: false } },
+      null,
+      false,
+      "",
+    );
+    expect(m2Res.status).toBe(200);
+
+    // Resume M1 -> M1 MUST STILL push its own `alpha` delta without being clobbered by M2!
+    releaseFirstAlarm();
+    const m1Res = await m1Promise;
+    expect(m1Res.status).toBe(200);
+
+    expect(wsAlpha.messages()).toHaveLength(1);
+    expect(wsAlpha.messages()[0]).toMatchObject({
+      type: "query_delta",
+      subId: "sub_a",
+      ops: [{ op: "upsert", row: { room: "alpha", text: "from-m1", seq: 1 } }],
+    });
+    expect(wsBeta.messages()).toHaveLength(1);
+    expect(wsBeta.messages()[0]).toMatchObject({
+      type: "query_delta",
+      subId: "sub_b",
+      ops: [{ op: "upsert", row: { room: "beta", text: "from-m2", seq: 1 } }],
+    });
+  });
+
+  test("deferred table-version crash recovery never regresses seq across burst inserts, UPDATE, DELETE, and double crash", async () => {
+    const sql = createSqliteBackend();
+    const h1 = createCoreHarness({ sql, deferObservability: true });
+    await h1.deploy("v1");
+
+    // 1. Burst of 10 INSERTs (unflushed), then abrupt crash -> cold boot MUST NOT regress below 10!
+    let firstId = "";
+    for (let i = 1; i <= 10; i++) {
+      const r = await h1.core.invokeHostedFunctionDirect(
+        h1.context,
+        "mutation",
+        { path: "chat.sendFast", args: { room: "alpha", text: `m${i}`, seq: i } },
+        null,
+        false,
+        "",
+      );
+      expect(r.status).toBe(200);
+      if (i === 1) firstId = (JSON.parse(r.json) as { value: string }).value;
+    }
+    const qPreCrash1 = JSON.parse(
+      (await h1.core.invokeHostedFunctionDirect(h1.context, "query", { path: "chat.list", args: { room: "alpha" } }, null, false, "")).json,
+    );
+    expect(qPreCrash1.tableSeq.messages).toBe(10);
+
+    const boot2 = createCoreHarness({ sql, deferObservability: true });
+    const qBoot2 = JSON.parse(
+      (await boot2.core.invokeHostedFunctionDirect(boot2.context, "query", { path: "chat.list", args: { room: "alpha" } }, null, false, "")).json,
+    );
+    expect(qBoot2.tableSeq.messages).toBeGreaterThanOrEqual(10);
+
+    // 2. Double crash: boot2 mutates once (flushes recovered floor), mutates 3 more times (unflushed), crashes again!
+    for (let i = 11; i <= 14; i++) {
+      await boot2.core.invokeHostedFunctionDirect(
+        boot2.context,
+        "mutation",
+        { path: "chat.sendFast", args: { room: "alpha", text: `m${i}`, seq: i } },
+        null,
+        false,
+        "",
+      );
+    }
+    const qBoot2BeforeCrash = JSON.parse(
+      (await boot2.core.invokeHostedFunctionDirect(boot2.context, "query", { path: "chat.list", args: { room: "alpha" } }, null, false, "")).json,
+    );
+    const boot3 = createCoreHarness({ sql, deferObservability: true });
+    const qBoot3 = JSON.parse(
+      (await boot3.core.invokeHostedFunctionDirect(boot3.context, "query", { path: "chat.list", args: { room: "alpha" } }, null, false, "")).json,
+    );
+    expect(qBoot3.tableSeq.messages).toBeGreaterThanOrEqual(qBoot2BeforeCrash.tableSeq.messages);
+
+    // 3. Flush cleanly, then run an UPDATE (preserves _creationTime!) and crash before flush -> seq MUST advance!
+    boot3.core.flushDeferredObservability();
+    const seqAfterFlush = JSON.parse(
+      (await boot3.core.invokeHostedFunctionDirect(boot3.context, "query", { path: "chat.list", args: { room: "alpha" } }, null, false, "")).json,
+    ).tableSeq.messages as number;
+
+    const editRes = await boot3.core.invokeHostedFunctionDirect(
+      boot3.context,
+      "mutation",
+      { path: "chat.edit", args: { id: firstId, room: "alpha", text: "edited-before-crash", seq: 1 } },
+      null,
+      false,
+      "",
+    );
+    expect(editRes.status).toBe(200);
+
+    const boot4AfterUpdateCrash = createCoreHarness({ sql, deferObservability: true });
+    const qBoot4 = JSON.parse(
+      (await boot4AfterUpdateCrash.core.invokeHostedFunctionDirect(boot4AfterUpdateCrash.context, "query", { path: "chat.list", args: { room: "alpha" } }, null, false, "")).json,
+    );
+    expect(qBoot4.tableSeq.messages).toBeGreaterThan(seqAfterFlush);
+
+    // Reconnecting client holding `since = seqAfterFlush` MUST receive coalesced invalidation!
+    const reconnectWs = boot4AfterUpdateCrash.connect({ id: "u1" }, boot4AfterUpdateCrash.getNow() + 60_000);
+    reconnectWs.clear();
+    await boot4AfterUpdateCrash.core.onMessage(
+      reconnectWs,
+      JSON.stringify({ type: "subscribe", topic: "__fn:dirty:messages", since: seqAfterFlush }),
+    );
+    expect(reconnectWs.messages().some((m) => m.type === "event" && m.topic === "__fn:dirty:messages")).toBe(true);
+
+    // 4. Flush cleanly, DELETE all rows leaving table empty (COUNT(*) === 0), crash before flush -> seq MUST advance!
+    boot4AfterUpdateCrash.core.flushDeferredObservability();
+    const seqBeforeDelete = JSON.parse(
+      (await boot4AfterUpdateCrash.core.invokeHostedFunctionDirect(boot4AfterUpdateCrash.context, "query", { path: "chat.list", args: { room: "alpha" } }, null, false, "")).json,
+    ).tableSeq.messages as number;
+    sql.exec(`DELETE FROM "messages"`);
+    expect(sql.exec<{ c: number }>(`SELECT COUNT(*) AS c FROM "messages"`)[0]!.c).toBe(0);
+
+    const boot5AfterDeleteCrash = createCoreHarness({ sql, deferObservability: true });
+    const qBoot5 = JSON.parse(
+      (await boot5AfterDeleteCrash.core.invokeHostedFunctionDirect(boot5AfterDeleteCrash.context, "query", { path: "chat.list", args: { room: "alpha" } }, null, false, "")).json,
+    );
+    expect(qBoot5.tableSeq.messages).toBeGreaterThan(seqBeforeDelete);
+  });
+
+  test("WS RPC enforces kill switches, propagates real baseUrl for storage URLs, and includes AppError details on query_error", async () => {
+    let killed = false;
+    const sql = createSqliteBackend();
+    const sockets: MockSocket[] = [];
+    const context: LiveHubRuntimeContext = {
+      projectId: "proj_ws_sec",
+      projectSlug: "wssec",
+      hub: "global",
+      tier: "pro",
+      status: "active",
+      limits: resolveProjectLimits("pro"),
+      authConfig: { mode: "open", allowAnonymous: true },
+      signingSecret: ["test", "ws", "hmac"].join("_"),
+    };
+
+    const loader = {
+      get() {
+        return {
+          getEntrypoint() {
+            return {
+              async describe() {
+                return JSON.stringify([
+                  ["chat.boom", "query", "public"],
+                  ["files.uploadUrl", "mutation", "public"],
+                ]);
+              },
+              async run(
+                input: { path: string; env: Record<string, string> },
+                _db: (req: string) => string,
+                storage: (req: string) => Promise<string>,
+              ) {
+                if (input.path === "files.uploadUrl") {
+                  const res = JSON.parse(await storage(JSON.stringify({ op: "generateUploadUrl" }))) as {
+                    uploadUrl: string;
+                  };
+                  return JSON.stringify({ value: res.uploadUrl });
+                }
+                if (input.path === "chat.boom") {
+                  return JSON.stringify({
+                    appError: {
+                      code: "forbidden",
+                      message: `Denied secret=${input.env.SECRET_VAL}`,
+                      data: { reason: "policy", leaked: input.env.SECRET_VAL },
+                    },
+                  });
+                }
+                throw new Error(`Unexpected ${input.path}`);
+              },
+            };
+          },
+        } as unknown as WorkerStub;
+      },
+    } as unknown as WorkerLoader;
+
+    const core = new StandaloneLiveHubCore({
+      sql,
+      sockets: { list: () => sockets },
+      alarm: { set: async () => {}, delete: async () => {} },
+      now: () => 1_750_000_000_000,
+      context,
+      disabled: () => killed,
+      functionLoader: loader,
+    });
+    core.initSchema();
+
+    const secretMarker = ["ws", "err", "secret", "777"].join("-");
+    const dep = await core.handleRpc(
+      new Request("https://test.invalid/__live/fn/deploy", {
+        method: "POST",
+        headers: { [INTERNAL_CONTEXT_HEADER]: JSON.stringify(context), [INTERNAL_SECRET_AUTHED_HEADER]: "1" },
+        body: JSON.stringify({
+          version: "v1",
+          bundle: "// ws-sec",
+          manifest: {
+            version: "v1",
+            queries: [{ path: "chat.boom", kind: "query", visibility: "public" }],
+            mutations: [{ path: "files.uploadUrl", kind: "mutation", visibility: "public" }],
+            actions: [],
+          },
+          schema: MESSAGES_SCHEMA,
+          env: { SECRET_VAL: secretMarker },
+        }),
+      }),
+    );
+    expect(dep.status).toBe(200);
+
+    // 1. Real baseUrl captured on socket attachment produces full https:// upload URL via WS RPC
+    const ws = new MockSocket(
+      core.createAttachment({ id: "u1" }, null, "https://api.andromedus.dev/v1/projects/wssec"),
+    );
+    sockets.push(ws);
+    await core.onMessage(
+      ws,
+      JSON.stringify({ type: "rpc_req", id: "u_url", kind: "mutation", path: "files.uploadUrl", args: {} }),
+    );
+    const urlRes = ws.messages()[0] as { ok: boolean; value: string };
+    expect(urlRes.ok).toBe(true);
+    expect(urlRes.value.startsWith("https://api.andromedus.dev/v1/projects/wssec/storage/upload?")).toBe(true);
+    ws.clear();
+
+    // 2. Binary ArrayBuffer rpc_req also works end-to-end
+    const binReq = new TextEncoder().encode(
+      JSON.stringify({ type: "rpc_req", id: "u_bin", kind: "mutation", path: "files.uploadUrl", args: {} }),
+    ).slice().buffer;
+    await core.onMessage(ws, binReq);
+    expect((ws.messages()[0] as { id: string; ok: boolean }).id).toBe("u_bin");
+    expect((ws.messages()[0] as { ok: boolean }).ok).toBe(true);
+    ws.clear();
+
+    // 3. query_subscribe on AppError returns query_error carrying scrubbed `details` matching HTTP/RPC
+    await core.onMessage(
+      ws,
+      JSON.stringify({ type: "query_subscribe", subId: "sub_boom", path: "chat.boom", args: {} }),
+    );
+    const qErr = ws.messages()[0]!;
+    expect(qErr).toMatchObject({
+      type: "query_error",
+      subId: "sub_boom",
+      code: "forbidden",
+      details: {
+        data: { reason: "policy", leaked: "[REDACTED]" },
+      },
+    });
+    expect(String(qErr.message)).toContain("[REDACTED]");
+    expect(String(qErr.message)).not.toContain(secretMarker);
+    ws.clear();
+
+    // 4. Kill switch (`disabled: () => true`) blocks WS rpc_req and query_subscribe immediately with 503 unavailable
+    killed = true;
+    const eventsBeforeKill = core.getMonthlyEventsUsed();
+    await core.onMessage(
+      ws,
+      JSON.stringify({ type: "rpc_req", id: "u_killed", kind: "mutation", path: "files.uploadUrl", args: {} }),
+    );
+    expect(ws.messages()[0]).toMatchObject({
+      type: "rpc_res",
+      id: "u_killed",
+      ok: false,
+      code: "unavailable",
+      status: 503,
+    });
+    ws.clear();
+
+    await core.onMessage(
+      ws,
+      JSON.stringify({ type: "query_subscribe", subId: "sub_killed", path: "chat.boom", args: {} }),
+    );
+    expect(ws.messages()[0]).toMatchObject({
+      type: "query_error",
+      subId: "sub_killed",
+      code: "unavailable",
+    });
+    expect(core.getMonthlyEventsUsed()).toBe(eventsBeforeKill);
+  });
+
+  test("pure reads mark hasPendingDeferredFlush so buffered daily attempt budget flushes before hibernation", async () => {
+    const sql = createSqliteBackend();
+    const h = createCoreHarness({ sql, deferObservability: true });
+    await h.deploy("v1");
+    h.core.flushDeferredObservability();
+    expect(h.core.hasPendingDeferredFlush()).toBe(false);
+
+    // Run 15 pure reads (no table mutations, so hasDirtyTableVersions() stays false)
+    for (let i = 0; i < 15; i++) {
+      const r = await h.core.invokeHostedFunctionDirect(
+        h.context,
+        "query",
+        { path: "chat.list", args: { room: "alpha" } },
+        null,
+        false,
+        "",
+      );
+      expect(r.status).toBe(200);
+    }
+    expect(h.core.hasDirtyTableVersions()).toBe(false);
+    // Pure reads MUST mark hasPendingDeferredFlush() true so hub-do.ts arms its flush alarm before hibernation!
+    expect(h.core.hasPendingDeferredFlush()).toBe(true);
+
+    // Simulate alarm firing before hibernation -> persists all 15 attempts to _live_meta
+    h.core.flushDeferredObservability();
+    expect(h.core.hasPendingDeferredFlush()).toBe(false);
+
+    const row = sql.exec<{ value: string }>(
+      `SELECT value FROM _live_meta WHERE key = 'hosted_daily:attempts'`,
+    )[0];
+    expect(row).toBeDefined();
+    expect(JSON.parse(row!.value).count).toBe(15);
   });
 });

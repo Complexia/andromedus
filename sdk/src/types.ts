@@ -195,7 +195,7 @@ export type ServerLiveMessage =
       order?: { field: string; dir: "asc" | "desc" };
       limit?: number;
     }
-  | { type: "query_error"; subId: string; code: string; message: string }
+  | { type: "query_error"; subId: string; code: string; message: string; status?: number; details?: unknown }
   | {
       type: "rpc_res";
       id: string;

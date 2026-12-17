@@ -1665,4 +1665,92 @@ export const greeting = query({
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("deploy uploads function bundle to self-hosted loopback edge workers and only skips bundling for `andromedus dev`", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "andromedus-loopback-push-"));
+    try {
+      expect(await runCli(["init", "--backend", "--project", "self-hosted-app"], createTestIo(dir).io)).toBe(0);
+
+      // 1. Target is a local workerd / self-hosted edge runtime on 127.0.0.1 -> MUST upload bundle to /fn/deploy!
+      const edgeCalls: Array<{ method: string; url: string; body?: Record<string, unknown> }> = [];
+      const edgeMockFetch = async (input: string | URL | Request, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method ?? "GET";
+        const body = typeof init?.body === "string" ? (JSON.parse(init.body) as Record<string, unknown>) : undefined;
+        edgeCalls.push({ method, url, body });
+
+        if (url === "http://127.0.0.1:8787/healthz" && method === "GET") {
+          return new Response(
+            JSON.stringify({ ok: true, service: "durango-live", ts: Date.now() }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (url.endsWith("/fn/deploy") && method === "POST") {
+          return new Response(
+            JSON.stringify({
+              version: "v_edge_1",
+              schemaResult: { version: 1, appliedStatements: [], warnings: [], destructiveChanges: [], tables: ["tasks"] },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response("not found", { status: 404 });
+      };
+
+      const edgeIo = createTestIo(dir, {
+        ANDROMEDUS_URL: "http://127.0.0.1:8787",
+        ANDROMEDUS_PROJECT: "self-hosted-app",
+        ANDROMEDUS_SECRET_KEY: "and_sec_edge",
+      });
+      expect(await runCli(["deploy", "--json"], { ...edgeIo.io, fetch: edgeMockFetch })).toBe(0);
+      const edgeOut = JSON.parse(edgeIo.out.join("\n"));
+      expect(edgeOut.ok).toBe(true);
+      expect(edgeOut.manifestResult.version).toBe("v_edge_1");
+      const deployCall = edgeCalls.find((c) => c.url.endsWith("/fn/deploy"));
+      expect(deployCall).toBeDefined();
+      expect(typeof deployCall!.body?.bundle).toBe("string");
+      expect(String(deployCall!.body?.bundle)).toContain("tasks:list");
+      expect(edgeCalls.some((c) => c.url.endsWith("/manifest"))).toBe(false);
+
+      // 2. Target is actual `andromedus dev` on 127.0.0.1 -> skips bundle upload and pushes schema + manifest
+      const devCalls: Array<{ method: string; url: string }> = [];
+      const devMockFetch = async (input: string | URL | Request, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method ?? "GET";
+        devCalls.push({ method, url });
+
+        if (url === "http://127.0.0.1:8788/healthz" && method === "GET") {
+          return new Response(
+            JSON.stringify({ ok: true, service: "andromedus-dev", mode: "local", project: "self-hosted-app", ts: Date.now() }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (url.endsWith("/schema/apply") && method === "POST") {
+          return new Response(
+            JSON.stringify({ version: 1, appliedStatements: [], warnings: [], destructiveChanges: [], tables: ["tasks"] }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (url.endsWith("/manifest") && method === "POST") {
+          return new Response(
+            JSON.stringify({ version: "v_dev_1" }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response("not found", { status: 404 });
+      };
+
+      const devIo = createTestIo(dir, {
+        ANDROMEDUS_URL: "http://127.0.0.1:8788",
+        ANDROMEDUS_PROJECT: "self-hosted-app",
+        ANDROMEDUS_SECRET_KEY: "and_sec_dev",
+      });
+      expect(await runCli(["deploy", "--json"], { ...devIo.io, fetch: devMockFetch })).toBe(0);
+      expect(devCalls.some((c) => c.url.endsWith("/fn/deploy"))).toBe(false);
+      expect(devCalls.some((c) => c.url.endsWith("/schema/apply"))).toBe(true);
+      expect(devCalls.some((c) => c.url.endsWith("/manifest"))).toBe(true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

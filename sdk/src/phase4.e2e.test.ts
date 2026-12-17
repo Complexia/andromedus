@@ -210,6 +210,7 @@ export const uploadAsset = action({
       project: server.project,
       publishableKey: server.credentials.publishableKey,
       fetch: countingFetch,
+      transport: "http",
       idleCloseMs: 60_000,
     });
 

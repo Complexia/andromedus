@@ -1,7 +1,12 @@
+import { Database } from "bun:sqlite";
 import { ReadCheckpoint } from "./read-checkpoint";
 import { UsageBatch } from "./usage-batch";
 import { expect, test } from "bun:test";
 import { LiveUsage, meter, allocateSlice, accountOperation, type UsageAccount, type Operation, type AdmissionResult } from "./account-usage";
+import { BufferedHubBudget, chargeHub, dailyHostedLimits, hubDailyLimits } from "./hosted-budgets";
+import { dividePerHubCeiling, perHubMonthlyEventsLimit, projectHubSlots, resolvePerHubLimits, resolveProjectLimits } from "./limits";
+import { scaleHubSpendCap, updateBudget } from "./payer-budget";
+import type { LiveSql } from "./hub-core";
 
 const start = Date.UTC(2026, 3, 1);
 const day = 24 * 60 * 60 * 1000;
@@ -631,4 +636,230 @@ test("usage RPC deadlines are released on success, failure and transport excepti
     globalThis.setTimeout = schedule;
     globalThis.clearTimeout = cancel;
   }
+});
+
+test("period rollover prunes expired unsettled receipts, old release markers, stale late keys and stale free slices", () => {
+  const { kv, run } = ledger("pro", "enforce");
+  // Day 1: create an unsettled receipt (expires at +185s, moved to :unsettled: on day 2) and an old release marker.
+  const { permit: month1Permit } = run({ kind: "admit", window: "old-win", units: { requests: 1 } }, "first:global", start) as AdmissionResult;
+  run({ kind: "report", units: { calls: 1 }, releases: [{ day: Math.floor(start / day), id: "rel-old" }] }, "first:global", start + day);
+  // Day 29 (within 7 days of rollover): create a recent unsettled receipt and recent release marker.
+  run({ kind: "admit", window: "recent-win", units: { requests: 1 } }, "first:global", start + 29 * day);
+  run({ kind: "report", units: { calls: 1 }, releases: [{ day: Math.floor((start + 29 * day) / day), id: "rel-recent" }] }, "first:global", start + 29 * day + 200_000);
+
+  expect([...kv.list({ prefix: "live:unsettled:" })].map(([k]) => k)).toEqual([
+    "live:unsettled:first:global:old-win",
+    "live:unsettled:first:global:recent-win",
+  ]);
+  expect([...kv.list({ prefix: "live:release:" })]).toHaveLength(2);
+
+  // Month 2 rollover (day 31): old receipt and old release marker are pruned; recent ones survive for idempotency.
+  run({ kind: "summary" }, "control", start + 31 * day);
+  expect([...kv.list({ prefix: "live:unsettled:" })].map(([k]) => k)).toEqual([
+    "live:unsettled:first:global:recent-win",
+  ]);
+  expect([...kv.list({ prefix: "live:release:" })].map(([k]) => k)).toEqual([
+    "live:release:first:" + Math.floor((start + 29 * day) / day) + ":rel-recent",
+  ]);
+
+  // Late report for month 1 arrives during month 2 -> creates live:late:<month1>.
+  run({ kind: "report", sequence: 10, permit: month1Permit, units: { requests: 20_000 } }, "first:global", start + 32 * day);
+  expect([...kv.list({ prefix: "live:late:" })]).toHaveLength(1);
+  expect(run({ kind: "history" }, "control", start + 32 * day)).toMatchObject({
+    items: [{ kind: "period", lateCents: 1 }],
+  });
+
+  // Month 3 rollover (day 62): recent-win, rel-recent, and live:late:<month1> are all pruned,
+  // while month 1's folded lateCents remains intact in history!
+  run({ kind: "summary" }, "control", start + 62 * day);
+  expect([...kv.list({ prefix: "live:unsettled:" })]).toHaveLength(0);
+  expect([...kv.list({ prefix: "live:release:" })]).toHaveLength(0);
+  expect([...kv.list({ prefix: "live:late:" })]).toHaveLength(0);
+  expect(run({ kind: "history" }, "control", start + 62 * day)).toMatchObject({
+    items: [
+      { kind: "period", lateCents: 1 },
+      { kind: "period", lateCents: 0 },
+    ],
+  });
+
+  // Global free slice allocator prunes previous-day slice:* entries on UTC day rollover.
+  const sliceKv = ledger().kv;
+  const d0 = Math.floor(start / day);
+  allocateSlice(sliceKv, 10, 1000, start, { holder: "h1", day: d0, sequence: 1 });
+  allocateSlice(sliceKv, 10, 1000, start, { holder: "h2", day: d0, sequence: 1 });
+  expect([...sliceKv.list({ prefix: "slice:" })]).toHaveLength(2);
+  allocateSlice(sliceKv, 10, 1000, start + day, { holder: "h3", day: d0 + 1, sequence: 1 });
+  expect([...sliceKv.list({ prefix: "slice:" })].map(([k]) => k)).toEqual(["slice:h3"]);
+});
+
+test("downgrading or expiring from Pro/Scale to Free/PAYG resets includedUsed cleanly without double-billing storage", () => {
+  // 1. Mid-period Pro ($25) -> Free ($2) with $10 used and 1 GB DB storage.
+  const proToFree = ledger("pro", "prepaid");
+  proToFree.account.periodStart = start;
+  proToFree.account.periodEnd = start + 30 * day;
+  proToFree.run({ kind: "report", units: { requests: 20_000_000 }, snapshot: { database: 1e9 } }, "first:global", start);
+  expect(proToFree.summary(start + 15 * day).includedUsedCents).toBeGreaterThan(1000);
+
+  proToFree.account.tier = "free";
+  proToFree.account.revision = 2;
+  proToFree.account.periodStart = undefined;
+  proToFree.account.periodEnd = undefined;
+  const afterFree = proToFree.summary(start + 15 * day);
+  expect(afterFree.tier).toBe("free");
+  expect(afterFree.includedCents).toBe(200);
+  expect(afterFree.includedUsedCents).toBe(0);
+  expect(afterFree.availableCents).toBe(200);
+  expect(afterFree.storageCents).toBe(0);
+  // Downgraded user is NOT locked out with 429 and gets fresh Free allowance.
+  expect(() => proToFree.run({ kind: "admit", units: { requests: 1 } }, "first:global", start + 15 * day)).not.toThrow();
+  // Closed Pro period is preserved in history.
+  expect(proToFree.run({ kind: "history" }, "control", start + 15 * day)).toMatchObject({
+    items: [{ kind: "period", tier: "pro" }],
+  });
+
+  // 2. Expired Scale ($99) subscription -> PAYG ($2) past periodEnd preserves balance and resets includedUsed.
+  const scaleToPayg = ledger("scale", "prepaid");
+  scaleToPayg.account.periodStart = start;
+  scaleToPayg.account.periodEnd = start + 30 * day;
+  scaleToPayg.run({ kind: "credit", cents: 500, payment: "cs_scale_bal" }, "control", start);
+  scaleToPayg.run({ kind: "limit", cents: 500 }, "control", start);
+  scaleToPayg.run({ kind: "report", units: { requests: 80_000_000 } }, "first:global", start + day);
+  expect(scaleToPayg.summary(start + 2 * day).includedUsedCents).toBe(4000);
+
+  scaleToPayg.account.tier = "payg";
+  scaleToPayg.account.revision = 2;
+  scaleToPayg.account.periodStart = undefined;
+  scaleToPayg.account.periodEnd = undefined;
+  const afterPayg = scaleToPayg.summary(start + 31 * day);
+  expect(afterPayg.tier).toBe("payg");
+  expect(afterPayg.includedCents).toBe(200);
+  expect(afterPayg.includedUsedCents).toBe(0);
+  expect(afterPayg.balanceCents).toBe(500);
+  expect(afterPayg.availableCents).toBe(700);
+  expect(() => scaleToPayg.run({ kind: "admit", units: { requests: 1 } }, "first:global", start + 31 * day)).not.toThrow();
+
+  // 3. Mid-period Scale ($99) -> Pro ($25) clamps includedUsed to Pro's $25 allowance (never > 100%).
+  const scaleToPro = ledger("scale", "prepaid");
+  scaleToPro.account.periodStart = start;
+  scaleToPro.account.periodEnd = start + 30 * day;
+  scaleToPro.run({ kind: "credit", cents: 500, payment: "cs_scale_pro" }, "control", start);
+  scaleToPro.run({ kind: "limit", cents: 500 }, "control", start);
+  scaleToPro.run({ kind: "report", units: { requests: 80_000_000 } }, "first:global", start + day);
+  scaleToPro.account.tier = "pro";
+  scaleToPro.account.revision = 2;
+  const afterPro = scaleToPro.summary(start + 2 * day);
+  expect(afterPro.includedCents).toBe(2500);
+  expect(afterPro.includedUsedCents).toBe(2500);
+  expect(afterPro.availableCents).toBe(500);
+
+  // 4. Free <-> PAYG toggling still shares the $2 allowance (cannot farm credits).
+  const freePayg = ledger("free", "prepaid");
+  freePayg.run({ kind: "report", units: { requests: 2_000_000 } });
+  freePayg.account.tier = "payg";
+  freePayg.account.revision = 2;
+  expect(freePayg.summary().includedUsedCents).toBe(100);
+  freePayg.account.tier = "free";
+  freePayg.account.revision = 3;
+  expect(freePayg.summary().includedUsedCents).toBe(100);
+});
+
+test("payg tier gets paid daily ceilings and multi-shard hubs divide daily/monthly/provider caps fairly", () => {
+  // 1. Tier daily ceilings distinguish sandbox < free < payg < pro < scale.
+  const sandbox = dailyHostedLimits({ isAnonymous: true });
+  const free = dailyHostedLimits({ isAnonymous: false, tier: "free" });
+  const payg = dailyHostedLimits({ isAnonymous: false, tier: "payg" });
+  const pro = dailyHostedLimits({ isAnonymous: false, tier: "pro" });
+  const scale = dailyHostedLimits({ isAnonymous: false, tier: "scale" });
+  expect(sandbox.attempts).toBe(5_000);
+  expect(free.attempts).toBe(25_000);
+  expect(payg.attempts).toBe(250_000);
+  expect(pro.attempts).toBe(1_000_000);
+  expect(scale.attempts).toBe(10_000_000);
+  expect(payg.requests).toBeGreaterThan(free.requests);
+  expect(payg.bytes).toBeGreaterThan(free.bytes);
+  expect(payg.deploys).toBeGreaterThan(free.deploys);
+
+  // 2. Single-hub vs multi-shard daily attempt/download & monthly event scaling.
+  expect(projectHubSlots(1)).toBe(1);
+  expect(projectHubSlots(4)).toBe(5);
+  expect(projectHubSlots(64)).toBe(65);
+  expect(dividePerHubCeiling(100_000, 1)).toBe(100_000);
+  expect(dividePerHubCeiling(100_000, 4)).toBe(20_000);
+
+  const proLimits = resolveProjectLimits("pro");
+  expect(perHubMonthlyEventsLimit(proLimits) * projectHubSlots(proLimits.maxShards)).toBeLessThanOrEqual(proLimits.monthlyEvents);
+  expect(resolvePerHubLimits(resolveProjectLimits("free", { maxShards: 1 })).monthlyEvents).toBe(100_000);
+
+  const singleHubPro = hubDailyLimits({ isAnonymous: false, tier: "pro", limits: { maxShards: 1 } });
+  expect(singleHubPro.attempts).toBe(1_000_000);
+  const shardedPro = hubDailyLimits({ isAnonymous: false, tier: "pro", limits: { maxShards: 64 }, hub: "shard-0" });
+  expect(shardedPro.attempts * 65).toBeLessThanOrEqual(pro.attempts);
+  expect(shardedPro.requests * 65).toBeLessThanOrEqual(pro.requests);
+  expect(shardedPro.bytes * 65).toBeLessThanOrEqual(pro.bytes);
+
+  // Verify BufferedHubBudget and chargeHub enforce divided per-hub attempt ceilings.
+  const db = new Database(":memory:");
+  db.run("CREATE TABLE _live_meta (key TEXT PRIMARY KEY, value TEXT)");
+  const sql: LiveSql = {
+    exec: (q: string, ...p: unknown[]) => db.query(q).all(...(p as never[])) as never[],
+    transactionSync: (fn) => db.transaction(fn)(),
+  };
+  const shardedFree = { isAnonymous: false, tier: "free" as const, limits: { maxShards: 4 }, hub: "shard-1" };
+  const shardedPayg = { isAnonymous: false, tier: "payg" as const, limits: { maxShards: 4 }, hub: "shard-1" };
+  const today = Math.floor(start / day);
+  // Seed at free sharded per-hub ceiling (25_000 / 5 = 5_000).
+  sql.exec("INSERT INTO _live_meta VALUES (?, ?)", "hosted_daily:attempts", JSON.stringify({ day: today, count: 5_000, bytes: 0 }));
+  expect(() => chargeHub(sql, shardedFree, "attempts", start)).toThrow(/Daily function attempts/);
+  // Same 5_000 count is well below PAYG sharded ceiling (250_000 / 5 = 50_000).
+  const buffered = new BufferedHubBudget(sql);
+  expect(() => buffered.charge(shardedPayg, "attempts", start)).not.toThrow();
+  buffered.flush();
+
+  // 3. Central payer-budget enforces project + subject caps across shards atomically with zero partial debits.
+  const payerDb = new Database(":memory:");
+  const payerSql: LiveSql = {
+    exec: (q: string, ...p: unknown[]) => payerDb.query(q).all(...(p as never[])) as never[],
+    transactionSync: (fn) => payerDb.transaction(fn)(),
+  };
+  expect(scaleHubSpendCap(100, 4)).toBe(20);
+  expect(scaleHubSpendCap(100, 1)).toBe(100);
+
+  // Shard-0 reserves 5c for subject "alice" on project "proj-1" (subjectLimit=5, projectLimit=8, payerLimit=20).
+  expect(updateBudget(payerSql, {
+    payer: "p1", day: today, id: "r1", limit: 20, maximum: 5,
+    project: "proj-1", projectLimit: 8, subject: "alice", subjectLimit: 5,
+  }, start)).toBe(true);
+  // Shard-1 attempts another 5c for the SAME subject "alice" -> rejected by shared subjectLimit!
+  expect(updateBudget(payerSql, {
+    payer: "p1", day: today, id: "r2", limit: 20, maximum: 5,
+    project: "proj-1", projectLimit: 8, subject: "alice", subjectLimit: 5,
+  }, start)).toBe(false);
+  // Rejection did not debit payer or project: "bob" can still spend 3c (bringing project to 8/8).
+  expect(updateBudget(payerSql, {
+    payer: "p1", day: today, id: "r3", limit: 20, maximum: 3,
+    project: "proj-1", projectLimit: 8, subject: "bob", subjectLimit: 5,
+  }, start)).toBe(true);
+  // Shard-2 attempts 1c for "carol" on proj-1 -> rejected by shared projectLimit (8/8)!
+  expect(updateBudget(payerSql, {
+    payer: "p1", day: today, id: "r4", limit: 20, maximum: 1,
+    project: "proj-1", projectLimit: 8, subject: "carol", subjectLimit: 5,
+  }, start)).toBe(false);
+  // Settling r1 at 2c refunds 3c across payer, project, and alice!
+  expect(updateBudget(payerSql, {
+    payer: "p1", day: today, id: "r1", limit: 20, maximum: 5, charged: 2,
+    project: "proj-1", projectLimit: 8, subject: "alice", subjectLimit: 5,
+  }, start)).toBe(true);
+  // Duplicate settlement rejected.
+  expect(updateBudget(payerSql, {
+    payer: "p1", day: today, id: "r1", limit: 20, maximum: 5, charged: 2,
+    project: "proj-1", projectLimit: 8, subject: "alice", subjectLimit: 5,
+  }, start)).toBe(false);
+  // Alice can now spend the refunded 3c on shard-3.
+  expect(updateBudget(payerSql, {
+    payer: "p1", day: today, id: "r5", limit: 20, maximum: 3,
+    project: "proj-1", projectLimit: 8, subject: "alice", subjectLimit: 5,
+  }, start)).toBe(true);
+
+  db.close();
+  payerDb.close();
 });

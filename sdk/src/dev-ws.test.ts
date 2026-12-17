@@ -248,4 +248,78 @@ describe("dev-ws RFC 6455 WebSocket server", () => {
       await srv.close();
     }
   });
+
+  test("amortized chunk parser handles byte-by-byte fragmented frames, pipelined bursts, and large multi-chunk frames", async () => {
+    const srv = await startEchoServer();
+    try {
+      const socket = netConnect({ host: "127.0.0.1", port: srv.port });
+      let rawChunks = Buffer.alloc(0);
+
+      const waitForData = async (predicate: (buf: Buffer) => boolean, timeoutMs = 3000) => {
+        const deadline = Date.now() + timeoutMs;
+        while (Date.now() < deadline) {
+          if (predicate(rawChunks)) return rawChunks;
+          await new Promise((r) => setTimeout(r, 10));
+        }
+        throw new Error("Timed out waiting for socket data");
+      };
+
+      socket.on("data", (chunk: Buffer) => {
+        rawChunks = Buffer.concat([rawChunks, chunk]);
+      });
+
+      socket.write(
+        [
+          "GET /ws HTTP/1.1",
+          `Host: 127.0.0.1:${srv.port}`,
+          "Upgrade: websocket",
+          "Connection: Upgrade",
+          "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==",
+          "Sec-WebSocket-Version: 13",
+          "",
+          "",
+        ].join("\r\n"),
+      );
+
+      await waitForData((buf) => buf.includes("\r\n\r\n"));
+      const sepIdx = rawChunks.indexOf("\r\n\r\n");
+      rawChunks = Buffer.from(rawChunks.subarray(sepIdx + 4));
+
+      // 1. Single frame trickled across 3-byte TCP chunks (splitting header, 16-bit length, mask, and payload)
+      const tricklePayload = "trickle-".repeat(25); // 200 bytes -> 16-bit extended length
+      const trickleFrame = encodeMaskedClientFrame(0x1, Buffer.from(tricklePayload), true);
+      for (let i = 0; i < trickleFrame.byteLength; i += 3) {
+        socket.write(trickleFrame.subarray(i, Math.min(i + 3, trickleFrame.byteLength)));
+        await new Promise((r) => setTimeout(r, 1));
+      }
+
+      // 2. Pipelined burst of 150 frames in ONE single TCP write
+      const burstFrames: Buffer[] = [];
+      for (let i = 0; i < 150; i += 1) {
+        burstFrames.push(encodeMaskedClientFrame(0x1, Buffer.from(`msg-${i}`), true));
+      }
+      socket.write(Buffer.concat(burstFrames));
+
+      // 3. Large (>128 KiB) frame split across 100 chunks
+      const largePayload = "Z".repeat(131_072);
+      const largeFrame = encodeMaskedClientFrame(0x1, Buffer.from(largePayload), true);
+      const chunkStep = Math.ceil(largeFrame.byteLength / 100);
+      for (let i = 0; i < largeFrame.byteLength; i += chunkStep) {
+        socket.write(largeFrame.subarray(i, Math.min(i + chunkStep, largeFrame.byteLength)));
+      }
+
+      await waitForData((buf) => decodeServerFrames(buf).length >= 152);
+      const frames = decodeServerFrames(rawChunks);
+      expect(frames).toHaveLength(152);
+      expect(frames[0]!.payload.toString("utf8")).toBe(tricklePayload);
+      for (let i = 0; i < 150; i += 1) {
+        expect(frames[i + 1]!.payload.toString("utf8")).toBe(`msg-${i}`);
+      }
+      expect(frames[151]!.payload.toString("utf8")).toBe(largePayload);
+
+      socket.destroy();
+    } finally {
+      await srv.close();
+    }
+  });
 });

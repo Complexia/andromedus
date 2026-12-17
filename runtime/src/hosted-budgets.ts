@@ -1,22 +1,64 @@
-import { LiveError, type LiveEnv, type LiveProjectConfig } from "./types";
+import { dividePerHubCeiling, projectHubSlots } from "./limits";
+import { LiveError, type LiveEnv, type LiveProjectConfig, type LiveProjectLimits, type LiveProjectShardConfig } from "./types";
 import type { LiveSql } from "./hub-core";
 
 const DAY = 86_400_000;
 const MIB = 1024 ** 2;
-type Account = Pick<LiveProjectConfig, "isAnonymous"> & Partial<Pick<LiveProjectConfig, "tier">>;
+export type HostedBudgetProject = Pick<LiveProjectConfig, "isAnonymous"> &
+  Partial<Pick<LiveProjectConfig, "tier">> & {
+    limits?: Partial<Pick<LiveProjectLimits, "maxShards">>;
+    shardConfig?: Partial<Pick<LiveProjectShardConfig, "shardCount">>;
+    hub?: string;
+  };
+type Account = HostedBudgetProject;
 
 // Lifetime and per-minute quotas protect different resources. These ceilings
 // bound a single project's daily activity even across regions and cold starts.
-const LIMITS = {
+export const HOSTED_DAILY_LIMITS = {
   sandbox: { requests: 25_000, bytes: 512 * MIB, attempts: 5_000, deploys: 150 },
   free: { requests: 100_000, bytes: 2_048 * MIB, attempts: 25_000, deploys: 500 },
+  payg: { requests: 500_000, bytes: 25_600 * MIB, attempts: 250_000, deploys: 1_000 },
   pro: { requests: 2_000_000, bytes: 102_400 * MIB, attempts: 1_000_000, deploys: 2_000 },
   scale: { requests: 20_000_000, bytes: 1_024_000 * MIB, attempts: 10_000_000, deploys: 10_000 },
-};
+} as const;
+
+export function dailyHostedLimits(project: Account) {
+  if (project.isAnonymous) return HOSTED_DAILY_LIMITS.sandbox;
+  if (project.tier === "scale" || project.tier === "pro" || project.tier === "payg") {
+    return HOSTED_DAILY_LIMITS[project.tier];
+  }
+  return HOSTED_DAILY_LIMITS.free;
+}
+
+/**
+ * Per-hub daily ceilings for sharded hubs. Divides per-hub attempt and download
+ * quotas by `projectHubSlots(maxShards)` so multi-shard projects cannot multiply
+ * their daily allowance by `(maxShards + 1)x`. Single-hub projects (`maxShards <= 1`
+ * or omitted) receive the full project ceiling unchanged.
+ */
+export function hubDailyLimits(project: Account, shardCount?: number) {
+  const base = dailyHostedLimits(project);
+  // Anonymous sandboxes are strictly single-hub (maxShards = 1).
+  if (project.isAnonymous && shardCount === undefined) return base;
+  // Single-hub "global" projects without active multi-shard routing keep full project daily ceilings.
+  const isGlobalUnsharded =
+    shardCount === undefined &&
+    project.hub === "global" &&
+    (project.shardConfig?.shardCount ?? 1) <= 1;
+  if (isGlobalUnsharded) return base;
+  const effectiveMaxShards = shardCount ?? project.limits?.maxShards;
+  if (projectHubSlots(effectiveMaxShards) <= 1) return base;
+  const divideDeploys = shardCount !== undefined || (project.hub !== undefined && project.hub !== "global");
+  return {
+    requests: dividePerHubCeiling(base.requests, effectiveMaxShards),
+    bytes: dividePerHubCeiling(base.bytes, effectiveMaxShards),
+    attempts: dividePerHubCeiling(base.attempts, effectiveMaxShards),
+    deploys: divideDeploys ? dividePerHubCeiling(base.deploys, effectiveMaxShards) : base.deploys,
+  };
+}
 
 function limits(project: Account) {
-  if (project.isAnonymous) return LIMITS.sandbox;
-  return project.tier === "scale" || project.tier === "pro" ? LIMITS[project.tier] : LIMITS.free;
+  return dailyHostedLimits(project);
 }
 
 function enabled(flag?: string) {
@@ -65,19 +107,20 @@ export function reserveRead(prior: DailyUsage | undefined, project: Account, byt
 }
 
 // Synchronous SQL and no await make the read/modify/write indivisible with
-// respect to other hub requests. Functions use the global hub. Standalone
-// storage downloads have a separate budget in each hub holding the files.
+// respect to other hub requests. Multi-shard hubs divide per-hub daily ceilings
+// across `projectHubSlots(maxShards)` so total daily activity stays bounded.
 export function chargeHub(
   sql: LiveSql,
   project: Account,
   kind: "attempts" | "deploys" | "downloads",
   now: number,
   bytes = 0,
+  shardCount?: number,
 ) {
   const key = "hosted_daily:" + kind;
   const row = sql.exec<{ value: string }>("SELECT value FROM _live_meta WHERE key = ?", key)[0];
   const previous = row ? JSON.parse(row.value) as DailyUsage : undefined;
-  const cap = limits(project);
+  const cap = hubDailyLimits(project, shardCount);
   const usage = kind === "downloads"
     ? reserve(previous, now, cap.requests, cap.bytes, bytes, "storage download")
     : reserve(previous, now, cap[kind], 0, 0, "function " + kind);
@@ -104,9 +147,15 @@ export class BufferedHubBudget {
     this.dirtyAttempts = 0;
   }
 
-  charge(project: Account, kind: "attempts" | "deploys" | "downloads", now: number, bytes = 0): void {
+  charge(
+    project: Account,
+    kind: "attempts" | "deploys" | "downloads",
+    now: number,
+    bytes = 0,
+    shardCount?: number,
+  ): void {
     if (kind !== "attempts") {
-      chargeHub(this.sql, project, kind, now, bytes);
+      chargeHub(this.sql, project, kind, now, bytes, shardCount);
       return;
     }
     const key = "hosted_daily:attempts";
@@ -114,7 +163,7 @@ export class BufferedHubBudget {
       const row = this.sql.exec<{ value: string }>("SELECT value FROM _live_meta WHERE key = ?", key)[0];
       this.attempts = row ? (JSON.parse(row.value) as DailyUsage) : undefined;
     }
-    const cap = limits(project);
+    const cap = hubDailyLimits(project, shardCount);
     const next = reserve(this.attempts, now, cap.attempts, 0, 0, "function attempts");
     this.attempts = next;
     this.dirtyAttempts++;

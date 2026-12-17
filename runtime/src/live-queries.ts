@@ -1,5 +1,6 @@
 import { matchesReadDependency, type ReadDependency, type RowChange } from "./reactivity";
 import type { LiveSocketHandle } from "./hub-core";
+import type { SchemaColumnSpec, SchemaSnapshot, SchemaTableSpec } from "./schema-sql";
 import type { LiveUser, QueryDeltaOp } from "./types";
 
 export interface SocketQuerySubRecord {
@@ -20,6 +21,8 @@ export interface LiveQueryDeltaSpec {
   limit?: number;
   /** If set, project row fields before sending so no extra fields leak to clients. */
   projection?: string[];
+  /** Optional column schema metadata for decoding raw SQL row changes before emitting deltas. */
+  columns?: readonly SchemaColumnSpec[];
   /** If false or omitted, fall back to full query re-evaluation. */
   eligible: boolean;
 }
@@ -84,6 +87,144 @@ function comparePrimitiveSortValues(a: unknown, b: unknown): number | null {
   return null;
 }
 
+/**
+ * Compares two sort values according to SQLite ORDER BY semantics:
+ * - ASC:  NULL sorts BEFORE non-null (`null < value` -> -1)
+ * - DESC: NULL sorts AFTER non-null (`null` after `value` -> +1)
+ */
+export function compareSqliteSortValues(
+  a: unknown,
+  b: unknown,
+  dir: "asc" | "desc",
+): number | null {
+  const rawCmp = comparePrimitiveSortValues(a, b);
+  if (rawCmp === null) return null;
+  if (rawCmp === 0) return 0;
+  return dir === "desc" ? -rawCmp : rawCmp;
+}
+
+function resolveTableColumns(
+  schema: SchemaSnapshot | SchemaTableSpec | undefined,
+  tableName: string,
+): readonly SchemaColumnSpec[] | undefined {
+  if (!schema) return undefined;
+  if ("columns" in schema && Array.isArray(schema.columns)) {
+    return schema.columns;
+  }
+  if ("tables" in schema && Array.isArray(schema.tables)) {
+    const lower = tableName.toLowerCase();
+    return schema.tables.find((t) => t.name.toLowerCase() === lower)?.columns;
+  }
+  return undefined;
+}
+
+function isStrictStructuredJsonColumn(col: SchemaColumnSpec): boolean {
+  if (col.kind === "object" || col.kind === "array" || col.kind === "record") return true;
+  const t = col.jsonSchema?.type;
+  return t === "object" || t === "array";
+}
+
+function decodeRawSqliteRow(
+  row: Record<string, unknown>,
+  columns: readonly SchemaColumnSpec[],
+): { ok: true; row: Record<string, unknown> } | { ok: false } {
+  const out: Record<string, unknown> = { ...row };
+  for (let i = 0; i < columns.length; i++) {
+    const col = columns[i]!;
+    if (!Object.prototype.hasOwnProperty.call(row, col.name)) continue;
+    const raw = row[col.name];
+    if (raw === null || raw === undefined) {
+      if (col.optional && !col.nullable) {
+        delete out[col.name];
+      } else {
+        out[col.name] = null;
+      }
+      continue;
+    }
+    if (col.sqlType === "BOOLEAN") {
+      if (typeof raw === "boolean") {
+        out[col.name] = raw;
+      } else if (typeof raw === "number") {
+        out[col.name] = Boolean(raw);
+      } else {
+        return { ok: false };
+      }
+    } else if (col.sqlType === "JSON") {
+      if (typeof raw === "string") {
+        try {
+          out[col.name] = JSON.parse(raw);
+        } catch {
+          return { ok: false };
+        }
+      } else {
+        out[col.name] = raw;
+      }
+    }
+  }
+  return { ok: true, row: out };
+}
+
+function normalizeChangeRow(
+  row: Record<string, unknown> | null,
+  change: RowChange,
+  columns: readonly SchemaColumnSpec[] | undefined,
+): { ok: true; row: Record<string, unknown> | null } | { ok: false } {
+  if (!row) return { ok: true, row: null };
+  if (change.decoded === true || change.source === "function") {
+    return { ok: true, row };
+  }
+  if (change.source === "raw_sql") {
+    if (!columns) return { ok: false };
+    return decodeRawSqliteRow(row, columns);
+  }
+  if (!columns || columns.length === 0) {
+    return { ok: true, row };
+  }
+
+  let needsDecode = false;
+  for (let i = 0; i < columns.length; i++) {
+    const col = columns[i]!;
+    if (!Object.prototype.hasOwnProperty.call(row, col.name)) continue;
+    const val = row[col.name];
+    if (val === null && col.optional && !col.nullable) {
+      needsDecode = true;
+      continue;
+    }
+    if (val === null || val === undefined) continue;
+    if (col.sqlType === "BOOLEAN" && typeof val === "number") {
+      needsDecode = true;
+    } else if (col.sqlType === "JSON" && typeof val === "string") {
+      if (isStrictStructuredJsonColumn(col)) {
+        needsDecode = true;
+      } else {
+        // Ambiguous JSON string on an undecoded row (could be raw SQLite JSON text or a JS string) -> refetch safely.
+        return { ok: false };
+      }
+    }
+  }
+
+  if (!needsDecode) {
+    return { ok: true, row };
+  }
+  return decodeRawSqliteRow(row, columns);
+}
+
+function isFieldEqualityConstrained(
+  dep: Extract<ReadDependency, { kind: "scan" }>,
+  field: string,
+): boolean {
+  if (dep.clauses) {
+    for (let i = 0; i < dep.clauses.length; i++) {
+      const c = dep.clauses[i]!;
+      if (c.op === "eq" && c.field === field) return true;
+    }
+  }
+  if (dep.where && Object.prototype.hasOwnProperty.call(dep.where, field)) {
+    return true;
+  }
+  return false;
+}
+
 function withRowId(
   row: Record<string, unknown> | null | undefined,
   fallbackId: string,
@@ -116,6 +257,7 @@ function resolveRowId(row: Record<string, unknown> | null | undefined, fallbackI
 export function computeDelta(
   group: LiveQueryGroup,
   changes: readonly RowChange[],
+  schema?: SchemaSnapshot | SchemaTableSpec,
 ): ComputeDeltaResult {
   const spec = group.deltaSpec;
   if (!spec || !spec.eligible) {
@@ -134,10 +276,30 @@ export function computeDelta(
   if (dep.cursor !== undefined && dep.cursor !== null) {
     return { kind: "refetch" };
   }
+  // Guard 1: A projected list that omits the sort field cannot be re-sorted client-side
+  // against existing rows whose sort keys were omitted from the initial snapshot.
+  if (
+    spec.order &&
+    spec.projection &&
+    spec.projection.length > 0 &&
+    !spec.projection.includes(spec.order.field)
+  ) {
+    return { kind: "refetch" };
+  }
+  // Guard 2: Sorting by a constant equality-constrained column (other than unique `_id`)
+  // would collapse every row to a tie and scramble order by `_id` instead of SQLite's true tie-breaker.
+  if (
+    spec.order &&
+    spec.order.field !== "_id" &&
+    isFieldEqualityConstrained(dep, spec.order.field)
+  ) {
+    return { kind: "refetch" };
+  }
   if (changes.length === 0) {
     return { kind: "noop" };
   }
 
+  const tableColumns = spec.columns ?? resolveTableColumns(schema, spec.table);
   const targetTableLower = spec.table.toLowerCase();
   const hasLimit = spec.limit !== undefined && spec.limit > 0;
   const ops: QueryDeltaOp[] = [];
@@ -152,8 +314,13 @@ export function computeDelta(
       return { kind: "refetch" };
     }
 
-    const beforeRow = withRowId(change.before, change.id);
-    const afterRow = withRowId(change.after, change.id);
+    const decodedBefore = normalizeChangeRow(withRowId(change.before, change.id), change, tableColumns);
+    const decodedAfter = normalizeChangeRow(withRowId(change.after, change.id), change, tableColumns);
+    if (!decodedBefore.ok || !decodedAfter.ok) {
+      return { kind: "refetch" };
+    }
+    const beforeRow = decodedBefore.row;
+    const afterRow = decodedAfter.row;
     const beforeMatch = Boolean(beforeRow && matchesReadDependency(dep, beforeRow, change.table));
     const afterMatch = Boolean(afterRow && matchesReadDependency(dep, afterRow, change.table));
 
@@ -199,9 +366,9 @@ export function computeDelta(
       if (beforeMatch && hasLimit && beforeRow) {
         const beforeSort = getFieldValue(beforeRow, spec.order.field);
         if (beforeSort !== rawSort) {
-          const cmp = comparePrimitiveSortValues(rawSort, beforeSort);
+          const dirCmp = compareSqliteSortValues(rawSort, beforeSort, spec.order.dir);
           // Demoted toward the tail of a bounded top-N window -> refetch to avoid missing #N+1
-          if (cmp === null || (spec.order.dir === "desc" ? cmp < 0 : cmp > 0)) {
+          if (dirCmp === null || dirCmp > 0) {
             return { kind: "refetch" };
           }
         }
@@ -426,8 +593,12 @@ export class LiveQueryRegistry {
     this.updateDependencies(group, dependencies, deltaSpec);
   }
 
-  computeDelta(group: LiveQueryGroup, changes: readonly RowChange[]): ComputeDeltaResult {
-    return computeDelta(group, changes);
+  computeDelta(
+    group: LiveQueryGroup,
+    changes: readonly RowChange[],
+    schema?: SchemaSnapshot | SchemaTableSpec,
+  ): ComputeDeltaResult {
+    return computeDelta(group, changes, schema);
   }
 
   /**
@@ -530,6 +701,13 @@ export class LiveQueryRegistry {
             if (set) {
               for (const k of set) candidates.add(k);
             }
+            // Raw SQLite stores BOOLEAN columns as 0/1; also probe boolean eqIndex buckets.
+            if (val === 0 || val === 1) {
+              const boolSet = this.eqIndex.get(`${change.table}\0${field}\0${val === 1 ? "true" : "false"}`);
+              if (boolSet) {
+                for (const k of boolSet) candidates.add(k);
+              }
+            }
           }
         }
       };
@@ -541,14 +719,21 @@ export class LiveQueryRegistry {
         if (!group) continue;
         let hit = !change.before && !change.after;
         if (!hit) {
-          for (let d = 0; d < group.dependencies.length; d++) {
-            const dep = group.dependencies[d]!;
-            if (
-              (change.before && matchesReadDependency(dep, change.before, change.table)) ||
-              (change.after && matchesReadDependency(dep, change.after, change.table))
-            ) {
-              hit = true;
-              break;
+          const cols = group.deltaSpec?.columns;
+          const decodedBefore = normalizeChangeRow(change.before ?? null, change, cols);
+          const decodedAfter = normalizeChangeRow(change.after ?? null, change, cols);
+          if (!decodedBefore.ok || !decodedAfter.ok) {
+            hit = true;
+          } else {
+            for (let d = 0; d < group.dependencies.length; d++) {
+              const dep = group.dependencies[d]!;
+              if (
+                (decodedBefore.row && matchesReadDependency(dep, decodedBefore.row, change.table)) ||
+                (decodedAfter.row && matchesReadDependency(dep, decodedAfter.row, change.table))
+              ) {
+                hit = true;
+                break;
+              }
             }
           }
         }

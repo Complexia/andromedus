@@ -2782,6 +2782,42 @@ async function runPreviewCommand(
   throw new Error("Unknown preview subcommand. Use: create, list, status, rollback, or delete.");
 }
 
+async function isLocalDevServer(targetUrl: string, fetchFn: FetchLike): Promise<boolean> {
+  let parsed: URL;
+  try {
+    parsed = new URL(targetUrl);
+  } catch {
+    return false;
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (host !== "localhost" && host !== "127.0.0.1" && host !== "::1" && host !== "[::1]") {
+    return false;
+  }
+  try {
+    const healthUrl = new URL("/healthz", parsed.origin).toString();
+    const res = await fetchFn(healthUrl, {
+      method: "GET",
+      headers: { Accept: "application/json" },
+      signal: AbortSignal.timeout(3_000),
+    });
+    if (!res.ok) return false;
+    const body = await safeParseJsonResponse<{
+      service?: unknown;
+      mode?: unknown;
+      localDev?: unknown;
+    }>(res);
+    if (!body || typeof body !== "object") return false;
+    return (
+      body.service === "andromedus-dev" ||
+      body.mode === "local" ||
+      body.mode === "dev" ||
+      body.localDev === true
+    );
+  } catch {
+    return false;
+  }
+}
+
 async function runDeployCommand(flags: Record<string, string | boolean>, io: CliIo, asJson: boolean, expectedDeployment?: string | null, onBackend?: (version:string)=>void): Promise<number> {
   const cfg = resolveRuntimeConfig(flags, io);
   const dryRun = flags["dry-run"] === true;
@@ -2889,8 +2925,9 @@ async function runDeployCommand(flags: Record<string, string | boolean>, io: Cli
 
   const scopedFetch = projectFetch(io.fetch ?? fetch, preview?.project.id);
   const server = createLiveServer({ url: targetUrl, project: targetProject, secretKey: targetSecretKey, fetch: scopedFetch });
-  // Local-only development loads functions from disk. Hosted projects must receive executable code.
-  const localDev = !preview && /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?(\/|$)/.test(targetUrl);
+  // Local-only `andromedus dev` loads functions from disk. Self-hosted / local workerd edge workers
+  // and hosted projects must receive an executable function bundle.
+  const localDev = !preview && (await isLocalDevServer(targetUrl, scopedFetch));
   const bundle = localDev ? undefined : await (await import("./bundle.js")).bundleFunctions(fnDir, local.manifest);
   const expectedVersion = parseExpectedVersionFlag(flags);
   const allowBreaking = flags["allow-breaking"] === true;

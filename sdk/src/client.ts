@@ -37,6 +37,7 @@ const DEFAULT_BASE_BACKOFF_MS = 500;
 const DEFAULT_MAX_BACKOFF_MS = 30_000;
 const DEFAULT_TOKEN_REFRESH_LEAD_MS = 60_000;
 const DEFAULT_AUTH_TIMEOUT_MS = 10_000;
+const DEFAULT_RPC_TIMEOUT_MS = 30_000;
 
 export type EventListener<T = unknown> = (msg: LiveEventMessage<T>) => void;
 export type ResyncListener = (topic: string, seq: number) => void;
@@ -111,6 +112,8 @@ export interface AndromedusClientOptions {
   maxBackoffMs?: number;
   /** Timeout for in-band `{ type: "auth", token }` acknowledgement in ms (default `10_000`). */
   authTimeoutMs?: number;
+  /** Timeout for WebSocket RPC calls (`rpc_req`) in ms (default `30_000`, set `0` or `Infinity` to disable). */
+  rpcTimeoutMs?: number;
   /** Optional: disconnect when lifecycle enters background and reconnect on foreground (default `false`). */
   disconnectOnBackground?: boolean;
 }
@@ -293,6 +296,187 @@ function mapHttpStatusToErrorCode(status: number, bodyCode?: string): LiveErrorC
   return "invalid";
 }
 
+const WIRE_ERROR_ENVELOPE_KEYS = new Set([
+  "type",
+  "id",
+  "subId",
+  "ok",
+  "error",
+  "code",
+  "message",
+  "status",
+  "traceId",
+]);
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function normalizeWireError(
+  raw: unknown,
+  fallbackMessage: string,
+  options?: { httpStatus?: number; allowFlatRawDetailsFallback?: boolean },
+): AndromedusError {
+  const outer = isPlainRecord(raw) ? raw : {};
+  const wrappedError = isPlainRecord(outer.error) ? outer.error : null;
+  const source = wrappedError ?? outer;
+
+  const rawCode =
+    typeof source.code === "string"
+      ? source.code
+      : typeof source.error === "string"
+        ? source.error
+        : typeof outer.code === "string"
+          ? outer.code
+          : typeof outer.error === "string"
+            ? outer.error
+            : undefined;
+
+  const explicitStatus =
+    typeof source.status === "number" && Number.isFinite(source.status)
+      ? source.status
+      : typeof outer.status === "number" && Number.isFinite(outer.status)
+        ? outer.status
+        : options?.httpStatus;
+
+  const code =
+    explicitStatus !== undefined
+      ? mapHttpStatusToErrorCode(explicitStatus, rawCode)
+      : normalizeServerErrorCode(rawCode);
+
+  const message =
+    typeof source.message === "string" && source.message.length > 0
+      ? source.message
+      : typeof outer.message === "string" && outer.message.length > 0
+        ? outer.message
+        : fallbackMessage;
+
+  let details: unknown;
+  if ("details" in source && source.details !== undefined) {
+    details = source.details;
+  } else if (wrappedError && "details" in outer && outer.details !== undefined) {
+    details = outer.details;
+  } else {
+    const extra: Record<string, unknown> = {};
+    let hasExtra = false;
+    for (const [k, v] of Object.entries(source)) {
+      if (v !== undefined && !WIRE_ERROR_ENVELOPE_KEYS.has(k)) {
+        extra[k] = v;
+        hasExtra = true;
+      }
+    }
+    if (hasExtra) {
+      details = extra;
+    } else if (
+      options?.allowFlatRawDetailsFallback &&
+      !wrappedError &&
+      !("code" in outer) &&
+      !("details" in outer) &&
+      !("traceId" in outer) &&
+      typeof outer.error === "string"
+    ) {
+      details = raw;
+    }
+  }
+
+  return new AndromedusError(code, message, {
+    ...(explicitStatus !== undefined ? { status: explicitStatus } : {}),
+    ...(details !== undefined ? { details } : {}),
+  });
+}
+
+function extractWsErrorEventAuthError(event: unknown): AndromedusError | null {
+  if (!event || typeof event !== "object") return null;
+  const rec = event as Record<string, unknown>;
+  const nested =
+    rec.error && typeof rec.error === "object"
+      ? (rec.error as Record<string, unknown>)
+      : null;
+  const status =
+    typeof rec.statusCode === "number"
+      ? rec.statusCode
+      : typeof rec.status === "number"
+        ? rec.status
+        : typeof nested?.statusCode === "number"
+          ? nested.statusCode
+          : typeof nested?.status === "number"
+            ? nested.status
+            : undefined;
+  const rawMessage =
+    typeof rec.message === "string"
+      ? rec.message
+      : typeof nested?.message === "string"
+        ? nested.message
+        : "";
+  if (
+    status === 401 ||
+    /\b401\b|unauthori|token.?expired|invalid.?token|auth.?failed/i.test(rawMessage)
+  ) {
+    return new AndromedusError("unauthorized", rawMessage || "WebSocket authentication failed.", {
+      status: 401,
+    });
+  }
+  if (status === 403 || /\b403\b/i.test(rawMessage)) {
+    return new AndromedusError("forbidden", rawMessage || "WebSocket access forbidden.", {
+      status: 403,
+    });
+  }
+  return null;
+}
+
+function classifyWsCloseAuthError(
+  event: { code?: number; reason?: string } | undefined,
+  opened: boolean,
+  sentUpgradeToken: string | null,
+  lastSocketAuthError: { error: AndromedusError; emitted: boolean } | null,
+): { error: AndromedusError; emitted: boolean } | null {
+  const code = event?.code;
+  const reason = typeof event?.reason === "string" ? event.reason.trim() : "";
+
+  if (code === 4001 || code === 4401) {
+    return {
+      error: new AndromedusError("unauthorized", reason || "WebSocket authentication failed.", {
+        status: 401,
+      }),
+      emitted: false,
+    };
+  }
+  if (code === 4003 || code === 4403) {
+    return {
+      error: new AndromedusError("forbidden", reason || "WebSocket access forbidden.", {
+        status: 403,
+      }),
+      emitted: false,
+    };
+  }
+  if (
+    (code === 1008 && /auth|unauthori|token|jwt|expired|credential/i.test(reason)) ||
+    /unauthori|token.?expired|invalid.?token|auth.?failed|jwt.?expired/i.test(reason)
+  ) {
+    return {
+      error: new AndromedusError("unauthorized", reason || "WebSocket authentication failed.", {
+        status: 401,
+      }),
+      emitted: false,
+    };
+  }
+  if (lastSocketAuthError) {
+    return lastSocketAuthError;
+  }
+  if (!opened && sentUpgradeToken) {
+    const expMs = decodeJwtExpMs(sentUpgradeToken);
+    if (expMs !== null && expMs <= Date.now()) {
+      return {
+        error: new AndromedusError("unauthorized", "Authentication token expired.", {
+          status: 401,
+        }),
+        emitted: false,
+      };
+    }
+  }
+  return null;
+}
+
 export function buildLiveHttpEndpoint(
   baseUrl: string,
   project: string | undefined,
@@ -419,6 +603,20 @@ function createSocketWithFallback(
   const hasHeaders = Boolean(headers && Object.keys(headers).length > 0);
   if (hasHeaders && headers) {
     try {
+      const isNativeBunWs =
+        typeof (globalThis as { Bun?: unknown }).Bun !== "undefined" &&
+        WebSocketImpl === (globalThis as unknown as { WebSocket?: unknown }).WebSocket;
+      if (isNativeBunWs) {
+        const BunWs = WebSocketImpl as unknown as new (
+          url: string,
+          options: { protocols?: string[]; headers?: Record<string, string> },
+        ) => WebSocketLike;
+        const ws = new BunWs(wsUrl, {
+          ...(protocols.length > 0 ? { protocols } : {}),
+          headers,
+        });
+        return { ws, headersSent: true };
+      }
       const ws = new WebSocketImpl(wsUrl, protocols.length > 0 ? protocols : undefined, { headers });
       return { ws, headersSent: true };
     } catch {
@@ -496,6 +694,7 @@ export class AndromedusClient {
   private readonly baseBackoffMs: number;
   private readonly maxBackoffMs: number;
   private readonly authTimeoutMs: number;
+  private readonly rpcTimeoutMs: number;
   private readonly disconnectOnBackground: boolean;
   private readonly lifecycleAdapter: LiveLifecycleAdapter | null;
 
@@ -514,6 +713,7 @@ export class AndromedusClient {
   private pausedForBackground = false;
   private serverSupportsRpc = false;
   private wsRpcActivated = false;
+  private lastSocketAuthError: { error: AndromedusError; emitted: boolean } | null = null;
 
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private pingTimer: ReturnType<typeof setInterval> | null = null;
@@ -522,6 +722,7 @@ export class AndromedusClient {
   private lifecycleUnsub: (() => void) | null = null;
 
   private inflightRefreshPromise: Promise<LiveAuthState> | null = null;
+  private inflightInBandAuth: Promise<LiveAuthState> | null = null;
   private readonly pendingAuthRequests: PendingAuthRequest[] = [];
   private nextRpcId = 0;
   private readonly pendingRpcs = new Map<string, PendingRpcRequest>();
@@ -572,6 +773,7 @@ export class AndromedusClient {
     this.baseBackoffMs = options.baseBackoffMs ?? DEFAULT_BASE_BACKOFF_MS;
     this.maxBackoffMs = options.maxBackoffMs ?? DEFAULT_MAX_BACKOFF_MS;
     this.authTimeoutMs = options.authTimeoutMs ?? DEFAULT_AUTH_TIMEOUT_MS;
+    this.rpcTimeoutMs = options.rpcTimeoutMs ?? DEFAULT_RPC_TIMEOUT_MS;
     this.disconnectOnBackground = options.disconnectOnBackground ?? false;
     this.lifecycleAdapter =
       options.lifecycle !== undefined ? options.lifecycle : createDefaultBrowserLifecycle();
@@ -673,6 +875,7 @@ export class AndromedusClient {
     this.detachLifecycle();
     this.awaitingInitialMessageAuth = false;
     this.needsPostOpenAuth = false;
+    this.lastSocketAuthError = null;
 
     const ws = this.ws;
     this.ws = null;
@@ -700,6 +903,32 @@ export class AndromedusClient {
   // Auth & in-band token refresh
   // -------------------------------------------------------------------------
 
+  private clearAuthAndReconnectOnSignOut(hadAuth: boolean): void {
+    this.lastRefreshedToken = null;
+    this.needsPostOpenAuth = false;
+    this.awaitingInitialMessageAuth = false;
+    this.lastSocketAuthError = null;
+    this.rejectPendingAuth(
+      new AndromedusError("unauthorized", "Signed out before authentication completed."),
+    );
+    this.clearTokenRefreshTimer();
+    const wasAuthenticated = this.authState.authenticated;
+    this.setAuthState(INITIAL_AUTH_STATE);
+
+    if (
+      (hadAuth || wasAuthenticated) &&
+      ((this.ws && (this.ws.readyState === WS_OPEN || this.ws.readyState === WS_CONNECTING)) ||
+        this.status === "connecting" ||
+        this.status === "reconnecting")
+    ) {
+      // Reconnect anonymously so the server immediately drops the old user session
+      // and revokes privileged topic subscriptions.
+      this.reconnectNow(
+        new AndromedusError("unauthorized", "Signed out while waiting for RPC response."),
+      );
+    }
+  }
+
   async setToken(token: string | null): Promise<LiveAuthState> {
     this.tokenEpoch++;
     this.pendingToken = undefined;
@@ -707,17 +936,7 @@ export class AndromedusClient {
     this.replaceToken(token);
 
     if (!token) {
-      this.lastRefreshedToken = null;
-      this.needsPostOpenAuth = false;
-      this.rejectPendingAuth(new AndromedusError("unauthorized", "Signed out before authentication completed."));
-      this.clearTokenRefreshTimer();
-      const wasAuthenticated = this.authState.authenticated;
-      this.setAuthState(INITIAL_AUTH_STATE);
-
-      if ((hadToken || wasAuthenticated) && this.ws && (this.ws.readyState === WS_OPEN || this.ws.readyState === WS_CONNECTING)) {
-        // Reconnect anonymously so the server revokes privileged topic subscriptions.
-        this.reconnectNow();
-      }
+      this.clearAuthAndReconnectOnSignOut(hadToken);
       return this.authState;
     }
 
@@ -1036,28 +1255,35 @@ export class AndromedusClient {
 
     let token = this.currentToken;
     if (this.getTokenFn) {
-      const expMs = token ? decodeJwtExpMs(token) : null;
-      const isExpired = expMs !== null && expMs <= Date.now();
-      if (!token || isExpired) {
-        try {
-          const initialScope = this.cacheScope;
-          token = await this.readToken();
-          if (initialScope !== this.cacheScope && token !== this.currentToken) {
-            throw new AndromedusError("unauthorized", "Session changed during request.");
-          }
-          this.replaceToken(token);
-          if (opts?.expectedScope !== undefined && opts.expectedScope !== this.cacheScope) {
-            throw new AndromedusError("unauthorized", "Queued mutation belongs to a different session.");
-          }
-        } catch (err) {
-          throw err instanceof AndromedusError
-            ? err
-            : new AndromedusError(
-                "unauthorized",
-                err instanceof Error ? err.message : "Failed to fetch auth token.",
-                { cause: err },
-              );
+      let prevToken: string | null = null;
+      let hadAuth = false;
+      try {
+        const initialScope = this.cacheScope;
+        token = await this.readToken();
+        if (initialScope !== this.cacheScope && token !== this.currentToken) {
+          throw new AndromedusError("unauthorized", "Session changed during request.");
         }
+        prevToken = this.currentToken;
+        hadAuth = Boolean(prevToken) || this.authState.authenticated;
+        this.replaceToken(token);
+        if (opts?.expectedScope !== undefined && opts.expectedScope !== this.cacheScope) {
+          throw new AndromedusError("unauthorized", "Queued mutation belongs to a different session.");
+        }
+      } catch (err) {
+        throw err instanceof AndromedusError
+          ? err
+          : new AndromedusError(
+              "unauthorized",
+              err instanceof Error ? err.message : "Failed to fetch auth token.",
+              { cause: err },
+            );
+      }
+      if (!token && hadAuth) {
+        this.clearAuthAndReconnectOnSignOut(hadAuth);
+      } else if (token && token !== prevToken && this.ws?.readyState === WS_OPEN) {
+        void this.sendInBandAuth(token).catch(() => {
+          // Errors are surfaced via client.onError listeners.
+        });
       }
     }
 
@@ -1123,16 +1349,10 @@ export class AndromedusClient {
     }
 
     if (!res.ok) {
-      const errBody = (parsed && typeof parsed === "object" ? parsed : {}) as {
-        error?: string;
-        code?: string;
-        message?: string;
-      };
-      const code = mapHttpStatusToErrorCode(res.status, errBody.code ?? errBody.error);
-      throw new AndromedusError(
-        code,
-        errBody.message ?? `Andromedus ${kind} "${path}" failed (${res.status}).`,
-        { status: res.status, details: parsed },
+      throw normalizeWireError(
+        parsed,
+        `Andromedus ${kind} "${path}" failed (${res.status}).`,
+        { httpStatus: res.status, allowFlatRawDetailsFallback: true },
       );
     }
 
@@ -1168,14 +1388,20 @@ export class AndromedusClient {
     };
   }
 
-  private waitForSocketReady(signal?: AbortSignal): Promise<void> {
+  private waitForSocketReady(signal?: AbortSignal, timeoutMs?: number | null): Promise<void> {
     if (signal?.aborted) {
       return Promise.reject(new AndromedusError("timeout", "Andromedus RPC was aborted."));
     }
     if (this.ws?.readyState === WS_OPEN && !this.awaitingInitialMessageAuth) {
       return Promise.resolve();
     }
+    if (timeoutMs !== null && timeoutMs !== undefined && timeoutMs <= 0) {
+      return Promise.reject(
+        new AndromedusError("timeout", "Timed out waiting for Andromedus WebSocket connection."),
+      );
+    }
     return new Promise<void>((resolve, reject) => {
+      let timer: ReturnType<typeof setTimeout> | null = null;
       const onAbort = () => {
         if (!this.readyWaiters.has(waiter)) return;
         this.readyWaiters.delete(waiter);
@@ -1187,11 +1413,30 @@ export class AndromedusClient {
         resolve,
         reject,
         cleanup: () => {
+          if (timer) {
+            clearTimeout(timer);
+            timer = null;
+          }
           signal?.removeEventListener("abort", onAbort);
         },
       };
       if (signal) {
         signal.addEventListener("abort", onAbort, { once: true });
+      }
+      if (timeoutMs !== null && timeoutMs !== undefined && Number.isFinite(timeoutMs)) {
+        timer = setTimeout(() => {
+          timer = null;
+          if (!this.readyWaiters.has(waiter)) return;
+          this.readyWaiters.delete(waiter);
+          waiter.cleanup();
+          reject(
+            new AndromedusError(
+              "timeout",
+              `Timed out after ${this.rpcTimeoutMs}ms waiting for Andromedus WebSocket connection.`,
+            ),
+          );
+          this.maybeScheduleIdleClose();
+        }, timeoutMs);
       }
       this.readyWaiters.add(waiter);
       this.ensureConnected();
@@ -1223,35 +1468,50 @@ export class AndromedusClient {
       this.wsRpcActivated = true;
     }
 
-    await this.waitForSocketReady(opts?.signal);
+    const hasTimeout = this.rpcTimeoutMs > 0 && Number.isFinite(this.rpcTimeoutMs);
+    const deadlineMs = hasTimeout ? Date.now() + this.rpcTimeoutMs : null;
+    const remainingTimeoutMs = () =>
+      deadlineMs !== null ? Math.max(0, deadlineMs - Date.now()) : null;
+
+    await this.waitForSocketReady(opts?.signal, remainingTimeoutMs());
 
     let token = this.currentToken;
     if (this.getTokenFn) {
-      const expMs = token ? decodeJwtExpMs(token) : null;
-      const isExpired = expMs !== null && expMs <= Date.now();
-      if (!token || isExpired) {
-        try {
-          const initialScope = this.cacheScope;
-          token = await this.readToken();
-          if (initialScope !== this.cacheScope && token !== this.currentToken) {
-            throw new AndromedusError("unauthorized", "Session changed during request.");
-          }
-          this.replaceToken(token);
-          if (opts?.expectedScope !== undefined && opts.expectedScope !== this.cacheScope) {
-            throw new AndromedusError("unauthorized", "Queued mutation belongs to a different session.");
-          }
-        } catch (err) {
-          throw err instanceof AndromedusError
-            ? err
-            : new AndromedusError(
-                "unauthorized",
-                err instanceof Error ? err.message : "Failed to fetch auth token.",
-                { cause: err },
-              );
+      let prevToken: string | null = null;
+      let hadAuth = false;
+      let prevExpired = false;
+      try {
+        const initialScope = this.cacheScope;
+        token = await this.readToken();
+        if (initialScope !== this.cacheScope && token !== this.currentToken) {
+          throw new AndromedusError("unauthorized", "Session changed during request.");
         }
-        if (token && this.ws?.readyState === WS_OPEN) {
-          await this.sendInBandAuth(token);
+        prevToken = this.currentToken;
+        hadAuth = Boolean(prevToken) || this.authState.authenticated;
+        const prevExpMs = prevToken ? decodeJwtExpMs(prevToken) : null;
+        prevExpired = prevExpMs !== null && prevExpMs <= Date.now();
+        this.replaceToken(token);
+        if (opts?.expectedScope !== undefined && opts.expectedScope !== this.cacheScope) {
+          throw new AndromedusError("unauthorized", "Queued mutation belongs to a different session.");
         }
+      } catch (err) {
+        throw err instanceof AndromedusError
+          ? err
+          : new AndromedusError(
+              "unauthorized",
+              err instanceof Error ? err.message : "Failed to fetch auth token.",
+              { cause: err },
+            );
+      }
+      if (!token && hadAuth) {
+        this.clearAuthAndReconnectOnSignOut(hadAuth);
+        await this.waitForSocketReady(opts?.signal, remainingTimeoutMs());
+      } else if (token && (token !== prevToken || prevExpired) && this.ws?.readyState === WS_OPEN) {
+        await this.sendInBandAuth(token);
+      } else if (this.inflightInBandAuth) {
+        await this.inflightInBandAuth;
+      } else if (!this.ws || this.ws.readyState !== WS_OPEN || this.awaitingInitialMessageAuth) {
+        await this.waitForSocketReady(opts?.signal, remainingTimeoutMs());
       }
     }
 
@@ -1265,6 +1525,14 @@ export class AndromedusClient {
 
     if (!this.ws || this.ws.readyState !== WS_OPEN) {
       throw new AndromedusError("network", "WebSocket closed while waiting for RPC response.");
+    }
+
+    const rpcRemainingMs = remainingTimeoutMs();
+    if (rpcRemainingMs !== null && rpcRemainingMs <= 0) {
+      throw new AndromedusError(
+        "timeout",
+        `Andromedus ${kind} "${path}" timed out after ${this.rpcTimeoutMs}ms.`,
+      );
     }
 
     const id = `r${++this.nextRpcId}`;
@@ -1285,6 +1553,7 @@ export class AndromedusClient {
 
     return new Promise((resolve, reject) => {
       const signal = opts?.signal;
+      let timer: ReturnType<typeof setTimeout> | null = null;
       const onAbort = () => {
         const pending = this.pendingRpcs.get(id);
         if (!pending) return;
@@ -1296,10 +1565,32 @@ export class AndromedusClient {
         }
       };
       const cleanup = () => {
+        if (timer) {
+          clearTimeout(timer);
+          timer = null;
+        }
         signal?.removeEventListener("abort", onAbort);
       };
       if (signal) {
         signal.addEventListener("abort", onAbort, { once: true });
+      }
+      if (rpcRemainingMs !== null) {
+        timer = setTimeout(() => {
+          timer = null;
+          const pending = this.pendingRpcs.get(id);
+          if (!pending) return;
+          this.pendingRpcs.delete(id);
+          pending.cleanup();
+          reject(
+            new AndromedusError(
+              "timeout",
+              `Andromedus ${kind} "${path}" timed out after ${this.rpcTimeoutMs}ms.`,
+            ),
+          );
+          if (this.pendingRpcs.size === 0 && !this.explicitlyConnected && this.transport !== "ws") {
+            this.maybeScheduleIdleClose();
+          }
+        }, rpcRemainingMs);
       }
       this.pendingRpcs.set(id, { resolve, reject, cleanup });
       this.sendMessage(rpcMsg);
@@ -1468,9 +1759,12 @@ export class AndromedusClient {
     this.idleCloseTimer = setTimeout(closeNow, this.idleCloseMs);
   }
 
-  private reconnectNow(): void {
+  private reconnectNow(closeError?: AndromedusError): void {
     this.connectGeneration += 1;
     this.serverSupportsRpc = false;
+    this.awaitingInitialMessageAuth = false;
+    this.needsPostOpenAuth = false;
+    this.lastSocketAuthError = null;
     this.clearReconnectTimer();
     this.clearPingTimer();
     const ws = this.ws;
@@ -1478,12 +1772,14 @@ export class AndromedusClient {
     if (ws && (ws.readyState === WS_OPEN || ws.readyState === WS_CONNECTING)) {
       ws.close(1000, "reconnect");
     }
-    this.rejectPendingRpcs(new AndromedusError("network", "WebSocket closed while waiting for RPC response."));
+    const err =
+      closeError ?? new AndromedusError("network", "WebSocket closed while waiting for RPC response.");
+    this.rejectPendingRpcs(err);
     this.reconnectAttempt = 0;
     if (this.shouldBeConnected()) {
       this.openConnection();
     } else {
-      this.rejectReadyWaiters(new AndromedusError("network", "WebSocket closed while waiting for RPC response."));
+      this.rejectReadyWaiters(err);
       this.setStatus("idle");
     }
   }
@@ -1505,6 +1801,13 @@ export class AndromedusClient {
 
   private sendInBandAuth(token: string): Promise<LiveAuthState> {
     const promise = this.enqueuePendingAuth();
+    this.inflightInBandAuth = promise;
+    const clearInflight = () => {
+      if (this.inflightInBandAuth === promise) {
+        this.inflightInBandAuth = null;
+      }
+    };
+    promise.then(clearInflight, clearInflight);
     this.sendMessage({ type: "auth", token });
     return promise;
   }
@@ -1699,12 +2002,17 @@ export class AndromedusClient {
       }
 
       this.ws = ws;
+      this.lastSocketAuthError = null;
       const shouldSendMessageAuthOnOpen =
         Boolean(token) && (this.authTransport === "message" || (this.authTransport === "header" && !headersSent));
+      const sentUpgradeToken = shouldSendMessageAuthOnOpen ? null : token;
+      let opened = false;
       this.awaitingInitialMessageAuth = shouldSendMessageAuthOnOpen;
 
       ws.addEventListener("open", () => {
         if (this.ws !== ws) return;
+        opened = true;
+        this.lastSocketAuthError = null;
         this.reconnectAttempt = 0;
         this.serverSupportsRpc = false;
         this.setStatus("connected");
@@ -1749,22 +2057,41 @@ export class AndromedusClient {
         this.handleServerMessage(msg);
       });
 
-      ws.addEventListener("close", () => {
+      ws.addEventListener("close", (event) => {
         if (this.ws !== ws) return;
+        const socketAuthErr = this.lastSocketAuthError;
         this.ws = null;
+        this.lastSocketAuthError = null;
         this.serverSupportsRpc = false;
         this.clearPingTimer();
         this.clearTokenRefreshTimer();
         this.awaitingInitialMessageAuth = false;
-        this.rejectPendingAuth(
-          new AndromedusError("network", "WebSocket closed while waiting for auth acknowledgement."),
+
+        const classifiedAuth = classifyWsCloseAuthError(
+          event,
+          opened,
+          sentUpgradeToken,
+          socketAuthErr,
         );
-        this.rejectPendingRpcs(
-          new AndromedusError("network", "WebSocket closed while waiting for RPC response."),
-        );
-        this.rejectReadyWaiters(
-          new AndromedusError("network", "WebSocket closed while waiting for RPC response."),
-        );
+        if (classifiedAuth) {
+          this.setAuthState(INITIAL_AUTH_STATE);
+          if (!classifiedAuth.emitted) {
+            this.emitError(classifiedAuth.error);
+          }
+          this.rejectPendingAuth(classifiedAuth.error);
+          this.rejectPendingRpcs(classifiedAuth.error);
+          this.rejectReadyWaiters(classifiedAuth.error);
+        } else {
+          this.rejectPendingAuth(
+            new AndromedusError("network", "WebSocket closed while waiting for auth acknowledgement."),
+          );
+          this.rejectPendingRpcs(
+            new AndromedusError("network", "WebSocket closed while waiting for RPC response."),
+          );
+          this.rejectReadyWaiters(
+            new AndromedusError("network", "WebSocket closed while waiting for RPC response."),
+          );
+        }
 
         if (!this.shouldBeConnected()) {
           this.setStatus("idle");
@@ -1773,8 +2100,12 @@ export class AndromedusClient {
         this.scheduleReconnect();
       });
 
-      ws.addEventListener("error", () => {
-        // Reconnection is handled by the subsequent close event.
+      ws.addEventListener("error", (event) => {
+        if (this.ws !== ws) return;
+        const authErr = extractWsErrorEventAuthError(event);
+        if (authErr && !this.lastSocketAuthError) {
+          this.lastSocketAuthError = { error: authErr, emitted: false };
+        }
       });
     };
 
@@ -1799,6 +2130,7 @@ export class AndromedusClient {
       }
 
       case "auth_ok": {
+        this.lastSocketAuthError = null;
         const expiresAt = msg.expiresAt ?? decodeJwtExpMs(this.currentToken);
         const nextAuth: LiveAuthState = {
           authenticated: Boolean(msg.user),
@@ -1820,10 +2152,12 @@ export class AndromedusClient {
         const err = new AndromedusError(normalizeServerErrorCode(msg.code), msg.message, {
           status: 401,
         });
+        this.lastSocketAuthError = { error: err, emitted: true };
         this.rejectPendingAuth(err);
         this.emitError(err);
         if (this.awaitingInitialMessageAuth) {
           this.awaitingInitialMessageAuth = false;
+          this.setAuthState(INITIAL_AUTH_STATE);
           this.flushSubscriptions();
           this.rejectReadyWaiters(err);
         }
@@ -1959,9 +2293,9 @@ export class AndromedusClient {
             if (aNull && bNull) {
               // Fall through to tie-breaker
             } else if (aNull) {
-              return 1;
+              return isDesc ? 1 : -1;
             } else if (bNull) {
-              return -1;
+              return isDesc ? -1 : 1;
             } else {
               let cmp = 0;
               if (typeof aKey === "number" && typeof bKey === "number") {
@@ -1992,7 +2326,7 @@ export class AndromedusClient {
       }
 
       case "query_error": {
-        const err = new AndromedusError(normalizeServerErrorCode(msg.code), msg.message);
+        const err = normalizeWireError(msg, msg.message || "Live query failed.");
         const sub = this.querySubs.get(msg.subId);
         if (sub?.onError) {
           sub.onError(err);
@@ -2014,12 +2348,7 @@ export class AndromedusClient {
             ...(msg.tableSeq !== undefined ? { tableSeq: msg.tableSeq } : {}),
           });
         } else {
-          pending.reject(
-            new AndromedusError(normalizeServerErrorCode(msg.code), msg.message, {
-              status: msg.status,
-              details: msg.details,
-            }),
-          );
+          pending.reject(normalizeWireError(msg, msg.message || "RPC failed."));
         }
         if (this.pendingRpcs.size === 0 && !this.explicitlyConnected && this.transport !== "ws") {
           this.maybeScheduleIdleClose();

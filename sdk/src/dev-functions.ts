@@ -18,7 +18,9 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { discoverFunctionFiles, runCodegen, type DiscoveredFunctionFiles } from "./codegen.js";
 import {
   compareSortValues,
+  computeJsAggregate,
   getFieldPath,
+  isReadOnlyAppSql,
   matchesFilterExpr,
   matchesWhere,
   type AppQueryPlan,
@@ -95,8 +97,10 @@ import {
 import type { FetchLike } from "./server.js";
 import {
   AndromedusError,
+  errorCodeToStatus,
   type BackoffStrategy,
   type InvalidateResult,
+  type LiveErrorCode,
   type LivePresencePeer,
   type LiveRoutingOptions,
   type LiveUser,
@@ -115,6 +119,90 @@ import { validateArgs, validateReturn } from "./values.js";
 const MAX_EXECUTION_LOGS = 500;
 const DEFAULT_WATCH_DEBOUNCE_MS = 120;
 const STAGED_SOURCE_EXTS = [".ts", ".tsx", ".js", ".mjs"] as const;
+const APP_ERROR_MAX_MESSAGE = 1024;
+const APP_ERROR_MAX_DATA_BYTES = 8192;
+const APP_ERROR_CODES = new Set<LiveErrorCode>([
+  "invalid",
+  "unauthorized",
+  "forbidden",
+  "not_found",
+  "conflict",
+  "limit_exceeded",
+  "payload_too_large",
+  "unavailable",
+]);
+
+export interface NormalizedFunctionError {
+  code: LiveErrorCode;
+  status: number;
+  message: string;
+  details?: unknown;
+}
+
+/**
+ * Canonical serialization for errors thrown by backend functions (queries, mutations,
+ * actions, HTTP actions). Matches `hosted-functions.ts` `toAppLiveError` semantics so
+ * `AppError` preserves its `code`, HTTP `status`, `message`, and `details: { data }`
+ * across HTTP, WS RPC, and `watchQuery`.
+ */
+export function normalizeFunctionError(err: unknown): NormalizedFunctionError {
+  if (err instanceof AndromedusError) {
+    return {
+      code: err.code,
+      status: err.status || errorCodeToStatus(err.code) || 400,
+      message: err.message,
+      ...(err.details !== undefined ? { details: err.details } : {}),
+    };
+  }
+  if (
+    typeof err === "object" &&
+    err !== null &&
+    (err as { name?: unknown }).name === "AndromedusError" &&
+    typeof (err as { code?: unknown }).code === "string"
+  ) {
+    const e = err as { code: LiveErrorCode; status?: number; message?: unknown; details?: unknown };
+    const code = e.code;
+    const status = typeof e.status === "number" && e.status > 0 ? e.status : errorCodeToStatus(code) || 400;
+    const message = typeof e.message === "string" && e.message.length > 0 ? e.message : "Backend error";
+    return {
+      code,
+      status,
+      message,
+      ...(e.details !== undefined ? { details: e.details } : {}),
+    };
+  }
+  if (isAppError(err)) {
+    const rawMsg = typeof err.message === "string" && err.message.length > 0 ? err.message : "Application error";
+    const message = rawMsg.slice(0, APP_ERROR_MAX_MESSAGE);
+    const code: LiveErrorCode =
+      typeof err.code === "string" && APP_ERROR_CODES.has(err.code as LiveErrorCode)
+        ? (err.code as LiveErrorCode)
+        : "invalid";
+    const status = errorCodeToStatus(code) || 400;
+    let details: Record<string, unknown> | undefined;
+    if (err.data !== undefined) {
+      try {
+        const serialized = JSON.stringify(err.data);
+        if (serialized !== undefined && Buffer.byteLength(serialized, "utf8") <= APP_ERROR_MAX_DATA_BYTES) {
+          details = { data: JSON.parse(serialized) };
+        }
+      } catch {
+        // Drop unserializable data cleanly
+      }
+    }
+    return {
+      code,
+      status,
+      message,
+      ...(details !== undefined ? { details } : {}),
+    };
+  }
+  return {
+    code: "internal",
+    status: 500,
+    message: err instanceof Error ? err.message : "Backend function execution failed.",
+  };
+}
 
 // ---------------------------------------------------------------------------
 // Public interfaces
@@ -1483,78 +1571,17 @@ function createTableQueryBuilder<TDoc extends Record<string, unknown>>(
 
     async aggregate(spec: AggregateSpec<TDoc>): Promise<AggregateResult> {
       readTables.add(table);
-      if (!spec || typeof spec !== "object" || Array.isArray(spec)) {
-        throw new AndromedusError("invalid", "Expected an aggregate spec.");
-      }
-      const allowedKeys = new Set(["count", "sum", "avg", "min", "max"]);
-      for (const k of Object.keys(spec)) {
-        if (!allowedKeys.has(k)) {
-          throw new AndromedusError("invalid", `Invalid aggregate operation: ${k}`);
-        }
-      }
-      const rows = initialPlan.search
-        ? (executeSearchPlan().items as Record<string, unknown>[])
-        : (storage.appQuery(table, initialPlan).items as Record<string, unknown>[]);
-      const out: AggregateResult = {};
-      let hasOp = false;
-      if (spec.count !== undefined) {
-        if (spec.count !== true) throw new AndromedusError("invalid", "Invalid count aggregate.");
-        hasOp = true;
-        out.count = rows.length;
-      }
-      if (spec.sum !== undefined) {
-        if (typeof spec.sum !== "string" || !spec.sum) throw new AndromedusError("invalid", "Invalid sum field.");
-        hasOp = true;
-        let total = 0;
-        let cnt = 0;
-        for (const row of rows) {
-          const val = row[spec.sum];
-          if (typeof val === "number" && Number.isFinite(val)) {
-            total += val;
-            cnt++;
-          }
-        }
-        out.sum = cnt > 0 ? total : null;
-      }
-      if (spec.avg !== undefined) {
-        if (typeof spec.avg !== "string" || !spec.avg) throw new AndromedusError("invalid", "Invalid avg field.");
-        hasOp = true;
-        let total = 0;
-        let cnt = 0;
-        for (const row of rows) {
-          const val = row[spec.avg];
-          if (typeof val === "number" && Number.isFinite(val)) {
-            total += val;
-            cnt++;
-          }
-        }
-        out.avg = cnt > 0 ? total / cnt : null;
-      }
-      if (spec.min !== undefined) {
-        if (typeof spec.min !== "string" || !spec.min) throw new AndromedusError("invalid", "Invalid min field.");
-        hasOp = true;
-        let best: number | string | null = null;
-        for (const row of rows) {
-          const val = row[spec.min];
-          if (typeof val === "number" || typeof val === "string") {
-            if (best === null || val < best) best = val;
-          }
-        }
-        out.min = best;
-      }
-      if (spec.max !== undefined) {
-        if (typeof spec.max !== "string" || !spec.max) throw new AndromedusError("invalid", "Invalid max field.");
-        hasOp = true;
-        let best: number | string | null = null;
-        for (const row of rows) {
-          const val = row[spec.max];
-          if (typeof val === "number" || typeof val === "string") {
-            if (best === null || val > best) best = val;
-          }
-        }
-        out.max = best;
-      }
-      if (!hasOp) throw new AndromedusError("invalid", "Aggregate requires at least one operation.");
+      const out = initialPlan.search
+        ? computeJsAggregate(
+            executeSearchPlan().items as Record<string, unknown>[],
+            spec as AggregateSpec<Record<string, unknown>>,
+            table,
+          )
+        : storage.appAggregate(
+            table,
+            spec as AggregateSpec<Record<string, unknown>>,
+            initialPlan,
+          );
       if (recordedReads) {
         recordedReads.push({
           dependency: initialPlan.search ? { kind: "raw", tables: [table] } : buildScanDependency("count"),
@@ -1676,16 +1703,7 @@ function createDatabaseReader(
 }
 
 function isReadSqlStatement(sql: string): boolean {
-  const cleaned = sql
-    .replace(/--[^\n]*/g, " ")
-    .replace(/\/\*[\s\S]*?\*\//g, " ")
-    .trim();
-  const first = /^([A-Za-z]+)/.exec(cleaned)?.[1]?.toUpperCase() ?? "";
-  if (first === "SELECT") return true;
-  if (first === "WITH") {
-    return !/\b(INSERT|UPDATE|DELETE|REPLACE)\b/i.test(cleaned);
-  }
-  return false;
+  return isReadOnlyAppSql(sql);
 }
 
 function createDatabaseWriter(
@@ -2738,7 +2756,7 @@ export class BackendRuntime {
       return response;
     } catch (err) {
       const durationMs = Date.now() - start;
-      const isKnown = err instanceof AndromedusError;
+      const norm = normalizeFunctionError(err);
       this.recordLog({
         kind: "httpAction",
         path: logPath,
@@ -2746,17 +2764,21 @@ export class BackendRuntime {
         userId: user?.id ?? null,
         durationMs,
         ok: false,
-        error: err instanceof Error ? err.message : String(err),
-        errorCode: isKnown ? err.code : "internal",
+        error: norm.message,
+        errorCode: norm.code,
       });
 
-      const status = isKnown ? err.status || 400 : 500;
-      const code = isKnown ? err.code : "internal";
-      const message = err instanceof Error ? err.message : "HTTP action failed.";
-      return new Response(JSON.stringify({ error: code, message }), {
-        status,
-        headers: { "content-type": "application/json" },
-      });
+      return new Response(
+        JSON.stringify({
+          error: norm.code,
+          message: norm.message,
+          ...(norm.details !== undefined ? { details: norm.details } : {}),
+        }),
+        {
+          status: norm.status,
+          headers: { "content-type": "application/json" },
+        },
+      );
     }
   }
 

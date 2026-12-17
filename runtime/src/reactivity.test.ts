@@ -453,4 +453,63 @@ describe("EdgeReactivityRegistry", () => {
     );
     expect(protoMatch).toBe(false);
   });
+
+  test("Track 1 Bug 5: optional omitted columns match IS NULL predicates in clauses, where, filter, and EdgeReactivityRegistry", () => {
+    const omittedRow = { _id: "t1", title: "Active task" };
+    const deletedRow = { _id: "t1", title: "Active task", deletedAt: 1700000000 };
+
+    const clauseDep: ReadDependency = {
+      kind: "scan",
+      table: "tasks",
+      clauses: [{ op: "eq", field: "deletedAt", value: null }],
+    };
+    const whereDep: ReadDependency = {
+      kind: "scan",
+      table: "tasks",
+      where: { deletedAt: null },
+    };
+    const filterEqDep: ReadDependency = {
+      kind: "scan",
+      table: "tasks",
+      filter: { type: "eq", left: { type: "field", path: "deletedAt" }, right: { type: "literal", value: null } },
+    };
+    const filterInDep: ReadDependency = {
+      kind: "scan",
+      table: "tasks",
+      filter: { type: "in", left: { type: "field", path: "deletedAt" }, values: [null, 0] },
+    };
+
+    expect(matchesReadDependency(clauseDep, omittedRow, "tasks")).toBe(true);
+    expect(matchesReadDependency(clauseDep, deletedRow, "tasks")).toBe(false);
+    expect(matchesReadDependency(whereDep, omittedRow, "tasks")).toBe(true);
+    expect(matchesReadDependency(whereDep, deletedRow, "tasks")).toBe(false);
+    expect(matchesReadDependency(filterEqDep, omittedRow, "tasks")).toBe(true);
+    expect(matchesReadDependency(filterEqDep, deletedRow, "tasks")).toBe(false);
+    expect(matchesReadDependency(filterInDep, omittedRow, "tasks")).toBe(true);
+    expect(matchesReadDependency(filterInDep, deletedRow, "tasks")).toBe(false);
+
+    // End-to-end EdgeReactivityRegistry insert (omitted optional col) and soft-delete transition
+    const registry = new EdgeReactivityRegistry();
+    const sub = registry.register({
+      functionName: "tasks:active",
+      mode: "row_list",
+      dependencies: [whereDep],
+    });
+
+    const insertRes = registry.matchChanges(
+      [{ table: "tasks", op: "insert", id: "t1", before: null, after: omittedRow }],
+      1,
+    );
+    expect(insertRes.matchedSubscriptionIds).toEqual([sub.subscriptionId]);
+    expect(insertRes.deltas[0]?.payload.ops).toEqual([
+      { op: "upsert", table: "tasks", id: "t1", doc: omittedRow },
+    ]);
+
+    const softDeleteRes = registry.matchChanges(
+      [{ table: "tasks", op: "update", id: "t1", before: omittedRow, after: deletedRow }],
+      2,
+    );
+    expect(softDeleteRes.matchedSubscriptionIds).toEqual([sub.subscriptionId]);
+    expect(softDeleteRes.deltas[0]?.payload.ops).toEqual([{ op: "remove", table: "tasks", id: "t1" }]);
+  });
 });

@@ -1,10 +1,16 @@
 import type { CapabilityRequest } from "./capabilities";
 import { sha256Hex } from "./auth";
 import { InvocationSlots } from "./invocation-slots";
-import { FunctionDatabase, ReadCache, type SearchOperations } from "./function-db";
+import {
+  FunctionDatabase,
+  ReadCache,
+  validateInsertDoc,
+  validatePatchDoc,
+  type SearchOperations,
+} from "./function-db";
 import type { LiveSql } from "./hub-core";
 import { matchesReadDependency, type IndexRangeOp, type ReadDependency, type RowChange } from "./reactivity";
-import type { SchemaSnapshot, SchemaTableSpec } from "./schema-sql";
+import type { SchemaColumnSpec, SchemaSnapshot, SchemaTableSpec } from "./schema-sql";
 import { LiveError, type LiveErrorCode, type LiveUser } from "./types";
 
 const sharedEncoder = new TextEncoder();
@@ -76,6 +82,7 @@ export interface FastQueryDeltaSpec {
   limit?: number;
   projection?: string[];
   projectionFields?: FastProjectionField[];
+  columns?: SchemaColumnSpec[];
   eligible: boolean;
 }
 interface FastQueryPlan {
@@ -92,7 +99,11 @@ interface FastQueryPlan {
   limit?: FastValueRef;
   projection?: FastProjectionField[];
   countFromCollect?: boolean;
-  fieldExtract?: { field: string; defaultValue: string | number | boolean | null };
+  fieldExtract?: {
+    field: string;
+    defaultValue: string | number | boolean | null;
+    mode?: "nullish" | "rowExists";
+  };
 }
 interface FastInsertPlan {
   kind: "mutation";
@@ -109,7 +120,11 @@ type FastPatchFieldOp =
 type FastRmwReturn =
   | FastValueRef
   | { kind: "rowField"; field: string }
-  | { kind: "object"; fields: Record<string, FastValueRef | { kind: "rowField"; field: string }> };
+  | { kind: "preRowField"; field: string }
+  | {
+      kind: "object";
+      fields: Record<string, FastValueRef | { kind: "rowField"; field: string } | { kind: "preRowField"; field: string }>;
+    };
 interface FastRmwPatchPlan {
   kind: "mutation";
   op: "rmw_patch";
@@ -1600,33 +1615,61 @@ export class HostedFunctions {
       const tableSpec = snapshot.tables.find((t) => t.name === plan.table);
       const indexSpec = plan.index ? tableSpec?.indexes.find((idx) => idx.name === plan.index) : undefined;
       const eqFields = new Set(deltaClauses.filter((c) => c.op === "eq").map((c) => c.field));
-      const effectiveOrderField =
-        plan.orderField ??
-        indexSpec?.fields.find((f) => !eqFields.has(f)) ??
-        indexSpec?.fields[indexSpec.fields.length - 1] ??
-        "_creationTime";
+      // Mirror FunctionDatabase SQLite ORDER BY fields exactly so single-column index
+      // equality queries (e.g. by_room with eq("room", x)) sort by `_creationTime` rather
+      // than the constant equality column `room`.
+      const sqliteOrderFields: string[] = plan.orderField
+        ? [plan.orderField]
+        : indexSpec
+          ? [
+              ...new Set(
+                indexSpec.fields.length === 1 && indexSpec.fields[0] === "_id"
+                  ? ["_id"]
+                  : [...indexSpec.fields, "_creationTime"],
+              ),
+            ]
+          : ["_creationTime"];
+      const remainingOrderFields = sqliteOrderFields.filter((f) => !eqFields.has(f));
+      const remainingUserOrderFields = remainingOrderFields.filter((f) => f !== "_creationTime" && f !== "_id");
+      let effectiveOrderField: string | undefined;
+      let deterministicOrder = true;
+      if (plan.orderField) {
+        effectiveOrderField = plan.orderField;
+      } else if (remainingUserOrderFields.length === 0) {
+        effectiveOrderField = remainingOrderFields[0] ?? "_id";
+      } else if (remainingUserOrderFields.length === 1) {
+        effectiveOrderField = remainingUserOrderFields[0]!;
+      } else {
+        // Multi-column non-constant index suffix cannot be deterministically ordered by a single field.
+        deterministicOrder = false;
+      }
       const orderDirection: "asc" | "desc" = plan.order ?? "asc";
       const isIdentityProjection =
         !plan.projection || plan.projection.every((pf) => pf.outKey === pf.sourceField);
       const projectionNames =
         plan.projection && isIdentityProjection ? plan.projection.map((pf) => pf.sourceField) : undefined;
       const hasRowId = !projectionNames || projectionNames.includes("_id");
+      const hasOrderField =
+        !projectionNames || (effectiveOrderField !== undefined && projectionNames.includes(effectiveOrderField));
       const eligible =
         (plan.terminal === "take" || plan.terminal === "collect") &&
+        deterministicOrder &&
         isIdentityProjection &&
         hasRowId &&
+        hasOrderField &&
         !plan.fieldExtract;
       const deltaSpec: FastQueryDeltaSpec = {
         table: plan.table,
         ...(plan.index !== undefined ? { index: plan.index } : {}),
         clauses: deltaClauses,
-        order: { field: effectiveOrderField, dir: orderDirection },
+        ...(effectiveOrderField !== undefined ? { order: { field: effectiveOrderField, dir: orderDirection } } : {}),
         orderDirection,
         ...(plan.orderField !== undefined ? { orderField: plan.orderField } : {}),
         terminal: plan.terminal,
         ...(resolvedLimit !== undefined ? { limit: resolvedLimit } : {}),
         ...(projectionNames ? { projection: projectionNames } : {}),
         ...(plan.projection ? { projectionFields: plan.projection } : {}),
+        ...(tableSpec ? { columns: tableSpec.columns } : {}),
         eligible,
       };
 
@@ -1650,6 +1693,8 @@ export class HostedFunctions {
     }
 
     // Mutation fast path: runs synchronously in a single JS turn -> ZERO OCC conflicts!
+    const tableSpec = snapshot.tables.find((t) => t.name === plan.table);
+    if (!tableSpec) return null;
     const db = new FunctionDatabase(
       this.deps.sql,
       this.deps.read,
@@ -1661,6 +1706,10 @@ export class HostedFunctions {
 
     let rawReturn: unknown;
     let explicitError = false;
+    const rejectInvalidMutation = (): never => {
+      explicitError = true;
+      throw new LiveError("invalid", "Function failed. Check arguments, permissions and deployment.");
+    };
     try {
       if (plan.op === "insert") {
         const doc: Record<string, unknown> = {};
@@ -1668,22 +1717,29 @@ export class HostedFunctions {
         for (const [k, ref] of Object.entries(plan.fields)) {
           const val = resolveFastValue(ref, validatedArgs);
           if (k === "_id") {
-            if (typeof val !== "string" || !val) return null;
-            explicitId = val;
+            if (typeof val !== "string" || !val) rejectInvalidMutation();
+            explicitId = val as string;
           } else if (val !== undefined) {
             doc[k] = val;
           }
+        }
+        let validatedDoc: Record<string, unknown>;
+        try {
+          validatedDoc = validateInsertDoc(tableSpec, doc);
+        } catch {
+          rejectInvalidMutation();
         }
         const insertedId = db.exec({
           op: "insert",
           table: plan.table,
           ...(explicitId !== undefined ? { id: explicitId } : {}),
-          value: doc,
+          value: validatedDoc!,
         }) as string;
         if (plan.returnValue.kind === "object") {
           const out: Record<string, unknown> = {};
           for (const [k, ref] of Object.entries(plan.returnValue.fields)) {
-            out[k] = resolveFastValue(ref, validatedArgs, insertedId) ?? null;
+            const v = resolveFastValue(ref, validatedArgs, insertedId);
+            if (v !== undefined) out[k] = v;
           }
           rawReturn = out;
         } else {
@@ -1737,51 +1793,65 @@ export class HostedFunctions {
             for (const [k, ref] of Object.entries(plan.onMissing.fields)) {
               const val = resolveFastValue(ref, validatedArgs);
               if (k === "_id") {
-                if (typeof val !== "string" || !val) return null;
-                explicitId = val;
+                if (typeof val !== "string" || !val) rejectInvalidMutation();
+                explicitId = val as string;
               } else if (val !== undefined) {
                 doc[k] = val;
               }
+            }
+            let validatedDoc: Record<string, unknown>;
+            try {
+              validatedDoc = validateInsertDoc(tableSpec, doc);
+            } catch {
+              rejectInvalidMutation();
             }
             const insertedId = db.exec({
               op: "insert",
               table: plan.table,
               ...(explicitId !== undefined ? { id: explicitId } : {}),
-              value: doc,
+              value: validatedDoc!,
             }) as string;
             rawReturn = resolveFastValue(plan.onMissing.returnValue, validatedArgs, insertedId);
           }
         } else {
-          const updatedFields: Record<string, unknown> = {};
-          for (const [k, v] of Object.entries(row)) {
-            if (k === "_id" || k === "_creationTime") continue;
-            updatedFields[k] = v;
-          }
+          const patchValues: Record<string, unknown> = {};
           for (const [k, patchOp] of Object.entries(plan.patches)) {
             if (patchOp.kind === "set") {
-              const val = resolveFastValue(patchOp.value, validatedArgs);
-              if (val !== undefined) updatedFields[k] = val;
+              patchValues[k] = resolveFastValue(patchOp.value, validatedArgs);
             } else {
               const cur = row[patchOp.field];
               const delta = resolveFastValue(patchOp.delta, validatedArgs);
               if (typeof cur !== "number" || typeof delta !== "number" || !Number.isFinite(cur + delta)) {
                 return null;
               }
-              updatedFields[k] = cur + delta;
+              patchValues[k] = cur + delta;
             }
           }
-          db.exec({ op: "replace", table: plan.table, id: String(row._id), value: updatedFields });
+          let validatedFields: Record<string, unknown>;
+          try {
+            validatedFields = validatePatchDoc(tableSpec, row, patchValues);
+          } catch {
+            rejectInvalidMutation();
+          }
+          db.exec({ op: "replace", table: plan.table, id: String(row._id), value: validatedFields! });
           const postRow: Record<string, unknown> = {
             _id: row._id,
             _creationTime: row._creationTime,
-            ...updatedFields,
+            ...validatedFields!,
           };
-          const resolveRmw = (r: FastValueRef | { kind: "rowField"; field: string }): unknown =>
-            r.kind === "rowField" ? postRow[r.field] : resolveFastValue(r, validatedArgs);
+          const resolveRmw = (
+            r: FastValueRef | { kind: "rowField"; field: string } | { kind: "preRowField"; field: string },
+          ): unknown =>
+            r.kind === "preRowField"
+              ? row[r.field]
+              : r.kind === "rowField"
+                ? postRow[r.field]
+                : resolveFastValue(r, validatedArgs);
           if (plan.returnValue.kind === "object") {
             const out: Record<string, unknown> = {};
             for (const [k, r] of Object.entries(plan.returnValue.fields)) {
-              out[k] = resolveRmw(r) ?? null;
+              const v = resolveRmw(r);
+              if (v !== undefined) out[k] = v;
             }
             rawReturn = out;
           } else {
@@ -1932,10 +2002,13 @@ function resolveFastValue(
 
 function applyFieldExtract(
   row: Record<string, unknown> | null,
-  extract?: { field: string; defaultValue: string | number | boolean | null },
+  extract?: { field: string; defaultValue: string | number | boolean | null; mode?: "nullish" | "rowExists" },
 ): unknown {
   if (!extract) return row;
   if (row === null) return extract.defaultValue;
   const v = row[extract.field];
+  if (extract.mode === "rowExists") {
+    return v === undefined ? null : v;
+  }
   return v === undefined || v === null ? extract.defaultValue : v;
 }

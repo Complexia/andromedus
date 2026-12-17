@@ -226,7 +226,7 @@ export type ServerLiveMessage =
       order?: { field: string; dir: "asc" | "desc" };
       limit?: number;
     }
-  | { type: "query_error"; subId: string; code: string; message: string }
+  | { type: "query_error"; subId: string; code: string; message: string; details?: Record<string, unknown> }
   | {
       type: "rpc_res";
       id: string;
@@ -479,6 +479,7 @@ export const INTERNAL_CONTEXT_HEADER = "x-durango-live-context";
 export const INTERNAL_USER_HEADER = "x-durango-live-user";
 export const INTERNAL_SUBPROTOCOL_HEADER = "x-durango-live-subprotocol";
 export const INTERNAL_SECRET_AUTHED_HEADER = "x-durango-live-secret-authed";
+export const INTERNAL_BASE_URL_HEADER = "x-durango-live-base-url";
 export const WS_SUBPROTOCOL_V1 = "durango-live.v1";
 export const WS_SUBPROTOCOL_PK_PREFIX = "durango-live.pk.";
 export const WS_SUBPROTOCOL_AUTH_PREFIX = "durango-live.auth.";

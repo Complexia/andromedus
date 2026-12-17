@@ -123,7 +123,10 @@ export class DevWebSocket {
   private closeCode = 1006;
   private closeReason = "";
 
-  private buffer: Buffer = Buffer.alloc(0);
+  private chunks: Buffer[] = [];
+  private headChunkIndex = 0;
+  private headOffset = 0;
+  private bufferedBytes = 0;
   private fragmentOpcode: number | null = null;
   private fragmentChunks: Buffer[] = [];
   private fragmentTotalBytes = 0;
@@ -143,13 +146,16 @@ export class DevWebSocket {
     if (options.onError) this.errorListeners.add(options.onError);
 
     if (options.head && options.head.byteLength > 0) {
-      this.buffer = Buffer.from(options.head);
+      const headCopy = Buffer.from(options.head);
+      this.chunks.push(headCopy);
+      this.bufferedBytes = headCopy.byteLength;
     }
 
     this.socket.on("data", (chunk: Buffer | string) => {
       const buf = typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk;
       if (buf.byteLength === 0) return;
-      this.buffer = this.buffer.byteLength === 0 ? Buffer.from(buf) : Buffer.concat([this.buffer, buf]);
+      this.chunks.push(buf);
+      this.bufferedBytes += buf.byteLength;
       if (this.started) {
         this.drainFrames();
       }
@@ -178,7 +184,7 @@ export class DevWebSocket {
     // right after `upgradeWebSocket(...)` never miss early bytes from `head`.
     queueMicrotask(() => {
       this.started = true;
-      if (this.buffer.byteLength > 0 && this.state === WS_READY_STATE_OPEN) {
+      if (this.bufferedBytes > 0 && this.state === WS_READY_STATE_OPEN) {
         this.drainFrames();
       }
     });
@@ -271,7 +277,10 @@ export class DevWebSocket {
     this.fragmentOpcode = null;
     this.fragmentChunks = [];
     this.fragmentTotalBytes = 0;
-    this.buffer = Buffer.alloc(0);
+    this.chunks = [];
+    this.headChunkIndex = 0;
+    this.headOffset = 0;
+    this.bufferedBytes = 0;
     for (const listener of this.closeListeners) {
       try {
         listener(code, reason);
@@ -302,10 +311,116 @@ export class DevWebSocket {
     }
   }
 
+  private peekByte(index: number): number {
+    let chunkIdx = this.headChunkIndex;
+    const first = this.chunks[chunkIdx]!;
+    const firstAvail = first.byteLength - this.headOffset;
+    if (index < firstAvail) {
+      return first[this.headOffset + index]!;
+    }
+    let remaining = index - firstAvail;
+    chunkIdx += 1;
+    while (chunkIdx < this.chunks.length) {
+      const chunk = this.chunks[chunkIdx]!;
+      if (remaining < chunk.byteLength) {
+        return chunk[remaining]!;
+      }
+      remaining -= chunk.byteLength;
+      chunkIdx += 1;
+    }
+    return 0;
+  }
+
+  private peekUInt16BE(index: number): number {
+    return (this.peekByte(index) << 8) | this.peekByte(index + 1);
+  }
+
+  private peekUInt32BE(index: number): number {
+    return (
+      ((this.peekByte(index) << 24) >>> 0) |
+      (this.peekByte(index + 1) << 16) |
+      (this.peekByte(index + 2) << 8) |
+      this.peekByte(index + 3)
+    );
+  }
+
+  private consumeBytes(count: number): void {
+    let remaining = count;
+    this.bufferedBytes -= count;
+    if (this.bufferedBytes <= 0) {
+      this.chunks = [];
+      this.headChunkIndex = 0;
+      this.headOffset = 0;
+      this.bufferedBytes = 0;
+      return;
+    }
+    while (remaining > 0 && this.headChunkIndex < this.chunks.length) {
+      const chunk = this.chunks[this.headChunkIndex]!;
+      const avail = chunk.byteLength - this.headOffset;
+      if (remaining < avail) {
+        this.headOffset += remaining;
+        remaining = 0;
+      } else {
+        remaining -= avail;
+        this.headChunkIndex += 1;
+        this.headOffset = 0;
+      }
+    }
+    if (this.headChunkIndex >= 32 && this.headChunkIndex * 2 >= this.chunks.length) {
+      this.chunks = this.chunks.slice(this.headChunkIndex);
+      this.headChunkIndex = 0;
+    }
+  }
+
+  private extractUnmaskedPayload(
+    headerLen: number,
+    mask0: number,
+    mask1: number,
+    mask2: number,
+    mask3: number,
+    payloadLen: number,
+  ): Buffer {
+    this.consumeBytes(headerLen);
+    if (payloadLen === 0) {
+      return Buffer.alloc(0);
+    }
+    const payload = Buffer.allocUnsafe(payloadLen);
+    let outIdx = 0;
+    while (outIdx < payloadLen) {
+      const chunk = this.chunks[this.headChunkIndex]!;
+      const avail = chunk.byteLength - this.headOffset;
+      const toCopy = Math.min(avail, payloadLen - outIdx);
+      const srcBase = this.headOffset;
+      for (let i = 0; i < toCopy; i += 1) {
+        const k = (outIdx + i) & 3;
+        const maskByte = k === 0 ? mask0 : k === 1 ? mask1 : k === 2 ? mask2 : mask3;
+        payload[outIdx + i] = chunk[srcBase + i]! ^ maskByte;
+      }
+      outIdx += toCopy;
+      this.bufferedBytes -= toCopy;
+      if (toCopy === avail) {
+        this.headChunkIndex += 1;
+        this.headOffset = 0;
+      } else {
+        this.headOffset += toCopy;
+      }
+    }
+    if (this.bufferedBytes <= 0) {
+      this.chunks = [];
+      this.headChunkIndex = 0;
+      this.headOffset = 0;
+      this.bufferedBytes = 0;
+    } else if (this.headChunkIndex >= 32 && this.headChunkIndex * 2 >= this.chunks.length) {
+      this.chunks = this.chunks.slice(this.headChunkIndex);
+      this.headChunkIndex = 0;
+    }
+    return payload;
+  }
+
   private drainFrames(): void {
-    while (this.state === WS_READY_STATE_OPEN && this.buffer.byteLength >= 2) {
-      const b0 = this.buffer[0]!;
-      const b1 = this.buffer[1]!;
+    while (this.state === WS_READY_STATE_OPEN && this.bufferedBytes >= 2) {
+      const b0 = this.peekByte(0);
+      const b1 = this.peekByte(1);
 
       const fin = (b0 & 0x80) !== 0;
       const rsv = b0 & 0x70;
@@ -331,13 +446,13 @@ export class DevWebSocket {
 
       let offset = 2;
       if (payloadLen === 126) {
-        if (this.buffer.byteLength < 4) return;
-        payloadLen = this.buffer.readUInt16BE(2);
+        if (this.bufferedBytes < 4) return;
+        payloadLen = this.peekUInt16BE(2);
         offset = 4;
       } else if (payloadLen === 127) {
-        if (this.buffer.byteLength < 10) return;
-        const high = this.buffer.readUInt32BE(2);
-        const low = this.buffer.readUInt32BE(6);
+        if (this.bufferedBytes < 10) return;
+        const high = this.peekUInt32BE(2);
+        const low = this.peekUInt32BE(6);
         if (high > 0x1fffff) {
           this.failProtocol(1009, "message_too_big");
           return;
@@ -352,27 +467,15 @@ export class DevWebSocket {
       }
 
       const totalFrameLen = offset + 4 + payloadLen;
-      if (this.buffer.byteLength < totalFrameLen) {
+      if (this.bufferedBytes < totalFrameLen) {
         return;
       }
 
-      const mask0 = this.buffer[offset]!;
-      const mask1 = this.buffer[offset + 1]!;
-      const mask2 = this.buffer[offset + 2]!;
-      const mask3 = this.buffer[offset + 3]!;
-      const dataStart = offset + 4;
-
-      const payload = Buffer.allocUnsafe(payloadLen);
-      for (let i = 0; i < payloadLen; i += 1) {
-        const maskByte = (i & 3) === 0 ? mask0 : (i & 3) === 1 ? mask1 : (i & 3) === 2 ? mask2 : mask3;
-        payload[i] = this.buffer[dataStart + i]! ^ maskByte;
-      }
-
-      // Advance buffer past this frame
-      this.buffer =
-        totalFrameLen === this.buffer.byteLength
-          ? Buffer.alloc(0)
-          : Buffer.from(this.buffer.subarray(totalFrameLen));
+      const mask0 = this.peekByte(offset);
+      const mask1 = this.peekByte(offset + 1);
+      const mask2 = this.peekByte(offset + 2);
+      const mask3 = this.peekByte(offset + 3);
+      const payload = this.extractUnmaskedPayload(offset + 4, mask0, mask1, mask2, mask3, payloadLen);
 
       // Handle control frames (allowed even between fragmented data frames per RFC 6455 §5.4)
       if (opcode === OPCODE_PING) {

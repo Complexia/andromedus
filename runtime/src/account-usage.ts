@@ -81,7 +81,7 @@ type Project = ReturnType<typeof empty> & {
 function projectAt(saved: Project | undefined, s: State): Project {
   const p = saved ?? { ...empty(), cycle: s.cycle!, at: s.at, cost: 0, storage: 0, units: {} };
   if (p.cycle !== s.cycle)
-    Object.assign(p, { cycle: s.cycle, at: s.start, cost: 0, storage: 0, units: {} });
+    Object.assign(p, { cycle: s.cycle, at: Math.max(s.start, Math.min(s.at, s.cycle!)), cost: 0, storage: 0, units: {} });
   p.storage += (p.database * 0.35 + p.files * 0.03) * Math.max(0, s.at - p.at) / (s.end - s.start);
   p.at = s.at;
   return p;
@@ -131,8 +131,9 @@ function accrue(s: State, until: number, prepaid: boolean) {
 // byte-time since that commit, including already collected periods. Never
 // return more credit than actually collected. A tombstone fences retries.
 type Statement = {
-  kind: "period"; at: number; end: number; usedCents: number; spentCents: number;
+  kind: "period"; at: number; end: number; tier?: LiveTier; usedCents: number; spentCents: number;
   storageCents: number; storageCollected?: number; includedUsedCents: number; balanceCents: number;
+  lateCents?: number;
 };
 function reverseDeletedStorage(kv: SyncKvStorage, key: string, s: State, p: Project, deletedAt: number) {
   const rate = p.database * 0.35 + p.files * 0.03;
@@ -232,6 +233,93 @@ class NeedsSlice extends Error {
 type Slice = { day: number; amount: number };
 type Allocation = Slice & { sequence: number };
 type SliceRequest = { holder: string; sequence: number; day: number };
+const UNSETTLED_RETENTION_MS = 7 * day;
+const RELEASE_RETENTION_DAYS = 7;
+const LATE_RETENTION_MS = 7 * day;
+const PRUNE_SCAN_LIMIT = 512;
+type PruneCursor = { phase: "unsettled" | "release" | "late"; after?: string };
+
+function closePeriod(kv: SyncKvStorage, key: string, s: State, receipts: string, now: number, endAt = s.end) {
+  kv.put(key + ":history:" + s.cycle + ":period", { kind: "period", at: s.start, end: endAt,
+    tier: s.tier, storageCollected: s.storageCollected, usedCents: s.used / CENT, spentCents: s.paid / CENT, storageCents: s.storage / CENT,
+    includedUsedCents: s.includedUsed / CENT, balanceCents: s.balance / CENT });
+  kv.put(key + ":last", { start: s.start, used: s.used, paid: s.paid });
+  // After a long idle period do not collect back charges for skipped months.
+  for (const id of Object.keys(s.windows ?? {})) kv.put(receipts + id, { at: now });
+}
+
+// Prune expired unsettled receipts, old release-day dedup markers, and closed
+// late-settlement keys (folding late amounts into the closed period statement
+// first) so KV storage stays flat across months while preserving idempotency
+// across recent and active windows.
+function pruneExpiredKeys(
+  kv: SyncKvStorage,
+  key: string,
+  now: number,
+  activeCycle: number,
+  limit = PRUNE_SCAN_LIMIT,
+): boolean {
+  const pruneKey = key + ":prune";
+  const phases: PruneCursor["phase"][] = ["unsettled", "release", "late"];
+  const saved = kv.get<PruneCursor>(pruneKey);
+  let startIndex = saved ? phases.indexOf(saved.phase) : 0;
+  if (startIndex < 0) startIndex = 0;
+  let after = saved?.after;
+  const cutoffDay = Math.floor(now / day) - RELEASE_RETENTION_DAYS;
+
+  for (let i = startIndex; i < phases.length; i++) {
+    const phase = phases[i]!;
+    const prefix = key + ":" + phase + ":";
+    const rows = [...kv.list({ prefix, limit: limit + 1, ...(after ? { startAfter: after } : {}) })];
+    const hasMoreInPhase = rows.length > limit;
+    const batch = hasMoreInPhase ? rows.slice(0, limit) : rows;
+    for (const [k, value] of batch) {
+      if (phase === "unsettled") {
+        if (
+          value === true ||
+          (typeof value === "object" && value !== null &&
+            typeof (value as { at?: unknown }).at === "number" &&
+            now - (value as { at: number }).at >= UNSETTLED_RETENTION_MS)
+        ) {
+          kv.delete(k);
+        }
+      } else if (phase === "release") {
+        const rest = k.slice(prefix.length);
+        const parts = rest.split(":");
+        const releaseDay = Number(parts[1]);
+        if (Number.isSafeInteger(releaseDay) && releaseDay < cutoffDay) {
+          kv.delete(k);
+        }
+      } else {
+        const cycleStr = k.slice(prefix.length);
+        const cycleNum = Number(cycleStr);
+        if (cycleNum === activeCycle) continue;
+        const histKey = key + ":history:" + cycleStr + ":period";
+        const hist = kv.get<Statement>(histKey);
+        if (hist) {
+          if (hist.end <= now - LATE_RETENTION_MS) {
+            const lateNanos = typeof value === "number" && Number.isFinite(value) ? value : 0;
+            if (lateNanos > 0) {
+              hist.lateCents = (hist.lateCents ?? 0) + lateNanos / CENT;
+              kv.put(histKey, hist);
+            }
+            kv.delete(k);
+          }
+        } else if (!Number.isFinite(cycleNum) || cycleNum <= now - 45 * day) {
+          kv.delete(k);
+        }
+      }
+    }
+    if (hasMoreInPhase) {
+      kv.put(pruneKey, { phase, after: batch[batch.length - 1]![0] });
+      return true;
+    }
+    after = undefined;
+  }
+  kv.delete(pruneKey);
+  return false;
+}
+
 export function allocateSlice(kv: SyncKvStorage, cents: number, minimum: number, now: number, request?: SliceRequest): Slice {
   const today = Math.floor(now / day);
   if (request) {
@@ -244,6 +332,11 @@ export function allocateSlice(kv: SyncKvStorage, cents: number, minimum: number,
       return { day: last.day, amount: last.amount };
   }
   const prior = kv.get<{ day: number; spent: number; ceiling: number }>("free");
+  if (prior && prior.day < today) {
+    for (const [k, v] of kv.list<Allocation>({ prefix: "slice:", limit: 64 })) {
+      if (v && v.day < today) kv.delete(k);
+    }
+  }
   const pool = prior?.day === today ? prior : { day: today, spent: 0, ceiling: cents * CENT };
   pool.ceiling = Math.min(pool.ceiling, cents * CENT);
   const amount = Math.min(pool.ceiling - pool.spent, Math.max(CENT, minimum));
@@ -317,7 +410,7 @@ export function accountOperation(kv: SyncKvStorage, input: MeterRequest, now: nu
   for (const [id, hold] of Object.entries(s.windows)) {
     if (id === closing || (op.kind === "purge" && id.startsWith(op.project + ":"))) delete s.windows[id];
     else if (hold.until <= now) {
-      kv.put(receipts + id, true);
+      kv.put(receipts + id, { at: now });
       delete s.windows[id];
     } else s.held += hold.amount;
   }
@@ -328,27 +421,41 @@ export function accountOperation(kv: SyncKvStorage, input: MeterRequest, now: nu
   // allowance from stale project configuration at renewal.
   const renewed = fresh && next.subscription && next.start >= s.end;
   const calendar = !s.subscription && now >= s.end;
+  let rolled = false;
   if (renewed || calendar) {
     accrue(s, s.end, prepaid);
-    kv.put(key + ":history:" + s.cycle + ":period", { kind: "period", at: s.start, end: s.end,
-      tier: s.tier, storageCollected: s.storageCollected, usedCents: s.used / CENT, spentCents: s.paid / CENT, storageCents: s.storage / CENT,
-      includedUsedCents: s.includedUsed / CENT, balanceCents: s.balance / CENT });
-    kv.put(key + ":last", { start: s.start, used: s.used, paid: s.paid });
-    // After a long idle period do not collect back charges for skipped months.
-    for (const id of Object.keys(s.windows)) kv.put(receipts + id, true);
+    closePeriod(kv, key, s, receipts, now, s.end);
     reset(s, renewed ? next : { ...month(now), subscription: false });
     s.cycle = s.start;
     s.epoch++;
+    pruneExpiredKeys(kv, key, now, s.cycle);
+    rolled = true;
   }
   accrue(s, Math.min(now, s.end), prepaid);
   if (fresh && account.revision > s.revision) {
+    const prevTier = s.tier;
+    const wasSub = !!s.subscription;
+    const leavingPaidSub = (prevTier === "pro" || prevTier === "scale") &&
+      (account.tier === "free" || account.tier === "payg");
     if (s.tier !== account.tier) s.epoch++;
-    s.tier = account.tier;
-    s.revision = account.revision;
-    // Plan switches retain this period's spend and cannot refill the allowance.
-    if (next.subscription || (s.subscription && (s.tier === "free" || s.tier === "payg"))) {
+    if (leavingPaidSub && !rolled) {
+      // Ending or downgrading a Pro/Scale subscription closes the paid period
+      // cleanly and starts the Free/PAYG calendar period from `now` so stale
+      // Pro/Scale `includedUsed` never locks out the downgraded account.
+      closePeriod(kv, key, s, receipts, now, Math.min(now, s.end));
+      const prevCycle = s.cycle!;
+      reset(s, next);
+      s.at = now;
+      s.cycle = Math.max(s.start, now > prevCycle ? now : prevCycle + 1);
+      pruneExpiredKeys(kv, key, now, s.cycle);
+    } else if (next.subscription || (wasSub && (account.tier === "free" || account.tier === "payg"))) {
       Object.assign(s, next);
       s.at = Math.min(now, s.end);
+    }
+    s.tier = account.tier;
+    s.revision = account.revision;
+    if (s.includedUsed > allowance[s.tier] * CENT) {
+      s.includedUsed = allowance[s.tier] * CENT;
     }
     if (s.tier === "free") { s.cap = 0; disable(s); }
     else { s.warned = s.paused = false; s.reviewAt = undefined; }
@@ -610,8 +717,11 @@ export function accountOperation(kv: SyncKvStorage, input: MeterRequest, now: nu
     }
     const items = rows.slice(0, 100).map(([id, value]) => {
       const name = id.slice(prefix.length);
-      if (op.kind === "history") return { ...(value as object),
-        lateCents: (kv.get<number>(key + ":late:" + name.split(":")[0]) ?? 0) / CENT };
+      if (op.kind === "history") {
+        const entry = value as Record<string, unknown> & { lateCents?: number };
+        const pendingLate = (kv.get<number>(key + ":late:" + name.split(":")[0]) ?? 0) / CENT;
+        return { ...entry, lateCents: (entry.lateCents ?? 0) + pendingLate };
+      }
       const p = projectAt(value as Project, s);
       return { id: name, units: p.units, operationCents: p.cost / CENT, storageCents: p.storage / CENT,
         connections: p.sockets, databaseBytes: p.database, fileBytes: p.files, deleted: !!kv.get("deleted:" + name),
@@ -675,9 +785,21 @@ export class LiveUsage {
 
   async alarm() {
     const { storage } = this.ctx;
+    let pruneMore = false;
+    for (const ledgerKey of ["live", "preview"] as const) {
+      if (storage.kv.get(ledgerKey + ":prune")) {
+        const activeCycle = storage.kv.get<State>(ledgerKey)?.cycle ?? 0;
+        if (storage.transactionSync(() => pruneExpiredKeys(storage.kv, ledgerKey, Date.now(), activeCycle))) {
+          pruneMore = true;
+        }
+      }
+    }
     const base = this.env.DURANGO_CONTROL_PLANE_URL?.replace(/\/+$/, "");
     const secret = this.env.DURANGO_LIVE_CONTROL_SECRET?.trim();
-    if (!base || !secret) return;
+    if (!base || !secret) {
+      if (pruneMore) await this.wake(Date.now() + 60_000);
+      return;
+    }
     const saved = storage.kv.get<State>("live");
     if (saved?.owner && saved.tier === "free" && saved.reviewAt && saved.reviewAt <= Date.now()) {
       storage.transactionSync(() => accountOperation(storage.kv, {
@@ -732,7 +854,7 @@ export class LiveUsage {
         storage.kv.delete(key);
       });
     }
-    if (retry || jobs.length === 10) await this.wake(Date.now() + 5 * 60_000);
+    if (retry || jobs.length === 10 || pruneMore) await this.wake(Date.now() + (pruneMore && !retry && jobs.length < 10 ? 60_000 : 5 * 60_000));
     if (this.reviewAt) await this.wake(this.reviewAt);
   }
 
@@ -772,7 +894,7 @@ export class LiveUsage {
         if (reviewAt && reviewAt !== this.reviewAt && !scheduled) await this.wake(reviewAt);
         this.reviewAt = reviewAt;
       }
-      if (scheduled) await this.wake(Date.now() + 1000);
+      if (scheduled || storage.kv.get("live:prune") || storage.kv.get("preview:prune")) await this.wake(Date.now() + 1000);
       return Response.json(value);
     } catch (err) {
       if (err instanceof LiveError) return Response.json({ error: err.code, message: err.message }, { status: err.status });

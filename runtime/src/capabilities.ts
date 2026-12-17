@@ -111,7 +111,17 @@ export function provider(env: {
     const account = env.LIVE_HUB.get(env.LIVE_HUB.idFromName(payerName(grant.payer))) as unknown as {
       providerBudget(request: Reservation): Promise<boolean>;
     };
-    const reservation = { payer: grant.payer, day, limit, maximum: grant.maxCents, id: crypto.randomUUID() };
+    const reservation: Reservation = {
+      payer: grant.payer,
+      day,
+      limit,
+      maximum: grant.maxCents,
+      id: crypto.randomUUID(),
+      project: grant.project,
+      projectLimit: grant.dailyCents,
+      subject: JSON.stringify([subject]),
+      subjectLimit: grant.subjectCents,
+    };
     if (!(await account.providerBudget(reservation))) {
       credit(grant.maxCents);
       throw new LiveError("limit_exceeded", "Payer budget exhausted.");

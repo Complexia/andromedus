@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { createHmac } from "node:crypto";
+import { accountOperation, type MeterRequest, type UsageAccount } from "./account-usage";
 import { sha256Hex } from "./auth";
 import { invalidateProjectConfig } from "./config-store";
 import { LiveHosting, revokeHosting, serveHosted } from "./hosting";
@@ -453,5 +454,308 @@ describe("durable hosting budgets", () => {
     expect((await open()).status).toBe(503);
     expect((await frame()).status).toBe(503);
     expect((await call("delete", {})).status).toBe(200);
+  });
+
+  test("concurrent static GETs execute in parallel outside blockConcurrencyWhile and batch usage RPCs", async () => {
+    const id = crypto.randomUUID();
+    const slug = "concurrent-" + id;
+    const server = crypto.randomUUID();
+    const account: UsageAccount = { owner: "owner-concurrent", tier: "pro", revision: 1, mode: "enforce" };
+    const project = {
+      id, slug, isAnonymous: false, expiresAt: null, tier: "pro",
+      ownerId: account.owner, usageMode: account.mode, usageRevision: account.revision,
+      status: "active", allowedOrigins: [],
+      apiKeys: [{ id: "server", role: "server", keyHash: await sha256Hex(server) }],
+    };
+
+    const kvStore = new Map<string, unknown>();
+    const kv: SyncKvStorage = {
+      get: <T>(key: string) => structuredClone(kvStore.get(key)) as T | undefined,
+      put: (key, value) => { kvStore.set(key, structuredClone(value)); },
+      delete: (key) => kvStore.delete(key),
+      list: <T>(opts?: SyncKvListOptions) => [...kvStore]
+        .filter(([k]) => k.startsWith(opts?.prefix ?? "") && (!opts?.startAfter || k > opts.startAfter))
+        .sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)
+        .slice(0, opts?.limit).map(([k, v]) => [k, structuredClone(v)] as [string, T]),
+    };
+
+    let admitRpcs = 0;
+    let reportRpcs = 0;
+    let usageDelayMs = 0;
+
+    const map = new Map<string, Uint8Array>();
+    const records = new Map<string, unknown>();
+    const reviewed = new Map<string, R2PutOptions["customMetadata"]>();
+
+    // Real serializing blockConcurrencyWhile queue to prove GET/HEAD reads never enter it.
+    let blockCalls = 0;
+    let lock: Promise<void> = Promise.resolve();
+    const ctx = {
+      blockConcurrencyWhile: async <T>(cb: () => Promise<T>): Promise<T> => {
+        blockCalls++;
+        const prev = lock;
+        let release!: () => void;
+        lock = new Promise<void>((resolve) => { release = resolve; });
+        await prev;
+        try {
+          return await cb();
+        } finally {
+          release();
+        }
+      },
+      storage: {
+        get: (key: string) => records.get(key),
+        put: (key: string, value: unknown) => records.set(key, value),
+        delete: (key: string) => records.delete(key),
+        setAlarm: (at: number) => records.set("alarm", at),
+        deleteAlarm: () => records.delete("alarm"),
+      },
+    } as unknown as DurableObjectState;
+
+    const env = {
+      DURANGO_LIVE_STATIC_PROJECTS_JSON: JSON.stringify([project]),
+      DURANGO_LIVE_CONTROL_SECRET: crypto.randomUUID(),
+      LIVE_USAGE: {
+        idFromName: (name: string) => name,
+        get: () => ({
+          fetch: async (url: string | Request, init?: RequestInit) => {
+            const payload = (typeof url === "string" ? JSON.parse(String(init?.body)) : await url.json()) as MeterRequest;
+            if (payload.op.kind === "admit") admitRpcs++;
+            if (payload.op.kind === "report") reportRpcs++;
+            if (usageDelayMs > 0) await new Promise((resolve) => setTimeout(resolve, usageDelayMs));
+            const out = accountOperation(kv, payload, Date.now());
+            return Response.json(out);
+          },
+        }),
+      },
+      LIVE_HOSTING: { idFromName: (name: string) => name, get: () => writer },
+      STORAGE_BUCKET: {
+        put(key: string, value: string | Uint8Array, options?: R2PutOptions) {
+          if (options?.customMetadata) reviewed.set(key, options.customMetadata);
+          map.set(key, typeof value === "string" ? new TextEncoder().encode(value) : value);
+        },
+        get(key: string) {
+          const bytes = map.get(key);
+          return bytes ? { body: bytes, json: () => JSON.parse(new TextDecoder().decode(bytes)) } : null;
+        },
+        list({ prefix }: { prefix: string }) {
+          return {
+            objects: [...map]
+              .filter(([key]) => key.startsWith(prefix))
+              .map(([key, data]) => ({ key, size: data.length, customMetadata: reviewed.get(key) ?? {} })),
+          };
+        },
+        delete(keys: string | string[]) {
+          for (const key of [keys].flat()) map.delete(key);
+        },
+      },
+    } as unknown as LiveEnv;
+
+    const writer = new LiveHosting(ctx, env);
+    const call = (action: string, data?: unknown) =>
+      handleWorkerFetch(new Request("https://edge.invalid/v1/projects/" + slug + "/hosting/" + action, {
+        method: data instanceof Uint8Array ? "PUT" : data === undefined ? "GET" : "POST",
+        body: data instanceof Uint8Array ? data : JSON.stringify(data),
+        headers: { Authorization: "Bearer " + server },
+      }), env);
+
+    const bytes = new TextEncoder().encode("<h1>hello world</h1>");
+    const hash = await sha256Hex("<h1>hello world</h1>");
+    const prep = await (await call("prepare", { files: [{ path: "index.html", sha256: hash, size: bytes.length }] })).json() as { url: string; uploadId: string };
+    expect((await call("upload/" + prep.uploadId + "/" + hash, bytes)).status).toBe(200);
+    expect((await call("publish", { uploadId: prep.uploadId })).status).toBe(200);
+
+    // Reset counters and introduce a slow 60ms usage RPC.
+    blockCalls = 0;
+    admitRpcs = 0;
+    reportRpcs = 0;
+    usageDelayMs = 60;
+
+    const t0 = Date.now();
+    const responses = await Promise.all(
+      Array.from({ length: 8 }, () => serveHosted(new Request(prep.url + "/"), env)),
+    );
+    const elapsedMs = Date.now() - t0;
+
+    for (const res of responses) {
+      expect(res.status).toBe(200);
+      expect(await res.text()).toBe("<h1>hello world</h1>");
+    }
+    // Concurrent reads never touch blockConcurrencyWhile and coalesce into 1 admit RPC.
+    expect(blockCalls).toBe(0);
+    expect(admitRpcs).toBe(1);
+    expect(elapsedMs).toBeLessThan(280);
+
+    // A second concurrent burst reuses the open batch window with 0 extra admit RPCs.
+    const burst2 = await Promise.all(
+      Array.from({ length: 8 }, () => serveHosted(new Request(prep.url + "/"), env)),
+    );
+    for (const res of burst2) expect(res.status).toBe(200);
+    expect(blockCalls).toBe(0);
+    expect(admitRpcs).toBe(1);
+
+    // Flushing settles all 16 reads in one report RPC with exact counters.
+    usageDelayMs = 0;
+    await writer.flushReadUsage();
+    expect(reportRpcs).toBe(1);
+    const statement = accountOperation(kv, { account, op: { kind: "summary" }, source: "control" }, Date.now());
+    // 3 write-path admits (prepare, upload, publish) + 16 read-path requests = 19 requests, 19 hubRequests, 3 + 32 = 35 fileReads.
+    const units = (statement as { units: Record<string, number> }).units;
+    expect(units.requests).toBe(19);
+    expect(units.hubRequests).toBe(19);
+    expect(units.fileReads).toBe(35);
+    expect((records.get("readUsage") as { count: number }).count).toBe(16);
+  });
+
+  test("payg tier receives paid daily read and upload ceilings distinct from free", async () => {
+    const { env, project, records, stage, open, frame, call } = await fixture();
+    const active = await stage("home");
+    await active.upload();
+    await active.publish();
+    env.DURANGO_LIVE_STATIC_PROJECTS_JSON = JSON.stringify([{ ...project, tier: "payg", isAnonymous: false, expiresAt: null }]);
+    invalidateProjectConfig(project.slug);
+    const day = Math.floor(Date.now() / 86_400_000);
+    // Free caps at 100_000 requests and 2_048 MiB; PAYG allows 500_000 requests and 25_600 MiB.
+    records.set("readUsage", { day, count: 100_000, bytes: 2_048 * 1024 ** 2 });
+    expect((await open()).status).toBe(200);
+    records.set("readUsage", { day, count: 499_999, bytes: 0 });
+    expect((await open()).status).toBe(200);
+    expect((await frame()).status).toBe(429);
+    // Free upload ops cap at 48_000 (factor 4); PAYG allows 192_000 (factor 16).
+    records.set("usage", { start: Date.now(), operations: 48_000, bytes: 0 });
+    expect((await call("reserve", {}, undefined, false)).status).toBe(200);
+    records.set("usage", { start: Date.now(), operations: 192_000, bytes: 0 });
+    expect((await call("reserve", {}, undefined, false)).status).toBe(429);
+  });
+
+  test("abandoned hosting uploads delete staged R2 blobs and clear ghost storage billing on expiry", async () => {
+    const id = crypto.randomUUID();
+    const slug = "abandoned-" + id;
+    const server = crypto.randomUUID();
+    const account: UsageAccount = { owner: "owner-abandoned", tier: "pro", revision: 1, mode: "enforce" };
+    const project = {
+      id, slug, isAnonymous: false, expiresAt: null, tier: "pro",
+      ownerId: account.owner, usageMode: account.mode, usageRevision: account.revision,
+      status: "active", allowedOrigins: [],
+      apiKeys: [{ id: "server", role: "server", keyHash: await sha256Hex(server) }],
+    };
+
+    const kvStore = new Map<string, unknown>();
+    const kv: SyncKvStorage = {
+      get: <T>(key: string) => structuredClone(kvStore.get(key)) as T | undefined,
+      put: (key, value) => { kvStore.set(key, structuredClone(value)); },
+      delete: (key) => kvStore.delete(key),
+      list: <T>(opts?: SyncKvListOptions) => [...kvStore]
+        .filter(([k]) => k.startsWith(opts?.prefix ?? "") && (!opts?.startAfter || k > opts.startAfter))
+        .sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)
+        .slice(0, opts?.limit).map(([k, v]) => [k, structuredClone(v)] as [string, T]),
+    };
+
+    let failUsageOnce = false;
+    const map = new Map<string, Uint8Array>();
+    const records = new Map<string, unknown>();
+    const reviewed = new Map<string, R2PutOptions["customMetadata"]>();
+    const ctx = {
+      blockConcurrencyWhile: (cb: () => Promise<unknown>) => cb(),
+      storage: {
+        get: (key: string) => records.get(key),
+        put: (key: string, value: unknown) => records.set(key, value),
+        delete: (key: string) => records.delete(key),
+        setAlarm: (at: number) => records.set("alarm", at),
+        deleteAlarm: () => records.delete("alarm"),
+      },
+    } as unknown as DurableObjectState;
+
+    const env = {
+      DURANGO_LIVE_STATIC_PROJECTS_JSON: JSON.stringify([project]),
+      DURANGO_LIVE_CONTROL_SECRET: crypto.randomUUID(),
+      LIVE_USAGE: {
+        idFromName: (name: string) => name,
+        get: () => ({
+          fetch: async (url: string | Request, init?: RequestInit) => {
+            if (failUsageOnce) {
+              failUsageOnce = false;
+              return Response.json({ message: "transient" }, { status: 503 });
+            }
+            const payload = (typeof url === "string" ? JSON.parse(String(init?.body)) : await url.json()) as MeterRequest;
+            return Response.json(accountOperation(kv, payload, Date.now()));
+          },
+        }),
+      },
+      LIVE_HOSTING: { idFromName: (name: string) => name, get: () => writer },
+      STORAGE_BUCKET: {
+        put(key: string, value: string | Uint8Array, options?: R2PutOptions) {
+          if (options?.customMetadata) reviewed.set(key, options.customMetadata);
+          map.set(key, typeof value === "string" ? new TextEncoder().encode(value) : value);
+        },
+        get(key: string) {
+          const bytes = map.get(key);
+          return bytes ? { body: bytes, json: () => JSON.parse(new TextDecoder().decode(bytes)) } : null;
+        },
+        list({ prefix }: { prefix: string }) {
+          return {
+            objects: [...map]
+              .filter(([key]) => key.startsWith(prefix))
+              .map(([key, data]) => ({ key, size: data.length, customMetadata: reviewed.get(key) ?? {} })),
+          };
+        },
+        delete(keys: string | string[]) {
+          for (const key of [keys].flat()) map.delete(key);
+        },
+      },
+    } as unknown as LiveEnv;
+
+    const writer = new LiveHosting(ctx, env);
+    const call = (action: string, data?: unknown) =>
+      handleWorkerFetch(new Request("https://edge.invalid/v1/projects/" + slug + "/hosting/" + action, {
+        method: data instanceof Uint8Array ? "PUT" : data === undefined ? "GET" : "POST",
+        body: data instanceof Uint8Array ? data : JSON.stringify(data),
+        headers: { Authorization: "Bearer " + server },
+      }), env);
+    const ledgerFiles = () =>
+      (accountOperation(kv, { account, op: { kind: "summary" }, source: "control" }, Date.now()) as { fileBytes: number }).fileBytes;
+
+    // 1. Abandoned initial upload (no active release): alarm deletes staged R2 blobs and reports files: 0.
+    const stagedBytes = new TextEncoder().encode("a".repeat(2048));
+    const stagedHash = await sha256Hex("a".repeat(2048));
+    const prep1 = await (await call("prepare", { files: [{ path: "index.html", sha256: stagedHash, size: stagedBytes.length }] })).json() as { uploadId: string };
+    expect((await call("upload/" + prep1.uploadId + "/" + stagedHash, stagedBytes)).status).toBe(200);
+    expect(ledgerFiles()).toBe(2048);
+
+    const stateKey = [...map.keys()].find((k) => k.endsWith("state.json"))!;
+    const st1 = JSON.parse(new TextDecoder().decode(map.get(stateKey)!));
+    st1.pending.until = Date.now() - 1000;
+    map.set(stateKey, new TextEncoder().encode(JSON.stringify(st1)));
+
+    // Simulate transient usage failure on first alarm, then recovery on retry alarm.
+    failUsageOnce = true;
+    await expect(writer.alarm()).rejects.toThrow();
+    expect(map.size).toBe(0);
+    expect(records.get("alarm")).toBeGreaterThan(Date.now());
+    await writer.alarm();
+    expect(ledgerFiles()).toBe(0);
+    expect(records.get("clearOwner")).toBeUndefined();
+
+    // 2. Abandoned second upload while an active release exists: alarm drops only staged bytes.
+    const activeBytes = new TextEncoder().encode("active-release");
+    const activeHash = await sha256Hex("active-release");
+    const prepActive = await (await call("prepare", { files: [{ path: "index.html", sha256: activeHash, size: activeBytes.length }] })).json() as { uploadId: string };
+    expect((await call("upload/" + prepActive.uploadId + "/" + activeHash, activeBytes)).status).toBe(200);
+    expect((await call("publish", { uploadId: prepActive.uploadId })).status).toBe(200);
+    expect(ledgerFiles()).toBe(activeBytes.length);
+
+    const extraBytes = new TextEncoder().encode("b".repeat(4096));
+    const extraHash = await sha256Hex("b".repeat(4096));
+    const prepAbandoned = await (await call("prepare", { files: [{ path: "index.html", sha256: extraHash, size: extraBytes.length }] })).json() as { uploadId: string };
+    expect((await call("upload/" + prepAbandoned.uploadId + "/" + extraHash, extraBytes)).status).toBe(200);
+    expect(ledgerFiles()).toBe(activeBytes.length + extraBytes.length);
+
+    const st2 = JSON.parse(new TextDecoder().decode(map.get(stateKey)!));
+    st2.pending.until = Date.now() - 1000;
+    map.set(stateKey, new TextEncoder().encode(JSON.stringify(st2)));
+    await writer.alarm();
+    expect(ledgerFiles()).toBe(activeBytes.length);
+    expect([...map.keys()].some((k) => k.endsWith(extraHash))).toBe(false);
+    expect([...map.keys()].some((k) => k.endsWith(activeHash))).toBe(true);
   });
 });

@@ -8,7 +8,10 @@ import { meter, type Counters, type MeterRequest, type Operation, type UsageAcco
 import { DurableObject } from "cloudflare:workers";
 import { buildRuntimeContext, getProjectConfig } from "./config-store";
 import {
+  decodeWsFrame,
   estimateSqlRowBytes,
+  isInternalBookkeepingSql,
+  isWriteWsFrame,
   MAX_DB_QUERY_RESULT_BYTES,
   StandaloneLiveHubCore,
   type ExportedDeployment,
@@ -16,6 +19,7 @@ import {
   type StandaloneSocketAttachment,
 } from "./hub-core";
 import {
+  INTERNAL_BASE_URL_HEADER,
   INTERNAL_CONTEXT_HEADER,
   INTERNAL_SECRET_AUTHED_HEADER,
   INTERNAL_SUBPROTOCOL_HEADER,
@@ -106,7 +110,7 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
     } catch {
       this.readWake = 0;
       this.core.flushDeferredObservability();
-      await this.batch.flushReads();
+      await this.batch.flushOpen();
     }
   }
 
@@ -186,14 +190,6 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
         await meter(this.env, account, op, source);
         if (op.kind === "report" && source) {
           this.checkpoint.ack(account, source, op);
-          if (op.releases?.length) {
-            for (const rel of op.releases) {
-              if (typeof rel === "object") {
-                if (this.acknowledgedReleases.size >= 64) this.acknowledgedReleases.clear();
-                this.acknowledgedReleases.add(this.releaseAckKey(account, source, rel.day, rel.id));
-              }
-            }
-          }
         }
         if (op.kind === "report" && op.snapshot?.database !== undefined) this.reportedDatabase = op.snapshot.database;
         // New completions can append while awaiting the account.
@@ -234,16 +230,11 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
     await this.flush();
   }
   private releases = new Map<string, { day: number; id: string }>();
-  private acknowledgedReleases = new Set<string>();
-
-  private releaseAckKey(account: UsageAccount, source: string, day: number, id: string): string {
-    return `${account.owner}\0${account.mode}\0${account.revision}\0${source}\0${day}\0${id}`;
-  }
 
   private measure(query: string, cursor: { rowsRead: number; rowsWritten: number }) {
     if (cursor.rowsWritten && /_live_storage_/.test(query)) this.filesDirty = true;
     // Service bookkeeping and console logging are not customer database writes.
-    if (!this.active || /^\s*(?:SELECT [^\n]+ FROM|INSERT (?:OR REPLACE )?INTO|DELETE FROM) _live_(meta|exec_logs|function_hours)\b/i.test(query)) return;
+    if (!this.active || isInternalBookkeepingSql(query)) return;
     this.reads += cursor.rowsRead;
     this.writes += cursor.rowsWritten;
   }
@@ -421,6 +412,7 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
       );
     }
     if (flush) {
+      this.core.flushDeferredObservability();
       await this.batch.flushOpen();
       if (this.pending) {
         try {
@@ -440,7 +432,7 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
   async syncDeploymentRpc(
     context: LiveHubRuntimeContext,
     payload: ExportedDeployment,
-  ): Promise<{ ok: true; synced: boolean; release: string }> {
+  ): Promise<{ ok: true; synced: boolean; release: string; deploymentEpoch?: number; stale?: boolean }> {
     this.core.applyRuntimeContextForRpc(context);
     return this.core.syncDeployment(payload);
   }
@@ -481,7 +473,7 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
       try {
         return await run();
       } finally {
-        if (this.core.hasDirtyTableVersions()) {
+        if (this.core.hasPendingDeferredFlush()) {
           await this.armReads();
         }
       }
@@ -513,11 +505,8 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
           ...(this.filesDirty && { files: this.core.meteredFileBytes() }),
         };
         this.filesDirty = false;
-        const rawReleases = [...this.releases.values()];
+        const releases = [...this.releases.values()];
         this.releases.clear();
-        const releases = preview
-          ? rawReleases
-          : rawReleases.filter((r) => !this.acknowledgedReleases.has(this.releaseAckKey(account, source, r.day, r.id)));
         const measured: Counters = freeing ? { ...units } : {};
         if (activeMs) measured.activeMs = activeMs;
         if (this.reads) measured.rowsRead = this.reads;
@@ -533,10 +522,10 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
         const report = batch ? this.batch.finish(batch, delta) : this.settle(account, source, delta);
         if (preview) {
           this.ctx.waitUntil(report);
-          if (this.core.hasDirtyTableVersions()) await this.armReads();
+          if (this.core.hasPendingDeferredFlush()) await this.armReads();
         } else {
           await report;
-          if (batch?.checkpointed || this.batch.hasOpen() || this.core.hasDirtyTableVersions()) await this.armReads();
+          if (batch?.checkpointed || this.batch.hasOpen() || this.core.hasPendingDeferredFlush()) await this.armReads();
         }
       } catch {
         this.filesDirty = true;
@@ -579,7 +568,8 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
       const pair = new WebSocketPair();
       const [client, server] = Object.values(pair) as [WebSocket, WebSocket];
       const { user, expiresAt } = parseUserHeader(request.headers.get(INTERNAL_USER_HEADER));
-      const attachment = this.core.createAttachment(user, expiresAt);
+      const baseUrl = request.headers.get(INTERNAL_BASE_URL_HEADER) ?? undefined;
+      const attachment = this.core.createAttachment(user, expiresAt, baseUrl);
 
       const context = this.core.getRuntimeContext();
       const scope = context.projectId + ":ws:" + encodeURIComponent(context.hub);
@@ -619,14 +609,11 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
   override async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
     try {
       const context = await this.backgroundContext();
-      const isWriteRpc =
-        typeof message === "string" &&
-        message.includes('"rpc_req"') &&
-        (message.includes('"mutation"') || message.includes('"action"'));
-      const growth = isWriteRpc ? 1 : 0;
+      const decoded = decodeWsFrame(message, context.limits.maxPayloadBytes);
+      const growth = isWriteWsFrame(decoded) ? 1 : 0;
       await this.measured(context, { messages: 1 }, growth, async () => {
         this.core.assertSameAccess(context);
-        await this.core.onMessage(wrapWebSocket(ws), message);
+        await this.core.onMessage(wrapWebSocket(ws), message, decoded);
       });
     } catch {
       ws.close(1013, "Account unavailable or usage limit reached");

@@ -1,3 +1,6 @@
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, test } from "bun:test";
 import {
   AndromedusError,
@@ -57,7 +60,7 @@ import {
   type FunctionStorageWriter,
 } from "./functions.js";
 import { runHosted } from "./hosted.js";
-import { extractFastPlansFromSource } from "./bundle.js";
+import { extractFastPlansFromSource, isModuleDeterministic } from "./bundle.js";
 
 type AssertEqual<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2
   ? true
@@ -936,5 +939,314 @@ describe("functions v3: AppError, aggregate(), and bundle fast-plan compiler", (
     expect(plans["bench:nondeterministic"]).toBeUndefined();
     expect(plans["bench:withReturnsValidator"]).toBeUndefined();
     expect(plans["bench:withFilter"]).toBeUndefined();
+  });
+
+  test("Track 1 Bug 1: fast-path compiler enforces trusted builder imports and rejects custom auth/RBAC wrappers", async () => {
+    const src = `
+      import { query as q, mutation as m } from "andromedus/functions";
+      import * as fn from "andromedus";
+      import { query as wrappedQuery, adminMutation } from "./auth-wrappers";
+      import { v } from "andromedus/values";
+
+      const authed = { query: wrappedQuery, mutation: adminMutation };
+
+      // Eligible: aliased named import from "andromedus/functions"
+      export const okAliased = q({
+        args: { room: v.string() },
+        handler: async (ctx, { room }) => {
+          return await ctx.db.query("messages").withIndex("by_room", (qb) => qb.eq("room", room)).take(10);
+        },
+      });
+
+      // Eligible: namespace import from "andromedus"
+      export const okNamespace = fn.mutation({
+        args: { room: v.string(), body: v.string() },
+        handler: async (ctx, args) => {
+          return await ctx.db.insert("messages", args);
+        },
+      });
+
+      // MUST REJECT: custom RBAC wrapper object
+      export const bypassAuthedObj = authed.query({
+        args: { room: v.string() },
+        handler: async (ctx, { room }) => {
+          return await ctx.db.query("messages").withIndex("by_room", (qb) => qb.eq("room", room)).take(10);
+        },
+      });
+
+      // MUST REJECT: custom wrapper imported from relative module
+      export const bypassRelativeQuery = wrappedQuery({
+        args: { room: v.string() },
+        handler: async (ctx, { room }) => {
+          return await ctx.db.query("messages").withIndex("by_room", (qb) => qb.eq("room", room)).take(10);
+        },
+      });
+
+      export const bypassAdminMutation = adminMutation({
+        args: { room: v.string(), body: v.string() },
+        handler: async (ctx, args) => {
+          return await ctx.db.insert("messages", args);
+        },
+      });
+    `;
+    const plans = await extractFastPlansFromSource(src, "rbac", "ts");
+    expect(plans["rbac:okAliased"]).toBeDefined();
+    expect(plans["rbac:okNamespace"]).toBeDefined();
+    expect(plans["rbac:bypassAuthedObj"]).toBeUndefined();
+    expect(plans["rbac:bypassRelativeQuery"]).toBeUndefined();
+    expect(plans["rbac:bypassAdminMutation"]).toBeUndefined();
+
+    // Locally shadowed `query` variable must also be rejected
+    const shadowedSrc = `
+      import { query as sdkQuery } from "andromedus/functions";
+      import { v } from "andromedus/values";
+      const query = (cfg: any) => sdkQuery(cfg);
+      export const shadowed = query({
+        args: { room: v.string() },
+        handler: async (ctx: any, { room }: any) => {
+          return await ctx.db.query("messages").where({ room }).collect();
+        },
+      });
+    `;
+    const shadowedPlans = await extractFastPlansFromSource(shadowedSrc, "shadow", "ts");
+    expect(shadowedPlans["shadow:shadowed"]).toBeUndefined();
+  });
+
+  test("Track 1 Bug 4: ctx.auth.requireUser() in runHosted throws AppError unauthorized envelope", async () => {
+    const schema = defineSchema({
+      notes: defineTable({ body: v.string() }),
+    });
+    const whoami = query({
+      handler: async (ctx) => {
+        const user = ctx.auth.requireUser();
+        return { id: user.id };
+      },
+    });
+    const handlers = new Map<string, any>([["auth:whoami", whoami]]);
+    const noopRpc = async () => JSON.stringify(null);
+
+    const unauthRes = JSON.parse(
+      await runHosted(
+        handlers,
+        schema,
+        { kind: "query", path: "auth:whoami", args: {}, user: null, server: false, env: {} },
+        noopRpc,
+        noopRpc,
+      ),
+    );
+    expect(unauthRes).toEqual({
+      appError: { message: "Authentication required.", code: "unauthorized" },
+    });
+
+    const authedRes = JSON.parse(
+      await runHosted(
+        handlers,
+        schema,
+        { kind: "query", path: "auth:whoami", args: {}, user: { id: "user_42" }, server: false, env: {} },
+        noopRpc,
+        noopRpc,
+      ),
+    );
+    expect(authedRes).toEqual({ value: { id: "user_42" } });
+  });
+
+  test("Track 1 Bug 7a/b/c: bails on destructured guard defaults, distinguishes pre/post RMW return and ternary vs nullish", async () => {
+    const src = `
+      import { query, mutation } from "andromedus/functions";
+      import { v } from "andromedus/values";
+
+      function checkToken(token: string) {
+        if (token !== "secret") throw new Error("denied");
+      }
+
+      // 7a: destructured guard default in params -> must bail out
+      export const guardParamDefault = query({
+        args: { token: v.optional(v.string()), room: v.string() },
+        handler: async (ctx, { token = "secret", room }) => {
+          if (token !== "secret") throw new Error("denied");
+          return await ctx.db.query("messages").where({ room }).collect();
+        },
+      });
+
+      // 7a: destructured guard default in body -> must bail out
+      export const guardBodyDefault = query({
+        args: { token: v.optional(v.string()), room: v.string() },
+        handler: async (ctx, args) => {
+          const { token = "secret", room } = args;
+          checkToken(token);
+          return await ctx.db.query("messages").where({ room }).collect();
+        },
+      });
+
+      // 7a: inline nullish default in guard -> must bail out
+      export const guardNullishInline = query({
+        args: { token: v.optional(v.string()), room: v.string() },
+        handler: async (ctx, { token, room }) => {
+          if ((token ?? "secret") !== "secret") throw new Error("denied");
+          return await ctx.db.query("messages").where({ room }).collect();
+        },
+      });
+
+      // 7b: RMW returning pre-patch row.value vs post-patch next
+      export const incReturnPre = mutation({
+        args: { id: v.id("counters") },
+        handler: async (ctx, { id }) => {
+          const row = await ctx.db.get("counters", id);
+          if (!row) return null;
+          await ctx.db.patch("counters", row._id, { value: row.value + 1 });
+          return row.value;
+        },
+      });
+
+      export const incReturnBoth = mutation({
+        args: { id: v.id("counters") },
+        handler: async (ctx, { id }) => {
+          const row = await ctx.db.get("counters", id);
+          if (!row) return null;
+          const next = row.value + 1;
+          await ctx.db.patch("counters", row._id, { value: next });
+          return { prev: row.value, next };
+        },
+      });
+
+      // 7c: nullish coalescing vs ternary on row field
+      export const getWithNullish = query({
+        args: { id: v.id("counters") },
+        handler: async (ctx, { id }) => {
+          const row = await ctx.db.get("counters", id);
+          return row?.value ?? 99;
+        },
+      });
+
+      export const getWithTernary = query({
+        args: { id: v.id("counters") },
+        handler: async (ctx, { id }) => {
+          const row = await ctx.db.get("counters", id);
+          return row ? row.value : 99;
+        },
+      });
+    `;
+
+    const plans = await extractFastPlansFromSource(src, "sem", "ts");
+    expect(plans["sem:guardParamDefault"]).toBeUndefined();
+    expect(plans["sem:guardBodyDefault"]).toBeUndefined();
+    expect(plans["sem:guardNullishInline"]).toBeUndefined();
+
+    expect(plans["sem:incReturnPre"]).toMatchObject({
+      kind: "mutation",
+      op: "rmw_patch",
+      returnValue: { kind: "preRowField", field: "value" },
+    });
+    expect(plans["sem:incReturnBoth"]).toMatchObject({
+      kind: "mutation",
+      op: "rmw_patch",
+      returnValue: {
+        kind: "object",
+        fields: {
+          prev: { kind: "preRowField", field: "value" },
+          next: { kind: "rowField", field: "value" },
+        },
+      },
+    });
+    expect(plans["sem:getWithNullish"]).toMatchObject({
+      kind: "query",
+      fieldExtract: { field: "value", defaultValue: 99, mode: "nullish" },
+    });
+    expect(plans["sem:getWithTernary"]).toMatchObject({
+      kind: "query",
+      fieldExtract: { field: "value", defaultValue: 99, mode: "rowExists" },
+    });
+  });
+
+  test("Track 1 Bug 7d: isModuleDeterministic transitively scans imported helpers and rejects unknown packages", () => {
+    const dir = mkdtempSync(join(tmpdir(), "andromedus-det-"));
+    try {
+      writeFileSync(join(dir, "time.ts"), `export const now = () => Date.now();\n`);
+      writeFileSync(join(dir, "mid.ts"), `import { now } from "./time.js";\nexport const stamp = () => now();\n`);
+      writeFileSync(join(dir, "pure.ts"), `export const upper = (s: string) => s.toUpperCase();\n`);
+      writeFileSync(join(dir, "types.ts"), `export interface Row { id: string; }\nexport const badAtRuntime = () => Math.random();\n`);
+
+      writeFileSync(
+        join(dir, "nondetTransitive.ts"),
+        `import { query } from "andromedus/functions";\nimport { stamp } from "./mid.js";\nexport const list = query(async () => stamp());\n`,
+      );
+      writeFileSync(
+        join(dir, "detWithPureHelper.ts"),
+        `import { query } from "andromedus/functions";\nimport type { Row } from "./types.js";\nimport { upper } from "./pure";\nexport const list = query(async () => upper("ok") as unknown as Row);\n`,
+      );
+      writeFileSync(
+        join(dir, "unknownPkg.ts"),
+        `import { query } from "andromedus/functions";\nimport { nanoid } from "nanoid";\nexport const list = query(async () => nanoid());\n`,
+      );
+
+      expect(isModuleDeterministic(join(dir, "nondetTransitive.ts"))).toBe(false);
+      expect(isModuleDeterministic(join(dir, "detWithPureHelper.ts"))).toBe(true);
+      expect(isModuleDeterministic(join(dir, "unknownPkg.ts"))).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("extractFastPlansFromSource trusts unmodified codegen _generated/server.ts while failing closed on wrapped local builders", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "andromedus-gen-server-"));
+    try {
+      mkdirSync(join(dir, "_generated"), { recursive: true });
+      writeFileSync(
+        join(dir, "_generated", "server.ts"),
+        [
+          `import { createFunctionBuilders } from "andromedus/server";`,
+          `const builders = createFunctionBuilders<Record<string, never>>();`,
+          `export const query = builders.query;`,
+          `export const mutation = builders.mutation;`,
+        ].join("\n"),
+      );
+      writeFileSync(
+        join(dir, "_generated", "wrapped.ts"),
+        [
+          `import { createFunctionBuilders } from "andromedus/server";`,
+          `const builders = createFunctionBuilders<Record<string, never>>();`,
+          `const wrap = <T,>(fn: T) => fn;`,
+          `export const query = wrap(builders.query);`,
+          `export const mutation = (cfg: any) => builders.mutation(cfg);`,
+        ].join("\n"),
+      );
+
+      const goodSrc = `
+        import { query, mutation } from "./_generated/server";
+        import { v } from "andromedus/values";
+        export const list = query({
+          args: { room: v.string() },
+          handler: async (ctx, { room }) => ctx.db.query("messages").where({ room }).collect(),
+        });
+        export const add = mutation({
+          args: { room: v.string(), body: v.string() },
+          handler: async (ctx, args) => ctx.db.insert("messages", args),
+        });
+      `;
+      const goodFile = join(dir, "chat.ts");
+      writeFileSync(goodFile, goodSrc);
+      const goodPlans = await extractFastPlansFromSource(goodSrc, "chat", "ts", goodFile);
+      expect(goodPlans["chat:list"]).toMatchObject({ kind: "query", table: "messages" });
+      expect(goodPlans["chat:add"]).toMatchObject({ kind: "mutation", op: "insert", table: "messages" });
+
+      const wrappedSrc = `
+        import { query, mutation } from "./_generated/wrapped";
+        import { v } from "andromedus/values";
+        export const list = query({
+          args: { room: v.string() },
+          handler: async (ctx, { room }) => ctx.db.query("messages").where({ room }).collect(),
+        });
+        export const add = mutation({
+          args: { room: v.string(), body: v.string() },
+          handler: async (ctx, args) => ctx.db.insert("messages", args),
+        });
+      `;
+      const wrappedFile = join(dir, "wrappedChat.ts");
+      writeFileSync(wrappedFile, wrappedSrc);
+      const wrappedPlans = await extractFastPlansFromSource(wrappedSrc, "wrappedChat", "ts", wrappedFile);
+      expect(Object.keys(wrappedPlans)).toEqual([]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

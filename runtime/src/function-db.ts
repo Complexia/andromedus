@@ -17,6 +17,7 @@ type Write = {
   params: unknown[];
   kind: RowChange["op"];
   afterDoc?: RecordValue;
+  explicitId?: boolean;
 };
 
 const sharedEncoder = new TextEncoder();
@@ -41,9 +42,240 @@ function record(value: unknown): value is RecordValue {
   return !!value && typeof value === "object" && !Array.isArray(value);
 }
 
+const MAX_JSON_VALIDATION_DEPTH = 32;
+
+function isValidFiniteJson(value: unknown, depth = 0): boolean {
+  if (depth > MAX_JSON_VALIDATION_DEPTH) return false;
+  if (value === null || typeof value === "string" || typeof value === "boolean") return true;
+  if (typeof value === "number") return Number.isFinite(value);
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i++) {
+      if (!isValidFiniteJson(value[i], depth + 1)) return false;
+    }
+    return true;
+  }
+  if (record(value)) {
+    for (const v of Object.values(value)) {
+      if (!isValidFiniteJson(v, depth + 1)) return false;
+    }
+    return true;
+  }
+  return false;
+}
+
+function validateJsonSchemaNode(
+  schema: Record<string, unknown>,
+  value: unknown,
+  depth = 0,
+): { ok: true; value: unknown } | { ok: false } {
+  if (depth > MAX_JSON_VALIDATION_DEPTH) return { ok: false };
+
+  if (Object.prototype.hasOwnProperty.call(schema, "const")) {
+    return value === schema.const ? { ok: true, value } : { ok: false };
+  }
+
+  if (Array.isArray(schema.enum)) {
+    return schema.enum.some((item) => item === value) ? { ok: true, value } : { ok: false };
+  }
+
+  if (Array.isArray(schema.anyOf)) {
+    for (let i = 0; i < schema.anyOf.length; i++) {
+      const sub = schema.anyOf[i];
+      if (sub && typeof sub === "object" && !Array.isArray(sub)) {
+        const res = validateJsonSchemaNode(sub as Record<string, unknown>, value, depth + 1);
+        if (res.ok) return res;
+      }
+    }
+    return { ok: false };
+  }
+
+  const schemaType = schema.type;
+  if (schemaType === "null") {
+    return value === null ? { ok: true, value: null } : { ok: false };
+  }
+  if (schemaType === "boolean") {
+    return typeof value === "boolean" ? { ok: true, value } : { ok: false };
+  }
+  if (schemaType === "string") {
+    if (typeof value !== "string") return { ok: false };
+    if (typeof schema.minLength === "number" && value.length < schema.minLength) return { ok: false };
+    if (typeof schema["x-andromedus-id"] === "string" && value.length === 0) return { ok: false };
+    return { ok: true, value };
+  }
+  if (schemaType === "integer") {
+    return typeof value === "number" && Number.isSafeInteger(value) ? { ok: true, value } : { ok: false };
+  }
+  if (schemaType === "number") {
+    return typeof value === "number" && Number.isFinite(value) ? { ok: true, value } : { ok: false };
+  }
+  if (schemaType === "array") {
+    if (!Array.isArray(value)) return { ok: false };
+    const itemSchema =
+      schema.items && typeof schema.items === "object" && !Array.isArray(schema.items)
+        ? (schema.items as Record<string, unknown>)
+        : null;
+    if (!itemSchema) {
+      return isValidFiniteJson(value, depth) ? { ok: true, value } : { ok: false };
+    }
+    const out = new Array<unknown>(value.length);
+    for (let i = 0; i < value.length; i++) {
+      const res = validateJsonSchemaNode(itemSchema, value[i], depth + 1);
+      if (!res.ok) return { ok: false };
+      out[i] = res.value;
+    }
+    return { ok: true, value: out };
+  }
+  if (schemaType === "object") {
+    if (!record(value)) return { ok: false };
+    const obj = value as Record<string, unknown>;
+    const required = Array.isArray(schema.required) ? (schema.required as string[]) : null;
+    if (required) {
+      for (let i = 0; i < required.length; i++) {
+        const reqKey = required[i]!;
+        if (!Object.prototype.hasOwnProperty.call(obj, reqKey) || obj[reqKey] === undefined) {
+          return { ok: false };
+        }
+      }
+    }
+    const properties =
+      schema.properties && typeof schema.properties === "object" && !Array.isArray(schema.properties)
+        ? (schema.properties as Record<string, Record<string, unknown>>)
+        : null;
+    const addProps = schema.additionalProperties;
+    if (properties) {
+      const out: Record<string, unknown> = {};
+      for (const [propKey, propSchema] of Object.entries(properties)) {
+        if (!Object.prototype.hasOwnProperty.call(obj, propKey) || obj[propKey] === undefined) {
+          continue;
+        }
+        const res = validateJsonSchemaNode(propSchema, obj[propKey], depth + 1);
+        if (!res.ok) return { ok: false };
+        out[propKey] = res.value;
+      }
+      if (addProps === false) {
+        // Match SDK v.object() behavior (strip unknown extra keys after validating known fields)
+        return { ok: true, value: out };
+      }
+      if (addProps && typeof addProps === "object" && !Array.isArray(addProps)) {
+        for (const [k, v] of Object.entries(obj)) {
+          if (Object.prototype.hasOwnProperty.call(properties, k) || k === "__proto__" || k === "constructor" || k === "prototype") {
+            continue;
+          }
+          const res = validateJsonSchemaNode(addProps as Record<string, unknown>, v, depth + 1);
+          if (!res.ok) return { ok: false };
+          out[k] = res.value;
+        }
+        return { ok: true, value: out };
+      }
+      return { ok: true, value: out };
+    }
+    if (addProps && typeof addProps === "object" && !Array.isArray(addProps)) {
+      const out: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(obj)) {
+        if (k === "__proto__" || k === "constructor" || k === "prototype") continue;
+        const res = validateJsonSchemaNode(addProps as Record<string, unknown>, v, depth + 1);
+        if (!res.ok) return { ok: false };
+        out[k] = res.value;
+      }
+      return { ok: true, value: out };
+    }
+    return isValidFiniteJson(obj, depth) ? { ok: true, value: obj } : { ok: false };
+  }
+
+  // Empty schema `{}` (v.json() / v.any())
+  return isValidFiniteJson(value, depth) ? { ok: true, value } : { ok: false };
+}
+
+export function validateColumnValue(column: SchemaColumnSpec, value: unknown): unknown {
+  if (value === undefined) {
+    check(column.optional, `Missing required column "${column.name}".`);
+    return undefined;
+  }
+  if (value === null) {
+    check(column.nullable, `Column "${column.name}" cannot be null.`);
+    return null;
+  }
+  if (column.kind === "null") {
+    throw new LiveError("invalid", `Column "${column.name}" must be null.`);
+  }
+  if (column.kind === "id" || column.refTable !== undefined) {
+    check(typeof value === "string" && value.length > 0, `Column "${column.name}" requires a non-empty ID string.`);
+  }
+  let normalized: unknown = value;
+  if (column.jsonSchema) {
+    const res = validateJsonSchemaNode(column.jsonSchema, value, 0);
+    check(res.ok, `Invalid value for column "${column.name}".`);
+    normalized = res.value;
+  }
+  switch (column.sqlType) {
+    case "JSON":
+      check(isValidFiniteJson(normalized), `Expected valid JSON value for column "${column.name}".`);
+      return normalized;
+    case "TEXT":
+      check(typeof normalized === "string", `Expected text for column "${column.name}".`);
+      return normalized;
+    case "INTEGER":
+      check(Number.isSafeInteger(normalized), `Expected integer for column "${column.name}".`);
+      return normalized;
+    case "REAL":
+      check(typeof normalized === "number" && Number.isFinite(normalized), `Expected number for column "${column.name}".`);
+      return normalized;
+    case "BOOLEAN":
+      check(typeof normalized === "boolean", `Expected boolean for column "${column.name}".`);
+      return normalized;
+  }
+}
+
+export function validateInsertDoc(table: SchemaTableSpec, doc: unknown): RecordValue {
+  check(record(doc), "Expected document object.");
+  for (const key of Object.keys(doc)) {
+    check(table.columns.some((c) => c.name === key), `Unknown column "${key}".`);
+  }
+  const normalized: RecordValue = {};
+  for (let i = 0; i < table.columns.length; i++) {
+    const c = table.columns[i]!;
+    const raw = Object.prototype.hasOwnProperty.call(doc, c.name) ? doc[c.name] : undefined;
+    const val = validateColumnValue(c, raw);
+    if (val !== undefined) {
+      normalized[c.name] = val;
+    }
+  }
+  return normalized;
+}
+
+export function validatePatchDoc(
+  table: SchemaTableSpec,
+  existingDoc: RecordValue,
+  patch: RecordValue,
+): RecordValue {
+  check(record(patch), "Expected patch object.");
+  for (const key of Object.keys(patch)) {
+    check(table.columns.some((c) => c.name === key), `Unknown column "${key}".`);
+  }
+  const merged: RecordValue = {};
+  for (let i = 0; i < table.columns.length; i++) {
+    const c = table.columns[i]!;
+    if (Object.prototype.hasOwnProperty.call(existingDoc, c.name) && existingDoc[c.name] !== undefined) {
+      merged[c.name] = existingDoc[c.name];
+    }
+  }
+  for (const [k, v] of Object.entries(patch)) {
+    if (v === undefined) {
+      delete merged[k];
+    } else {
+      merged[k] = v;
+    }
+  }
+  return validateInsertDoc(table, merged);
+}
+
 function encode(column: SchemaColumnSpec, value: unknown): unknown {
-  if (value == null) {
-    check(column.nullable || column.optional, "Missing required column.");
+  if (value === undefined) {
+    check(column.optional, "Missing required column.");
+    return null;
+  }
+  if (value === null) {
+    check(column.nullable, "Column cannot be null.");
     return null;
   }
   switch (column.sqlType) {
@@ -82,6 +314,16 @@ function decode(table: SchemaTableSpec, row: RecordValue): RecordValue {
             : value;
   }
   return result;
+}
+
+export function decodeTableRow(table: SchemaTableSpec, row: RecordValue): RecordValue {
+  return decode(table, row);
+}
+
+function isClusteredWithoutIdIndex(table: SchemaTableSpec): boolean {
+  if (!table.clustered || table.clustered.idIndex !== false) return false;
+  const fields = table.clustered.fields;
+  return !(fields.length === 1 && fields[0]!.toLowerCase() === "_id");
 }
 
 const ops = new Map([
@@ -488,17 +730,17 @@ export class FunctionDatabase {
 
   private stage(table: SchemaTableSpec, req: RecordValue): unknown {
     check(this.writable, "Queries are read-only.");
+    const hasExplicitId = req.id !== undefined && req.id !== null;
     const id = req.id ?? (req.op === "insert" ? crypto.randomUUID() : null);
     check(typeof id === "string" && id.length > 0 && id.length <= 256, "Invalid document id.");
     if (req.op === "delete") {
       this.reads.add(table.name);
       this.dependencies.push({ kind: "point", table: table.name, id });
-      if (!this.preview(() => this.find(table, id))) return false;
+      if (!this.preview(() => this.findUniqueForMutation(table, id))) return false;
       this.writes.push({ table, id, kind: "delete", sql: `DELETE FROM "${table.name}" WHERE "_id" = ?`, params: [id] });
       return true;
     }
-    const doc = req.value;
-    check(record(doc) && Object.keys(doc).every((key) => table.columns.some((c) => c.name === key)), "Invalid fields.");
+    const doc = validateInsertDoc(table, req.value);
     const columns: string[] = [];
     const values: unknown[] = [];
     const afterDoc = Object.create(null) as RecordValue;
@@ -515,15 +757,27 @@ export class FunctionDatabase {
       }
     }
     if (req.op === "insert") {
+      if (hasExplicitId && isClusteredWithoutIdIndex(table)) {
+        const dup = this.preview(
+          () => this.read(`SELECT 1 AS exists_flag FROM "${table.name}" WHERE "_id" = ? LIMIT 1`, [id]).length > 0,
+        );
+        if (dup) {
+          throw new LiveError("conflict", `Duplicate _id ${JSON.stringify(id)} in clustered table "${table.name}".`);
+        }
+      }
       const creationTime = Date.now();
       afterDoc._creationTime = creationTime;
       columns.unshift('"_id"', '"_creationTime"');
       values.unshift(id, creationTime);
       const sql = `INSERT INTO "${table.name}" (${columns.join(",")}) VALUES (${columns.map(() => "?").join(",")})`;
-      this.writes.push({ table, id, sql, params: values, kind: "insert", afterDoc });
+      this.writes.push({ table, id, sql, params: values, kind: "insert", afterDoc, ...(hasExplicitId ? { explicitId: true } : {}) });
       return id;
     }
     check(req.op === "replace" && columns.length, "Invalid write operation.");
+    if (isClusteredWithoutIdIndex(table)) {
+      const existing = this.preview(() => this.findUniqueForMutation(table, id));
+      check(existing, "Document not found.");
+    }
     const sql = `UPDATE "${table.name}" SET ${columns.map((c) => c + " = ?").join(",")} WHERE "_id" = ?`;
     this.writes.push({ table, id, sql, params: [...values, id], kind: "update", afterDoc });
     return null;
@@ -534,9 +788,29 @@ export class FunctionDatabase {
     return row ? decode(table, row) : null;
   }
 
+  private findUniqueForMutation(table: SchemaTableSpec, id: string): RecordValue | null {
+    if (!isClusteredWithoutIdIndex(table)) {
+      return this.find(table, id);
+    }
+    const rows = this.read(`SELECT * FROM "${table.name}" WHERE "_id" = ? LIMIT 2`, [id]);
+    if (rows.length > 1) {
+      throw new LiveError(
+        "conflict",
+        `Ambiguous _id ${JSON.stringify(id)} matches multiple rows in clustered table "${table.name}" (idIndex: false).`,
+      );
+    }
+    return rows[0] ? decode(table, rows[0]) : null;
+  }
+
   apply(): RowChange[] {
-    return this.writes.map(({ table, id, kind, sql, params, afterDoc }) => {
-      const before = kind === "insert" ? null : this.find(table, id);
+    return this.writes.map(({ table, id, kind, sql, params, afterDoc, explicitId }) => {
+      if (kind === "insert" && explicitId && isClusteredWithoutIdIndex(table)) {
+        const dup = this.read(`SELECT 1 AS exists_flag FROM "${table.name}" WHERE "_id" = ? LIMIT 1`, [id]);
+        if (dup.length > 0) {
+          throw new LiveError("conflict", `Duplicate _id ${JSON.stringify(id)} in clustered table "${table.name}".`);
+        }
+      }
+      const before = kind === "insert" ? null : this.findUniqueForMutation(table, id);
       check(kind === "insert" || before, "Document no longer exists.");
       this.sqlStatements++;
       this.sql.exec(sql, ...params);
@@ -549,7 +823,7 @@ export class FunctionDatabase {
       } else {
         after = this.find(table, id);
       }
-      return { table: table.name, id, op: kind, before, after };
+      return { table: table.name, id, op: kind, before, after, decoded: true, source: "function" as const };
     });
   }
 }
