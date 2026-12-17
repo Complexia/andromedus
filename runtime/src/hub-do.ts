@@ -155,6 +155,7 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
     })),
     Date.now,
     (account, source, report) => !this.pending && this.checkpoint.save(account, source, report, this.reportedDatabase),
+    (account, source, report) => !this.pending && this.checkpoint.isAcknowledged(account, source, report),
   );
 
   // One FIFO per hub. Keep a report until the account acknowledges its

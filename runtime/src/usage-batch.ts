@@ -32,6 +32,7 @@ export class UsageBatch {
     private schedule: (callback: () => Promise<void>, delay: number) => void,
     private now = Date.now,
     private checkpoint?: (account: UsageAccount, source: string, report: Report) => boolean,
+    private isReleaseAcknowledged?: (account: UsageAccount, source: string, report: Report) => boolean,
   ) {}
 
   // Only one short idle check per open window. Never pin an idle isolate for
@@ -157,7 +158,9 @@ export class UsageBatch {
       await this.close(batch);
     } else if (report.releases?.length) {
       batch.checkpointed = !batch.growth && !!this.checkpoint?.(batch.account, batch.source, report);
-      if (!batch.checkpointed) await this.close(batch);
+      if (!batch.checkpointed && !(batch.growth && this.isReleaseAcknowledged?.(batch.account, batch.source, report))) {
+        await this.close(batch);
+      }
     }
   }
 }

@@ -2947,4 +2947,73 @@ describe("Track 2 Hardening: WS frame decoding, WITHOUT ROWID snapshots, interna
     expect(settledReports).toBe(2);
     expect(kvMap.size).toBe(0);
   });
+
+  test("UsageBatch keeps write/mixed growth windows open for already-acknowledged releases and flushes new releases", async () => {
+    const kvMap = new Map<string, unknown>();
+    const kv: SyncKvStorage = {
+      get: <T>(k: string) => kvMap.get(k) as T | undefined,
+      put: (k: string, v: unknown) => {
+        kvMap.set(k, v);
+      },
+      delete: (k: string) => kvMap.delete(k),
+      list: <T>(opts?: { prefix?: string }) => {
+        const out = new Map<string, T>();
+        for (const [k, v] of kvMap) {
+          if (!opts?.prefix || k.startsWith(opts.prefix)) out.set(k, v as T);
+        }
+        return out;
+      },
+    };
+    const cp = new ReadCheckpoint(kv, 16);
+    const account = { owner: "acct_growth_batch", tier: "pro" as const, mode: "enforce" as const, revision: 1 };
+    const source = "proj_1:global";
+    let admits = 0;
+    let settledReports = 0;
+    let clock = 1_000;
+    const batch = new UsageBatch(
+      async () => {
+        admits++;
+        return { grant: 100_000_000 };
+      },
+      async (acct, src, report) => {
+        settledReports++;
+        cp.ack(acct, src, report);
+        if (report.window && report.releases?.length) cp.discard(report.window);
+      },
+      () => {},
+      () => clock,
+      (acct, src, report) => cp.save(acct, src, report, 8192),
+      (acct, src, report) => cp.isAcknowledged(acct, src, report),
+    );
+
+    const doOp = async (growth: number, releaseId = "rel_v1", day = 20438) => {
+      clock += 10;
+      const w = await batch.begin(account, source, { messages: 1 }, growth);
+      await batch.finish(w, {
+        kind: "report",
+        units: { calls: 1, rowsWritten: growth ? 1 : 0 },
+        snapshot: { database: 8192 },
+        releases: [{ day, id: releaseId }],
+      });
+      return w;
+    };
+
+    // 1st write (cold, unacknowledged release) settles immediately and acks rel_v1
+    await doOp(1);
+    expect(admits).toBe(1);
+    expect(settledReports).toBe(1);
+
+    // Subsequent 20 writes + post-write reads MUST stay in ONE open growth window (no per-call close!)
+    for (let i = 0; i < 10; i++) await doOp(1);
+    for (let i = 0; i < 10; i++) await doOp(0);
+    expect(admits).toBe(2);
+    expect(settledReports).toBe(1);
+    expect(batch.hasOpen()).toBe(true);
+
+    // A new release or UTC day rollover flushes immediately so the new release-day is billed promptly
+    await doOp(1, "rel_v2", 20438);
+    expect(settledReports).toBe(2);
+    await doOp(1, "rel_v2", 20439);
+    expect(settledReports).toBe(3);
+  });
 });

@@ -24,6 +24,12 @@ export class ReadCheckpoint {
     if (stamp) this.acknowledged = stamp;
   }
 
+  isAcknowledged(account: UsageAccount, source: string, report: Report): boolean {
+    if (!this.acknowledged || account.mode === "shadow") return false;
+    const stamp = this.stamp(account, source, report);
+    return !!stamp && stamp === this.acknowledged;
+  }
+
   save(account: UsageAccount, source: string, report: Report, database?: number) {
     if (!this.acknowledged || !report.window || account.mode === "shadow" ||
         report.settled?.length || report.units.rowsWritten || report.units.fileWrites ||
