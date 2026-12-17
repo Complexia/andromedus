@@ -1,6 +1,6 @@
 # Hosted applications and recovery
 
-This guide covers Andromedus 0.9.0. Use a compatible Worker when self-hosting.
+This guide covers Andromedus 0.9.1. Use a compatible Worker when self-hosting.
 Rebuild and redeploy existing workflow bundles with the updated SDK to use
 checkpointed failure handling. The local trials below run from the source repository.
 
