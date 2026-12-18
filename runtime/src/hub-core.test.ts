@@ -122,6 +122,8 @@ function createHarness(opts?: {
   webhookUrl?: string | null;
   authMode?: LiveHubRuntimeContext["authConfig"]["mode"];
   allowAnonymous?: boolean;
+  scopedTopicPrefixes?: string[];
+  unmetered?: boolean;
   hub?: string;
   status?: LiveHubRuntimeContext["status"];
   isAnonymous?: boolean;
@@ -150,12 +152,14 @@ function createHarness(opts?: {
       issuer: null,
       audience: null,
       allowAnonymous: opts?.allowAnonymous ?? true,
+      ...(opts?.scopedTopicPrefixes ? { scopedTopicPrefixes: opts.scopedTopicPrefixes } : {}),
     },
     signingSecret: opts?.signingSecret ?? "test-hs256-secret",
     webhookUrl: opts?.webhookUrl ?? null,
     status: opts?.status ?? "active",
     isAnonymous: opts?.isAnonymous ?? false,
     expiresAt: opts?.expiresAt ?? null,
+    ...(opts?.unmetered ? { unmetered: true } : {}),
   };
 
   const core = new StandaloneLiveHubCore({
@@ -3015,5 +3019,212 @@ describe("Track 2 Hardening: WS frame decoding, WITHOUT ROWID snapshots, interna
     expect(settledReports).toBe(2);
     await doOp(1, "rel_v2", 20439);
     expect(settledReports).toBe(3);
+  });
+});
+
+describe("Unmetered tenants, scoped topic claims, and ephemeral/batch publish", () => {
+  test("unmetered hubs skip monthly event counters, storage budget caps, and connection caps with zero _live_meta writes", () => {
+    const sql = createSqliteBackend();
+    const h = createHarness({
+      sql,
+      unmetered: true,
+      limits: {
+        monthlyEvents: 1,
+        maxConnectionsPerProject: 1,
+        maxStorageBytes: 128,
+      },
+      getDatabaseSize: () => 10_000_000,
+    });
+
+    // Connection cap is bypassed
+    h.connect({ id: "u1" });
+    expect(h.core.canAcceptConnection()).toBe(true);
+    h.connect({ id: "u2" });
+    expect(h.core.canAcceptConnection()).toBe(true);
+
+    // Monthly events cap & storage budget cap are bypassed with zero monthly_events writes
+    for (let i = 0; i < 5; i++) {
+      const res = h.core.publish("stream:1", "tick", { i });
+      expect(res.seq).toBeGreaterThan(0);
+    }
+    const metaRows = sql.exec<{ key: string }>(
+      `SELECT key FROM _live_meta WHERE key LIKE 'monthly_events:%'`,
+    );
+    expect(metaRows).toEqual([]);
+  });
+
+  test("defaultTopicAllowed enforces scopedTopicPrefixes via JWT claims while preserving backwards compatibility", () => {
+    const alice = { id: "u_alice", claims: { topics: ["thread:t1", "private:room-a"], topicPrefixes: ["org:acme:", "build:proj1:", ""] } };
+    const bob = { id: "u_bob", claims: {} };
+    const scoped = ["org:", "thread:", "build:", "private:"];
+
+    // Without scopedTopicPrefixes: 100% backwards-compatible
+    expect(defaultTopicAllowed("org:acme:chat", null, "open", true)).toBe(true);
+    expect(defaultTopicAllowed("private:room-a", bob, "hs256", false)).toBe(true);
+    expect(defaultTopicAllowed("user:u_bob:inbox", bob, "hs256", false)).toBe(true);
+    expect(defaultTopicAllowed("user:u_alice", bob, "hs256", false)).toBe(false);
+
+    // With scopedTopicPrefixes: exact topics & prefix claims required
+    expect(defaultTopicAllowed("thread:t1", alice, "hs256", false, scoped)).toBe(true);
+    expect(defaultTopicAllowed("thread:t2", alice, "hs256", false, scoped)).toBe(false);
+    expect(defaultTopicAllowed("thread:t1:extra", alice, "hs256", false, scoped)).toBe(false);
+    expect(defaultTopicAllowed("private:room-a", alice, "hs256", false, scoped)).toBe(true);
+    expect(defaultTopicAllowed("private:room-b", alice, "hs256", false, scoped)).toBe(false);
+    expect(defaultTopicAllowed("org:acme:events", alice, "hs256", false, scoped)).toBe(true);
+    expect(defaultTopicAllowed("org:other:events", alice, "hs256", false, scoped)).toBe(false);
+    expect(defaultTopicAllowed("org:acme", alice, "hs256", false, scoped)).toBe(false);
+    expect(defaultTopicAllowed("build:proj1:logs", alice, "hs256", false, scoped)).toBe(true);
+
+    // Empty string prefix in claims must never grant wildcard access
+    expect(defaultTopicAllowed("build:proj2:logs", alice, "hs256", false, scoped)).toBe(false);
+
+    // Signed-in user without claims is denied on scoped topics, but user:<id> and public topics still work
+    expect(defaultTopicAllowed("org:acme:events", bob, "hs256", false, scoped)).toBe(false);
+    expect(defaultTopicAllowed("private:room-a", bob, "hs256", false, scoped)).toBe(false);
+    expect(defaultTopicAllowed("user:u_bob", bob, "hs256", false, scoped)).toBe(true);
+    expect(defaultTopicAllowed("user:u_bob:notifications", bob, "hs256", false, scoped)).toBe(true);
+    expect(defaultTopicAllowed("user:u_alice", bob, "hs256", false, scoped)).toBe(false);
+    expect(defaultTopicAllowed("status:public", bob, "hs256", false, scoped)).toBe(true);
+
+    // Anonymous denied for scoped prefixes even in open mode
+    expect(defaultTopicAllowed("org:acme:events", null, "open", true, scoped)).toBe(false);
+    expect(defaultTopicAllowed("status:public", null, "open", true, scoped)).toBe(true);
+  });
+
+  test("WS subscribe, presence, and in-band auth refresh enforce scopedTopicPrefixes", async () => {
+    const secret = "scoped-secret";
+    const h = createHarness({
+      signingSecret: secret,
+      authMode: "hs256",
+      allowAnonymous: false,
+      scopedTopicPrefixes: ["org:", "thread:", "private:"],
+    });
+    const nowSec = Math.floor(h.getNow() / 1000);
+    const ws = h.connect({
+      id: "u_alice",
+      claims: { topics: ["thread:t1"], topicPrefixes: ["org:acme:"] },
+    }, (nowSec + 600) * 1000);
+    ws.clear();
+
+    // Allowed: exact topic claim, prefix claim, and user:<id>
+    await h.core.onMessage(ws, JSON.stringify({ type: "subscribe", topic: "thread:t1" }));
+    await h.core.onMessage(ws, JSON.stringify({ type: "subscribe", topic: "org:acme:updates" }));
+    await h.core.onMessage(ws, JSON.stringify({ type: "subscribe", topic: "user:u_alice:feed" }));
+    expect(ws.messages().filter((m) => m.type === "subscribed").map((m) => (m as { topic: string }).topic)).toEqual([
+      "thread:t1",
+      "org:acme:updates",
+      "user:u_alice:feed",
+    ]);
+
+    // Denied: unscoped claim mismatch
+    ws.clear();
+    await h.core.onMessage(ws, JSON.stringify({ type: "subscribe", topic: "thread:t2" }));
+    await h.core.onMessage(ws, JSON.stringify({ type: "subscribe", topic: "private:secret" }));
+    await h.core.onMessage(ws, JSON.stringify({ type: "presence", topic: "org:other:room", data: { online: true } }));
+    expect(ws.messages().map((m) => ({ type: m.type, code: (m as { code?: string }).code, topic: (m as { topic?: string }).topic }))).toEqual([
+      { type: "error", code: "forbidden", topic: "thread:t2" },
+      { type: "error", code: "forbidden", topic: "private:secret" },
+      { type: "error", code: "forbidden", topic: "org:other:room" },
+    ]);
+
+    // Refreshing token with narrower claims revokes lost scoped topics automatically
+    ws.clear();
+    const narrowerToken = await signHs256Jwt(
+      { sub: "u_alice", topics: ["thread:t1"], exp: nowSec + 1200 },
+      secret,
+    );
+    await h.core.onMessage(ws, JSON.stringify({ type: "auth", token: narrowerToken }));
+    expect(ws.messages()).toContainEqual({ type: "unsubscribed", topic: "org:acme:updates", reason: "unauthorized" });
+    expect(ws.messages().some((m) => m.type === "auth_ok")).toBe(true);
+    expect(ws.getAttachment()?.topics).toEqual(["thread:t1", "user:u_alice:feed"]);
+  });
+
+  test("ephemeral publish & publishBatch broadcast directly without SQLite writes or exec logs", async () => {
+    const baseSql = createSqliteBackend();
+    let execCount = 0;
+    const trackedSql: LiveSql = {
+      exec: <T extends Record<string, unknown>>(query: string, ...params: unknown[]) => {
+        execCount += 1;
+        return baseSql.exec<T>(query, ...params);
+      },
+      execBounded: baseSql.execBounded,
+      transactionSync: baseSql.transactionSync,
+    };
+
+    const h = createHarness({
+      sql: trackedSql,
+      unmetered: true,
+      limits: { maxStorageBytes: 64 },
+      getDatabaseSize: () => 10_000_000,
+    });
+    const ws = h.connect({ id: "u1" });
+    await h.core.onMessage(ws, JSON.stringify({ type: "subscribe", topic: "stream:run1" }));
+    await h.core.onMessage(ws, JSON.stringify({ type: "subscribe", topic: "stream:run2" }));
+    ws.clear();
+
+    // Reset SQL counter after setup
+    execCount = 0;
+    const eph = h.core.publish("stream:run1", "token.delta", { text: "hello" }, { ephemeral: true });
+    expect(eph).toEqual({ seq: 0, delivered: 1 });
+    expect(execCount).toBe(0);
+    expect(ws.messages()).toHaveLength(1);
+    expect(ws.messages()[0]).toMatchObject({
+      type: "event",
+      topic: "stream:run1",
+      seq: 0,
+      kind: "ephemeral",
+      event: "token.delta",
+      payload: { text: "hello" },
+    });
+
+    // All-ephemeral batch executes zero SQLite statements and delivers in exact order
+    ws.clear();
+    const batchEph = h.core.publishBatch([
+      { topic: "stream:run1", event: "token.delta", payload: { i: 1 }, ephemeral: true },
+      { topic: "stream:run2", event: "token.delta", payload: { i: 2 }, ephemeral: true },
+      { topic: "stream:run1", event: "token.done", payload: { ok: true }, ephemeral: true },
+    ]);
+    expect(execCount).toBe(0);
+    expect(batchEph).toEqual({
+      results: [
+        { seq: 0, delivered: 1 },
+        { seq: 0, delivered: 1 },
+        { seq: 0, delivered: 1 },
+      ],
+      delivered: 3,
+    });
+    expect(ws.messages().map((m) => (m as { event?: string; kind?: string }).event)).toEqual([
+      "token.delta",
+      "token.delta",
+      "token.done",
+    ]);
+    expect(baseSql.exec(`SELECT * FROM _live_events`)).toHaveLength(0);
+    expect(baseSql.exec(`SELECT * FROM _live_exec_logs`)).toHaveLength(0);
+
+    // Mixed ephemeral + durable batch persists ONLY durable items and preserves wire order
+    ws.clear();
+    const mixed = h.core.publishBatch([
+      { topic: "stream:run1", event: "chunk", payload: { n: 1 }, ephemeral: true },
+      { topic: "stream:run1", event: "message.saved", payload: { id: "m1" }, ephemeral: false },
+      { topic: "stream:run2", event: "chunk", payload: { n: 2 }, ephemeral: true },
+    ]);
+    expect(mixed.delivered).toBe(3);
+    expect(mixed.results[0]).toEqual({ seq: 0, delivered: 1 });
+    expect(mixed.results[1]!.seq).toBeGreaterThan(0);
+    expect(mixed.results[2]).toEqual({ seq: 0, delivered: 1 });
+    expect(ws.messages().map((m) => ({ kind: (m as { kind?: string }).kind, event: (m as { event?: string }).event }))).toEqual([
+      { kind: "ephemeral", event: "chunk" },
+      { kind: "delta", event: "message.saved" },
+      { kind: "ephemeral", event: "chunk" },
+    ]);
+    expect(baseSql.exec(`SELECT event FROM _live_events`)).toEqual([{ event: "message.saved" }]);
+
+    // Validation limits
+    expect(() => h.core.publishBatch([])).toThrow(/non-empty/);
+    expect(() =>
+      h.core.publishBatch(
+        Array.from({ length: 101 }, (_, i) => ({ topic: "stream:run1", event: "e", payload: i, ephemeral: true })),
+      ),
+    ).toThrow(/at most 100/);
   });
 });

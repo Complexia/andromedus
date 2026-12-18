@@ -103,7 +103,7 @@ export interface LiveAuthState {
 export interface LiveEventMessage<T = unknown> {
   seq: number;
   topic: string;
-  kind: "delta" | "invalidate";
+  kind: "delta" | "invalidate" | "ephemeral";
   event: string;
   payload: T;
   ts: number;
@@ -179,7 +179,7 @@ export type ServerLiveMessage =
       type: "event";
       topic: string;
       seq: number;
-      kind: "delta" | "invalidate";
+      kind: "delta" | "invalidate" | "ephemeral";
       event: string;
       payload: unknown;
       ts: number;
@@ -285,10 +285,39 @@ export interface LiveRoutingOptions {
 export interface PublishInput<T = unknown> {
   event: string;
   payload: T;
+  /** When true, broadcast directly without persisting to the replay ring or execution logs. */
+  ephemeral?: boolean;
+}
+
+export interface PublishOptions extends LiveRoutingOptions {
+  /** When true, broadcast directly without persisting to the replay ring or execution logs. */
+  ephemeral?: boolean;
 }
 
 export interface PublishResult {
   seq: number;
+  delivered: number;
+}
+
+export interface PublishBatchItem<T = unknown> {
+  topic: string;
+  event: string;
+  payload?: T;
+  /** When true, broadcast directly without persisting to the replay ring or execution logs. */
+  ephemeral?: boolean;
+  /** Optional per-item explicit hub override. */
+  hub?: string;
+  /** Optional per-item deterministic shard routing key. */
+  shardKey?: string;
+}
+
+export interface PublishBatchOptions extends LiveRoutingOptions {
+  /** Default ephemeral flag applied to items that omit `ephemeral`. */
+  ephemeral?: boolean;
+}
+
+export interface PublishBatchResult {
+  results: PublishResult[];
   delivered: number;
 }
 

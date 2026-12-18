@@ -21,13 +21,24 @@ export function isManagedProvider(value: unknown): value is ManagedProvider {
   return typeof value === "string" && managedProviders.some(method => method === value);
 }
 
+export interface LiveProjectJwks {
+  keys: JsonWebKey[];
+}
+
 export interface LiveProjectAuthConfig {
   managed?: { guest: boolean; email: boolean; google: boolean } & Partial<Record<ManagedProvider, boolean>>;
   mode: LiveAuthMode;
   jwksUrl?: string | null;
+  jwks?: LiveProjectJwks | null;
   issuer?: string | null;
   audience?: string | null;
   allowAnonymous: boolean;
+  /**
+   * Optional list of topic prefixes (e.g. `["org:", "thread:", "private:"]`) that require
+   * explicit JWT claim authorization (`claims.topics` exact match or `claims.topicPrefixes` prefix match).
+   * `user:<id>` and `user:<id>:*` remain automatically authorized for that signed-in user.
+   */
+  scopedTopicPrefixes?: string[];
 }
 
 export interface LiveProjectShardConfig {
@@ -59,6 +70,8 @@ export interface LiveProjectConfig {
   configVersion?: number;
   isAnonymous?: boolean;
   expiresAt?: string | null;
+  /** When true (static trusted project config only), disables metering, quotas, and rate limits. */
+  unmetered?: boolean;
 }
 
 export interface LiveUser {
@@ -87,6 +100,7 @@ export interface LiveHubRuntimeContext {
   configVersion?: number;
   isAnonymous?: boolean;
   expiresAt?: string | null;
+  unmetered?: boolean;
 }
 
 export interface LiveEnv {
@@ -171,7 +185,7 @@ export function codeToStatus(code: LiveErrorCode): number {
 export interface LiveEvent<T = unknown> {
   seq: number;
   topic: string;
-  kind: "delta" | "invalidate";
+  kind: "delta" | "invalidate" | "ephemeral";
   event: string;
   payload: T;
   ts: number;
@@ -210,7 +224,7 @@ export type ServerLiveMessage =
       type: "event";
       topic: string;
       seq: number;
-      kind: "delta" | "invalidate";
+      kind: "delta" | "invalidate" | "ephemeral";
       event: string;
       payload: unknown;
       ts: number;

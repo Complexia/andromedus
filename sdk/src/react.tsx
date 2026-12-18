@@ -774,7 +774,7 @@ export function useLiveQuery(
                 return;
               }
             }
-          } else if (msg.kind === "delta" && onEventRef.current) {
+          } else if ((msg.kind === "delta" || msg.kind === "ephemeral") && onEventRef.current) {
             let handled = false;
             queryClientRef.current.setQueryData(queryKeyRef.current, (prev: unknown) => {
               const next = onEventRef.current?.(prev, msg);

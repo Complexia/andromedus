@@ -2845,4 +2845,89 @@ export const createViaAction = action({
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("E2E: ephemeral publish and publishBatch deliver over real WebSocket without persisting to replay ring", async () => {
+    const dev = await startLocalDevServer({
+      port: 0,
+      project: "ephemeral-e2e",
+      dbPath: ":memory:",
+      tickIntervalMs: 0,
+      functionsDir: false,
+    });
+
+    try {
+      const server = createLiveServer({
+        url: dev.url,
+        project: dev.project,
+        secretKey: dev.credentials.secretKey,
+      });
+      const client = createLiveClient({
+        url: dev.url,
+        project: dev.project,
+        publishableKey: dev.credentials.publishableKey,
+        pingIntervalMs: 0,
+      });
+
+      const received: LiveEventMessage[] = [];
+      const unsub = client.subscribe("stream:chat", { onEvent: (ev) => received.push(ev) });
+      try {
+        await waitFor(() => client.getStatus() === "connected");
+        // Allow subscribe frame to reach server
+        await new Promise((r) => setTimeout(r, 40));
+
+        const eph = await server.publish(
+          "stream:chat",
+          { event: "token.delta", payload: { text: "Hello" } },
+          { ephemeral: true },
+        );
+        expect(eph).toEqual({ seq: 0, delivered: 1 });
+
+        const batch = await server.publishBatch([
+          { topic: "stream:chat", event: "token.delta", payload: { text: " world" }, ephemeral: true },
+          { topic: "stream:chat", event: "message.final", payload: { text: "Hello world" }, ephemeral: false },
+          { topic: "stream:chat", event: "typing.stop", payload: {}, ephemeral: true },
+        ]);
+        expect(batch.delivered).toBe(3);
+        expect(batch.results[0]).toEqual({ seq: 0, delivered: 1 });
+        expect(batch.results[1]!.seq).toBeGreaterThan(0);
+        expect(batch.results[2]).toEqual({ seq: 0, delivered: 1 });
+
+        await waitFor(() => received.length === 4);
+        expect(received.map((e) => ({ kind: e.kind, event: e.event, seqZero: e.seq === 0 }))).toEqual([
+          { kind: "ephemeral", event: "token.delta", seqZero: true },
+          { kind: "ephemeral", event: "token.delta", seqZero: true },
+          { kind: "delta", event: "message.final", seqZero: false },
+          { kind: "ephemeral", event: "typing.stop", seqZero: true },
+        ]);
+
+        // Reconnect with since: 0 on a fresh client -> ONLY the 1 durable event replays, NOT the 3 ephemeral ones!
+        const replayed: LiveEventMessage[] = [];
+        const client2 = createLiveClient({
+          url: dev.url,
+          project: dev.project,
+          publishableKey: dev.credentials.publishableKey,
+          pingIntervalMs: 0,
+        });
+        const unsub2 = client2.subscribe("stream:chat", {
+          since: 0,
+          onEvent: (ev) => replayed.push(ev),
+        });
+        try {
+          await waitFor(() => replayed.length === 1);
+          await new Promise((r) => setTimeout(r, 40));
+          expect(replayed).toHaveLength(1);
+          expect(replayed[0]!.kind).toBe("delta");
+          expect(replayed[0]!.event).toBe("message.final");
+        } finally {
+          unsub2();
+          client2.disconnect();
+        }
+      } finally {
+        unsub();
+        client.disconnect();
+      }
+    } finally {
+      await dev.close();
+    }
+  });
 });

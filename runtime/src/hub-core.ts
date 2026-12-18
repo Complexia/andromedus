@@ -93,6 +93,7 @@ export const MAX_KEY_LENGTH = 256;
 export const MAX_JOB_NAME_LENGTH = 96;
 export const MAX_QUEUE_NAME_LENGTH = 80;
 export const MAX_QUEUE_BATCH_SIZE = 100;
+export const MAX_PUBLISH_BATCH_ITEMS = 100;
 export const MAX_QUEUE_RETRIES = 50;
 export const MAX_QUEUE_RETRY_DELAY_SECONDS = 43_200;
 export const DEFAULT_QUEUE_BATCH_SIZE = 10;
@@ -679,10 +680,36 @@ export function nextCronTime(expression: string, afterMs = Date.now()): number {
 // Topic access control
 // ---------------------------------------------------------------------------
 
+function userClaimsGrantTopic(user: LiveUser, topic: string): boolean {
+  const claims = user.claims;
+  if (!claims || typeof claims !== "object") return false;
+  const topics = claims.topics;
+  if (Array.isArray(topics)) {
+    for (let i = 0; i < topics.length; i++) {
+      const entry = topics[i];
+      if (typeof entry === "string" && entry === topic) {
+        return true;
+      }
+    }
+  }
+  const topicPrefixes = claims.topicPrefixes;
+  if (Array.isArray(topicPrefixes)) {
+    for (let i = 0; i < topicPrefixes.length; i++) {
+      const prefix = topicPrefixes[i];
+      if (typeof prefix === "string" && prefix.length > 0 && topic.startsWith(prefix)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 /**
  * Built-in topic authorization rules:
  * - `user:<id>` or `user:<id>:*`: only that signed-in user.
- * - `private:*`, `auth:*`, `workflow:*`: any signed-in user.
+ * - Topics matching any prefix in `scopedTopicPrefixes` (when configured): only signed-in users
+ *   whose JWT claims explicitly grant the topic via `topics` (exact match) or `topicPrefixes` (prefix match).
+ * - `private:*`, `auth:*`, `workflow:*`: any signed-in user (unless matched by `scopedTopicPrefixes`).
  * - `__fn:*` (including `__fn:dirty:*`, `__fn:table:*`, `__fn:sub:*`, `__fn:reload`) and `__internal:*`:
  *   unauthenticated allowed only in `open` mode; otherwise requires signed-in user.
  * - Any other topic: public.
@@ -692,6 +719,7 @@ export function defaultTopicAllowed(
   user: LiveUser | null,
   authMode: LiveAuthMode = "open",
   allowAnonymous = true,
+  scopedTopicPrefixes?: readonly string[],
 ): boolean {
   if (authMode !== "open" && !allowAnonymous && !user) {
     return false;
@@ -701,6 +729,14 @@ export function defaultTopicAllowed(
     const colon = rest.indexOf(":");
     const ownerId = colon === -1 ? rest : rest.slice(0, colon);
     return Boolean(user && ownerId && user.id === ownerId);
+  }
+  if (scopedTopicPrefixes && scopedTopicPrefixes.length > 0) {
+    for (let i = 0; i < scopedTopicPrefixes.length; i++) {
+      const prefix = scopedTopicPrefixes[i];
+      if (typeof prefix === "string" && prefix.length > 0 && topic.startsWith(prefix)) {
+        return Boolean(user && userClaimsGrantTopic(user, topic));
+      }
+    }
   }
   if (topic.startsWith("private:") || topic.startsWith("auth:") || topic.startsWith("workflow:")) {
     return Boolean(user);
@@ -1595,7 +1631,8 @@ export class StandaloneLiveHubCore {
   }
 
   private consumeMonthlyEvents(count = 1): void {
-    // The account ledger replaces this per-hub write and hard event ceiling.
+    // Unmetered static tenants and account-ledger projects skip the legacy per-hub write and hard ceiling.
+    if (this.context.unmetered) return;
     if (this.context.account && this.context.account.mode !== "shadow") return;
     const delta = Math.max(1, Math.floor(count));
     const limit = this.effectiveMonthlyEventsLimit();
@@ -1651,6 +1688,7 @@ export class StandaloneLiveHubCore {
   }
 
   private assertDatabaseStorageBudget(incomingBytes = 0): void {
+    if (this.context.unmetered) return;
     const limit = this.context.limits.maxStorageBytes;
     const delta = Math.max(0, Math.floor(incomingBytes));
     if (!this.getDatabaseSize && limit < 512 * 1024) {
@@ -2528,6 +2566,7 @@ export class StandaloneLiveHubCore {
   // -------------------------------------------------------------------------
 
   canAcceptConnection(): boolean {
+    if (this.context.unmetered) return true;
     return this.sockets.list().length < this.context.limits.maxConnectionsPerProject;
   }
 
@@ -2786,6 +2825,7 @@ export class StandaloneLiveHubCore {
     let encoded: string | undefined;
     const authMode = this.context.authConfig.mode;
     const allowAnonymous = this.context.authConfig.allowAnonymous;
+    const scopedTopicPrefixes = this.context.authConfig.scopedTopicPrefixes;
     let delivered = 0;
     const presenceChangedTopics = new Set<string>();
     const sockets = this.sockets.list();
@@ -2794,7 +2834,7 @@ export class StandaloneLiveHubCore {
       const att = ws.getAttachment();
       if (!att || !att.topics.includes(topic)) continue;
       const { user } = this.effectiveSocketUser(att);
-      if (!defaultTopicAllowed(topic, user, authMode, allowAnonymous)) {
+      if (!defaultTopicAllowed(topic, user, authMode, allowAnonymous, scopedTopicPrefixes)) {
         att.topics = att.topics.filter((t) => t !== topic);
         if (Object.prototype.hasOwnProperty.call(att.presence, topic)) {
           const nextPresence = { ...att.presence };
@@ -2834,6 +2874,7 @@ export class StandaloneLiveHubCore {
   peersForTopic(topic: string): PresencePeer[] {
     const authMode = this.context.authConfig.mode;
     const allowAnonymous = this.context.authConfig.allowAnonymous;
+    const scopedTopicPrefixes = this.context.authConfig.scopedTopicPrefixes;
     const peers: PresencePeer[] = [];
     for (const ws of this.sockets.list()) {
       const att = ws.getAttachment();
@@ -2841,7 +2882,7 @@ export class StandaloneLiveHubCore {
       const entry = Object.prototype.hasOwnProperty.call(att.presence, topic) ? att.presence[topic] : undefined;
       if (!entry) continue;
       const { user } = this.effectiveSocketUser(att);
-      if (!defaultTopicAllowed(topic, user, authMode, allowAnonymous)) {
+      if (!defaultTopicAllowed(topic, user, authMode, allowAnonymous, scopedTopicPrefixes)) {
         continue;
       }
       peers.push({
@@ -2986,6 +3027,7 @@ export class StandaloneLiveHubCore {
     const msg = decoded.msg;
     const authMode = this.context.authConfig.mode;
     const allowAnonymous = this.context.authConfig.allowAnonymous;
+    const scopedTopicPrefixes = this.context.authConfig.scopedTopicPrefixes;
 
     if (msg.type === "ping") {
       this.send(ws, { type: "pong", ts: this.now() });
@@ -3026,7 +3068,7 @@ export class StandaloneLiveHubCore {
         const keptTopics: string[] = [];
 
         for (const topic of att.topics) {
-          if (defaultTopicAllowed(topic, att.user, authMode, allowAnonymous)) {
+          if (defaultTopicAllowed(topic, att.user, authMode, allowAnonymous, scopedTopicPrefixes)) {
             keptTopics.push(topic);
           } else {
             revokedTopics.push(topic);
@@ -3087,7 +3129,7 @@ export class StandaloneLiveHubCore {
       }
 
       const { user, expired } = this.effectiveSocketUser(att);
-      if (!defaultTopicAllowed(topic, user, authMode, allowAnonymous)) {
+      if (!defaultTopicAllowed(topic, user, authMode, allowAnonymous, scopedTopicPrefixes)) {
         this.send(ws, {
           type: "error",
           code: expired ? "unauthorized" : "forbidden",
@@ -3238,7 +3280,7 @@ export class StandaloneLiveHubCore {
       }
 
       const { user, expired } = this.effectiveSocketUser(att);
-      if (!defaultTopicAllowed(topic, user, authMode, allowAnonymous)) {
+      if (!defaultTopicAllowed(topic, user, authMode, allowAnonymous, scopedTopicPrefixes)) {
         if (att.topics.includes(topic) || Object.prototype.hasOwnProperty.call(att.presence, topic)) {
           const hadPresence = Object.prototype.hasOwnProperty.call(att.presence, topic);
           att.topics = att.topics.filter((t) => t !== topic);
@@ -3782,7 +3824,32 @@ export class StandaloneLiveHubCore {
   // Pub/Sub
   // -------------------------------------------------------------------------
 
-  publish(topic: string, event: string, payload: unknown): { seq: number; delivered: number } {
+  publish(
+    topic: string,
+    event: string,
+    payload: unknown,
+    opts?: { ephemeral?: boolean },
+  ): { seq: number; delivered: number } {
+    if (opts?.ephemeral === true) {
+      validateTopic(topic);
+      if (typeof event !== "string" || !event.trim()) {
+        throw new LiveError("invalid", "publish requires a non-empty event name.");
+      }
+      this.consumeMonthlyEvents(1);
+      serializeJsonPayload(payload ?? null, "payload", this.context.limits.maxPayloadBytes);
+      const cleanEvent = event.trim();
+      const ts = this.now();
+      const delivered = this.broadcastToTopic(topic, {
+        type: "event",
+        topic,
+        seq: 0,
+        kind: "ephemeral",
+        event: cleanEvent,
+        payload: payload ?? null,
+        ts,
+      });
+      return { seq: 0, delivered };
+    }
     const fallbackTarget = typeof topic === "string" ? topic : "publish";
     return this.runWithExecLog(
       "publish",
@@ -3812,6 +3879,77 @@ export class StandaloneLiveHubCore {
         detail: { topic, event: typeof event === "string" ? event.trim() : "", seq: res.seq, delivered: res.delivered },
       }),
     );
+  }
+
+  publishBatch(
+    items: ReadonlyArray<{ topic: string; event: string; payload?: unknown; ephemeral?: boolean }>,
+  ): { results: Array<{ seq: number; delivered: number }>; delivered: number } {
+    if (!Array.isArray(items) || items.length === 0) {
+      throw new LiveError("invalid", "publishBatch requires a non-empty items array.");
+    }
+    if (items.length > MAX_PUBLISH_BATCH_ITEMS) {
+      throw new LiveError("invalid", `publishBatch accepts at most ${MAX_PUBLISH_BATCH_ITEMS} items per request.`);
+    }
+
+    const prepared: Array<{ topic: string; event: string; payload: unknown; ephemeral: boolean }> = [];
+    let hasDurable = false;
+    for (let i = 0; i < items.length; i++) {
+      const raw = items[i];
+      if (!raw || typeof raw !== "object") {
+        throw new LiveError("invalid", `publishBatch item at index ${i} must be an object.`);
+      }
+      validateTopic(raw.topic);
+      if (typeof raw.event !== "string" || !raw.event.trim()) {
+        throw new LiveError("invalid", `publishBatch item at index ${i} requires a non-empty event name.`);
+      }
+      const payload = raw.payload ?? null;
+      serializeJsonPayload(payload, "payload", this.context.limits.maxPayloadBytes);
+      const ephemeral = raw.ephemeral === true;
+      if (!ephemeral) hasDurable = true;
+      prepared.push({ topic: raw.topic, event: raw.event.trim(), payload, ephemeral });
+    }
+
+    this.consumeMonthlyEvents(prepared.length);
+
+    const durableMeta = new Array<{ seq: number; ts: number } | undefined>(prepared.length);
+    if (hasDurable) {
+      this.assertDatabaseStorageBudget();
+      const writeDurable = () => {
+        for (let i = 0; i < prepared.length; i++) {
+          const item = prepared[i]!;
+          if (!item.ephemeral) {
+            durableMeta[i] = this.appendEvent(item.topic, "delta", item.event, item.payload);
+          }
+        }
+      };
+      if (this.sql.transactionSync) {
+        this.sql.transactionSync(writeDurable);
+      } else {
+        writeDurable();
+      }
+    }
+
+    const results: Array<{ seq: number; delivered: number }> = [];
+    let totalDelivered = 0;
+    for (let i = 0; i < prepared.length; i++) {
+      const item = prepared[i]!;
+      const meta = durableMeta[i];
+      const seq = item.ephemeral ? 0 : (meta?.seq ?? 0);
+      const ts = item.ephemeral ? this.now() : (meta?.ts ?? this.now());
+      const delivered = this.broadcastToTopic(item.topic, {
+        type: "event",
+        topic: item.topic,
+        seq,
+        kind: item.ephemeral ? "ephemeral" : "delta",
+        event: item.event,
+        payload: item.payload,
+        ts,
+      });
+      results.push({ seq, delivered });
+      totalDelivered += delivered;
+    }
+
+    return { results, delivered: totalDelivered };
   }
 
   invalidate(topics: string[]): { seqs: Record<string, number>; delivered: number } {
@@ -11050,15 +11188,32 @@ export class StandaloneLiveHubCore {
       a.managedSigningSecret !== b.managedSigningSecret ||
       a.isAnonymous !== b.isAnonymous ||
       a.expiresAt !== b.expiresAt ||
+      a.unmetered !== b.unmetered ||
       a.webhookUrl !== b.webhookUrl ||
       a.authConfig.mode !== b.authConfig.mode ||
       a.authConfig.allowAnonymous !== b.authConfig.allowAnonymous ||
+      a.authConfig.jwksUrl !== b.authConfig.jwksUrl ||
+      a.authConfig.issuer !== b.authConfig.issuer ||
+      a.authConfig.audience !== b.authConfig.audience ||
       a.limits.maxPayloadBytes !== b.limits.maxPayloadBytes ||
       a.limits.maxStorageBytes !== b.limits.maxStorageBytes ||
       a.limits.maxConnectionsPerProject !== b.limits.maxConnectionsPerProject ||
       a.limits.maxRingEventsPerTopic !== b.limits.maxRingEventsPerTopic
     ) {
       return false;
+    }
+    const ap = a.authConfig.scopedTopicPrefixes;
+    const bp = b.authConfig.scopedTopicPrefixes;
+    if (ap !== bp) {
+      if (!ap || !bp || ap.length !== bp.length) return false;
+      for (let i = 0; i < ap.length; i++) {
+        if (ap[i] !== bp[i]) return false;
+      }
+    }
+    if (a.authConfig.jwks !== b.authConfig.jwks) {
+      if (JSON.stringify(a.authConfig.jwks ?? null) !== JSON.stringify(b.authConfig.jwks ?? null)) {
+        return false;
+      }
     }
     const aa = a.account;
     const ba = b.account;
@@ -11491,8 +11646,23 @@ export class StandaloneLiveHubCore {
         return jsonResponse(this.getStats());
       }
       if (pathname === "/__live/publish" && request.method === "POST") {
-        const body = await this.readJsonBody<{ topic: string; event: string; payload?: unknown }>(request);
-        return jsonResponse(this.publish(body.topic, body.event, body.payload ?? null));
+        const body = await this.readJsonBody<{
+          topic: string;
+          event: string;
+          payload?: unknown;
+          ephemeral?: boolean;
+        }>(request);
+        return jsonResponse(
+          this.publish(body.topic, body.event, body.payload ?? null, {
+            ephemeral: body.ephemeral === true,
+          }),
+        );
+      }
+      if (pathname === "/__live/publish/batch" && request.method === "POST") {
+        const body = await this.readJsonBody<{
+          items: Array<{ topic: string; event: string; payload?: unknown; ephemeral?: boolean }>;
+        }>(request);
+        return jsonResponse(this.publishBatch(body.items));
       }
       if (pathname === "/__live/invalidate" && request.method === "POST") {
         const body = await this.readJsonBody<{ topics: string[] }>(request);

@@ -2183,9 +2183,11 @@ export class AndromedusClient {
       }
 
       case "event": {
-        const prev = this.topicSeq.get(msg.topic) ?? 0;
-        if (msg.seq <= prev) return;
-        this.topicSeq.set(msg.topic, msg.seq);
+        if (msg.kind !== "ephemeral") {
+          const prev = this.topicSeq.get(msg.topic) ?? 0;
+          if (msg.seq <= prev) return;
+          this.topicSeq.set(msg.topic, msg.seq);
+        }
         const liveEvent: LiveEventMessage = {
           seq: msg.seq,
           topic: msg.topic,

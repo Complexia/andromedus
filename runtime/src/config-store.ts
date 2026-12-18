@@ -102,7 +102,12 @@ export function invalidateProjectConfig(slug?: string): void {
   }
 }
 
-function normalizeProjectConfig(raw: Record<string, unknown>): LiveProjectConfig {
+const MAX_INLINE_JWKS_KEYS = 32;
+
+function normalizeProjectConfig(
+  raw: Record<string, unknown>,
+  opts?: { allowUnmetered?: boolean },
+): LiveProjectConfig {
   const id = typeof raw.id === "string" ? raw.id.trim() : "";
   const slug = typeof raw.slug === "string" ? raw.slug.trim().toLowerCase() : "";
   if (!id || !slug) {
@@ -112,7 +117,8 @@ function normalizeProjectConfig(raw: Record<string, unknown>): LiveProjectConfig
   const tier: LiveTier = isValidTier(raw.tier) ? raw.tier : "free";
   const status = raw.status === "suspended" ? "suspended" : "active";
   const isAnonymous = typeof raw.isAnonymous === "boolean" ? raw.isAnonymous : false;
-  const account = !isAnonymous && typeof raw.ownerId === "string" && raw.ownerId &&
+  const unmetered = opts?.allowUnmetered === true && raw.unmetered === true;
+  const account = !unmetered && !isAnonymous && typeof raw.ownerId === "string" && raw.ownerId &&
     (raw.usageMode === "shadow" || raw.usageMode === "enforce" || raw.usageMode === "prepaid")
     ? { owner: raw.ownerId, tier, periodStart: Number(raw.usagePeriodStart) || undefined, periodEnd: Number(raw.usagePeriodEnd) || undefined, revision: Number(raw.usageRevision) || 0, mode: raw.usageMode } as const
     : undefined;
@@ -155,6 +161,20 @@ function normalizeProjectConfig(raw: Record<string, unknown>): LiveProjectConfig
       ? rawAuth.mode
       : "open";
   const managed = rawAuth.managed as Record<string, unknown> | undefined;
+  const rawJwks =
+    rawAuth.jwks && typeof rawAuth.jwks === "object" && !Array.isArray(rawAuth.jwks)
+      ? (rawAuth.jwks as { keys?: unknown })
+      : null;
+  const jwksKeys = Array.isArray(rawJwks?.keys)
+    ? rawJwks.keys
+        .filter((k): k is JsonWebKey => Boolean(k && typeof k === "object" && !Array.isArray(k)))
+        .slice(0, MAX_INLINE_JWKS_KEYS)
+    : [];
+  const scopedTopicPrefixes = Array.isArray(rawAuth.scopedTopicPrefixes)
+    ? rawAuth.scopedTopicPrefixes
+        .filter((p): p is string => typeof p === "string" && p.trim().length > 0)
+        .map((p) => p.trim())
+    : [];
   const authConfig: LiveProjectAuthConfig = {
     ...(managed && { managed: {
       guest: managed.guest === true,
@@ -165,9 +185,11 @@ function normalizeProjectConfig(raw: Record<string, unknown>): LiveProjectConfig
     } }),
     mode,
     jwksUrl: typeof rawAuth.jwksUrl === "string" ? rawAuth.jwksUrl : null,
+    ...(jwksKeys.length > 0 ? { jwks: { keys: jwksKeys } } : {}),
     issuer: typeof rawAuth.issuer === "string" ? rawAuth.issuer : null,
     audience: typeof rawAuth.audience === "string" ? rawAuth.audience : null,
     allowAnonymous: typeof rawAuth.allowAnonymous === "boolean" ? rawAuth.allowAnonymous : mode === "open",
+    ...(scopedTopicPrefixes.length > 0 ? { scopedTopicPrefixes } : {}),
   };
 
   const rawShard =
@@ -214,6 +236,7 @@ function normalizeProjectConfig(raw: Record<string, unknown>): LiveProjectConfig
     configVersion: typeof raw.updatedAt === "string" ? Date.parse(raw.updatedAt) || undefined : undefined,
     isAnonymous: typeof raw.isAnonymous === "boolean" ? raw.isAnonymous : false,
     expiresAt: typeof raw.expiresAt === "string" && raw.expiresAt.trim() ? raw.expiresAt.trim() : null,
+    ...(unmetered && { unmetered: true }),
   };
 }
 
@@ -230,7 +253,7 @@ function lookupStaticProject(slug: string, rawJson: string | undefined): LivePro
     for (const item of parsed) {
       if (item && typeof item === "object" && typeof (item as { slug?: unknown }).slug === "string") {
         if ((item as { slug: string }).slug.trim().toLowerCase() === slug) {
-          return normalizeProjectConfig(item as Record<string, unknown>);
+          return normalizeProjectConfig(item as Record<string, unknown>, { allowUnmetered: true });
         }
       }
     }
@@ -241,7 +264,7 @@ function lookupStaticProject(slug: string, rawJson: string | undefined): LivePro
     const map = parsed as Record<string, unknown>;
     const direct = map[slug];
     if (direct && typeof direct === "object") {
-      return normalizeProjectConfig({ slug, ...(direct as Record<string, unknown>) });
+      return normalizeProjectConfig({ slug, ...(direct as Record<string, unknown>) }, { allowUnmetered: true });
     }
   }
   return null;
@@ -263,6 +286,7 @@ export function buildRuntimeContext(project: LiveProjectConfig, hub: string): Li
     configVersion: project.configVersion,
     isAnonymous: project.isAnonymous ?? false,
     expiresAt: project.expiresAt ?? null,
+    ...(project.unmetered && { unmetered: true }),
   };
 }
 

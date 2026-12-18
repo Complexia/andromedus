@@ -1468,4 +1468,80 @@ describe("AndromedusServer Phase 4 namespaces (schema history/fencing, search/ve
     expect(typeof flattenPaginatedPages).toBe("function");
     expect(createSearchQueryBuilder().search("title", "hello").searchQuery).toBe("hello");
   });
+
+  test("supports ephemeral publish and publishBatch with per-item and top-level options", async () => {
+    const { fetchImpl, calls } = createMockFetch((req) => {
+      if (req.url.includes("/publish/batch")) {
+        return jsonRes({
+          results: [
+            { seq: 0, delivered: 2 },
+            { seq: 9, delivered: 1 },
+          ],
+          delivered: 3,
+        });
+      }
+      return jsonRes({ seq: 0, delivered: 2 });
+    });
+
+    const server = createAndromedusServer({
+      url: "https://api.andromedus.dev",
+      project: "acme",
+      secretKey: "and_sec_ephemeral",
+      fetch: fetchImpl,
+    });
+
+    // ephemeral via opts
+    const res1 = await server.publish(
+      "stream:r1",
+      { event: "token.delta", payload: { chunk: "hi" } },
+      { ephemeral: true, shardKey: "r1" },
+    );
+    expect(res1).toEqual({ seq: 0, delivered: 2 });
+    expect(calls[0]!.url).toBe("https://api.andromedus.dev/v1/projects/acme/publish?shardKey=r1");
+    expect(calls[0]!.body).toEqual({
+      topic: "stream:r1",
+      event: "token.delta",
+      payload: { chunk: "hi" },
+      ephemeral: true,
+      shardKey: "r1",
+    });
+
+    // ephemeral via input
+    await server.publish("stream:r1", { event: "token.done", payload: null, ephemeral: true });
+    expect(calls[1]!.body).toEqual({
+      topic: "stream:r1",
+      event: "token.done",
+      payload: null,
+      ephemeral: true,
+    });
+
+    // empty publishBatch short-circuits without calling fetch
+    const emptyBatch = await server.publishBatch([]);
+    expect(emptyBatch).toEqual({ results: [], delivered: 0 });
+    expect(calls).toHaveLength(2);
+
+    // publishBatch sends normalized items + top-level defaults
+    const batch = await server.publishBatch(
+      [
+        { topic: "stream:r1", event: "token.delta", payload: { i: 1 }, ephemeral: true, shardKey: "r1" },
+        { topic: "thread:t1", event: "message.saved", payload: { id: "m1" }, ephemeral: false, hub: "shard-2" },
+      ],
+      { ephemeral: true },
+    );
+    expect(batch).toEqual({
+      results: [
+        { seq: 0, delivered: 2 },
+        { seq: 9, delivered: 1 },
+      ],
+      delivered: 3,
+    });
+    expect(calls[2]!.url).toBe("https://api.andromedus.dev/v1/projects/acme/publish/batch");
+    expect(calls[2]!.body).toEqual({
+      items: [
+        { topic: "stream:r1", event: "token.delta", payload: { i: 1 }, ephemeral: true, shardKey: "r1" },
+        { topic: "thread:t1", event: "message.saved", payload: { id: "m1" }, ephemeral: false, hub: "shard-2" },
+      ],
+      ephemeral: true,
+    });
+  });
 });

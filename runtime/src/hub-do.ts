@@ -250,8 +250,8 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
       deferObservability: true,
       onFile: op => { if (this.active) op === "read" ? this.fileReads++ : this.fileWrites++; },
       reserveFile: async bytes => {
-        const { account, projectId, hub } = this.core.getRuntimeContext();
-        if (!account || account.mode === "shadow") return () => {};
+        const { account, projectId, hub, unmetered } = this.core.getRuntimeContext();
+        if (!account || unmetered || account.mode === "shadow") return () => {};
         const id = crypto.randomUUID();
         await meter(this.env, account, { kind: "reserve", id, bytes }, projectId + ":" + hub);
         return () => { this.settled.push(id); this.filesDirty = true; };
@@ -445,8 +445,8 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
       return this.execute(request);
     const context = JSON.parse(raw) as LiveHubRuntimeContext;
     if (path === "/__live/obs/refresh-shadow" && request.method === "POST") {
-      const { account, projectId, hub } = context;
-      if (request.headers.get(INTERNAL_SECRET_AUTHED_HEADER) !== "1" || account?.mode !== "shadow" || context.isAnonymous)
+      const { account, projectId, hub, unmetered } = context;
+      if (request.headers.get(INTERNAL_SECRET_AUTHED_HEADER) !== "1" || unmetered || account?.mode !== "shadow" || context.isAnonymous)
         return new Response(null, { status: 403 });
       // Never charge inventory SQL to an overlapping application request.
       if (this.active) return new Response(null, { status: 409 });
@@ -469,8 +469,8 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
 
   private async measured<T>(context: LiveHubRuntimeContext, units: Counters, growth: number,
     run: () => Promise<T>, freeing = false): Promise<T> {
-    const { account, projectId, hub } = context;
-    if (!account) {
+    const { account, projectId, hub, unmetered } = context;
+    if (!account || unmetered) {
       try {
         return await run();
       } finally {
@@ -575,16 +575,19 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
       const context = this.core.getRuntimeContext();
       const scope = context.projectId + ":ws:" + encodeURIComponent(context.hub);
       const source = scope + ":" + attachment.connId;
-      if (context.account) {
+      const meterAccount = context.unmetered ? undefined : context.account;
+      if (meterAccount) {
         this.socketGeneration++;
-        await this.armSockets(context.account, scope, socketInterval);
+        await this.armSockets(meterAccount, scope, socketInterval);
+        await meter(this.env, meterAccount, { kind: "admit", connect: true }, source);
       }
-      await meter(this.env, context.account, { kind: "admit", connect: true }, source);
       try {
         this.core.assertSameAccess(context);
         this.ctx.acceptWebSocket(server);
       } catch (err) {
-        await meter(this.env, context.account, { kind: "report", units: {}, snapshot: { sockets: 0 } }, source);
+        if (meterAccount) {
+          await meter(this.env, meterAccount, { kind: "report", units: {}, snapshot: { sockets: 0 } }, source);
+        }
         throw err;
       }
       server.serializeAttachment(attachment);
@@ -636,7 +639,7 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
     socketAttachmentCache.delete(ws);
     socketHandleCache.delete(ws);
     const context = this.core.getRuntimeContext();
-    if (attachment && context.account) {
+    if (attachment && context.account && !context.unmetered) {
       const scope = attachment.projectId + ":ws:" + encodeURIComponent(context.hub);
       try {
         await meter(this.env, context.account, { kind: "report", units: {}, snapshot: { sockets: 0 } },

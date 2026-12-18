@@ -131,8 +131,10 @@ export async function verifyApiKey(
 }
 
 // ---------------------------------------------------------------------------
-// Universal Web Crypto JWT verification (RS256, ES256 via JWKS + HS256)
+// Universal Web Crypto JWT verification (RS256, ES256, EdDSA via JWKS + HS256)
 // ---------------------------------------------------------------------------
+
+type AsymmetricJwtAlg = "RS256" | "ES256" | "EdDSA";
 
 interface JwtHeader {
   alg?: unknown;
@@ -378,8 +380,10 @@ const JWKS_FETCH_TIMEOUT_MS = 5_000;
 const MAX_JWKS_BODY_BYTES = 128 * 1024;
 const MAX_JWKS_KEYS = 32;
 const MAX_JWKS_CACHE_ENTRIES = 1_000;
+const MAX_INLINE_JWKS_IMPORT_CACHE = 256;
 const jwksCache = new Map<string, CachedJwks>();
 const jwksFailureTimestamps = new Map<string, number>();
+const inlineJwksImportedKeys = new Map<string, CryptoKey>();
 
 function recordJwksFailure(url: string, nowMs: number): void {
   if (jwksFailureTimestamps.size >= MAX_JWKS_CACHE_ENTRIES && !jwksFailureTimestamps.has(url)) {
@@ -398,6 +402,7 @@ export function clearJwksCache(url?: string): void {
   } else {
     jwksCache.clear();
     jwksFailureTimestamps.clear();
+    inlineJwksImportedKeys.clear();
   }
 }
 
@@ -486,16 +491,17 @@ async function fetchJwks(
   return entry;
 }
 
-function jwkMatchesAlgorithm(jwk: unknown, alg: "RS256" | "ES256"): jwk is JwkEntry {
+function jwkMatchesAlgorithm(jwk: unknown, alg: AsymmetricJwtAlg): jwk is JwkEntry {
   if (!jwk || typeof jwk !== "object" || Array.isArray(jwk)) return false;
   const candidate = jwk as JwkEntry;
   if (candidate.use && candidate.use !== "sig") return false;
   if (candidate.alg && candidate.alg !== alg) return false;
   if (alg === "RS256") return candidate.kty === "RSA";
-  return candidate.kty === "EC" && candidate.crv === "P-256";
+  if (alg === "ES256") return candidate.kty === "EC" && candidate.crv === "P-256";
+  return candidate.kty === "OKP" && candidate.crv === "Ed25519";
 }
 
-function findMatchingJwks(keys: JwkEntry[], alg: "RS256" | "ES256", kid?: string): JwkEntry[] {
+function findMatchingJwks(keys: JwkEntry[], alg: AsymmetricJwtAlg, kid?: string): JwkEntry[] {
   const compatible = keys.filter((k) => jwkMatchesAlgorithm(k, alg));
   if (kid) {
     return compatible.filter((k) => k.kid === kid);
@@ -503,34 +509,87 @@ function findMatchingJwks(keys: JwkEntry[], alg: "RS256" | "ES256", kid?: string
   return compatible;
 }
 
+function getJwkCacheKey(jwk: JwkEntry, alg: AsymmetricJwtAlg): string {
+  return `${alg}:${jwk.kid ?? ""}:${jwk.kty ?? ""}:${jwk.crv ?? ""}:${jwk.n ?? ""}:${jwk.e ?? ""}:${jwk.x ?? ""}:${jwk.y ?? ""}`;
+}
+
+function getImportAlgorithm(alg: AsymmetricJwtAlg) {
+  if (alg === "RS256") return { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" } as const;
+  if (alg === "ES256") return { name: "ECDSA", namedCurve: "P-256" } as const;
+  return { name: "Ed25519" } as const;
+}
+
+function getVerifyAlgorithm(alg: AsymmetricJwtAlg) {
+  if (alg === "RS256") return { name: "RSASSA-PKCS1-v1_5" } as const;
+  if (alg === "ES256") return { name: "ECDSA", hash: "SHA-256" } as const;
+  return { name: "Ed25519" } as const;
+}
+
+function hasValidAsymmetricSignatureLength(alg: AsymmetricJwtAlg, signature: Uint8Array): boolean {
+  if ((alg === "ES256" || alg === "EdDSA") && signature.byteLength !== 64) {
+    return false;
+  }
+  return true;
+}
+
 async function importJwkForAlg(
-  cache: CachedJwks,
+  imported: Map<string, CryptoKey>,
   jwk: JwkEntry,
-  alg: "RS256" | "ES256",
+  alg: AsymmetricJwtAlg,
+  maxEntries?: number,
 ): Promise<CryptoKey> {
-  const cacheKey = `${alg}:${jwk.kid ?? ""}:${jwk.n ?? jwk.x ?? ""}`;
-  const cached = cache.imported.get(cacheKey);
+  const cacheKey = getJwkCacheKey(jwk, alg);
+  const cached = imported.get(cacheKey);
   if (cached) return cached;
 
-  const importAlg =
-    alg === "RS256"
-      ? ({ name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" } as const)
-      : ({ name: "ECDSA", namedCurve: "P-256" } as const);
-
-  const key = await crypto.subtle.importKey("jwk", jwk, importAlg, false, ["verify"]);
-  cache.imported.set(cacheKey, key);
+  const key = await crypto.subtle.importKey("jwk", jwk, getImportAlgorithm(alg), false, ["verify"]);
+  if (maxEntries !== undefined && imported.size >= maxEntries && !imported.has(cacheKey)) {
+    const oldestKey = imported.keys().next().value;
+    if (oldestKey !== undefined) {
+      imported.delete(oldestKey);
+    }
+  }
+  imported.set(cacheKey, key);
   return key;
+}
+
+async function verifyInlineJwksSignature(
+  signingInput: Uint8Array,
+  signature: Uint8Array,
+  alg: AsymmetricJwtAlg,
+  kid: string | undefined,
+  keys: readonly JsonWebKey[],
+): Promise<boolean> {
+  if (!hasValidAsymmetricSignatureLength(alg, signature)) {
+    return false;
+  }
+  const boundedKeys = keys.slice(0, MAX_JWKS_KEYS) as JwkEntry[];
+  const candidates = findMatchingJwks(boundedKeys, alg, kid);
+  if (candidates.length === 0) {
+    return false;
+  }
+  const verifyAlg = getVerifyAlgorithm(alg);
+  for (const jwk of candidates) {
+    try {
+      const cryptoKey = await importJwkForAlg(inlineJwksImportedKeys, jwk, alg, MAX_INLINE_JWKS_IMPORT_CACHE);
+      const ok = await crypto.subtle.verify(verifyAlg, cryptoKey, signature, signingInput);
+      if (ok) return true;
+    } catch {
+      // Try next candidate JWK
+    }
+  }
+  return false;
 }
 
 async function verifyJwksSignature(
   signingInput: Uint8Array,
   signature: Uint8Array,
-  alg: "RS256" | "ES256",
+  alg: AsymmetricJwtAlg,
   kid: string | undefined,
   jwksUrl: string,
   opts: { fetchImpl: typeof fetch; nowMs: number },
 ): Promise<boolean> {
-  if (alg === "ES256" && signature.byteLength !== 64) {
+  if (!hasValidAsymmetricSignatureLength(alg, signature)) {
     return false;
   }
 
@@ -547,15 +606,12 @@ async function verifyJwksSignature(
     return false;
   }
 
-  const verifyAlg =
-    alg === "RS256"
-      ? ({ name: "RSASSA-PKCS1-v1_5" } as const)
-      : ({ name: "ECDSA", hash: "SHA-256" } as const);
+  const verifyAlg = getVerifyAlgorithm(alg);
 
   const tryVerify = async (list: JwkEntry[], currentCache: CachedJwks): Promise<boolean> => {
     for (const jwk of list) {
       try {
-        const cryptoKey = await importJwkForAlg(currentCache, jwk, alg);
+        const cryptoKey = await importJwkForAlg(currentCache.imported, jwk, alg);
         const ok = await crypto.subtle.verify(verifyAlg, cryptoKey, signature, signingInput);
         if (ok) return true;
       } catch {
@@ -667,7 +723,7 @@ export interface VerifiedJwtResult {
   user: LiveUser;
   expiresAt: number | null;
   payload: Record<string, unknown>;
-  algorithm: "HS256" | "RS256" | "ES256";
+  algorithm: "HS256" | AsymmetricJwtAlg;
 }
 
 export async function verifyJwt(
@@ -701,7 +757,7 @@ export async function verifyJwt(
   }
 
   const alg = header.alg;
-  if (alg !== "HS256" && alg !== "RS256" && alg !== "ES256") {
+  if (alg !== "HS256" && alg !== "RS256" && alg !== "ES256" && alg !== "EdDSA") {
     throw new LiveError("unauthorized", `Unsupported JWT algorithm ${JSON.stringify(alg)}.`);
   }
 
@@ -709,7 +765,7 @@ export async function verifyJwt(
   if (mode === "hs256" && alg !== "HS256") {
     throw new LiveError("unauthorized", `Algorithm ${alg} is not allowed in hs256 mode.`);
   }
-  if (mode === "jwks" && alg !== "RS256" && alg !== "ES256") {
+  if (mode === "jwks" && alg !== "RS256" && alg !== "ES256" && alg !== "EdDSA") {
     throw new LiveError("unauthorized", `Algorithm ${alg} is not allowed in jwks mode.`);
   }
 
@@ -732,15 +788,20 @@ export async function verifyJwt(
     const expected = await computeHmacSha256(secret, signingInput);
     signatureValid = timingSafeEqual(expected, signatureBytes);
   } else {
-    const jwksUrl = config.authConfig.jwksUrl?.trim();
-    if (!jwksUrl) {
-      throw new LiveError("unauthorized", "JWKS URL is not configured for this project.");
-    }
     const kid = typeof header.kid === "string" && header.kid.length > 0 ? header.kid : undefined;
-    signatureValid = await verifyJwksSignature(signingInput, signatureBytes, alg, kid, jwksUrl, {
-      fetchImpl: opts?.fetchImpl ?? fetch,
-      nowMs: nowSec * 1000,
-    });
+    const inlineKeys = config.authConfig.jwks?.keys;
+    if (Array.isArray(inlineKeys) && inlineKeys.length > 0) {
+      signatureValid = await verifyInlineJwksSignature(signingInput, signatureBytes, alg, kid, inlineKeys);
+    } else {
+      const jwksUrl = config.authConfig.jwksUrl?.trim();
+      if (!jwksUrl) {
+        throw new LiveError("unauthorized", "JWKS URL or inline JWKS is not configured for this project.");
+      }
+      signatureValid = await verifyJwksSignature(signingInput, signatureBytes, alg, kid, jwksUrl, {
+        fetchImpl: opts?.fetchImpl ?? fetch,
+        nowMs: nowSec * 1000,
+      });
+    }
   }
 
   if (!signatureValid) {

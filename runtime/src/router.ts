@@ -9,7 +9,7 @@ import {
 } from "./auth";
 import { buildRuntimeContext, getCachedProjectConfig, getProjectConfig, invalidateProjectConfig } from "./config-store";
 import { hostingRequest, isHostedOrigin, refreshHostedShadow, revokeHosting } from "./hosting";
-import { validateQueueName, validateWorkflowId, type ExportedDeployment } from "./hub-core";
+import { MAX_PUBLISH_BATCH_ITEMS, validateQueueName, validateWorkflowId, type ExportedDeployment } from "./hub-core";
 import { TIER_REQUESTS_PER_MINUTE } from "./limits";
 import { functionsDisabled, previewsDisabled } from "./hosted-budgets";
 import {
@@ -904,6 +904,7 @@ function enforceProjectRateLimit(
   nowMs: number,
   corsHeaders: Headers,
 ): Response | null {
+  if (project.unmetered) return null;
   const rateCheck = checkProjectRateLimit(project, nowMs);
   if (!rateCheck.allowed) {
     return jsonWithCors(
@@ -2533,8 +2534,112 @@ export async function handleWorkerFetch(
         topic: body.topic,
         event: body.event,
         payload: body.payload ?? null,
+        ...(body.ephemeral === true ? { ephemeral: true } : {}),
       });
       return attachCorsToResponse(res, corsHeaders);
+    }
+
+    // POST /publish/batch
+    if (route.subpath === "/publish/batch" && request.method === "POST") {
+      const body = await readOptionalJsonObject(request, maxJsonBytes);
+      const rawItems = body.items;
+      if (!Array.isArray(rawItems) || rawItems.length === 0) {
+        throw new LiveError("invalid", "publish/batch requires a non-empty items array.");
+      }
+      if (rawItems.length > MAX_PUBLISH_BATCH_ITEMS) {
+        throw new LiveError(
+          "invalid",
+          `publish/batch accepts at most ${MAX_PUBLISH_BATCH_ITEMS} items per request.`,
+        );
+      }
+
+      const defaultEphemeral = body.ephemeral === true;
+      const defaultHub = typeof body.hub === "string" ? body.hub : url.searchParams.get("hub") ?? undefined;
+      const defaultShardKey =
+        typeof body.shardKey === "string" ? body.shardKey : url.searchParams.get("shardKey") ?? undefined;
+
+      type IndexedBatchItem = {
+        index: number;
+        item: { topic: string; event: string; payload: unknown; ephemeral?: boolean };
+      };
+      const byHub = new Map<string, IndexedBatchItem[]>();
+
+      for (let i = 0; i < rawItems.length; i++) {
+        const raw = rawItems[i];
+        if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+          throw new LiveError("invalid", `publish/batch item at index ${i} must be an object.`);
+        }
+        const rec = raw as Record<string, unknown>;
+        if (typeof rec.topic !== "string" || !rec.topic.trim()) {
+          throw new LiveError("invalid", `publish/batch item at index ${i} requires a non-empty topic.`);
+        }
+        if (typeof rec.event !== "string" || !rec.event.trim()) {
+          throw new LiveError("invalid", `publish/batch item at index ${i} requires a non-empty event name.`);
+        }
+        const itemHub = typeof rec.hub === "string" ? rec.hub : undefined;
+        const itemShardKey = typeof rec.shardKey === "string" ? rec.shardKey : undefined;
+        const hub = resolveHubName({
+          hub: itemHub ?? (itemShardKey ? undefined : defaultHub),
+          shardKey: itemShardKey ?? (itemHub ? undefined : defaultShardKey),
+          topic: rec.topic,
+          shardConfig: project.shardConfig,
+          maxShards: project.limits.maxShards,
+        });
+        const ephemeral = typeof rec.ephemeral === "boolean" ? rec.ephemeral : defaultEphemeral;
+        const list = byHub.get(hub) ?? [];
+        list.push({
+          index: i,
+          item: {
+            topic: rec.topic,
+            event: rec.event,
+            payload: rec.payload ?? null,
+            ...(ephemeral ? { ephemeral: true } : {}),
+          },
+        });
+        byHub.set(hub, list);
+      }
+
+      if (byHub.size === 1) {
+        const first = byHub.entries().next().value;
+        if (first) {
+          const [hub, entries] = first;
+          const res = await forwardRpc(env, project, hub, "POST", "/__live/publish/batch", {
+            items: entries.map((e) => e.item),
+          });
+          return attachCorsToResponse(res, corsHeaders);
+        }
+      }
+
+      const hubEntries = [...byHub.entries()];
+      const results = new Array<{ seq: number; delivered: number }>(rawItems.length);
+      let totalDelivered = 0;
+
+      for (let i = 0; i < hubEntries.length; i += FANOUT_BATCH_SIZE) {
+        const slice = hubEntries.slice(i, i + FANOUT_BATCH_SIZE);
+        const responses = await Promise.all(
+          slice.map(async ([hub, entries]) => ({
+            entries,
+            res: await forwardRpc(env, project, hub, "POST", "/__live/publish/batch", {
+              items: entries.map((e) => e.item),
+            }),
+          })),
+        );
+        for (const { entries, res } of responses) {
+          if (!res.ok) {
+            return attachCorsToResponse(res, corsHeaders);
+          }
+          const data = (await res.json()) as {
+            results: Array<{ seq: number; delivered: number }>;
+            delivered: number;
+          };
+          for (let j = 0; j < entries.length; j++) {
+            results[entries[j]!.index] = data.results[j]!;
+          }
+          totalDelivered += data.delivered;
+        }
+      }
+
+      return jsonWithCors({ results, delivered: totalDelivered }, 200, corsHeaders);
     }
 
     // POST /invalidate

@@ -1747,4 +1747,74 @@ describe("Track 5 hardening: AppError parity, WS RPC timeout, WS auth errors & s
 
     client.disconnect();
   });
+
+  test("delivers ephemeral events with seq: 0 without dropping or altering topicSeq replay cursor", async () => {
+    resetMocks();
+    const client = createAndromedusClient({
+      url: "https://api.andromedus.dev",
+      project: "acme",
+      WebSocket: MockWebSocket,
+      lifecycle: { subscribe: () => () => {} },
+      pingIntervalMs: 0,
+    });
+
+    const events: LiveEventMessage[] = [];
+    const unsub = client.subscribe("stream:1", { onEvent: (ev) => events.push(ev) });
+    await flushMicrotasks();
+
+    const ws = MockWebSocket.instances[0]!;
+    ws.simulateOpen();
+    ws.simulateServerMessage({ type: "subscribed", topic: "stream:1", seq: 0, peers: [] });
+
+    // Ephemeral events with seq: 0 before any durable event must be delivered
+    ws.simulateServerMessage({
+      type: "event",
+      topic: "stream:1",
+      seq: 0,
+      kind: "ephemeral",
+      event: "chunk",
+      payload: { n: 1 },
+      ts: 100,
+    });
+    ws.simulateServerMessage({
+      type: "event",
+      topic: "stream:1",
+      seq: 0,
+      kind: "ephemeral",
+      event: "chunk",
+      payload: { n: 2 },
+      ts: 101,
+    });
+    // Durable event advances topicSeq to 5
+    ws.simulateServerMessage({
+      type: "event",
+      topic: "stream:1",
+      seq: 5,
+      kind: "delta",
+      event: "saved",
+      payload: { ok: true },
+      ts: 102,
+    });
+    // Subsequent ephemeral event (seq: 0 < 5) must STILL be delivered and keep topicSeq === 5
+    ws.simulateServerMessage({
+      type: "event",
+      topic: "stream:1",
+      seq: 0,
+      kind: "ephemeral",
+      event: "chunk",
+      payload: { n: 3 },
+      ts: 103,
+    });
+
+    expect(events.map((e) => ({ kind: e.kind, seq: e.seq, event: e.event, payload: e.payload }))).toEqual([
+      { kind: "ephemeral", seq: 0, event: "chunk", payload: { n: 1 } },
+      { kind: "ephemeral", seq: 0, event: "chunk", payload: { n: 2 } },
+      { kind: "delta", seq: 5, event: "saved", payload: { ok: true } },
+      { kind: "ephemeral", seq: 0, event: "chunk", payload: { n: 3 } },
+    ]);
+    expect(client.getTopicSeq("stream:1")).toBe(5);
+
+    unsub();
+    client.disconnect();
+  });
 });

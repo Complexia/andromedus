@@ -1598,7 +1598,13 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
     });
   };
 
-  const publishToHub = (hub: string, topic: string, event: string, payload: unknown): PublishResult => {
+  const publishToHub = (
+    hub: string,
+    topic: string,
+    event: string,
+    payload: unknown,
+    opts?: { ephemeral?: boolean },
+  ): PublishResult => {
     validateTopic(topic);
     if (typeof event !== "string" || !event.trim()) {
       throw new DurangoLiveError("invalid", "publish requires a non-empty event name.");
@@ -1606,6 +1612,18 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
     const cleanEvent = event.trim();
     const ts = Date.now();
     const serialized = serializePayload(payload ?? null, "payload", limits.maxPayloadBytes);
+    if (opts?.ephemeral === true) {
+      const delivered = broadcastToTopic(hub, topic, {
+        type: "event",
+        topic,
+        seq: 0,
+        kind: "ephemeral",
+        event: cleanEvent,
+        payload: payload ?? null,
+        ts,
+      });
+      return { seq: 0, delivered };
+    }
     const seq = storage.appendEvent(hub, topic, "delta", cleanEvent, serialized, ts, limits.maxRingEventsPerTopic);
     const delivered = broadcastToTopic(hub, topic, {
       type: "event",
@@ -4781,8 +4799,46 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
       // POST /publish
       if (route.subpath === "/publish") {
         const hub = resolveFromBody(body);
-        const result = publishToHub(hub, body.topic as string, body.event as string, body.payload ?? null);
+        const result = publishToHub(hub, body.topic as string, body.event as string, body.payload ?? null, {
+          ephemeral: body.ephemeral === true,
+        });
         sendJson(res, 200, result, cors);
+        return;
+      }
+
+      // POST /publish/batch
+      if (route.subpath === "/publish/batch") {
+        const rawItems = body.items;
+        if (!Array.isArray(rawItems) || rawItems.length === 0) {
+          throw new DurangoLiveError("invalid", "publish/batch requires a non-empty items array.");
+        }
+        if (rawItems.length > 100) {
+          throw new DurangoLiveError("invalid", "publish/batch accepts at most 100 items per request.");
+        }
+        const defaultEphemeral = body.ephemeral === true;
+        const defaultHub = typeof body.hub === "string" ? body.hub : url.searchParams.get("hub");
+        const defaultShardKey = typeof body.shardKey === "string" ? body.shardKey : url.searchParams.get("shardKey");
+        const results: PublishResult[] = [];
+        let delivered = 0;
+        for (let i = 0; i < rawItems.length; i++) {
+          const item = rawItems[i];
+          if (!item || typeof item !== "object" || Array.isArray(item)) {
+            throw new DurangoLiveError("invalid", `publish/batch item at index ${i} must be an object.`);
+          }
+          const rec = item as Record<string, unknown>;
+          const itemHub = typeof rec.hub === "string" ? rec.hub : undefined;
+          const itemShardKey = typeof rec.shardKey === "string" ? rec.shardKey : undefined;
+          const hub = resolveHubName({
+            hub: itemHub ?? (itemShardKey ? null : defaultHub),
+            shardKey: itemShardKey ?? (itemHub ? null : defaultShardKey),
+            maxShards: limits.maxShards,
+          });
+          const ephemeral = typeof rec.ephemeral === "boolean" ? rec.ephemeral : defaultEphemeral;
+          const pub = publishToHub(hub, rec.topic as string, rec.event as string, rec.payload ?? null, { ephemeral });
+          results.push(pub);
+          delivered += pub.delivered;
+        }
+        sendJson(res, 200, { results, delivered }, cors);
         return;
       }
 

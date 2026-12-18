@@ -4235,3 +4235,202 @@ test("callbacks issued before hub binding keep the original workflow ID route", 
   expect((await post(id + "/dispatch-external", { stepName, url: "https://compute.example.com/render" })).status).toBe(200);
   expect((await post(id + "/callback/render", { ok: true, hub: "global" }, legacy)).status).toBe(200);
 });
+
+describe("Phase 1 primitives: unmetered static tenants, inline JWKS, scoped topic claims, ephemeral & batch publish", () => {
+  test("only static project JSON honors unmetered=true; remote control plane cannot self-grant unmetered", async () => {
+    invalidateProjectConfig();
+    resetProjectRateLimits();
+    const rawProject = {
+      id: "proj_unmetered_check",
+      slug: "trusted-static",
+      status: "active",
+      tier: "free",
+      ownerId: "owner_1",
+      usageMode: "enforce",
+      unmetered: true,
+      allowedOrigins: ["*"],
+      authConfig: {
+        mode: "jwks",
+        jwks: { keys: [{ kty: "OKP", crv: "Ed25519", x: "test", kid: "k1" }] },
+        scopedTopicPrefixes: ["org:", "thread:"],
+        allowAnonymous: false,
+      },
+      signingSecret: "sec",
+      shardConfig: { strategy: "auto", shardCount: 4 },
+      apiKeys: [{ id: "k_srv", role: "server", keyHash: await sha256Hex("sec_unmetered") }],
+    };
+
+    const staticCfg = await getProjectConfig("trusted-static", {
+      DURANGO_LIVE_STATIC_PROJECTS_JSON: JSON.stringify([rawProject]),
+    });
+    expect(staticCfg).not.toBeNull();
+    expect(staticCfg!.unmetered).toBe(true);
+    expect(staticCfg!.account).toBeUndefined();
+    expect(staticCfg!.authConfig.jwks?.keys).toHaveLength(1);
+    expect(staticCfg!.authConfig.scopedTopicPrefixes).toEqual(["org:", "thread:"]);
+
+    const rtCtx = buildRuntimeContext(staticCfg!, "global");
+    expect(rtCtx.unmetered).toBe(true);
+    expect(rtCtx.account).toBeUndefined();
+    expect(rtCtx.authConfig.scopedTopicPrefixes).toEqual(["org:", "thread:"]);
+
+    // Remote control plane returning unmetered: true MUST NOT grant unmetered
+    invalidateProjectConfig();
+    const remoteCfg = await getProjectConfig(
+      "remote-untrusted",
+      { DURANGO_CONTROL_PLANE_URL: "https://cp.example.com", DURANGO_LIVE_CONTROL_SECRET: "cp_sec" },
+      {
+        fetchImpl: (async () =>
+          Response.json({
+            project: { ...rawProject, id: "proj_remote_1", slug: "remote-untrusted" },
+          })) as unknown as typeof fetch,
+      },
+    );
+    expect(remoteCfg).not.toBeNull();
+    expect(remoteCfg!.unmetered).toBeUndefined();
+    expect(remoteCfg!.account?.owner).toBe("owner_1");
+  });
+
+  test("unmetered static project bypasses router rate limits, verifies inline EdDSA JWKS with zero HTTP fetches, and fans out POST /publish/batch", async () => {
+    invalidateProjectConfig();
+    resetProjectRateLimits();
+
+    const edPair = (await crypto.subtle.generateKey({ name: "Ed25519" }, true, ["sign", "verify"])) as CryptoKeyPair;
+    const edJwk = { ...(await crypto.subtle.exportKey("jwk", edPair.publicKey)), kid: "ed-static-1", use: "sig", alg: "EdDSA" };
+
+    const nowMs = 1_750_000_000_000;
+    const nowSec = Math.floor(nowMs / 1000);
+    const mockNs = createMockLiveHubNamespace({ now: () => nowMs });
+    const serverKey = "and_sec_phase1_static";
+    const pubKey = "and_pk_phase1_static";
+
+    const staticProject = {
+      id: "proj_p1_static",
+      slug: "p1-static",
+      status: "active",
+      tier: "free",
+      unmetered: true,
+      limits: resolveProjectLimits("free", { maxShards: 4, monthlyEvents: 2, maxConnectionsPerProject: 1 }),
+      allowedOrigins: ["*"],
+      authConfig: {
+        mode: "jwks",
+        jwks: { keys: [edJwk] },
+        scopedTopicPrefixes: ["thread:", "org:"],
+        allowAnonymous: false,
+      },
+      signingSecret: "",
+      shardConfig: { strategy: "auto", shardCount: 4 },
+      apiKeys: [
+        { id: "k_srv", role: "server", keyHash: await sha256Hex(serverKey) },
+        { id: "k_pk", role: "publishable", keyHash: await sha256Hex(pubKey) },
+      ],
+    };
+
+    const env: LiveEnv = {
+      LIVE_HUB: mockNs.namespace,
+      LIVE_DOMAIN: "api.andromedus.dev",
+      DURANGO_LIVE_STATIC_PROJECTS_JSON: JSON.stringify([staticProject]),
+    };
+
+    let fetchCalls = 0;
+    const forbiddenFetch = (async () => {
+      fetchCalls += 1;
+      throw new Error("Unexpected outbound fetch");
+    }) as unknown as typeof fetch;
+
+    // 1. Unmetered bypasses free-tier 1,200/min router rate limit AND monthlyEvents=2 cap
+    for (let i = 0; i < 1_205; i++) {
+      const res = await handleWorkerFetch(
+        new Request("https://api.andromedus.dev/v1/projects/p1-static/publish", {
+          method: "POST",
+          headers: { authorization: `Bearer ${serverKey}`, "content-type": "application/json" },
+          body: JSON.stringify({ topic: "thread:t1", event: "token", payload: { i }, ephemeral: true }),
+        }),
+        env,
+        { now: () => nowMs, fetchImpl: forbiddenFetch },
+      );
+      expect(res.status).toBe(200);
+      if (i === 0 || i === 1_204) {
+        expect(await res.json()).toEqual({ seq: 0, delivered: 0 });
+      }
+    }
+
+    // 2. Verify inline EdDSA JWT on WS upgrade with zero outbound fetches
+    const enc = new TextEncoder();
+    const headerB64 = Buffer.from(JSON.stringify({ alg: "EdDSA", typ: "JWT", kid: "ed-static-1" })).toString("base64url");
+    const payloadB64 = Buffer.from(
+      JSON.stringify({ sub: "u_ed1", topics: ["thread:t1"], exp: nowSec + 600 }),
+    ).toString("base64url");
+    const sig = new Uint8Array(await crypto.subtle.sign({ name: "Ed25519" }, edPair.privateKey, enc.encode(`${headerB64}.${payloadB64}`)));
+    const edJwt = `${headerB64}.${payloadB64}.${Buffer.from(sig).toString("base64url")}`;
+
+    const wsUpgrade = await handleWorkerFetch(
+      new Request(
+        `https://api.andromedus.dev/v1/projects/p1-static/ws?publishableKey=${encodeURIComponent(pubKey)}&token=${encodeURIComponent(edJwt)}&hub=shard-0`,
+        { headers: { upgrade: "websocket" } },
+      ),
+      env,
+      { now: () => nowMs, fetchImpl: forbiddenFetch },
+    );
+    expect(wsUpgrade.status).toBe(200);
+    const wsUpgradeBody = (await wsUpgrade.json()) as { hello: { type: string; user: { id: string } } };
+    expect(wsUpgradeBody.hello.type).toBe("hello");
+    expect(wsUpgradeBody.hello.user.id).toBe("u_ed1");
+    expect(fetchCalls).toBe(0);
+
+    // Second WS upgrade bypasses maxConnectionsPerProject=1 because unmetered=true
+    const wsUpgrade2 = await handleWorkerFetch(
+      new Request(
+        `https://api.andromedus.dev/v1/projects/p1-static/ws?publishableKey=${encodeURIComponent(pubKey)}&token=${encodeURIComponent(edJwt)}&hub=shard-0`,
+        { headers: { upgrade: "websocket" } },
+      ),
+      env,
+      { now: () => nowMs, fetchImpl: forbiddenFetch },
+    );
+    expect(wsUpgrade2.status).toBe(200);
+    expect(fetchCalls).toBe(0);
+
+    // 3. POST /publish/batch fans out across explicit hubs & shardKeys, preserves order, supports ephemeral + durable
+    const batchRes = await handleWorkerFetch(
+      new Request("https://api.andromedus.dev/v1/projects/p1-static/publish/batch", {
+        method: "POST",
+        headers: { authorization: `Bearer ${serverKey}`, "content-type": "application/json" },
+        body: JSON.stringify({
+          items: [
+            { topic: "thread:a", event: "delta", payload: { idx: 0 }, ephemeral: true, hub: "shard-0" },
+            { topic: "thread:b", event: "saved", payload: { idx: 1 }, ephemeral: false, hub: "shard-1" },
+            { topic: "thread:c", event: "delta", payload: { idx: 2 }, ephemeral: true, shardKey: "org_42" },
+            { topic: "thread:d", event: "saved", payload: { idx: 3 }, hub: "shard-0" },
+          ],
+        }),
+      }),
+      env,
+      { now: () => nowMs, fetchImpl: forbiddenFetch },
+    );
+    expect(batchRes.status).toBe(200);
+    const batchJson = (await batchRes.json()) as {
+      results: Array<{ seq: number; delivered: number }>;
+      delivered: number;
+    };
+    expect(batchJson.results).toHaveLength(4);
+    expect(batchJson.results[0]!.seq).toBe(0);
+    expect(batchJson.results[1]!.seq).toBeGreaterThan(0);
+    expect(batchJson.results[2]!.seq).toBe(0);
+    expect(batchJson.results[3]!.seq).toBeGreaterThan(0);
+    expect(batchJson.delivered).toBe(0);
+
+    // Rejects > 100 items
+    const tooMany = await handleWorkerFetch(
+      new Request("https://api.andromedus.dev/v1/projects/p1-static/publish/batch", {
+        method: "POST",
+        headers: { authorization: `Bearer ${serverKey}`, "content-type": "application/json" },
+        body: JSON.stringify({
+          items: Array.from({ length: 101 }, (_, i) => ({ topic: `t:${i}`, event: "e", ephemeral: true })),
+        }),
+      }),
+      env,
+      { now: () => nowMs, fetchImpl: forbiddenFetch },
+    );
+    expect(tooMany.status).toBe(400);
+  });
+});

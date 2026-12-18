@@ -34,7 +34,11 @@ import {
   type MultipartPartResult,
   type MultipartUploadInit,
   type ProjectHubStats,
+  type PublishBatchItem,
+  type PublishBatchOptions,
+  type PublishBatchResult,
   type PublishInput,
+  type PublishOptions,
   type PublishResult,
   type QueueBatchItem,
   type QueueSendBatchOptions,
@@ -1324,7 +1328,7 @@ export class AndromedusServer {
   publish<T = unknown>(
     topic: string,
     input: PublishInput<T>,
-    opts?: LiveRoutingOptions,
+    opts?: PublishOptions,
   ): Promise<PublishResult> {
     if (!topic) {
       throw new AndromedusError("invalid", "publish requires a non-empty topic.");
@@ -1332,10 +1336,51 @@ export class AndromedusServer {
     if (!input?.event || !input.event.trim()) {
       throw new AndromedusError("invalid", "publish requires a non-empty event name.");
     }
+    const ephemeral = opts?.ephemeral ?? input.ephemeral;
     return this.request<PublishResult>(
       "POST",
       "/publish",
-      { topic, event: input.event.trim(), payload: input.payload ?? null },
+      {
+        topic,
+        event: input.event.trim(),
+        payload: input.payload ?? null,
+        ...(ephemeral !== undefined ? { ephemeral: Boolean(ephemeral) } : {}),
+      },
+      opts,
+    );
+  }
+
+  async publishBatch<T = unknown>(
+    items: ReadonlyArray<PublishBatchItem<T>>,
+    opts?: PublishBatchOptions,
+  ): Promise<PublishBatchResult> {
+    if (!Array.isArray(items) || items.length === 0) {
+      return { results: [], delivered: 0 };
+    }
+    const normalized = items.map((item, idx) => {
+      if (!item?.topic || typeof item.topic !== "string" || !item.topic.trim()) {
+        throw new AndromedusError("invalid", `publishBatch item at index ${idx} requires a non-empty topic.`);
+      }
+      if (!item.event || typeof item.event !== "string" || !item.event.trim()) {
+        throw new AndromedusError("invalid", `publishBatch item at index ${idx} requires a non-empty event name.`);
+      }
+      const entry: Record<string, unknown> = {
+        topic: item.topic,
+        event: item.event.trim(),
+        payload: item.payload ?? null,
+      };
+      if (item.ephemeral !== undefined) entry.ephemeral = Boolean(item.ephemeral);
+      if (item.hub !== undefined) entry.hub = item.hub;
+      if (item.shardKey !== undefined) entry.shardKey = item.shardKey;
+      return entry;
+    });
+    return this.request<PublishBatchResult>(
+      "POST",
+      "/publish/batch",
+      {
+        items: normalized,
+        ...(opts?.ephemeral !== undefined ? { ephemeral: Boolean(opts.ephemeral) } : {}),
+      },
       opts,
     );
   }
@@ -2052,7 +2097,11 @@ export type {
   MultipartPartResult,
   MultipartUploadInit,
   ProjectHubStats,
+  PublishBatchItem,
+  PublishBatchOptions,
+  PublishBatchResult,
   PublishInput,
+  PublishOptions,
   PublishResult,
   QueueBatchItem,
   QueueSendBatchOptions,

@@ -23,7 +23,7 @@ const encoder = new TextEncoder();
 
 async function signAsymmetricJwt(
   privateKey: CryptoKey,
-  alg: "RS256" | "ES256",
+  alg: "RS256" | "ES256" | "EdDSA",
   kid: string,
   payload: Record<string, unknown>,
 ): Promise<string> {
@@ -33,7 +33,9 @@ async function signAsymmetricJwt(
   const signParams =
     alg === "RS256"
       ? ({ name: "RSASSA-PKCS1-v1_5" } as const)
-      : ({ name: "ECDSA", hash: "SHA-256" } as const);
+      : alg === "ES256"
+        ? ({ name: "ECDSA", hash: "SHA-256" } as const)
+        : ({ name: "Ed25519" } as const);
   const sig = await crypto.subtle.sign(signParams, privateKey, encoder.encode(signingInput));
   return `${signingInput}.${base64UrlEncodeBytes(new Uint8Array(sig))}`;
 }
@@ -523,4 +525,134 @@ test("managed accounts require the project, issuer, short expiry and enabled pro
     await expect(verifyJwt(await signHs256Jwt({ ...claims, ...change }, managedSigningSecret), config, { nowSec: 1001 })).rejects.toThrow();
   }
   await expect(verifyJwt(token, { ...config, managedSigningSecret: crypto.randomUUID() }, { nowSec: 1001 })).rejects.toThrow();
+});
+
+describe("Inline static JWKS & EdDSA (Ed25519) verification", () => {
+  const nowSec = 1_750_000_000;
+
+  test("verifies RS256, ES256, and EdDSA locally against inline jwks with zero outbound fetches", async () => {
+    const rsaPair = (await crypto.subtle.generateKey(
+      {
+        name: "RSASSA-PKCS1-v1_5",
+        modulusLength: 2048,
+        publicExponent: new Uint8Array([1, 0, 1]),
+        hash: "SHA-256",
+      },
+      true,
+      ["sign", "verify"],
+    )) as CryptoKeyPair;
+    const ecPair = (await crypto.subtle.generateKey(
+      { name: "ECDSA", namedCurve: "P-256" },
+      true,
+      ["sign", "verify"],
+    )) as CryptoKeyPair;
+    const edPair = (await crypto.subtle.generateKey(
+      { name: "Ed25519" },
+      true,
+      ["sign", "verify"],
+    )) as CryptoKeyPair;
+
+    const rsaJwk = { ...((await crypto.subtle.exportKey("jwk", rsaPair.publicKey)) as JsonWebKey), kid: "rsa-1", use: "sig", alg: "RS256" };
+    const ecJwk = { ...((await crypto.subtle.exportKey("jwk", ecPair.publicKey)) as JsonWebKey), kid: "ec-1", use: "sig", alg: "ES256" };
+    const edJwk = { ...((await crypto.subtle.exportKey("jwk", edPair.publicKey)) as JsonWebKey), kid: "ed-1", use: "sig", alg: "EdDSA" };
+
+    let fetchCalls = 0;
+    const forbiddenFetch = (async () => {
+      fetchCalls += 1;
+      throw new Error("Inline JWKS must never trigger outbound HTTP fetches");
+    }) as unknown as typeof fetch;
+
+    // Even with a localhost jwksUrl present, inline jwks takes precedence with zero HTTP or SSRF errors.
+    const authConfig: LiveProjectAuthConfig = {
+      mode: "jwks",
+      jwksUrl: "http://127.0.0.1:9999/.well-known/jwks.json",
+      jwks: { keys: [rsaJwk, ecJwk, edJwk] },
+      issuer: "https://auth.example.org",
+      audience: "realtime",
+      allowAnonymous: false,
+    };
+
+    const rsToken = await signAsymmetricJwt(rsaPair.privateKey, "RS256", "rsa-1", {
+      sub: "u_rsa",
+      iss: "https://auth.example.org",
+      aud: "realtime",
+      exp: nowSec + 300,
+    });
+    const esToken = await signAsymmetricJwt(ecPair.privateKey, "ES256", "ec-1", {
+      sub: "u_ec",
+      iss: "https://auth.example.org",
+      aud: "realtime",
+      exp: nowSec + 300,
+    });
+    const edToken = await signAsymmetricJwt(edPair.privateKey, "EdDSA", "ed-1", {
+      sub: "u_ed",
+      iss: "https://auth.example.org",
+      aud: "realtime",
+      topics: ["thread:t1"],
+      exp: nowSec + 300,
+    });
+
+    const vRs = await verifyJwt(rsToken, { authConfig, signingSecret: "" }, { nowSec, fetchImpl: forbiddenFetch });
+    const vEs = await verifyJwt(esToken, { authConfig, signingSecret: "" }, { nowSec, fetchImpl: forbiddenFetch });
+    const vEd = await verifyJwt(edToken, { authConfig, signingSecret: "" }, { nowSec, fetchImpl: forbiddenFetch });
+
+    expect(vRs.algorithm).toBe("RS256");
+    expect(vRs.user.id).toBe("u_rsa");
+    expect(vEs.algorithm).toBe("ES256");
+    expect(vEs.user.id).toBe("u_ec");
+    expect(vEd.algorithm).toBe("EdDSA");
+    expect(vEd.user.id).toBe("u_ed");
+    expect(vEd.user.claims?.topics).toEqual(["thread:t1"]);
+    expect(fetchCalls).toBe(0);
+
+    // Unknown kid or wrong key fails without any outbound fetch
+    const otherEd = (await crypto.subtle.generateKey({ name: "Ed25519" }, true, ["sign", "verify"])) as CryptoKeyPair;
+    const unknownKidToken = await signAsymmetricJwt(edPair.privateKey, "EdDSA", "missing-kid", {
+      sub: "u_ed",
+      iss: "https://auth.example.org",
+      aud: "realtime",
+      exp: nowSec + 300,
+    });
+    const wrongSigToken = await signAsymmetricJwt(otherEd.privateKey, "EdDSA", "ed-1", {
+      sub: "u_ed",
+      iss: "https://auth.example.org",
+      aud: "realtime",
+      exp: nowSec + 300,
+    });
+    await expect(
+      verifyJwt(unknownKidToken, { authConfig, signingSecret: "" }, { nowSec, fetchImpl: forbiddenFetch }),
+    ).rejects.toThrow(/Invalid JWT signature/);
+    await expect(
+      verifyJwt(wrongSigToken, { authConfig, signingSecret: "" }, { nowSec, fetchImpl: forbiddenFetch }),
+    ).rejects.toThrow(/Invalid JWT signature/);
+    expect(fetchCalls).toBe(0);
+
+    // Mixed mode accepts both inline EdDSA and HS256 with zero fetches
+    const mixedConfig: LiveProjectAuthConfig = {
+      mode: "mixed",
+      jwks: { keys: [edJwk] },
+      allowAnonymous: false,
+    };
+    const edMixed = await signAsymmetricJwt(edPair.privateKey, "EdDSA", "ed-1", { sub: "u_mixed_ed", exp: nowSec + 60 });
+    const hsMixed = await signHs256Jwt({ sub: "u_mixed_hs", exp: nowSec + 60 }, "mixed-secret");
+    expect((await verifyJwt(edMixed, { authConfig: mixedConfig, signingSecret: "mixed-secret" }, { nowSec, fetchImpl: forbiddenFetch })).algorithm).toBe("EdDSA");
+    expect((await verifyJwt(hsMixed, { authConfig: mixedConfig, signingSecret: "mixed-secret" }, { nowSec, fetchImpl: forbiddenFetch })).algorithm).toBe("HS256");
+    expect(fetchCalls).toBe(0);
+
+    // Remote jwksUrl also verifies EdDSA when inline jwks is absent
+    let remoteCalls = 0;
+    const remoteFetch = (async () => {
+      remoteCalls += 1;
+      return Response.json({ keys: [edJwk] });
+    }) as unknown as typeof fetch;
+    const remoteConfig: LiveProjectAuthConfig = {
+      mode: "jwks",
+      jwksUrl: "https://ed-idp.example.com/.well-known/jwks.json",
+      allowAnonymous: false,
+    };
+    const remoteVerified = await verifyJwt(edMixed, { authConfig: remoteConfig, signingSecret: "" }, { nowSec, fetchImpl: remoteFetch });
+    expect(remoteVerified.algorithm).toBe("EdDSA");
+    expect(remoteVerified.user.id).toBe("u_mixed_ed");
+    expect(remoteCalls).toBe(1);
+  });
 });
