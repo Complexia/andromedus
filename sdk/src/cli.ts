@@ -104,6 +104,8 @@ suppressNodeSqliteExperimentalWarning();
 const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
 const BOOLEAN_FLAGS = new Set([
+  "apply",
+  "no-ingest",
   "linked",
   "help",
   "version",
@@ -1104,6 +1106,12 @@ function printHelp(stdout: (line: string) => void): void {
       "          [--schema <pgSchema>] [--publication <name>] [--out <file>]",
       "                                                         Generate Postgres outbox, WAL publication, or full setup SQL",
       "  cdc status [--shard <key>]                             Inspect CDC cursors & fine-grained reactivity stats",
+      "",
+      "Postgres hosted anywhere (your database or an Andromedus-managed one):",
+      "  postgres setup [--tables <t1,t2>] [--schema <pgSchema>] [--id-column <col>] [--out <file>] [--apply] [--env DATABASE_URL]",
+      "                                                         Print or apply idempotent outbox SQL (safe to rerun)",
+      "  postgres relay [--routes <file>] [--interval <ms>] [--batch-size <n>] [--no-ingest] [--env DATABASE_URL]",
+      "                                                         Deliver committed outbox changes to your topics (long-running)",
       "",
       "Snapshots & file storage (Phase 4):",
       "  snapshot create [label]                                Create a point-in-time database snapshot",
@@ -3591,7 +3599,13 @@ export async function runCli(argv: readonly string[], customIo?: Partial<CliIo>)
       return 0;
     }
     if (cmd === "introspect" || (cmd === "connect" && sub === "postgres")) {
-      return (await import("./introspect.js")).runIntrospect(flags, io, asJson);
+      return await (await import("./introspect.js")).runIntrospect(flags, io, asJson);
+    }
+    if (cmd === "postgres") {
+      return await (await import("./postgres-cli.js")).runPostgresCommand(sub, flags, io, asJson, {
+        server: () => requireServerClient(flags, io),
+        waitForShutdown,
+      });
     }
     if (cmd === "create") {
       const auth = starterAuth(flags.auth ?? "guest");

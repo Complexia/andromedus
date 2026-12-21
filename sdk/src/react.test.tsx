@@ -2197,7 +2197,7 @@ test("<AndromedusProvider> forwards transport and rpcTimeoutMs options to Androm
         url="https://api.andromedus.dev"
         project="demo"
         transport="ws"
-        rpcTimeoutMs={35}
+        rpcTimeoutMs={400}
         WebSocket={MockReactWebSocket}
         fetch={async () => {
           httpCalls += 1;

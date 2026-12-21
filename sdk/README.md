@@ -144,7 +144,7 @@ Optional peer dependencies (only install what your runtime uses):
 
 | Import | Target |
 |---|---|
-| `andromedus` | Isomorphic core `AndromedusClient`, `createAndromedusClient`, `createLiveClient`, wire & domain types |
+| `andromedus` | Isomorphic core `AndromedusClient`, `createAndromedusClient`, `createLiveClient`, `applyRowChange`, wire & domain types |
 | `andromedus/react` | `AndromedusProvider`, `SignIn`, `UserButton`, `useUser`, `useLiveQuery`, `useLivePaginatedQuery`, `useLiveMutation` (with `OptimisticLocalStore`), `useLiveAction`, `usePresence`, `useLiveEvent`, `useLiveStatus`, `useLiveAuth`, `anyApi` |
 | `andromedus/react-native` | `createReactNativeLiveClient`, `createReactNativeAndromedusClient`, `createReactNativeLifecycle` (`AppState` + `NetInfo`) |
 | `andromedus/server` | `AndromedusServer`, `createLiveServer` (`fn`, `schema`, `db`, `storage`, `snapshots`, `cdc`, `reactivity`, `workflows`, `queues`, `scheduler`, `state`), `createClientToken` (HS256 JWT), `verifyWebhookSignature`, plus function builders (`query`, `mutation`, `action`, `httpRouter`, `cronJobs`, `defineQueue`, `defineWorkflow`) |
@@ -152,7 +152,7 @@ Optional peer dependencies (only install what your runtime uses):
 | `andromedus/values` | Zero-dep runtime validators (`v.string()`, `v.id()`, `v.object()`, etc.) + Standard Schema v1 (Zod, Valibot, ArkType) interoperability |
 | `andromedus/functions` | Typed function builders, `anyApi`, `makeFunctionReference`, and `ApiFromModules` types |
 | `andromedus/reactivity` | Fine-grained SQL reactivity engine (`ReactivityEngine`), row-diff cache patching (`applyRowDiffToCache`, `isRowDiffPayload`), and subscription topic helpers |
-| `andromedus/postgres` | Zero-dep Postgres Transactional Outbox (`createPostgresOutboxRelay`, `generatePostgresOutboxSql`) & Logical Replication WAL CDC (`createPostgresWalCdcProcessor`, `decodePgOutputMessage`, `decodeWal2JsonMessage`, `generatePostgresPublicationSql`) |
+| `andromedus/postgres` | Postgres hosted anywhere (`createPostgresLive`: route committed changes to authorized topics), zero-dep Transactional Outbox (`createPostgresOutboxRelay`, `generatePostgresOutboxSql`) & Logical Replication WAL CDC (`createPostgresWalCdcProcessor`, `decodePgOutputMessage`, `decodeWal2JsonMessage`, `generatePostgresPublicationSql`) |
 | `andromedus/dev` | Programmatic local dev server (`startLocalDevServer`, `writeAndromedusEnvFile`) for tests and custom scripts |
 
 ## Backend-as-Code
@@ -258,6 +258,200 @@ export function TaskBoard({ roomId }: { roomId: string }) {
 ```
 
 Manual topic mode (`useLiveQuery({ queryKey, queryFn, topic, onEvent })`) remains 100% supported for bring-your-own-database apps with zero-DB-read direct delta patching.
+
+## Use Andromedus with any Postgres, hosted anywhere
+
+Your app can run on Vercel, Railway, Fly, a container or a laptop, and keep its
+data in its own Postgres. Your backend keeps running SQL through its own pool
+and driver (Drizzle, Prisma, `pg`, `postgres.js`, Bun SQL). Andromedus delivers
+committed changes to the clients allowed to see them. The Andromedus host never
+connects to your database, so a private database stays private.
+
+### 1. Choose a database
+
+- **Bring your own Postgres.** Self-hosted, Neon, Supabase, RDS, Cloud SQL, or a
+  database on your platform's private network. You keep ownership of backups,
+  migrations, placement and cost.
+- **Use managed Postgres.** Create a database for the project from the
+  Andromedus console. You get ordinary Postgres connection strings: a pooled one
+  for application queries and a direct one for migrations, `pg_dump` and the
+  relay. Put them in your host's environment as `DATABASE_URL` (and
+  `DATABASE_URL_UNPOOLED`). Export with standard Postgres tools at any time.
+
+Either way the steps below are the same.
+
+### 2. Capture changes
+
+Install the transactional outbox for the tables that should be live. Triggers
+record each change inside the writing transaction, so rolled-back writes never
+appear and writes from any SQL client (migrations, workers, other services) are
+captured. Rerunning setup is safe.
+
+```bash
+andromedus postgres setup --tables todos,lists            # print the SQL to review
+andromedus postgres setup --tables todos,lists --apply    # apply it in one transaction
+```
+
+Setup uses your project's `pg` package under Node, or Bun's SQL client under Bun.
+The triggers copy whole rows into `_andromedus_outbox`. Strip private columns in
+your routes (below) before anything leaves your backend.
+
+### 3. Route changes to topics
+
+```ts
+// lib/live.ts
+import { createLiveServer } from "andromedus/server";
+import { createPostgresLive, type PostgresLiveRoutes } from "andromedus/postgres";
+
+export const live = createLiveServer({
+  url: process.env.ANDROMEDUS_URL!,
+  project: process.env.ANDROMEDUS_PROJECT!,
+  secretKey: process.env.ANDROMEDUS_SECRET_KEY!,
+});
+
+export const routes = {
+  todos: {
+    // Updates carry before and after, so a todo moved between lists reaches both.
+    topics: (c) => [c.before?.list_id, c.after?.list_id].filter(Boolean).map((id) => `todos:list:${id}`),
+    // Applied to topic payloads and to hosted ingestion.
+    row: ({ internal_notes, ...row }) => row,
+  },
+} satisfies PostgresLiveRoutes;
+
+export const pg = createPostgresLive({ live, routes, db: pool /* optional, for relay() */ });
+```
+
+Subscribers receive `row.change` events shaped as
+`{ table, op, id, row, commitSeq?, ts }`, where `row` is `null` for deletes. Pass
+`includeBefore: true` to add `before`. Changes for tables without a route are
+still forwarded to `live.cdc` unless you pass `ingest: false`.
+
+### 4. Deliver after commit
+
+Pick the delivery that fits your host. Events are delivered at least once, so
+apply them idempotently (`applyRowChange` does).
+
+**Durable relay (any SQL writer).** Run a small long-lived service next to your
+app, for example on Railway or Fly, with a restart policy. It uses LISTEN/NOTIFY
+when `pg` is installed and polls otherwise. Use the direct connection string:
+poolers in transaction mode do not deliver notifications.
+
+```bash
+DATABASE_URL=$DATABASE_URL_UNPOOLED andromedus postgres relay --routes ./routes.mjs
+```
+
+The routes file exports `{ routes }` (or the routes object itself). Under Node use
+`.mjs` or `.js`; Bun also loads `.ts`. Undelivered changes stay in the outbox
+across restarts. Published outbox rows are pruned after a day (`--prune-after <ms>`).
+A connected relay keeps a serverless database awake.
+
+**Serverless (Vercel and similar).** Push right after `COMMIT`. This is best effort:
+a crash between the commit and the push loses that update, and other SQL writers
+are not covered. Add `await pg.relay().flushOnce()` after the commit, or on a cron,
+to drain the outbox from serverless functions instead.
+
+```ts
+// app/api/todos/route.ts (Next.js on Vercel)
+import { Pool } from "pg";
+import { pg } from "@/lib/live";
+
+const pool = new Pool({ connectionString: process.env.DATABASE_URL });
+
+export async function POST(req: Request) {
+  const user = await requireUser(req); // your auth
+  const { listId, title } = await req.json();
+  await assertCanEdit(user, listId);
+
+  const client = await pool.connect();
+  let row;
+  try {
+    await client.query("BEGIN");
+    ({ rows: [row] } = await client.query(
+      "INSERT INTO todos (list_id, title) VALUES ($1, $2) RETURNING *",
+      [listId, title],
+    ));
+    await client.query("COMMIT");
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
+
+  // After COMMIT, never inside the transaction.
+  await pg.publish({ table: "todos", op: "insert", row }).catch(console.error);
+  return Response.json(row);
+}
+```
+
+### 5. Authorize clients
+
+Topics are public unless the runtime restricts them:
+
+- `user:<id>` and `user:<id>:*` reach only that signed-in user.
+- Topics under a **scoped topic prefix** (for example `todos:`) reach only signed-in
+  users whose token grants them through a `topics` (exact) or `topicPrefixes`
+  (prefix) claim. Hosted projects set these under **Postgres → Private topics** in
+  the console; self-hosted projects set `authConfig.scopedTopicPrefixes`.
+- `private:*` reaches any signed-in user.
+
+Add `todos:` as a scoped prefix, then mint short-lived tokens in your backend for
+exactly the topics a user may read. `live.tokens.create` asks Andromedus to sign
+the token, so your backend needs only its server key (the project's auth mode must
+be HS256 or Mixed):
+
+```ts
+// app/api/live-token/route.ts
+import { live } from "@/lib/live";
+
+export async function GET(req: Request) {
+  const user = await requireUser(req);
+  const lists = await listIdsFor(user.id);
+  const { token, expiresAt } = await live.tokens.create({
+    user: { id: user.id },
+    topics: lists.map((id) => `todos:list:${id}`),
+    expiresInSeconds: 15 * 60,
+  });
+  return Response.json({ token, expiresAt });
+}
+```
+
+Self-hosted runtimes can also sign locally with `createClientToken({ secret, user,
+claims: { topics } })` using the project's signing secret.
+
+### 6. Subscribe from the client
+
+```tsx
+import { applyRowChange } from "andromedus";
+import { AndromedusProvider, useLiveQuery } from "andromedus/react";
+
+const getToken = () => fetch("/api/live-token").then((r) => r.json()).then((r) => r.token);
+
+<AndromedusProvider
+  url={process.env.NEXT_PUBLIC_ANDROMEDUS_URL!}
+  project={process.env.NEXT_PUBLIC_ANDROMEDUS_PROJECT!}
+  publishableKey={process.env.NEXT_PUBLIC_ANDROMEDUS_PUBLISHABLE_KEY}
+  getToken={getToken}
+>
+  <TodoList listId="inbox" />
+</AndromedusProvider>;
+
+function TodoList({ listId }: { listId: string }) {
+  const { data: todos = [] } = useLiveQuery({
+    queryKey: ["todos", listId],
+    queryFn: () => fetch(`/api/todos?list=${listId}`).then((r) => r.json()),
+    topic: `todos:list:${listId}`,
+    // Patch the cache in place; returning undefined refetches from your API instead.
+    onEvent: (prev, event) =>
+      applyRowChange(prev, event.payload, { table: "todos", belongs: (t) => t.list_id === listId }),
+  });
+  return <ul>{todos.map((t) => <li key={t.id}>{t.title}</li>)}</ul>;
+}
+```
+
+Reads always come from your API and database. After a reconnect the client
+resumes each topic where it left off; when the server reports a gap, the query
+refetches from your API.
 
 ## Fine-Grained SQL Reactivity, Row-Diff Deltas & Postgres CDC
 
@@ -372,6 +566,10 @@ bunx andromedus preview create [branch] [--cloud] [--json]
 bunx andromedus preview list [--json]
 bunx andromedus preview delete <branch> [--json]
 bunx andromedus deploy [--dir <dir>] [--preview <branch>] [--dry-run] [--expected-version <n>] [--allow-breaking] [--json]
+
+# Postgres hosted anywhere
+bunx andromedus postgres setup [--tables <t1,t2>] [--schema <s>] [--id-column <col>] [--out <file>] [--apply] [--env DATABASE_URL] [--json]
+bunx andromedus postgres relay [--routes <file>] [--interval <ms>] [--batch-size <n>] [--prune-after <ms>] [--no-ingest] [--env DATABASE_URL]
 
 # Postgres CDC & fine-grained reactivity
 bunx andromedus cdc sql [--outbox|--wal|--full] [--dir <dir>] [--tables <t1,t2>] [--out <file>]
@@ -755,7 +953,9 @@ need a text projection. The CLI never runs the generated SQL.
 To enable change capture, review the SQL with your database administrator.
 Triggers copy full row images, including sensitive columns. Ensure writers
 can insert into the outbox and use its sequence when you install the triggers.
-Use the Postgres relay example above with a dedicated connection, the same
+Apply it with `andromedus postgres setup --tables <names> --apply` and run
+`andromedus postgres relay` (see "Use Andromedus with any Postgres, hosted anywhere"),
+or use the Postgres relay example above with a dedicated connection, the same
 schema and restricted access to the outbox. Arrange an initial data load
 separately if you need existing rows.
 

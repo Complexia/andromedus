@@ -465,6 +465,31 @@ export interface CdcStatusResult {
   reactivity: ReactivityEngineStats;
 }
 
+export interface CreateHostedClientTokenInput {
+  user: { id: string; name?: string; email?: string };
+  /** Exact topics the user may subscribe to (`topics` claim). */
+  topics?: readonly string[];
+  /** Topic prefixes the user may subscribe to (`topicPrefixes` claim). */
+  topicPrefixes?: readonly string[];
+  /** Defaults to 15 minutes; capped at 24 hours. */
+  expiresInSeconds?: number;
+}
+
+export interface HostedClientToken {
+  token: string;
+  /** Expiry as epoch milliseconds. */
+  expiresAt: number;
+}
+
+export interface AndromedusTokensClient {
+  /**
+   * Mints a short-lived HS256 client token signed by the project, without
+   * handling its signing secret. Grant only the topics this user may read;
+   * topics under the project's scoped prefixes require such a grant.
+   */
+  create: (input: CreateHostedClientTokenInput) => Promise<HostedClientToken>;
+}
+
 export interface AndromedusCdcClient extends CdcIngestTarget {
   ingest: (
     input: {
@@ -574,6 +599,7 @@ export class AndromedusServer {
   readonly manifest: AndromedusManifestClient;
   readonly db: AndromedusDbClient;
   readonly cdc: AndromedusCdcClient;
+  readonly tokens: AndromedusTokensClient;
   readonly reactivity: AndromedusReactivityClient;
   readonly storage: AndromedusStorageClient;
   readonly snapshots: AndromedusSnapshotsClient;
@@ -1120,6 +1146,20 @@ export class AndromedusServer {
         ),
       status: (opts?: LiveRoutingOptions) =>
         this.request<CdcStatusResult>("GET", "/cdc/status", undefined, opts),
+    };
+
+    this.tokens = {
+      create: async (input: CreateHostedClientTokenInput) => {
+        if (!input?.user?.id) {
+          throw new AndromedusError("invalid", "tokens.create requires `user.id`.");
+        }
+        return this.request<HostedClientToken>("POST", "/tokens", {
+          user: input.user,
+          topics: input.topics,
+          topicPrefixes: input.topicPrefixes,
+          expiresInSeconds: input.expiresInSeconds,
+        });
+      },
     };
 
     this.reactivity = {

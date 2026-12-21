@@ -713,6 +713,42 @@ function nextCronTime(expression: string, afterMs = Date.now()): number {
   throw new DurangoLiveError("invalid", `Could not compute next run time for cron ${JSON.stringify(expression)}.`);
 }
 
+function mintLocalClientToken(
+  body: Record<string, unknown>,
+  signingSecret: string,
+  nowMs = Date.now(),
+): { token: string; expiresAt: number } {
+  const user = body.user as Record<string, unknown> | undefined;
+  const id = user && typeof user === "object" ? user.id : undefined;
+  if (typeof id !== "string" || !id.trim() || id.length > 256 || id.startsWith("amu_")) {
+    throw new DurangoLiveError("invalid", "tokens requires a user.id (not using the reserved amu_ prefix).");
+  }
+  const list = (value: unknown, field: string, max: number): string[] | undefined => {
+    if (value === undefined || value === null) return undefined;
+    if (!Array.isArray(value) || value.length > max || value.some((v) => typeof v !== "string" || !v || v.length > 256)) {
+      throw new DurangoLiveError("invalid", `${field} must be a list of at most ${max} non-empty strings.`);
+    }
+    return [...new Set(value as string[])];
+  };
+  const topics = list(body.topics, "topics", 200);
+  const topicPrefixes = list(body.topicPrefixes, "topicPrefixes", 20);
+  const ttlRaw = body.expiresInSeconds ?? 900;
+  if (typeof ttlRaw !== "number" || !Number.isFinite(ttlRaw) || ttlRaw < 1) {
+    throw new DurangoLiveError("invalid", "expiresInSeconds must be a positive number.");
+  }
+  const iat = Math.floor(nowMs / 1000);
+  const exp = iat + Math.min(Math.floor(ttlRaw), 86_400);
+  const payload: Record<string, unknown> = { sub: id, iat, exp };
+  if (typeof user?.name === "string") payload.name = user.name;
+  if (typeof user?.email === "string") payload.email = user.email;
+  if (topics) payload.topics = topics;
+  if (topicPrefixes) payload.topicPrefixes = topicPrefixes;
+  const header = Buffer.from(JSON.stringify({ alg: "HS256", typ: "JWT" })).toString("base64url");
+  const claims = Buffer.from(JSON.stringify(payload)).toString("base64url");
+  const sig = createHmac("sha256", signingSecret).update(`${header}.${claims}`).digest("base64url");
+  return { token: `${header}.${claims}.${sig}`, expiresAt: exp * 1000 };
+}
+
 function verifyLocalHs256Jwt(
   token: string,
   signingSecret: string,
@@ -4793,6 +4829,12 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
         }
         const removed = reactivity.unregister(subscriptionId);
         sendJson(res, 200, { removed, subscriptionId }, cors);
+        return;
+      }
+
+      // POST /tokens: client tokens granting topics (same contract as the hosted runtime)
+      if (route.subpath === "/tokens") {
+        sendJson(res, 200, mintLocalClientToken(body, credentials.signingSecret), cors);
         return;
       }
 

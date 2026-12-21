@@ -72,6 +72,15 @@ export {
 } from "./reactivity.js";
 
 export {
+  ROW_CHANGE_EVENT,
+  applyRowChange,
+  isRowChangeEvent,
+  type ApplyRowChangeOptions,
+  type RowChangeEvent,
+  type RowChangeOp,
+} from "./row-change.js";
+
+export {
   AndromedusError,
   DurangoLiveError,
   LEGACY_WEBHOOK_SIGNATURE_HEADER,

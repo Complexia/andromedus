@@ -8,6 +8,8 @@ import {
   type SchemaDefinition,
   type SchemaSnapshot,
 } from "./schema.js";
+import { hashString64Hex } from "./reactivity.js";
+import { ROW_CHANGE_EVENT, type RowChangeEvent } from "./row-change.js";
 import { AndromedusError } from "./types.js";
 
 // ---------------------------------------------------------------------------
@@ -442,6 +444,11 @@ export interface PostgresOutboxRelayOptions {
   pollIntervalMs?: number;
   /** Optional age in ms after which already-published outbox rows are pruned. */
   prunePublishedAfterMs?: number;
+  /**
+   * Minimum time between prune passes (default `0`: every flush). Pruning scans
+   * published rows, so long-running relays should set this to minutes.
+   */
+  pruneEveryMs?: number;
   /** Source identifier forwarded to `target.ingest` (default `"postgres_outbox"`). */
   source?: string;
   /**
@@ -499,6 +506,8 @@ export class PostgresOutboxRelay {
   private readonly batchSize: number;
   private readonly pollIntervalMs: number;
   private readonly prunePublishedAfterMs: number | undefined;
+  private readonly pruneEveryMs: number;
+  private lastPruneAt = 0;
   private readonly source: string;
   private readonly useTransaction: boolean;
   private readonly onBatch?: (stats: PostgresOutboxFlushResult) => void;
@@ -535,6 +544,7 @@ export class PostgresOutboxRelay {
     this.batchSize = batchSize;
     this.pollIntervalMs = pollIntervalMs;
     this.prunePublishedAfterMs = options.prunePublishedAfterMs;
+    this.pruneEveryMs = Math.max(0, options.pruneEveryMs ?? 0);
     this.source = options.source ?? "postgres_outbox";
     this.useTransaction = options.useTransaction ?? false;
     this.onBatch = options.onBatch;
@@ -696,7 +706,13 @@ export class PostgresOutboxRelay {
 
       const minSeq = seqs[0]!;
       const maxSeq = seqs[seqs.length - 1]!;
-      const idempotencyKey = `pg_outbox:${minSeq}-${maxSeq}`;
+      // Sequences are allocated before commit, so a batch can skip a row whose
+      // transaction commits later. Name non-contiguous sets by their members so a
+      // retry that picks the late row up is never mistaken for the earlier batch.
+      const contiguous = maxSeq - minSeq + 1 === seqs.length;
+      const idempotencyKey = contiguous
+        ? `pg_outbox:${minSeq}-${maxSeq}`
+        : `pg_outbox:${minSeq}-${maxSeq}:${hashString64Hex(seqs.join(","))}`;
 
       // Deliver BEFORE marking rows published (at-least-once + edge idempotency = effectively-once).
       const ingestResult = await this.target.ingest({
@@ -748,6 +764,11 @@ export class PostgresOutboxRelay {
     if (this.prunePublishedAfterMs === undefined || this.prunePublishedAfterMs <= 0) {
       return;
     }
+    const now = Date.now();
+    if (this.pruneEveryMs > 0 && now - this.lastPruneAt < this.pruneEveryMs) {
+      return;
+    }
+    this.lastPruneAt = now;
     await runPgQuery(
       this.db,
       `DELETE FROM ${this.qualifiedOutbox} WHERE "published_at" IS NOT NULL AND "published_at" < NOW() - ($1 * INTERVAL '1 millisecond')`,
@@ -760,6 +781,301 @@ export function createPostgresOutboxRelay(
   options: PostgresOutboxRelayOptions,
 ): PostgresOutboxRelay {
   return new PostgresOutboxRelay(options);
+}
+
+// ---------------------------------------------------------------------------
+// Postgres Live: committed row changes -> authorized app topics
+// ---------------------------------------------------------------------------
+
+export { ROW_CHANGE_EVENT, applyRowChange, isRowChangeEvent } from "./row-change.js";
+export type { ApplyRowChangeOptions, RowChangeEvent, RowChangeOp } from "./row-change.js";
+
+/** Runtime limits: `/publish/batch` accepts 100 items and `/cdc/ingest` 500 changes per request. */
+const MAX_PUBLISH_ITEMS_PER_REQUEST = 100;
+const MAX_INGEST_CHANGES_PER_REQUEST = 500;
+const MAX_IDEMPOTENCY_KEY_LENGTH = 200;
+
+/**
+ * Maps a committed change to the topics that should receive it. Return `null`,
+ * `undefined`, `false` or `[]` to skip publishing (the change is still ingested).
+ * Updates carry both `before` and `after`, so a row that moved can notify both lists.
+ */
+export type PostgresTopicRoute = (
+  change: CdcRowChange,
+) => string | readonly string[] | null | undefined | false;
+
+export interface PostgresTableRoute {
+  topics: PostgresTopicRoute;
+  /**
+   * Projects the row sent to subscribers. Outbox triggers capture every column,
+   * so remove private ones here. Return `null` to send no row data.
+   */
+  row?: (row: Record<string, unknown>, change: CdcRowChange) => Record<string, unknown> | null;
+}
+
+export type PostgresLiveRoutes = Readonly<Record<string, PostgresTopicRoute | PostgresTableRoute>>;
+
+/** The subset of `AndromedusServer` that `createPostgresLive` uses. */
+export interface PostgresLiveServer {
+  cdc?: CdcIngestTarget;
+  publishBatch(
+    items: ReadonlyArray<{ topic: string; event: string; payload?: unknown }>,
+  ): Promise<unknown>;
+}
+
+export interface PostgresLiveOptions {
+  /** `createLiveServer(...)` from `andromedus/server`. */
+  live: PostgresLiveServer;
+  /** Table name -> topics. Tables without a route are only ingested. */
+  routes?: PostgresLiveRoutes;
+  /** Event name for topic messages (default `"row.change"`). */
+  event?: string;
+  /**
+   * Also forward changes to `live.cdc.ingest` so hosted reactive subscriptions and
+   * `cdc status` see them (default `true`).
+   */
+  ingest?: boolean;
+  /** Include the previous row image in topic payloads (default `false`). */
+  includeBefore?: boolean;
+  /** Postgres executor for `relay()`; any driver accepted by `PostgresQueryExecutor`. */
+  db?: PostgresQueryExecutor;
+  /** Defaults for `relay()`. */
+  relay?: Omit<PostgresOutboxRelayOptions, "db" | "target">;
+  /** Source label for explicit pushes (default `"postgres_push"`). */
+  source?: string;
+}
+
+/** A change committed by your code. `row` is shorthand for `after`. */
+export interface PostgresLiveChangeInput {
+  table: string;
+  op: CdcRowChangeOp;
+  id?: string | number | bigint;
+  row?: Record<string, unknown> | null;
+  after?: Record<string, unknown> | null;
+  before?: Record<string, unknown> | null;
+  commitSeq?: number;
+  ts?: number;
+}
+
+export interface PostgresLivePublishOptions {
+  /** Deduplicates hosted ingestion when the same push is retried. */
+  idempotencyKey?: string;
+}
+
+export interface PostgresLivePublishResult {
+  changes: number;
+  ingested: number;
+  deduplicated: boolean;
+  /** Topic messages sent. */
+  published: number;
+}
+
+export interface PostgresLive {
+  /** Ingest + topic fan-out. Pass to `PostgresOutboxRelay` or `PostgresWalCdcProcessor`. */
+  target: CdcIngestTarget;
+  /**
+   * Publish changes your code just committed. Call after `COMMIT`, never inside the
+   * transaction. Best effort: a crash between commit and publish loses the push, so
+   * run the outbox relay when every change must arrive.
+   */
+  publish(
+    changes: PostgresLiveChangeInput | readonly PostgresLiveChangeInput[],
+    options?: PostgresLivePublishOptions,
+  ): Promise<PostgresLivePublishResult>;
+  /** An outbox relay delivering through `target`. Requires `db`. */
+  relay(options?: Omit<PostgresOutboxRelayOptions, "db" | "target">): PostgresOutboxRelay;
+}
+
+function chunk<T>(items: readonly T[], size: number): T[][] {
+  const out: T[][] = [];
+  for (let i = 0; i < items.length; i += size) out.push(items.slice(i, i + size));
+  return out;
+}
+
+function boundedKey(key: string): string {
+  return key.length <= MAX_IDEMPOTENCY_KEY_LENGTH ? key : `h:${hashString64Hex(key)}`;
+}
+
+function normalizeLiveChange(input: PostgresLiveChangeInput, index: number): CdcRowChange {
+  if (!input || typeof input !== "object") {
+    throw new AndromedusError("invalid", `Change at index ${index} must be an object.`);
+  }
+  const table = validatePgIdentifier(input.table, "table");
+  const op = normalizeCdcOp(String(input.op));
+  const after =
+    op === "delete" ? null : (input.after ?? input.row ?? null);
+  const before = input.before ?? (op === "delete" ? (input.row ?? null) : null);
+  const id =
+    input.id !== undefined && input.id !== null && String(input.id).length > 0
+      ? String(input.id)
+      : extractRowId(after, before);
+  if (!id) {
+    throw new AndromedusError(
+      "invalid",
+      `Change at index ${index} for "${table}" needs an id (pass \`id\` or include an "id" column).`,
+    );
+  }
+  if (op !== "delete" && !after) {
+    throw new AndromedusError("invalid", `Change at index ${index} for "${table}" needs the committed row.`);
+  }
+  return {
+    table,
+    op,
+    id,
+    before,
+    after,
+    ...(input.commitSeq !== undefined ? { commitSeq: input.commitSeq } : {}),
+    ts: typeof input.ts === "number" && Number.isFinite(input.ts) ? input.ts : Date.now(),
+  };
+}
+
+/**
+ * Connects Postgres changes to Andromedus from any host. Your backend keeps
+ * running SQL through its own pool; Andromedus delivers committed changes to
+ * the topics your routes choose, and enforces topic access per client token.
+ *
+ * ```ts
+ * const pg = createPostgresLive({
+ *   live, db: pool,
+ *   routes: {
+ *     todos: {
+ *       topics: (c) => [c.before?.list_id, c.after?.list_id].filter(Boolean).map((id) => `todos:list:${id}`),
+ *       row: ({ private_notes, ...row }) => row,
+ *     },
+ *   },
+ * });
+ * await pg.publish({ table: "todos", op: "insert", row }); // after COMMIT
+ * pg.relay().start(); // durable: also catches writes from other SQL clients
+ * ```
+ */
+export function createPostgresLive(options: PostgresLiveOptions): PostgresLive {
+  const live = options?.live;
+  if (!live || typeof live.publishBatch !== "function") {
+    throw new AndromedusError("invalid", "createPostgresLive requires `live` (createLiveServer(...)).");
+  }
+  const ingestEnabled = options.ingest !== false;
+  if (ingestEnabled && (!live.cdc || typeof live.cdc.ingest !== "function")) {
+    throw new AndromedusError(
+      "invalid",
+      "`live.cdc.ingest` is unavailable. Pass `ingest: false` to publish topics only.",
+    );
+  }
+  const event = (options.event ?? ROW_CHANGE_EVENT).trim();
+  if (!event) throw new AndromedusError("invalid", "`event` must be a non-empty string.");
+  const includeBefore = options.includeBefore === true;
+  const routes = new Map<string, PostgresTableRoute>();
+  for (const [table, route] of Object.entries(options.routes ?? {})) {
+    validatePgIdentifier(table, "route table");
+    if (typeof route === "function") routes.set(table, { topics: route });
+    else if (route && typeof route.topics === "function") routes.set(table, route);
+    else throw new AndromedusError("invalid", `Route for "${table}" must be a function or { topics }.`);
+  }
+
+  const project = (
+    route: PostgresTableRoute,
+    row: Record<string, unknown> | null,
+    change: CdcRowChange,
+  ): Record<string, unknown> | null => (row && route.row ? route.row(row, change) : row);
+
+  // Private columns never leave the app: the route's `row` projection applies to
+  // hosted ingestion as well as topic payloads. Topics are chosen from the full row.
+  const projectChange = (change: CdcRowChange): CdcRowChange => {
+    const route = routes.get(change.table);
+    if (!route?.row) return change;
+    return { ...change, before: project(route, change.before, change), after: project(route, change.after, change) };
+  };
+
+  const fanOut = async (changes: readonly CdcRowChange[]): Promise<number> => {
+    const items: Array<{ topic: string; event: string; payload: RowChangeEvent }> = [];
+    for (const original of changes) {
+      const route = routes.get(original.table);
+      if (!route) continue;
+      const raw = route.topics(original);
+      const change = projectChange(original);
+      if (!raw) continue;
+      const topics = [...new Set(typeof raw === "string" ? [raw] : raw)].filter(
+        (t): t is string => typeof t === "string" && t.trim().length > 0,
+      );
+      if (topics.length === 0) continue;
+      const payload: RowChangeEvent = {
+        table: change.table,
+        op: change.op,
+        id: change.id,
+        row: change.after,
+        ...(includeBefore ? { before: change.before } : {}),
+        ...(change.commitSeq !== undefined ? { commitSeq: change.commitSeq } : {}),
+        ts: change.ts,
+      };
+      for (const topic of topics) items.push({ topic, event, payload });
+    }
+    for (const batch of chunk(items, MAX_PUBLISH_ITEMS_PER_REQUEST)) {
+      await live.publishBatch(batch);
+    }
+    return items.length;
+  };
+
+  const deliver = async (input: CdcIngestInput): Promise<CdcIngestResult & { published: number }> => {
+    const changes = input.changes;
+    let accepted = 0;
+    let deduplicated = changes.length > 0;
+    let last: CdcIngestResult | undefined;
+    if (ingestEnabled && changes.length > 0) {
+      const batches = chunk(changes.map(projectChange), MAX_INGEST_CHANGES_PER_REQUEST);
+      for (let i = 0; i < batches.length; i++) {
+        const key =
+          input.idempotencyKey === undefined
+            ? undefined
+            : boundedKey(batches.length === 1 ? input.idempotencyKey : `${input.idempotencyKey}#${i}`);
+        last = await live.cdc!.ingest({
+          changes: batches[i]!,
+          ...(input.source !== undefined ? { source: input.source } : {}),
+          ...(input.cursor !== undefined ? { cursor: input.cursor } : {}),
+          ...(key !== undefined ? { idempotencyKey: key } : {}),
+        });
+        accepted += last.accepted ?? 0;
+        deduplicated = deduplicated && Boolean(last.deduplicated);
+      }
+    } else {
+      accepted = changes.length;
+      deduplicated = false;
+    }
+    // Ingestion may have succeeded on an earlier attempt whose fan-out failed,
+    // so topics are published even when ingestion reports a duplicate.
+    const published = await fanOut(changes);
+    return { ...(last ?? {}), accepted, deduplicated: Boolean(deduplicated), published };
+  };
+
+  const target: CdcIngestTarget = { ingest: (input) => deliver(input) };
+
+  return {
+    target,
+    async publish(input, publishOptions = {}) {
+      const list = Array.isArray(input) ? input : [input as PostgresLiveChangeInput];
+      const changes = list.map((c, i) => normalizeLiveChange(c, i));
+      if (changes.length === 0) {
+        return { changes: 0, ingested: 0, deduplicated: false, published: 0 };
+      }
+      const result = await deliver({
+        changes,
+        source: options.source ?? "postgres_push",
+        ...(publishOptions.idempotencyKey !== undefined
+          ? { idempotencyKey: publishOptions.idempotencyKey }
+          : {}),
+      });
+      return {
+        changes: changes.length,
+        ingested: ingestEnabled ? result.accepted : 0,
+        deduplicated: Boolean(result.deduplicated),
+        published: result.published,
+      };
+    },
+    relay(relayOptions = {}) {
+      if (!options.db) {
+        throw new AndromedusError("invalid", "relay() requires `db` in createPostgresLive options.");
+      }
+      return new PostgresOutboxRelay({ ...options.relay, ...relayOptions, db: options.db, target });
+    },
+  };
 }
 
 // ---------------------------------------------------------------------------

@@ -1,4 +1,5 @@
 import { meter, type MeterRequest } from "./account-usage";
+import { mintClientToken } from "./client-tokens";
 import {
   buildCorsHeaders,
   isOriginAllowed,
@@ -2518,6 +2519,12 @@ export async function handleWorkerFetch(
         `/__live/presence?topic=${encodeURIComponent(topic)}`,
       );
       return attachCorsToResponse(res, corsHeaders);
+    }
+
+    // POST /tokens: short-lived client tokens granting topics (client-tokens.ts)
+    if (route.subpath === "/tokens" && request.method === "POST") {
+      const body = await readOptionalJsonObject(request, maxJsonBytes);
+      return jsonWithCors(await mintClientToken(project, body, now()), 200, corsHeaders);
     }
 
     // POST /publish
