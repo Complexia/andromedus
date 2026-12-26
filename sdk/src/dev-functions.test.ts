@@ -574,6 +574,32 @@ describe("BackendRuntime (transpilation, transactions, visibility, HTTP, crons, 
     }
   });
 
+  test("reusing a revision loads updated modules and their dependencies", async () => {
+    const cwd = mkdtempSync(join(tmpdir(), "andromedus-revision-"));
+    try {
+      const { functionsDir } = scaffoldBackendProject(cwd);
+      writeFileSync(join(functionsDir, "banner.ts"), `
+        import { query } from "./_generated/server";
+        import { label } from "./label";
+        export const read = query({ args: {}, handler: async () => label });
+      `);
+      for (const value of ["initial", "updated"]) {
+        writeFileSync(join(functionsDir, "label.ts"), `export const label = "${value}";`);
+        const storage = await createDevStorage({ dbPath: ":memory:", backend: "sqlite" });
+        const runtime = createBackendRuntime({ cwd, functionsDir, storage, liveBridge: createMockLiveBridge().bridge });
+        try {
+          expect((await runtime.load()).errors).toEqual([]);
+          expect((await runtime.runQuery("banner:read", {})).value).toBe(value);
+        } finally {
+          runtime.close();
+          storage.close();
+        }
+      }
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
   test("stages & transpiles real project files from disk and hot-reloads on edit", async () => {
     const cwd = mkdtempSync(join(tmpdir(), "andromedus-fn-disk-"));
     const storage = await createDevStorage({ dbPath: ":memory:", backend: "sqlite" });

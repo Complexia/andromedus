@@ -674,7 +674,9 @@ export async function stageAndLoadFunctions(options: {
   const cwd = resolve(options.cwd);
   const functionsDir = resolve(options.functionsDir);
   const buildRoot = join(cwd, ".andromedus", ".build");
-  const revDir = join(buildRoot, `rev-${options.revision}`);
+  // Startup and hot reload have independent revision counters. ESM caches by
+  // URL even after cleanup, so every build needs fresh paths for all imports.
+  const revDir = join(buildRoot, `rev-${options.revision}-${randomUUID()}`);
 
   mkdirSync(revDir, { recursive: true });
   const pkgPath = join(buildRoot, "package.json");
