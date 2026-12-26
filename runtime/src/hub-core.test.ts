@@ -1967,6 +1967,9 @@ describe("project function analytics", () => {
     const resumed = createHarness({ sql, nowStart: h.getNow() });
     const result = resumed.core.getObsAnalytics();
     expect(result.since).toBe(start);
+    expect(result.functions[0]).toEqual({hours:6, since:start, truncated:false, rows:[
+      {target:"tasks:list", calls:503, failures:1, durationMs:1514}
+    ]});
     expect(result.buckets).toHaveLength(168);
     expect(result.buckets.at(-3)).toEqual({
       ts: firstHour, calls: 2, queries: 1, actions: 1, mutations: 0,
@@ -1979,6 +1982,22 @@ describe("project function analytics", () => {
     expect(resumed.core.getObsAnalytics().buckets.every((b) => b.calls === 0)).toBe(true);
     resumed.core.recordExecLog({ ...common, kind: "query" });
     expect(sql.exec("SELECT ts FROM _live_function_hours")).toHaveLength(1);
+  });
+
+  test("limits distinct targets per hour and isolates analytics windows", () => {
+    const sql = createSqliteBackend();
+    const h = createHarness({ sql });
+    for (let i = 0; i < 180; i++) {
+      h.core.recordExecLog({kind:"query", target:"task:"+i, durationMs:1, ok:true});
+    }
+    expect(sql.exec("SELECT ts FROM _live_function_names")).toHaveLength(129);
+    h.advance(6 * hour);
+    const windows = h.core.getObsAnalytics().functions;
+    expect(windows[0]!.rows).toHaveLength(0);
+    expect(windows[1]!.rows[0]).toMatchObject({target:"", calls:52});
+    expect(windows[1]!.truncated).toBe(true);
+    h.advance(162 * hour);
+    expect(h.core.getObsAnalytics().functions[2]!.rows).toHaveLength(0);
   });
 
   test("upgrade backfills only known history once and purges aggregate rows with project deletion", async () => {
@@ -1996,6 +2015,7 @@ describe("project function analytics", () => {
     expect(result.buckets.at(-2)).toMatchObject({ calls: 1, actions: 1, failures: 1, durationMs: 23 });
     await h.core.purgeAllData();
     expect(sql.exec("SELECT ts FROM _live_function_hours")).toHaveLength(0);
+    expect(sql.exec("SELECT ts FROM _live_function_names")).toHaveLength(0);
   });
 
   test("counts connected identities once, excludes expired tokens and never exports claims", () => {

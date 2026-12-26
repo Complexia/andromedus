@@ -4,6 +4,9 @@ import type { LiveSql } from "./hub-core";
 // not depend on traffic. Never persist identities or function arguments here.
 const HOURS = 7 * 24;
 const HOUR = 3_600_000;
+const NAMED_SINCE = "function_names_since";
+const MAX_NAMES = 128;
+type FunctionCount = { target: string; calls: number; failures: number; durationMs: number };
 const SINCE = "function_analytics_since";
 
 type Hour = {
@@ -26,6 +29,14 @@ export function initFunctionAnalytics(sql: LiveSql, now: number) {
     durationMs INTEGER NOT NULL,
     authenticatedCalls INTEGER NOT NULL
   )`);
+  sql.exec(`CREATE TABLE IF NOT EXISTS _live_function_names (
+    ts INTEGER NOT NULL, target TEXT NOT NULL, calls INTEGER NOT NULL,
+    failures INTEGER NOT NULL, durationMs INTEGER NOT NULL,
+    PRIMARY KEY(ts, target)
+  )`);
+  // The aggregate counters predate named totals. Don't imply complete
+  // historical coverage by treating the retained log tail as all calls.
+  sql.exec("INSERT INTO _live_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO NOTHING", NAMED_SINCE, String(now));
   if (sql.exec("SELECT 1 FROM _live_meta WHERE key = ?", SINCE).length) return;
 
   // On upgrade only the tail is known. Preserve it, including the partial
@@ -44,17 +55,37 @@ function startOfWindow(now: number) {
   return now - now % HOUR - (HOURS - 1) * HOUR;
 }
 
-/** One local upsert per hosted invocation, optionally batched in memory and flushed on read/batch/alarm. */
+/** Deferred counters are flushed together on read, batch or alarm. */
 export class FunctionAnalytics {
   private lastPruneHour?: number;
   private pending = new Map<number, Hour>();
   private pendingCount = 0;
+  private named = new Map<number, Map<string, FunctionCount>>();
+  private knownHour?: number;
+  private knownNames = new Set<string>();
 
   constructor(private readonly sql: LiveSql, private readonly deferred = false) {}
 
-  record(ts: number, kind: string, durationMs: number, ok: boolean, authenticated: boolean) {
+  record(ts: number, kind: string, durationMs: number, ok: boolean, authenticated: boolean, target = "") {
     if (kind !== "query" && kind !== "mutation" && kind !== "action") return;
     const hour = ts - ts % HOUR;
+    if (hour !== this.knownHour) {
+      const names = this.sql.exec<{target: string}>("SELECT target FROM _live_function_names WHERE ts = ?", hour);
+      this.knownNames = new Set(names.map(row => row.target).filter(Boolean));
+      this.knownHour = hour;
+    }
+    // Bound cardinality even if many distinct unknown paths are requested.
+    // The empty path is a combined overflow bucket, never a clickable target.
+    if (this.knownNames.size >= MAX_NAMES && !this.knownNames.has(target)) target = "";
+    if (target) this.knownNames.add(target);
+    let names = this.named.get(hour);
+    if (!names) this.named.set(hour, names = new Map());
+    const item = names.get(target) ?? { target, calls: 0, failures: 0, durationMs: 0 };
+    item.calls++;
+    if (!ok) item.failures++;
+    item.durationMs += durationMs;
+    names.set(target, item);
+
     if (!this.deferred) {
       this.writeBucket({
         ts: hour,
@@ -92,7 +123,15 @@ export class FunctionAnalytics {
         durationMs = durationMs + excluded.durationMs,
         authenticatedCalls = authenticatedCalls + excluded.authenticatedCalls`,
       b.ts, b.queries, b.mutations, b.actions, b.failures, b.durationMs, b.authenticatedCalls);
+    for (const item of this.named.get(b.ts)?.values() ?? []) {
+      this.sql.exec(`INSERT INTO _live_function_names VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(ts, target) DO UPDATE SET calls = calls + excluded.calls,
+          failures = failures + excluded.failures, durationMs = durationMs + excluded.durationMs`,
+        b.ts, item.target, item.calls, item.failures, item.durationMs);
+    }
+    this.named.delete(b.ts);
     if (b.ts !== this.lastPruneHour) {
+      this.sql.exec("DELETE FROM _live_function_names WHERE ts < ?", startOfWindow(b.ts));
       this.sql.exec("DELETE FROM _live_function_hours WHERE ts < ?", startOfWindow(b.ts));
       this.lastPruneHour = b.ts;
     }
@@ -107,6 +146,9 @@ export class FunctionAnalytics {
   }
 
   clearPending() {
+    this.named.clear();
+    this.knownHour = undefined;
+    this.knownNames.clear();
     this.pending.clear();
     this.pendingCount = 0;
   }
@@ -128,6 +170,16 @@ export class FunctionAnalytics {
       };
       return { ...hour, calls: hour.queries + hour.mutations + hour.actions };
     });
-    return { since: Math.max(start, Number(coverage?.value ?? now)), buckets };
+    const namedSince = this.sql.exec<{value: string}>("SELECT value FROM _live_meta WHERE key = ?", NAMED_SINCE)[0];
+    const functions = [6, 24, HOURS].map(hours => {
+      const from = now - now % HOUR - (hours - 1) * HOUR;
+      const rows = this.sql.exec<FunctionCount>(
+        `SELECT target, SUM(calls) AS calls, SUM(failures) AS failures, SUM(durationMs) AS durationMs
+         FROM _live_function_names WHERE ts BETWEEN ? AND ?
+         GROUP BY target ORDER BY calls DESC, target LIMIT 101`, from, now);
+      return { hours, since: Math.max(from, Number(namedSince?.value ?? now)),
+        truncated: rows.length > 100, rows: rows.slice(0, 100) };
+    });
+    return { since: Math.max(start, Number(coverage?.value ?? now)), buckets, functions };
   }
 }
