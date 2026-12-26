@@ -10,6 +10,55 @@ import {
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
+const VOLATILE_JWT_CLAIMS = new Set(["iat", "exp", "nbf", "jti"]);
+
+function canonicalizeCacheValue(value: unknown, depth = 0): unknown {
+  if (value === null || typeof value !== "object" || depth > 32) return value;
+  if (Array.isArray(value)) {
+    return value.map((item) => canonicalizeCacheValue(item, depth + 1));
+  }
+  const obj = value as Record<string, unknown>;
+  const keys = Object.keys(obj).sort();
+  const out: Record<string, unknown> = {};
+  for (let i = 0; i < keys.length; i++) {
+    const k = keys[i]!;
+    const v = obj[k];
+    if (v !== undefined) {
+      out[k] = canonicalizeCacheValue(v, depth + 1);
+    }
+  }
+  return out;
+}
+
+/**
+ * Serializes a `LiveUser` principal into a deterministic cache key string.
+ * Strips volatile per-token JWT claims (`iat`, `exp`, `nbf`, `jti`) and
+ * canonicalizes claim key ordering without mutating `user` or `user.claims`.
+ */
+export function serializeCachePrincipal(user: LiveUser | null): string {
+  if (!user) return "";
+  const normalized: Record<string, unknown> = { id: user.id };
+  if (user.isAnonymous !== undefined) normalized.isAnonymous = user.isAnonymous;
+  if (user.provider !== undefined) normalized.provider = user.provider;
+  if (user.email !== undefined) normalized.email = user.email;
+  if (user.name !== undefined) normalized.name = user.name;
+  if (user.image !== undefined) normalized.image = user.image;
+  if (user.claims !== undefined) {
+    const strippedClaims: Record<string, unknown> = {};
+    const claimKeys = Object.keys(user.claims).sort();
+    for (let i = 0; i < claimKeys.length; i++) {
+      const k = claimKeys[i]!;
+      if (VOLATILE_JWT_CLAIMS.has(k)) continue;
+      const v = user.claims[k];
+      if (v !== undefined) {
+        strippedClaims[k] = canonicalizeCacheValue(v, 1);
+      }
+    }
+    normalized.claims = strippedClaims;
+  }
+  return JSON.stringify(normalized);
+}
+
 export function bytesToHex(bytes: Uint8Array): string {
   let out = "";
   for (let i = 0; i < bytes.length; i++) {
@@ -86,16 +135,24 @@ export function base64UrlDecodeString(input: string): string {
 const API_KEY_HASH_CACHE = new Map<string, Uint8Array>();
 const MAX_API_KEY_HASH_CACHE = 256;
 
-async function sha256HexBytesCached(input: string): Promise<Uint8Array> {
+function getCachedKeyHashBytes(input: string): Uint8Array | undefined {
   const cached = API_KEY_HASH_CACHE.get(input);
-  if (cached) return cached;
-  const bytes = encoder.encode(await sha256Hex(input));
-  if (API_KEY_HASH_CACHE.size >= MAX_API_KEY_HASH_CACHE) {
+  if (cached) {
+    // LRU touch
+    API_KEY_HASH_CACHE.delete(input);
+    API_KEY_HASH_CACHE.set(input, cached);
+  }
+  return cached;
+}
+
+function cacheMatchedKeyHashBytes(input: string, bytes: Uint8Array): void {
+  if (API_KEY_HASH_CACHE.has(input)) {
+    API_KEY_HASH_CACHE.delete(input);
+  } else if (API_KEY_HASH_CACHE.size >= MAX_API_KEY_HASH_CACHE) {
     const oldest = API_KEY_HASH_CACHE.keys().next().value;
     if (oldest !== undefined) API_KEY_HASH_CACHE.delete(oldest);
   }
   API_KEY_HASH_CACHE.set(input, bytes);
-  return bytes;
 }
 
 const KEY_HASH_BYTES_CACHE = new WeakMap<LiveProjectApiKey, Uint8Array>();
@@ -117,7 +174,8 @@ export async function verifyApiKey(
   if (!key || typeof key !== "string") return null;
   const trimmed = key.trim();
   if (trimmed.length === 0) return null;
-  const hashBytes = await sha256HexBytesCached(trimmed);
+  const cached = getCachedKeyHashBytes(trimmed);
+  const hashBytes = cached ?? encoder.encode(await sha256Hex(trimmed));
   let matched: LiveProjectApiKey | null = null;
 
   for (let i = 0; i < apiKeys.length; i++) {
@@ -126,6 +184,10 @@ export async function verifyApiKey(
     if (timingSafeEqual(hashBytes, candidateKeyHashBytes(candidate))) {
       matched = candidate;
     }
+  }
+  // Only cache valid matched keys so invalid keys/JWTs cannot evict real keys.
+  if (matched && !cached) {
+    cacheMatchedKeyHashBytes(trimmed, hashBytes);
   }
   return matched;
 }
@@ -630,14 +692,38 @@ async function verifyJwksSignature(
   return tryVerify(refreshedCandidates, refreshed);
 }
 
-async function computeHmacSha256(secret: string, data: Uint8Array): Promise<Uint8Array> {
-  const key = await crypto.subtle.importKey(
-    "raw",
-    encoder.encode(secret),
-    { name: "HMAC", hash: "SHA-256" },
-    false,
-    ["sign"],
-  );
+const HMAC_KEY_CACHE = new Map<string, Promise<CryptoKey>>();
+const MAX_HMAC_KEY_CACHE = 128;
+
+export function importHmacSha256KeyCached(secret: string): Promise<CryptoKey> {
+  const cached = HMAC_KEY_CACHE.get(secret);
+  if (cached) {
+    HMAC_KEY_CACHE.delete(secret);
+    HMAC_KEY_CACHE.set(secret, cached);
+    return cached;
+  }
+  const keyPromise = crypto.subtle
+    .importKey(
+      "raw",
+      encoder.encode(secret),
+      { name: "HMAC", hash: "SHA-256" },
+      false,
+      ["sign"],
+    )
+    .catch((err) => {
+      if (HMAC_KEY_CACHE.get(secret) === keyPromise) HMAC_KEY_CACHE.delete(secret);
+      throw err;
+    });
+  if (HMAC_KEY_CACHE.size >= MAX_HMAC_KEY_CACHE) {
+    const oldest = HMAC_KEY_CACHE.keys().next().value;
+    if (oldest !== undefined) HMAC_KEY_CACHE.delete(oldest);
+  }
+  HMAC_KEY_CACHE.set(secret, keyPromise);
+  return keyPromise;
+}
+
+export async function computeHmacSha256(secret: string, data: Uint8Array): Promise<Uint8Array> {
+  const key = await importHmacSha256KeyCached(secret);
   const sig = await crypto.subtle.sign("HMAC", key, data);
   return new Uint8Array(sig);
 }
@@ -726,10 +812,15 @@ export interface VerifiedJwtResult {
   algorithm: "HS256" | AsymmetricJwtAlg;
 }
 
+// The control plane signs managed tokens on another host. Browsers use them
+// immediately, so its clock may run slightly ahead of this one. This covers
+// `iat` only: expiry and the five-minute lifetime stay exact.
+const MANAGED_ISSUER_SKEW_SEC = 30;
+
 export async function verifyJwt(
   token: string,
   config: { authConfig: LiveProjectAuthConfig; signingSecret: string; projectId?: string; managedSigningSecret?: string },
-  opts?: { nowSec?: number; fetchImpl?: typeof fetch; clockSkewSec?: number },
+  opts?: { nowSec?: number; fetchImpl?: typeof fetch; clockSkewSec?: number; scopedRealtime?: boolean },
 ): Promise<VerifiedJwtResult> {
   if (typeof token !== "string" || token.trim().length === 0) {
     throw new LiveError("unauthorized", "Missing authentication token.");
@@ -808,6 +899,11 @@ export async function verifyJwt(
     throw new LiveError("unauthorized", "Invalid JWT signature.");
   }
 
+  // A revocable realtime credential must never double as a regular session.
+  if ((payload.andromedusScoped === true) !== (opts?.scopedRealtime === true)) {
+    throw new LiveError("unauthorized", "Wrong token purpose.");
+  }
+
   // Validate temporal claims
   let expiresAt: number | null = null;
   if (payload.exp !== undefined) {
@@ -859,7 +955,7 @@ export async function verifyJwt(
     alg !== "HS256" || (mode !== "hs256" && mode !== "mixed") ||
     !config.projectId || payload.aud !== config.projectId || payload.iss !== "https://andromedus.dev/auth" ||
     !/^amu_[a-f0-9]{40}$/.test(payload.sub) || !expiresAt ||
-    typeof payload.iat !== "number" || payload.iat > nowSec + clockSkewSec || expiresAt > (payload.iat + 300) * 1000 ||
+    typeof payload.iat !== "number" || payload.iat > nowSec + Math.max(clockSkewSec, MANAGED_ISSUER_SKEW_SEC) || expiresAt > (payload.iat + 300) * 1000 ||
     !isManagedProvider(provider) ||
     !config.authConfig.managed?.[provider] || payload.isAnonymous !== (provider === "guest")
   )) throw new LiveError("unauthorized", "Invalid or disabled Andromedus Auth identity.");
@@ -886,6 +982,117 @@ export async function verifyJwt(
     expiresAt,
     payload,
     algorithm: alg,
+  };
+}
+
+export interface VerifiedConsoleObsToken {
+  sub: string;
+  projectId: string;
+  slug: string;
+  hub?: string;
+  role: "console_obs";
+  expiresAt: number;
+  payload: Record<string, unknown>;
+}
+
+/**
+ * Verifies a short-lived HS256 JWT minted by the Andromedus Console control plane
+ * for read-only Console Observer WebSocket connections.
+ */
+export async function verifyConsoleObsJwt(
+  token: string,
+  secret: string,
+  expectedSlug: string,
+  opts?: { nowSec?: number; clockSkewSec?: number },
+): Promise<VerifiedConsoleObsToken> {
+  if (typeof token !== "string" || token.trim().length === 0) {
+    throw new LiveError("unauthorized", "Missing console observer token.", 401);
+  }
+  if (!secret) {
+    throw new LiveError("unavailable", "Control plane secret is not configured.", 503);
+  }
+
+  const parts = token.trim().split(".");
+  if (parts.length !== 3 || !parts[0] || !parts[1] || !parts[2]) {
+    throw new LiveError("unauthorized", "Malformed console observer JWT.", 401);
+  }
+
+  const [headerB64, payloadB64, signatureB64] = parts as [string, string, string];
+  let header: JwtHeader;
+  let payload: Record<string, unknown>;
+  try {
+    header = JSON.parse(base64UrlDecodeString(headerB64)) as JwtHeader;
+    const decodedPayload = JSON.parse(base64UrlDecodeString(payloadB64));
+    if (!decodedPayload || typeof decodedPayload !== "object" || Array.isArray(decodedPayload)) {
+      throw new Error("Payload must be a JSON object");
+    }
+    payload = decodedPayload as Record<string, unknown>;
+  } catch (err) {
+    if (err instanceof LiveError) throw err;
+    throw new LiveError("unauthorized", "Invalid console observer JWT encoding.", 401);
+  }
+
+  if (header.alg !== "HS256") {
+    throw new LiveError("unauthorized", "Console observer JWT must use HS256.", 401);
+  }
+
+  let providedSig: Uint8Array;
+  try {
+    providedSig = base64UrlDecodeToBytes(signatureB64);
+  } catch {
+    throw new LiveError("unauthorized", "Invalid console observer JWT signature encoding.", 401);
+  }
+
+  const signingInput = encoder.encode(`${headerB64}.${payloadB64}`);
+  const expectedSig = await computeHmacSha256(secret, signingInput);
+  if (!timingSafeEqual(expectedSig, providedSig)) {
+    throw new LiveError("unauthorized", "Invalid console observer JWT signature.", 401);
+  }
+
+  const nowSec = opts?.nowSec ?? Math.floor(Date.now() / 1000);
+  const skew = opts?.clockSkewSec ?? 0;
+
+  if (typeof payload.exp !== "number" || !Number.isFinite(payload.exp)) {
+    throw new LiveError("unauthorized", "Console observer JWT is missing exp claim.", 401);
+  }
+  if (payload.exp <= nowSec - skew) {
+    throw new LiveError("unauthorized", "Console observer JWT has expired.", 401);
+  }
+  if (payload.nbf !== undefined) {
+    if (typeof payload.nbf !== "number" || !Number.isFinite(payload.nbf) || payload.nbf > nowSec + 30) {
+      throw new LiveError("unauthorized", "Console observer JWT is not yet valid.", 401);
+    }
+  }
+
+  if (payload.aud !== "andromedus-console") {
+    throw new LiveError("forbidden", "Invalid console observer JWT audience.", 403);
+  }
+  if (payload.role !== "console_obs") {
+    throw new LiveError("forbidden", "Invalid console observer JWT role.", 403);
+  }
+  if (typeof payload.sub !== "string" || payload.sub.trim().length === 0) {
+    throw new LiveError("unauthorized", "Console observer JWT is missing sub claim.", 401);
+  }
+
+  const tokenSlug = typeof payload.slug === "string" ? payload.slug.trim().toLowerCase() : "";
+  const routeSlug = expectedSlug.trim().toLowerCase();
+  if (!tokenSlug || tokenSlug !== routeSlug) {
+    throw new LiveError("forbidden", "Console observer JWT slug does not match project.", 403);
+  }
+
+  const tokenProjectId = typeof payload.projectId === "string" ? payload.projectId.trim() : "";
+  if (!tokenProjectId) {
+    throw new LiveError("forbidden", "Console observer JWT is missing projectId claim.", 403);
+  }
+
+  return {
+    sub: payload.sub.trim(),
+    projectId: tokenProjectId,
+    slug: routeSlug,
+    hub: typeof payload.hub === "string" && payload.hub.trim() ? payload.hub.trim() : undefined,
+    role: "console_obs",
+    expiresAt: payload.exp * 1000,
+    payload,
   };
 }
 

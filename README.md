@@ -1,10 +1,20 @@
 # Andromedus
 
-**Realtime edge backend for any stack — powered by Durango.**
+Andromedus is an MIT-licensed reactive TypeScript backend. Write typed queries and mutations, subscribe to changes from web or mobile, and run durable jobs. Use the built-in SQLite runtime or keep your existing Postgres database and publish changes after commit.
 
-[andromedus.dev](https://andromedus.dev) · [npm (`andromedus`)](https://www.npmjs.com/package/andromedus)
+[SDK and CLI](sdk/README.md) · [Self-hosting](docs/self-hosting.md) · [Architecture](docs/architecture.md) · [Managed service](https://andromedus.dev) · [npm](https://www.npmjs.com/package/andromedus)
 
-Andromedus delivers typed backend-as-code functions (`schema.ts`, queries, transactional mutations, actions, HTTP routes, crons, queues, workflows), hibernatable WebSockets, automatic table-reactive queries on TanStack Query, direct delta push, presence rooms, and atomic hot SQLite state on Cloudflare Durable Objects — with zero frontend, database, or auth lock-in.
+## Run locally
+
+In an empty project, start a SQLite backend with hot reload and generated types. No account is required.
+
+```sh
+bun add andromedus
+bunx andromedus init --backend
+bunx andromedus dev
+```
+
+For an existing app, see [Postgres integration](sdk/README.md#use-andromedus-with-any-postgres-hosted-anywhere) and the [scoped realtime example](sdk/examples/scoped-postgres.mjs).
 
 ## Packages
 
@@ -15,7 +25,7 @@ Andromedus delivers typed backend-as-code functions (`schema.ts`, queries, trans
 
 ## Share a working app
 
-For Andromedus 0.9.1, see [Hosted applications and recovery](./sdk/HOSTED.md).
+See [Hosted applications and recovery](./sdk/HOSTED.md).
 It covers signed webhook handlers, scheduled work, ordered workflow steps, grouped reads,
 provider permissions and the local Mossbell trial.
 
@@ -43,36 +53,6 @@ of the developer's Durango account.
 
 See [preview commands and limits](./sdk/README.md#share-a-working-app) for existing projects,
 branch forks, deployment, sign-in and rollback.
-
-## Zero-Account Quick Start
-
-Start building immediately with **no signup, no login, and no credit card**:
-
-### Option A — Local Dev Server + Backend-as-Code (`andromedus dev`)
-
-Scaffolds `andromedus/schema.ts`, `andromedus/tasks.ts`, and typed `_generated/*`, starts a full wire-compatible local SQLite HTTP + WebSocket server with live hot reload, and writes `.env.local` (including `NEXT_PUBLIC_*`, `VITE_*`, or `EXPO_PUBLIC_*` when detected):
-
-```bash
-bunx andromedus init --backend
-bunx andromedus dev
-```
-
-### Option B — Free Temporary Cloud Sandbox (`andromedus dev --cloud`)
-
-Provisions an instant, zero-account edge sandbox on `api.andromedus.dev`, writes `.env.local`, and prints a **Claim URL** so you can attach it to an account later:
-
-```bash
-bunx andromedus dev --cloud
-bunx andromedus claim
-```
-
-### Install the SDK
-
-```bash
-bun add andromedus
-# or
-pnpm add andromedus
-```
 
 ## Backend-as-Code Example
 
@@ -169,7 +149,7 @@ relay.start();
 const wal = createPostgresWalCdcProcessor({ target: live.cdc, tables: ["tasks"] });
 ```
 
-## Phase 4 Ecosystem Primitives
+## Queues and workflows
 
 - **Optimistic Updates:** `useLiveMutation(fn, { optimisticUpdate })` or `.withOptimisticUpdate(...)` with `OptimisticLocalStore` (`getQuery`, `setQuery`, `getAllQueries`, `updatePaginatedQuery`), automatic rollback on error, and server reconciliation on success.
 - **Reactive Cursor Pagination:** `useLivePaginatedQuery(api.messages.listPaginated, args | "skip", { initialNumItems })` returns `{ results, status, loadMore, isLoading, liveStatus }` with stable cursor boundaries and zero-refetch in-place `row.diff` patching across loaded pages.
@@ -201,14 +181,12 @@ See [`sdk/README.md`](./sdk/README.md) for the full SDK & CLI reference.
 
 ## Development
 
-```bash
-# SDK & CLI
-cd sdk && bun install && bun test && bun run typecheck && bun run build
+See [Contributing](CONTRIBUTING.md) for prerequisites and the Postgres integration tests.
 
-# Edge Worker runtime
-cd runtime && bun install && bun test && bun run typecheck
+```sh
+bash scripts/check.sh
 ```
 
 ## License
 
-MIT — see [LICENSE](./LICENSE).
+[MIT](LICENSE)

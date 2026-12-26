@@ -373,7 +373,7 @@ export function generateCodegenFiles(
   // 3. _generated/api.ts
   const apiLines: string[] = [
     header,
-    `import { anyApi, type ApiFromModules, type FilterApi } from "andromedus/server";`,
+    `import { anyApi, type ApiFromModules, type FilterApi } from "andromedus/functions";`,
   ];
 
   for (const mod of discovered.modules) {

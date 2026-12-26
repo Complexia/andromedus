@@ -9,6 +9,17 @@ interface Account {
   futuremail?: { key: string; from: string; recipients: string[]; ceilingCents: number };
 }
 
+let cachedAccountsRaw: string | undefined;
+let cachedAccountsParsed: Account[] = [];
+
+function parseAccounts(raw: string): Account[] {
+  if (raw === cachedAccountsRaw) return cachedAccountsParsed;
+  const parsed = JSON.parse(raw) as Account[];
+  cachedAccountsRaw = raw;
+  cachedAccountsParsed = parsed;
+  return parsed;
+}
+
 export async function sendToAccount(
   accounts: string,
   request: CapabilityRequest,
@@ -17,7 +28,7 @@ export async function sendToAccount(
   send: typeof fetch = fetch,
 ) {
   const { project, operation, input, path } = request;
-  const account = (JSON.parse(accounts) as Account[]).find((a) => a.project === project && a.payer === payer);
+  const account = parseAccounts(accounts).find((a) => a.project === project && a.payer === payer);
   const ai = operation === "ai";
   const config = ai ? account?.durango : account?.futuremail;
   if (

@@ -566,6 +566,11 @@ async function createRouterHarness(opts?: {
             node.edgeHitFlushes += 1;
           }
         },
+        async getDeploymentReleaseRpc(context: LiveHubRuntimeContext) {
+          const node = getHubNode(name);
+          node.core.applyRuntimeContextForRpc(context);
+          return node.core.getDeploymentRelease();
+        },
         async exportDeploymentRpc(context: LiveHubRuntimeContext): Promise<ExportedDeployment | null> {
           const node = getHubNode(name);
           node.exportCount++;
@@ -2132,5 +2137,33 @@ describe("Track 2 Hardening: Shard Sync Security, Monotonicity, Concurrency, Cra
     )[0];
     expect(row).toBeDefined();
     expect(JSON.parse(row!.value).count).toBe(15);
+  });
+
+  test("ensureShardSynced reuses lightweight release check after 5s TTL without re-exporting or re-pushing the bundle", async () => {
+    const h = await createRouterHarness();
+    await h.deploy("v1");
+
+    const globalNode = h.hubs.get(`proj:${h.project.id}:hub:global`)!;
+    const shardRes1 = await h.query("chat.list", { room: "alpha" }, { shardKey: "tenant-ttl" });
+    expect(shardRes1.status).toBe(200);
+    const syncedShard = [...h.hubs.values()].find((n) => n.name !== globalNode.name)!;
+    expect(globalNode.exportCount).toBe(1);
+    expect(syncedShard.syncCount).toBe(1);
+
+    // Advance past SHARD_SYNC_META_TTL_MS (5_000ms) with no new deployment
+    h.advanceNow(6_000);
+    const shardRes2 = await h.query("chat.list", { room: "alpha" }, { shardKey: "tenant-ttl" });
+    expect(shardRes2.status).toBe(200);
+    // Must verify lightweight release without re-exporting or re-pushing the full bundle
+    expect(globalNode.exportCount).toBe(1);
+    expect(syncedShard.syncCount).toBe(1);
+
+    // Deploying v2 updates the release and triggers a fresh sync on next shard call
+    await h.deploy("v2");
+    h.advanceNow(6_000);
+    const shardRes3 = await h.query("chat.list", { room: "alpha" }, { shardKey: "tenant-ttl" });
+    expect(shardRes3.status).toBe(200);
+    expect(globalNode.exportCount).toBe(2);
+    expect(syncedShard.syncCount).toBe(2);
   });
 });

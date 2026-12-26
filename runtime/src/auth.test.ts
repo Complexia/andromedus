@@ -10,6 +10,7 @@ import {
   clearJwksCache,
   isOriginAllowed,
   isPrivateOrLoopbackHost,
+  serializeCachePrincipal,
   sha256Hex,
   signHs256Jwt,
   signWebhookPayload,
@@ -519,12 +520,21 @@ test("managed accounts require the project, issuer, short expiry and enabled pro
   }
   expect(result.user.id).toBe(claims.sub);
   for (const change of [
-    { aud: "foreign" }, { iss: "external" }, { iat: 1002 }, { exp: 1301 }, { exp: undefined },
+    { aud: "foreign" }, { iss: "external" }, { iat: 1032, exp: 1332 }, { exp: 1301 }, { exp: undefined },
     { provider: "email", isAnonymous: false }, { isAnonymous: false }, { sub: "arbitrary" },
   ]) {
     await expect(verifyJwt(await signHs256Jwt({ ...claims, ...change }, managedSigningSecret), config, { nowSec: 1001 })).rejects.toThrow();
   }
   await expect(verifyJwt(token, { ...config, managedSigningSecret: crypto.randomUUID() }, { nowSec: 1001 })).rejects.toThrow();
+  // A fresh token from an issuer whose clock runs ahead works immediately.
+  for (const ahead of [5, 30]) {
+    const early = await signHs256Jwt({ ...claims, iat: 1001 + ahead, exp: 1301 + ahead }, managedSigningSecret);
+    expect((await verifyJwt(early, config, { nowSec: 1001 })).user.id).toBe(claims.sub);
+  }
+  // The tolerance never extends expiry or the maximum lifetime.
+  await expect(verifyJwt(token, config, { nowSec: 1300 })).rejects.toThrow("expired");
+  const long = await signHs256Jwt({ ...claims, iat: 1006, exp: 1307 }, managedSigningSecret);
+  await expect(verifyJwt(long, config, { nowSec: 1001 })).rejects.toThrow();
 });
 
 describe("Inline static JWKS & EdDSA (Ed25519) verification", () => {
@@ -654,5 +664,65 @@ describe("Inline static JWKS & EdDSA (Ed25519) verification", () => {
     expect(remoteVerified.algorithm).toBe("EdDSA");
     expect(remoteVerified.user.id).toBe("u_mixed_ed");
     expect(remoteCalls).toBe(1);
+  });
+});
+
+describe("serializeCachePrincipal", () => {
+  test("returns empty string for null, strips volatile JWT claims without mutating input, and canonicalizes claim key ordering", () => {
+    expect(serializeCachePrincipal(null)).toBe("");
+
+    const claimsA = {
+      jti: "tok_1",
+      exp: 1_900_000_000,
+      role: "admin",
+      meta: { z: 1, a: 2 },
+      iat: 1_899_999_000,
+      nbf: 1_899_999_000,
+      org: "acme",
+    };
+    const userA = {
+      id: "user_1",
+      email: "a@example.com",
+      name: "Alice",
+      claims: claimsA,
+    };
+    const userARefreshed = {
+      id: "user_1",
+      name: "Alice",
+      email: "a@example.com",
+      claims: {
+        org: "acme",
+        meta: { a: 2, z: 1 },
+        role: "admin",
+        iat: 1_900_005_000,
+        exp: 1_900_006_000,
+        nbf: 1_900_005_000,
+        jti: "tok_2",
+      },
+    };
+    const userB = {
+      id: "user_1",
+      email: "a@example.com",
+      name: "Alice",
+      claims: { org: "other", role: "admin", meta: { a: 2, z: 1 } },
+    };
+
+    const keyA = serializeCachePrincipal(userA);
+    const keyARefreshed = serializeCachePrincipal(userARefreshed);
+    const keyB = serializeCachePrincipal(userB);
+
+    expect(keyA).toBe(keyARefreshed);
+    expect(keyA).not.toBe(keyB);
+    expect(keyA).not.toContain('"iat"');
+    expect(keyA).not.toContain('"exp"');
+    expect(keyA).not.toContain('"nbf"');
+    expect(keyA).not.toContain('"jti"');
+
+    // Original user and claims objects must NOT be mutated
+    expect(userA.claims).toBe(claimsA);
+    expect(userA.claims.iat).toBe(1_899_999_000);
+    expect(userA.claims.exp).toBe(1_900_000_000);
+    expect(userA.claims.nbf).toBe(1_899_999_000);
+    expect(userA.claims.jti).toBe("tok_1");
   });
 });

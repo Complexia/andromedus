@@ -26,6 +26,7 @@ import {
   type ServerLiveMessage,
 } from "./types";
 import type { RowChange } from "./reactivity";
+import type { SchemaColumnSpec } from "./schema-sql";
 
 function createSqliteBackend(): LiveSql {
   const db = new Database(":memory:");
@@ -110,6 +111,7 @@ function createChatHarness(opts?: {
   deferObservability?: boolean;
   onIsolate?: () => void;
   nowStart?: number;
+  plans?: Record<string, unknown>;
 }) {
   let currentNow = opts?.nowStart ?? 1_750_000_000_000;
   let queryExecutions = 0;
@@ -129,6 +131,7 @@ function createChatHarness(opts?: {
             ["chat.all", "query", "public"],
             ["chat.send", "mutation", "public"],
           ]),
+        ...(opts?.plans ? { plans: async () => JSON.stringify(opts.plans) } : {}),
         run: async (
           req: { path: string; kind: string; args: Record<string, unknown>; user: LiveUser | null },
           db: (s: string) => string,
@@ -1418,5 +1421,175 @@ describe("Track 1 Bugs 5 & 6: IS NULL invalidation, delta ordering, projection s
       },
     });
     expect(computeDelta(groupNoSchema, rawSqlChange)).toEqual({ kind: "refetch" });
+  });
+
+  test("Pillar 2 & 4: LiveQueryRegistry shares principal-independent groups, strips volatile JWT claims, and decodes BLOB vectors in deltas", () => {
+    const reg = new LiveQueryRegistry();
+    const ws1 = new MockSocket(null);
+    const ws2 = new MockSocket(null);
+    const userA = { id: "uA", claims: { sub: "uA", role: "reader", iat: 100, exp: 200, jti: "a1" } };
+    const userARefreshed = { id: "uA", claims: { role: "reader", sub: "uA", iat: 150, exp: 250, jti: "a2" } };
+    const userB = { id: "uB", claims: { sub: "uB", role: "reader", iat: 100, exp: 200, jti: "b1" } };
+
+    // 1. Principal-independent subscriptions from different users share ONE group with key ending in `*` and group.user === null
+    const g1 = reg.subscribe({
+      connId: "c1",
+      subId: "q1",
+      ws: ws1,
+      release: "rel1",
+      path: "items:public",
+      args: {},
+      serializedArgs: "{}",
+      user: userA,
+      principalIndependent: true,
+      dependencies: [{ kind: "scan", table: "items" }],
+    });
+    const g2 = reg.subscribe({
+      connId: "c2",
+      subId: "q1",
+      ws: ws2,
+      release: "rel1",
+      path: "items:public",
+      args: {},
+      serializedArgs: "{}",
+      user: userB,
+      principalIndependent: true,
+      dependencies: [{ kind: "scan", table: "items" }],
+    });
+    expect(g1).toBe(g2);
+    expect(g1.key.endsWith("\0*")).toBe(true);
+    expect(g1.user).toBeNull();
+    expect(reg.activeGroupCount).toBe(1);
+
+    // 2. Non-principal-independent subscriptions stay isolated across different users,
+    //    but coalesce when the SAME user refreshes volatile JWT claims (iat/exp/jti).
+    const pA1 = reg.subscribe({
+      connId: "c1",
+      subId: "q_priv",
+      ws: ws1,
+      release: "rel1",
+      path: "items:mine",
+      args: {},
+      serializedArgs: "{}",
+      user: userA,
+      dependencies: [{ kind: "scan", table: "items" }],
+    });
+    const pA2 = reg.subscribe({
+      connId: "c3",
+      subId: "q_priv",
+      ws: new MockSocket(null),
+      release: "rel1",
+      path: "items:mine",
+      args: {},
+      serializedArgs: "{}",
+      user: userARefreshed,
+      dependencies: [{ kind: "scan", table: "items" }],
+    });
+    const pB = reg.subscribe({
+      connId: "c2",
+      subId: "q_priv",
+      ws: ws2,
+      release: "rel1",
+      path: "items:mine",
+      args: {},
+      serializedArgs: "{}",
+      user: userB,
+      dependencies: [{ kind: "scan", table: "items" }],
+    });
+    expect(pA1).toBe(pA2);
+    expect(pA1).not.toBe(pB);
+    expect(reg.activeGroupCount).toBe(3);
+
+    // 3. decodeRawSqliteRow decodes binary Float32 BLOB vector columns cleanly in computeDelta
+    const vecCols: SchemaColumnSpec[] = [
+      { name: "embedding", sqlType: "JSON", optional: false, nullable: false },
+    ];
+    const vecGroup = reg.subscribe({
+      connId: "c4",
+      subId: "q_vec",
+      ws: new MockSocket(null),
+      release: "rel1",
+      path: "docs:list",
+      args: {},
+      serializedArgs: "{}",
+      user: null,
+      dependencies: [{ kind: "scan", table: "docs" }],
+      deltaSpec: {
+        table: "docs",
+        order: { field: "_creationTime", dir: "desc" },
+        columns: vecCols,
+        eligible: true,
+      },
+    });
+    const blob = new Uint8Array(new Float32Array([0.25, -0.5, 1]).buffer);
+    const deltaRes = computeDelta(vecGroup, [
+      {
+        table: "docs",
+        op: "insert",
+        id: "d1",
+        before: null,
+        after: { _id: "d1", _creationTime: 42, embedding: blob },
+        source: "raw_sql",
+      },
+    ]);
+    expect(deltaRes).toEqual({
+      kind: "delta",
+      order: { field: "_creationTime", dir: "desc" },
+      ops: [
+        {
+          op: "upsert",
+          id: "d1",
+          sortKey: 42,
+          row: { _id: "d1", _creationTime: 42, embedding: [0.25, -0.5, 1] },
+        },
+      ],
+    });
+  });
+
+  test("Pillar 2 E2E: two authenticated users share one LiveQueryGroup for a FastQueryPlan while preserving per-socket JWT expiry eviction", async () => {
+    const signingKey = ["test", "hs256", "key"].join("-");
+    const nowStart = 1_750_000_000_000;
+    const h = createChatHarness({
+      authMode: "hs256",
+      allowAnonymous: false,
+      signingSecret: signingKey,
+      nowStart,
+      plans: {
+        "chat.list": {
+          kind: "query",
+          args: { room: { type: "string" }, token: { type: "string" } },
+          guards: [{ kind: "argEq", arg: "token", literal: "good", errorKind: "error" }],
+          table: "messages",
+          index: "by_room_seq",
+          clauses: [{ op: "eq", field: "room", value: { kind: "arg", name: "room" } }],
+          order: "desc",
+          terminal: "take",
+          limit: { kind: "literal", value: 20 },
+        },
+      },
+    });
+    await h.deploy("v1");
+    await h.mutate("chat.send", { room: "alpha", text: "welcome", seq: 1 });
+
+    const nowSec = Math.floor(nowStart / 1000);
+    const wsA = h.connect({ id: "uA", claims: { sub: "uA", iat: nowSec, exp: nowSec + 10 } }, (nowSec + 10) * 1000);
+    const wsB = h.connect({ id: "uB", claims: { sub: "uB", iat: nowSec, exp: nowSec + 300 } }, (nowSec + 300) * 1000);
+
+    await h.core.onMessage(wsA, JSON.stringify({ type: "query_subscribe", subId: "q1", path: "chat.list", args: { room: "alpha", token: "good" } }));
+    await h.core.onMessage(wsB, JSON.stringify({ type: "query_subscribe", subId: "q1", path: "chat.list", args: { room: "alpha", token: "good" } }));
+
+    // Both users share ONE LiveQueryGroup (FastQueryPlan is principal-independent)
+    expect((h.core as unknown as { liveQueries: LiveQueryRegistry }).liveQueries.activeGroupCount).toBe(1);
+
+    wsA.clear();
+    wsB.clear();
+    // Advance clock past wsA's expiry (wsB is still valid) and mutate
+    h.advanceNow(20_000);
+    await h.mutate("chat.send", { room: "alpha", text: "after-expiry", seq: 2 });
+
+    // wsA MUST be evicted with unauthorized query_error; wsB MUST receive the live update!
+    expect(wsA.messages().some((m) => m.type === "query_error" && m.code === "unauthorized")).toBe(true);
+    expect(wsA.messages().some((m) => m.type === "query_delta" || m.type === "query_data")).toBe(false);
+    expect(wsB.messages().some((m) => m.type === "query_delta" || m.type === "query_data")).toBe(true);
   });
 });

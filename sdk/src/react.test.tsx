@@ -2234,3 +2234,65 @@ test("<AndromedusProvider> forwards transport and rpcTimeoutMs options to Androm
   const pTimeout = capturedClient!.query(anyApi.tasks.list, { room: "stalled" });
   await expect(pTimeout).rejects.toMatchObject({ code: "timeout", status: 408 });
 });
+
+test("useLiveQuery does not re-render on connection status changes unless liveStatus is read", async () => {
+  const container = setupDom();
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
+  const listItemsRef = makeFunctionReference<"query", Record<string, never>, string[]>("items:list");
+  const client = new AndromedusClient({
+    url: "https://api.andromedus.dev",
+    project: "demo",
+    WebSocket: MockReactWebSocket,
+    pingIntervalMs: 0,
+    idleCloseMs: 0,
+    fetch: async () => Response.json({ value: ["a", "b"], tables: ["items"], tableSeq: { items: 1 } }),
+  });
+
+  let unreadRenders = 0;
+  let readRenders = 0;
+  const observed = { status: "" };
+
+  function IgnoresStatus() {
+    unreadRenders += 1;
+    const { data } = useLiveQuery(listItemsRef, {}, { client, select: (rows) => rows.length });
+    return <span data-unread={data ?? -1} />;
+  }
+
+  function ReadsStatus() {
+    readRenders += 1;
+    const { data, liveStatus } = useLiveQuery(listItemsRef, {}, { client });
+    observed.status = liveStatus;
+    return <span data-status={liveStatus} data-count={Array.isArray(data) ? data.length : -1} />;
+  }
+
+  activeRoot = createRoot(container);
+  await act(async () => {
+    activeRoot!.render(
+      <QueryClientProvider client={qc}>
+        <IgnoresStatus />
+        <ReadsStatus />
+      </QueryClientProvider>,
+    );
+    await flushUpdates();
+  });
+
+  const baselineUnread = unreadRenders;
+  const baselineRead = readRenders;
+  const ws = MockReactWebSocket.instances[0]!;
+
+  await act(async () => {
+    ws.simulateOpen();
+    await flushUpdates();
+  });
+  expect(observed.status).toBe("connected");
+  expect(readRenders).toBeGreaterThan(baselineRead);
+  expect(unreadRenders).toBe(baselineUnread);
+
+  await act(async () => {
+    ws.close(1006, "drop");
+    await flushUpdates();
+  });
+  expect(observed.status).toBe("reconnecting");
+  expect(unreadRenders).toBe(baselineUnread);
+  expect(container.querySelector("[data-unread]")?.getAttribute("data-unread")).toBe("2");
+});

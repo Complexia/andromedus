@@ -269,6 +269,7 @@ export function generatePostgresOutboxSql(options: PostgresOutboxSqlOptions = {}
   const qualifiedOutbox = qualifyPgName(schema, outboxTable);
   const qualifiedFunction = qualifyPgName(schema, functionName);
   const indexName = buildSafePgIdent(`idx_${outboxTable}_unpublished`);
+  const publishedIndexName = buildSafePgIdent(`idx_${outboxTable}_published_at`);
 
   const idExtractors: string[] = [];
   const pushExtractor = (source: "v_after" | "v_before", col: string) => {
@@ -298,6 +299,7 @@ export function generatePostgresOutboxSql(options: PostgresOutboxSqlOptions = {}
   ].join("\n");
 
   const createPartialIndexSql = `CREATE INDEX IF NOT EXISTS ${quotePgIdent(indexName)} ON ${qualifiedOutbox} ("seq") WHERE "published_at" IS NULL`;
+  const createPublishedIndexSql = `CREATE INDEX IF NOT EXISTS ${quotePgIdent(publishedIndexName)} ON ${qualifiedOutbox} ("published_at") WHERE "published_at" IS NOT NULL`;
 
   const createTriggerFnSql = [
     `CREATE OR REPLACE FUNCTION ${qualifiedFunction}()`,
@@ -339,7 +341,7 @@ export function generatePostgresOutboxSql(options: PostgresOutboxSqlOptions = {}
     `$$`,
   ].join("\n");
 
-  return [createOutboxTableSql, createPartialIndexSql, createTriggerFnSql];
+  return [createOutboxTableSql, createPartialIndexSql, createTriggerFnSql, createPublishedIndexSql];
 }
 
 /**
@@ -985,14 +987,18 @@ export function createPostgresLive(options: PostgresLiveOptions): PostgresLive {
     return { ...change, before: project(route, change.before, change), after: project(route, change.after, change) };
   };
 
-  const fanOut = async (changes: readonly CdcRowChange[]): Promise<number> => {
+  const fanOut = async (
+    originals: readonly CdcRowChange[],
+    projected: readonly CdcRowChange[],
+  ): Promise<number> => {
     const items: Array<{ topic: string; event: string; payload: RowChangeEvent }> = [];
-    for (const original of changes) {
+    for (let i = 0; i < originals.length; i++) {
+      const original = originals[i]!;
       const route = routes.get(original.table);
       if (!route) continue;
       const raw = route.topics(original);
-      const change = projectChange(original);
       if (!raw) continue;
+      const change = projected[i]!;
       const topics = [...new Set(typeof raw === "string" ? [raw] : raw)].filter(
         (t): t is string => typeof t === "string" && t.trim().length > 0,
       );
@@ -1016,11 +1022,12 @@ export function createPostgresLive(options: PostgresLiveOptions): PostgresLive {
 
   const deliver = async (input: CdcIngestInput): Promise<CdcIngestResult & { published: number }> => {
     const changes = input.changes;
+    const projectedChanges = changes.map(projectChange);
     let accepted = 0;
     let deduplicated = changes.length > 0;
     let last: CdcIngestResult | undefined;
     if (ingestEnabled && changes.length > 0) {
-      const batches = chunk(changes.map(projectChange), MAX_INGEST_CHANGES_PER_REQUEST);
+      const batches = chunk(projectedChanges, MAX_INGEST_CHANGES_PER_REQUEST);
       for (let i = 0; i < batches.length; i++) {
         const key =
           input.idempotencyKey === undefined
@@ -1041,7 +1048,7 @@ export function createPostgresLive(options: PostgresLiveOptions): PostgresLive {
     }
     // Ingestion may have succeeded on an earlier attempt whose fan-out failed,
     // so topics are published even when ingestion reports a duplicate.
-    const published = await fanOut(changes);
+    const published = await fanOut(changes, projectedChanges);
     return { ...(last ?? {}), accepted, deduplicated: Boolean(deduplicated), published };
   };
 
@@ -2196,3 +2203,6 @@ export function createPostgresWalCdcProcessor(
 ): PostgresWalCdcProcessor {
   return new PostgresWalCdcProcessor(options);
 }
+
+export * from "./postgres-invalidations.js";
+export * from "./invalidation-relay.js";

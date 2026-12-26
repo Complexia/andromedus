@@ -63,8 +63,19 @@ function createHostedHarness(opts: {
   manifest: Record<string, unknown>;
   env?: Record<string, string>;
   maxPayload?: number;
+  onSql?: (query: string) => void;
+  onCommit?: (changes: RowChange[]) => void;
 }) {
-  const sql = createSqlite();
+  const baseSql = createSqlite();
+  const sql: LiveSql = opts.onSql
+    ? {
+        exec<T extends Record<string, unknown>>(query: string, ...params: unknown[]): T[] {
+          opts.onSql!(query);
+          return baseSql.exec<T>(query, ...params);
+        },
+        transactionSync: baseSql.transactionSync,
+      }
+    : baseSql;
   sql.exec(`CREATE TABLE IF NOT EXISTS _live_app_schema (id INTEGER PRIMARY KEY CHECK (id = 1), snapshot_json TEXT NOT NULL)`);
   sql.exec(`CREATE TABLE IF NOT EXISTS _live_app_manifest (id INTEGER PRIMARY KEY CHECK (id = 1), version TEXT NOT NULL, manifest_json TEXT NOT NULL)`);
 
@@ -132,6 +143,7 @@ function createHostedHarness(opts: {
       if (changes.length > 0) {
         hosted.changed(false, changes);
       }
+      opts.onCommit?.(changes);
       return commitSeq;
     },
     latestSeq: (topic) => {
@@ -1386,5 +1398,486 @@ describe("Track 1 hardening: fast-path schema validation, requireUser 401, IS NU
     expect(dbRm.exec({ op: "delete", table: "events", id: uid })).toBe(true);
     dbRm.apply();
     expect(sql.exec('SELECT * FROM "events" WHERE "_id" = ?', uid)).toHaveLength(0);
+  });
+
+  test("Pillar 2: FastQueryPlan shares QueryResultCache across users (warm & cold load) while non-FastPlan stays principal-isolated", async () => {
+    const schema: SchemaSnapshot = {
+      version: 1,
+      tables: [
+        {
+          name: "posts",
+          columns: [
+            { name: "room", sqlType: "TEXT", optional: false, nullable: false },
+            { name: "title", sqlType: "TEXT", optional: false, nullable: false },
+          ],
+          indexes: [{ name: "by_room", fields: ["room"] }],
+        },
+      ],
+    };
+
+    let isolateQueryRuns = 0;
+    let planLoads = 0;
+    const plansPayload = {
+      "posts:listPublic": {
+        kind: "query",
+        args: { room: { type: "string" } },
+        table: "posts",
+        index: "by_room",
+        clauses: [{ op: "eq", field: "room", value: { kind: "arg", name: "room" } }],
+        terminal: "collect",
+      },
+      "posts:listInternal": {
+        kind: "query",
+        args: { room: { type: "string" } },
+        table: "posts",
+        index: "by_room",
+        clauses: [{ op: "eq", field: "room", value: { kind: "arg", name: "room" } }],
+        terminal: "collect",
+      },
+    };
+
+    const entrypoint: MockEntrypoint = {
+      describe: async () =>
+        JSON.stringify([
+          ["posts:listPublic", "query", "public"],
+          ["posts:listInternal", "query", "internal"],
+          ["posts:whoami", "query", "public"],
+        ]),
+      plans: async () => {
+        planLoads += 1;
+        return JSON.stringify(plansPayload);
+      },
+      run: async (input, database) => {
+        isolateQueryRuns += 1;
+        const rows = JSON.parse(database(JSON.stringify({ op: "read", table: "posts" })));
+        return JSON.stringify({
+          value: { user: (input.user as { id: string } | null)?.id ?? null, count: rows.length },
+          cacheable: true,
+        });
+      },
+    };
+
+    const h = createHostedHarness({
+      schema,
+      entrypoint,
+      manifest: {
+        queries: [
+          { path: "posts:listPublic", kind: "query", visibility: "public" },
+          { path: "posts:listInternal", kind: "query", visibility: "internal" },
+          { path: "posts:whoami", kind: "query", visibility: "public" },
+        ],
+        mutations: [],
+        actions: [],
+      },
+    });
+    await h.deploy();
+    h.sql.exec('INSERT INTO "posts" VALUES (\'p1\', 10, \'general\', \'Hello\')');
+
+    const userA1 = { id: "uA", claims: { sub: "uA", iat: 100, exp: 200, jti: "j1", role: "member" } };
+    const userA2 = { id: "uA", claims: { role: "member", sub: "uA", iat: 150, exp: 250, jti: "j2" } };
+    const userB = { id: "uB", claims: { sub: "uB", iat: 100, exp: 200, jti: "j3", role: "member" } };
+
+    // 1. Warm cachedPlans: User A populates shared `*` cache; User B and anon hit with 0 SQL statements!
+    const tA = makeTrace();
+    const resA = await h.hosted.invoke("query", { path: "posts:listPublic", args: { room: "general" } }, userA1, false, "", tA);
+    expect(tA.sqlStatements).toBe(1);
+    expect((resA as { principalIndependent?: boolean }).principalIndependent).toBe(true);
+
+    const tB = makeTrace();
+    const resB = await h.hosted.invoke("query", { path: "posts:listPublic", args: { room: "general" } }, userB, false, "", tB);
+    expect(tB.sqlStatements).toBe(0);
+    expect(resB.value).toEqual(resA.value);
+    expect((resB as { principalIndependent?: boolean }).principalIndependent).toBe(true);
+
+    const tAnon = makeTrace();
+    const resAnon = await h.hosted.invoke("query", { path: "posts:listPublic", args: { room: "general" } }, null, false, "", tAnon);
+    expect(tAnon.sqlStatements).toBe(0);
+    expect(resAnon.value).toEqual(resA.value);
+
+    // 2. Internal FastQueryPlan still enforces visibility check before touching shared cache!
+    const resInternalServer = await h.hosted.invoke(
+      "query",
+      { path: "posts:listInternal", args: { room: "general" } },
+      null,
+      true,
+      "",
+      makeTrace(),
+    );
+    expect(resInternalServer.value).toHaveLength(1);
+    await expect(
+      h.hosted.invoke("query", { path: "posts:listInternal", args: { room: "general" } }, userB, false, "", makeTrace()),
+    ).rejects.toThrow(/Function not found/);
+
+    // 3. Cold-load path: after invalidateMetadata() + changed(), cold getFastPlansSyncOrLoad still populates & shares `*` cache
+    h.hosted.changed(false);
+    h.hosted.invalidateMetadata();
+    const loadsBefore = planLoads;
+    const tColdA = makeTrace();
+    await h.hosted.invoke("query", { path: "posts:listPublic", args: { room: "general" } }, userA1, false, "", tColdA);
+    expect(planLoads).toBe(loadsBefore + 1);
+    expect(tColdA.sqlStatements).toBe(1);
+
+    const tColdB = makeTrace();
+    await h.hosted.invoke("query", { path: "posts:listPublic", args: { room: "general" } }, userB, false, "", tColdB);
+    expect(tColdB.sqlStatements).toBe(0);
+
+    // 4. Non-FastPlan isolate query stays strictly principal-isolated, while volatile JWT claim refresh still hits same user's cache
+    const wA1 = await h.hosted.invoke("query", { path: "posts:whoami", args: {} }, userA1, false, "", makeTrace());
+    expect(wA1.value).toEqual({ user: "uA", count: 1 });
+    expect((wA1 as { principalIndependent?: boolean }).principalIndependent).toBeUndefined();
+    expect(isolateQueryRuns).toBe(1);
+
+    // Same user with refreshed iat/exp/jti & reordered claim keys -> cache HIT!
+    const wA2 = await h.hosted.invoke("query", { path: "posts:whoami", args: {} }, userA2, false, "", makeTrace());
+    expect(wA2.value).toEqual({ user: "uA", count: 1 });
+    expect(isolateQueryRuns).toBe(1);
+
+    // Different user -> cache MISS (isolated!)
+    const wB = await h.hosted.invoke("query", { path: "posts:whoami", args: {} }, userB, false, "", makeTrace());
+    expect(wB.value).toEqual({ user: "uB", count: 1 });
+    expect(isolateQueryRuns).toBe(2);
+  });
+
+  test("Pillar 4: FunctionDatabase.preview filters writes by table & pointId, pagination avoids MULTI-INDEX OR, FastPlan projects columns & partial updates", async () => {
+    const rawDb = new Database(":memory:");
+    const executedSql: string[] = [];
+    let txCount = 0;
+    const sql: LiveSql = {
+      exec<T extends Record<string, unknown>>(query: string, ...params: unknown[]): T[] {
+        executedSql.push(query);
+        const stmt = rawDb.query(query);
+        if (stmt.columnNames.length > 0) return stmt.all(...(params as never[])) as T[];
+        stmt.run(...(params as never[]));
+        return [];
+      },
+      transactionSync<T>(fn: () => T): T {
+        txCount += 1;
+        return rawDb.transaction(fn)();
+      },
+    };
+
+    const schema: SchemaSnapshot = {
+      version: 1,
+      tables: [
+        {
+          name: "alpha",
+          columns: [
+            { name: "room", sqlType: "TEXT", optional: false, nullable: false },
+            { name: "seq", sqlType: "INTEGER", optional: false, nullable: false },
+            { name: "note", sqlType: "TEXT", optional: true, nullable: false },
+            { name: "heavy", sqlType: "TEXT", optional: false, nullable: false },
+          ],
+          indexes: [{ name: "by_room_seq", fields: ["room", "seq"] }],
+        },
+        {
+          name: "beta",
+          columns: [{ name: "label", sqlType: "TEXT", optional: false, nullable: false }],
+          indexes: [],
+        },
+      ],
+    };
+    rawDb.run('CREATE TABLE "alpha" ("_id" TEXT PRIMARY KEY NOT NULL, "_creationTime" REAL NOT NULL, "room" TEXT NOT NULL, "seq" INTEGER NOT NULL, "note" TEXT, "heavy" TEXT NOT NULL)');
+    rawDb.run('CREATE INDEX "idx_alpha_by_room_seq" ON "alpha" ("room", "seq")');
+    rawDb.run('CREATE TABLE "beta" ("_id" TEXT PRIMARY KEY NOT NULL, "_creationTime" REAL NOT NULL, "label" TEXT NOT NULL)');
+    rawDb.run('INSERT INTO "alpha" VALUES (\'a1\', 100, \'r1\', 1, \'orig\', \'big1\')');
+    rawDb.run('INSERT INTO "alpha" VALUES (\'a2\', 101, \'r1\', 2, \'keep\', \'big2\')');
+    rawDb.run('INSERT INTO "alpha" VALUES (\'a3\', 102, \'r1\', 2, \'tie\', \'big3\')');
+    rawDb.run('INSERT INTO "alpha" VALUES (\'a4\', 103, \'r1\', 3, \'top\', \'big4\')');
+    rawDb.run('INSERT INTO "beta" VALUES (\'b1\', 100, \'hello\')');
+
+    const db = new FunctionDatabase(sql, (q, p) => sql.exec(q, ...p), schema, true, 1024 * 1024, noopSearch);
+
+    // 1. preview() skips transaction/replay when reading untouched table OR untouched pointId
+    db.exec({ op: "insert", table: "beta", id: "b2", value: { label: "staged" } });
+    txCount = 0;
+    // Read table alpha -> 0 writes on alpha -> skips transactionSync completely!
+    const alphaRows = db.exec({ op: "read", table: "alpha", where: { _id: "a1" } }) as Array<{ _id: string }>;
+    expect(alphaRows[0]!._id).toBe("a1");
+    expect(txCount).toBe(0);
+
+    // Point read beta id="b1" while only "b2" is staged -> skips transactionSync completely!
+    const b1Rows = db.exec({ op: "read", table: "beta", where: { _id: "b1" } }) as Array<{ label: string }>;
+    expect(b1Rows[0]!.label).toBe("hello");
+    expect(txCount).toBe(0);
+
+    // Point read beta id="b2" -> replays ONLY beta's staged write and sees uncommitted row!
+    const b2Rows = db.exec({ op: "read", table: "beta", where: { _id: "b2" } }) as Array<{ label: string }>;
+    expect(b2Rows[0]!.label).toBe("staged");
+    expect(txCount).toBe(1);
+
+    // 2. Pagination cursor SQL: ASC+tieBreak has no OR & strips equality prefix; DESC+tieBreak prepends <= & avoids MULTI-INDEX OR
+    const roDb = new FunctionDatabase(sql, (q, p) => sql.exec(q, ...p), schema, false, 1024 * 1024, noopSearch);
+
+    // ASC pagination on by_room_seq with room="r1"
+    const pAsc1 = roDb.exec({
+      op: "page",
+      table: "alpha",
+      index: "by_room_seq",
+      where: { room: "r1" },
+      order: "asc",
+      limit: 2,
+    }) as { items: Array<{ _id: string }>; nextCursor: string | null; isDone: boolean };
+    expect(pAsc1.items.map((x) => x._id)).toEqual(["a1", "a2"]);
+    expect(pAsc1.isDone).toBe(false);
+
+    executedSql.length = 0;
+    const pAsc2 = roDb.exec({
+      op: "page",
+      table: "alpha",
+      index: "by_room_seq",
+      where: { room: "r1" },
+      order: "asc",
+      limit: 2,
+      cursor: pAsc1.nextCursor,
+    }) as { items: Array<{ _id: string }>; nextCursor: string | null; isDone: boolean };
+    expect(pAsc2.items.map((x) => x._id)).toEqual(["a3", "a4"]);
+    expect(pAsc2.isDone).toBe(true);
+    const ascSql = executedSql[executedSql.length - 1]!;
+    expect(ascSql).not.toContain(" OR ");
+    expect(ascSql).toContain('("seq","_creationTime","_id") > (?,?,?)');
+
+    // DESC pagination on by_room_seq with room="r1" (including tie on seq=2 between a2 and a3 -> _id ASC tiebreaker!)
+    const pDesc1 = roDb.exec({
+      op: "page",
+      table: "alpha",
+      index: "by_room_seq",
+      where: { room: "r1" },
+      order: "desc",
+      limit: 2,
+    }) as { items: Array<{ _id: string }>; nextCursor: string | null; isDone: boolean };
+    expect(pDesc1.items.map((x) => x._id)).toEqual(["a4", "a3"]);
+    expect(pDesc1.isDone).toBe(false);
+
+    executedSql.length = 0;
+    const pDesc2 = roDb.exec({
+      op: "page",
+      table: "alpha",
+      index: "by_room_seq",
+      where: { room: "r1" },
+      order: "desc",
+      limit: 2,
+      cursor: pDesc1.nextCursor,
+    }) as { items: Array<{ _id: string }>; nextCursor: string | null; isDone: boolean };
+    expect(pDesc2.items.map((x) => x._id)).toEqual(["a2", "a1"]);
+    expect(pDesc2.isDone).toBe(true);
+    const descSql = executedSql[executedSql.length - 1]!;
+    expect(descSql).toContain('("seq","_creationTime") <= (?,?)');
+    // Verify SQLite EXPLAIN QUERY PLAN does NOT use MULTI-INDEX OR
+    const planRows = rawDb.query(`EXPLAIN QUERY PLAN ${descSql}`).all("r1", 2, 102, 2, 102, 2, 102, "a3", 3) as Array<{ detail: string }>;
+    const planText = planRows.map((r) => r.detail).join(" | ");
+    expect(planText).not.toContain("MULTI-INDEX OR");
+
+    // 3. FastPlan SQL projection pushdown (projection + fieldExtract) & partial UPDATE (including undefined -> NULL)
+    const plansPayload = {
+      "alpha:titles": {
+        kind: "query",
+        args: { room: { type: "string" } },
+        table: "alpha",
+        index: "by_room_seq",
+        clauses: [{ op: "eq", field: "room", value: { kind: "arg", name: "room" } }],
+        terminal: "collect",
+        projection: [
+          { outKey: "id", sourceField: "_id" },
+          { outKey: "s", sourceField: "seq" },
+        ],
+      },
+      "alpha:getSeq": {
+        kind: "query",
+        args: { id: { type: "id" } },
+        table: "alpha",
+        where: { _id: { kind: "arg", name: "id" } },
+        terminal: "first",
+        fieldExtract: { field: "seq", defaultValue: -1, mode: "nullish" },
+      },
+      "alpha:bumpAndClearNote": {
+        kind: "mutation",
+        op: "rmw_patch",
+        args: { id: { type: "id" } },
+        table: "alpha",
+        lookup: { kind: "get", id: { kind: "arg", name: "id" } },
+        onMissing: { kind: "returnNull" },
+        patches: {
+          seq: { kind: "add", field: "seq", delta: { kind: "literal", value: 10 } },
+          note: { kind: "arg", name: "missingOptional" } as never,
+        },
+        returnValue: { kind: "rowField", field: "seq" },
+      },
+    };
+    // Fix patch shape to valid FastPatchFieldOp (`{ kind: "set", value: { kind: "arg", name: "missingOptional" } }`)
+    (plansPayload["alpha:bumpAndClearNote"].patches as Record<string, unknown>).note = {
+      kind: "set",
+      value: { kind: "arg", name: "missingOptional" },
+    };
+    (plansPayload["alpha:bumpAndClearNote"].args as Record<string, unknown>).missingOptional = {
+      type: "string",
+      optional: true,
+    };
+
+    let lastCommittedChanges: RowChange[] = [];
+    const hostedSqlQueries: string[] = [];
+    const manifestObj = {
+      queries: [
+        { path: "alpha:titles", kind: "query", visibility: "public" },
+        { path: "alpha:getSeq", kind: "query", visibility: "public" },
+      ],
+      mutations: [{ path: "alpha:bumpAndClearNote", kind: "mutation", visibility: "public" }],
+      actions: [],
+    };
+    const entrypoint: MockEntrypoint = {
+      describe: async () =>
+        JSON.stringify([
+          ["alpha:titles", "query", "public"],
+          ["alpha:getSeq", "query", "public"],
+          ["alpha:bumpAndClearNote", "mutation", "public"],
+        ]),
+      plans: async () => JSON.stringify(plansPayload),
+      run: async () => JSON.stringify({ value: "unexpected-isolate" }),
+    };
+
+    const hh = createHostedHarness({
+      schema,
+      entrypoint,
+      manifest: manifestObj,
+      onSql: (query) => {
+        hostedSqlQueries.push(query);
+      },
+      onCommit: (changes) => {
+        lastCommittedChanges = changes;
+      },
+    });
+    await hh.deploy();
+    hh.sql.exec('INSERT INTO "alpha" VALUES (\'a1\', 100, \'r1\', 1, \'orig\', \'big1\')');
+    hh.sql.exec('INSERT INTO "alpha" VALUES (\'a2\', 101, \'r1\', 2, \'keep\', \'big2\')');
+    hh.sql.exec('INSERT INTO "alpha" VALUES (\'a3\', 102, \'r1\', 2, \'tie\', \'big3\')');
+    hh.sql.exec('INSERT INTO "alpha" VALUES (\'a4\', 103, \'r1\', 3, \'top\', \'big4\')');
+
+    // Projection pushdown emits SELECT "_id", "seq" (not SELECT *)
+    hostedSqlQueries.length = 0;
+    const projRes = await hh.hosted.invoke("query", { path: "alpha:titles", args: { room: "r1" } }, null, false, "", makeTrace());
+    expect(projRes.value).toEqual([
+      { id: "a1", s: 1 },
+      { id: "a2", s: 2 },
+      { id: "a3", s: 2 },
+      { id: "a4", s: 3 },
+    ]);
+    expect(hostedSqlQueries.some((q) => q.startsWith('SELECT "_id", "seq" FROM "alpha"'))).toBe(true);
+    expect(hostedSqlQueries.some((q) => q.includes("SELECT *"))).toBe(false);
+
+    // fieldExtract pushdown emits SELECT "seq" (not SELECT *)
+    hostedSqlQueries.length = 0;
+    const extRes = await hh.hosted.invoke("query", { path: "alpha:getSeq", args: { id: "a1" } }, null, false, "", makeTrace());
+    expect(extRes.value).toBe(1);
+    expect(hostedSqlQueries.some((q) => q.startsWith('SELECT "seq" FROM "alpha"'))).toBe(true);
+    expect(hostedSqlQueries.some((q) => q.includes("SELECT *"))).toBe(false);
+
+    // FastRmwPatchPlan emits partial UPDATE touching ONLY "seq" and "note" (NOT "room" or "heavy"), clears optional "note" -> NULL, and emits full afterDoc!
+    hostedSqlQueries.length = 0;
+    const patchRes = await hh.hosted.invoke(
+      "mutation",
+      { path: "alpha:bumpAndClearNote", args: { id: "a1" } },
+      null,
+      false,
+      "",
+      makeTrace(),
+    );
+    expect(patchRes.value).toBe(11);
+    const updateSql = hostedSqlQueries.find((q) => q.startsWith('UPDATE "alpha"'))!;
+    expect(updateSql).toBe('UPDATE "alpha" SET "seq" = ?,"note" = ? WHERE "_id" = ?');
+    expect(updateSql).not.toContain('"heavy"');
+    expect(updateSql).not.toContain('"room"');
+    expect(lastCommittedChanges).toHaveLength(1);
+    expect(lastCommittedChanges[0]!.after).toEqual({
+      _id: "a1",
+      _creationTime: 100,
+      room: "r1",
+      seq: 11,
+      heavy: "big1",
+    });
+    expect(hh.sql.exec('SELECT note, heavy, seq FROM "alpha" WHERE "_id" = \'a1\'')[0]).toEqual({
+      note: null,
+      heavy: "big1",
+      seq: 11,
+    });
+  });
+
+  test("Pillar 4: Binary Float32Array BLOB vector storage in FunctionDatabase round-trips Uint8Array, ArrayBuffer, and already-decoded arrays", () => {
+    const rawDb = new Database(":memory:");
+    const sql: LiveSql = {
+      exec<T extends Record<string, unknown>>(query: string, ...params: unknown[]): T[] {
+        const stmt = rawDb.query(query);
+        if (stmt.columnNames.length > 0) return stmt.all(...(params as never[])) as T[];
+        stmt.run(...(params as never[]));
+        return [];
+      },
+      transactionSync: <T>(fn: () => T) => rawDb.transaction(fn)(),
+    };
+    const vecSchema: SchemaSnapshot = {
+      version: 1,
+      tables: [
+        {
+          name: "docs",
+          columns: [
+            { name: "title", sqlType: "TEXT", optional: false, nullable: false },
+            { name: "embedding", sqlType: "JSON", optional: false, nullable: false },
+          ],
+          indexes: [],
+          vectorIndexes: [{ name: "by_emb", vectorField: "embedding", dimensions: 3 }],
+        },
+      ],
+    };
+    rawDb.run('CREATE TABLE "docs" ("_id" TEXT PRIMARY KEY NOT NULL, "_creationTime" REAL NOT NULL, "title" TEXT NOT NULL, "embedding" TEXT NOT NULL)');
+
+    const db = new FunctionDatabase(sql, (q, p) => sql.exec(q, ...p), vecSchema, true, 1024 * 1024, {
+      search: () => ({ items: [], engine: "token" }),
+      vector: () => ({
+        hits: [
+          {
+            _id: "d1",
+            _score: 1,
+            // Already-decoded array (as returned by dbVectorSearchInner)
+            doc: { _id: "d1", _creationTime: 1, title: "hello", embedding: [0.5, -0.25, 1] },
+          },
+        ],
+      }),
+    });
+
+    const id = db.exec({
+      op: "insert",
+      table: "docs",
+      id: "d1",
+      value: { title: "hello", embedding: [0.5, -0.25, 1] },
+    }) as string;
+    db.apply();
+
+    // Stored in SQLite as raw 12-byte Float32 BLOB (Uint8Array in bun:sqlite)
+    const rawRow = rawDb.query('SELECT embedding FROM "docs" WHERE "_id" = ?').get(id) as { embedding: unknown };
+    expect(rawRow.embedding instanceof Uint8Array).toBe(true);
+    expect((rawRow.embedding as Uint8Array).byteLength).toBe(12);
+
+    // FunctionDatabase read decodes BLOB back to number[]
+    const dbRead = new FunctionDatabase(sql, (q, p) => sql.exec(q, ...p), vecSchema, false, 1024 * 1024, {
+      search: () => ({ items: [], engine: "token" }),
+      vector: () => ({
+        hits: [
+          {
+            _id: "d1",
+            _score: 1,
+            // Already-decoded array (as returned by dbVectorSearchInner)
+            doc: { _id: "d1", _creationTime: 1, title: "hello", embedding: [0.5, -0.25, 1] },
+          },
+        ],
+      }),
+    });
+    const readRows = dbRead.exec({ op: "read", table: "docs", where: { _id: id } }) as Array<{ embedding: number[] }>;
+    expect(readRows[0]!.embedding).toEqual([0.5, -0.25, 1]);
+
+    // FunctionDatabase vector op handles already-decoded arrays cleanly without JSON.parse crash
+    const vecHits = dbRead.exec({
+      op: "vector",
+      table: "docs",
+      indexName: "by_emb",
+      vector: [0.5, -0.25, 1],
+    }) as Array<{ _id: string; doc: { embedding: number[] } }>;
+    expect(vecHits[0]!.doc.embedding).toEqual([0.5, -0.25, 1]);
   });
 });

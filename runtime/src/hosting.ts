@@ -4,7 +4,7 @@ import { previewShell, previewPolicy, reportLink, screenUpload, checkPreviewFile
 import { sha256Hex, sha256HexBytes } from "./auth";
 import { DEFAULT_CONFIG_CACHE_TTL_MS, getProjectConfig } from "./config-store";
 import { LiveError, type LiveEnv, type LiveProjectConfig } from "./types";
-import { previewsDisabled, reserveRead, type DailyUsage } from "./hosted-budgets";
+import { dailyHostedLimits, previewsDisabled, reserveRead, type DailyUsage } from "./hosted-budgets";
 
 // Hosting never accepts bucket keys, project IDs or hostnames from a manifest.
 // Each project owns one stable origin and one release writer. Only immutable,
@@ -26,6 +26,11 @@ type FileEntry = { path: string; sha256: string; size: number };
 // Only a fresh deployment made by the claimed owner can leave the shell.
 type Release = { backendVersion?: string; id: string; spa: boolean; files: FileEntry[]; ownerPublished?: true };
 type Owner = Pick<LiveProjectConfig, "id" | "slug" | "expiresAt" | "isAnonymous" | "hostedLabel" | "account"> & { tier?: LiveProjectConfig["tier"] };
+export type HostingChargeOwner = Pick<Owner, "id" | "isAnonymous" | "tier" | "account">;
+export type HostingChargeResult = { status: 204 | 429 | 503 };
+const READ_USAGE_FLUSH_THRESHOLD = 64;
+const READ_USAGE_FLUSH_DELAY_MS = 5_000;
+const READ_USAGE_ALARM_DELAY_MS = 30_000;
 type State = {
   owner: Owner;
   active?: Release;
@@ -185,15 +190,31 @@ async function bounded(request: Request, limit: number): Promise<Uint8Array> {
 async function chargeRead(env: LiveEnv, project: LiveProjectConfig, bytes: number, site: string): Promise<Response | null> {
   const unavailable = () => new Response(null, { status: 503, headers: { "cache-control": "no-store" } });
   if (previewsDisabled(env, project)) return unavailable();
-  const response = await writer(env, site).fetch(new Request("https://writer.internal/charge", {
-    method: "POST",
-    headers: {
-      "x-owner": JSON.stringify({ id: project.id, isAnonymous: project.isAnonymous, tier: project.tier, account: project.account }),
-      "x-bytes": String(bytes),
-    },
-  }));
-  if (response.status === 204) return null;
-  if (response.status === 429) {
+  const owner: HostingChargeOwner = {
+    id: project.id,
+    isAnonymous: project.isAnonymous,
+    tier: project.tier,
+    account: project.account,
+  };
+  const stub = writer(env, site) as DurableObjectStub & {
+    chargeReadRpc?: (owner: HostingChargeOwner, bytes: number) => Promise<HostingChargeResult>;
+  };
+  let status: number;
+  if (typeof stub.chargeReadRpc === "function") {
+    const res = await stub.chargeReadRpc(owner, bytes);
+    status = res.status;
+  } else {
+    const response = await stub.fetch(new Request("https://writer.internal/charge", {
+      method: "POST",
+      headers: {
+        "x-owner": JSON.stringify(owner),
+        "x-bytes": String(bytes),
+      },
+    }));
+    status = response.status;
+  }
+  if (status === 204) return null;
+  if (status === 429) {
     const retry = 86_400 - Math.floor(Date.now() / 1_000) % 86_400;
     return new Response(null, { status: 429, headers: { "cache-control": "no-store", "retry-after": String(retry) } });
   }
@@ -206,6 +227,10 @@ export class LiveHosting {
   private readonly bucket: R2Bucket;
   private readonly readBatch: UsageBatch;
   private readUsageLock: Promise<void> = Promise.resolve();
+  private readUsage: DailyUsage | undefined;
+  private readUsageLoaded = false;
+  private dirtyReads = 0;
+  private readUsageFlushScheduled = false;
 
   constructor(private readonly ctx: DurableObjectState, private readonly env: LiveEnv) {
     this.bucket = env.STORAGE_BUCKET!;
@@ -239,8 +264,88 @@ export class LiveHosting {
     );
   }
 
-  /** Flushes any open batched static-read usage window to the account ledger. */
+  /** Resets the in-memory read usage cache (used when storage is modified externally in tests). */
+  resetReadUsageCache(): void {
+    this.readUsage = undefined;
+    this.readUsageLoaded = false;
+    this.dirtyReads = 0;
+    this.readUsageFlushScheduled = false;
+  }
+
+  private async loadReadUsage(): Promise<DailyUsage | undefined> {
+    if (!this.readUsageLoaded) {
+      this.readUsage = await this.ctx.storage.get<DailyUsage>("readUsage");
+      this.readUsageLoaded = true;
+    }
+    return this.readUsage;
+  }
+
+  private async setBusinessAlarm(at: number): Promise<void> {
+    await this.ctx.storage.put("businessAlarmAt", at);
+    const current = typeof this.ctx.storage.getAlarm === "function"
+      ? await this.ctx.storage.getAlarm()
+      : null;
+    if (current === null || at < current || !this.dirtyReads) {
+      await this.ctx.storage.setAlarm(at);
+    }
+  }
+
+  private async armReadFlushAlarm(): Promise<void> {
+    const due = Date.now() + READ_USAGE_ALARM_DELAY_MS;
+    const current = typeof this.ctx.storage.getAlarm === "function"
+      ? await this.ctx.storage.getAlarm()
+      : null;
+    if (current === null || due < current) {
+      await this.ctx.storage.put("readFlushAlarm", true);
+      await this.ctx.storage.setAlarm(due);
+    }
+  }
+
+  private scheduleReadUsageFlush(): void {
+    if (this.readUsageFlushScheduled) return;
+    this.readUsageFlushScheduled = true;
+    const alarmTask = this.armReadFlushAlarm().catch(() => {});
+    const timerTask = new Promise<void>((resolve) => {
+      const timer = setTimeout(resolve, READ_USAGE_FLUSH_DELAY_MS);
+      if (typeof this.ctx.waitUntil !== "function" && typeof timer === "object" && timer && "unref" in timer) {
+        (timer as { unref?: () => void }).unref?.();
+      }
+    })
+      .then(() => this.persistDirtyReadUsage(true))
+      .catch(() => {});
+    if (typeof this.ctx.waitUntil === "function") {
+      this.ctx.waitUntil(Promise.all([alarmTask, timerTask]));
+    }
+  }
+
+  private async persistDirtyReadUsage(manageAlarm = true): Promise<void> {
+    const prev = this.readUsageLock;
+    let release!: () => void;
+    this.readUsageLock = new Promise<void>((resolve) => { release = resolve; });
+    await prev;
+    try {
+      this.readUsageFlushScheduled = false;
+      if (this.dirtyReads > 0 && this.readUsage) {
+        await this.ctx.storage.put("readUsage", this.readUsage);
+        this.dirtyReads = 0;
+      }
+      if (manageAlarm && (await this.ctx.storage.get<boolean>("readFlushAlarm"))) {
+        await this.ctx.storage.delete("readFlushAlarm");
+        const businessAlarmAt = await this.ctx.storage.get<number>("businessAlarmAt");
+        if (businessAlarmAt !== undefined) {
+          await this.ctx.storage.setAlarm(businessAlarmAt);
+        } else {
+          await this.ctx.storage.deleteAlarm();
+        }
+      }
+    } finally {
+      release();
+    }
+  }
+
+  /** Flushes any buffered daily read counters and open batched static-read usage window. */
   async flushReadUsage(): Promise<void> {
+    await this.persistDirtyReadUsage(true);
     await this.readBatch.flushOpen();
   }
 
@@ -250,11 +355,64 @@ export class LiveHosting {
     this.readUsageLock = new Promise<void>((resolve) => { release = resolve; });
     await prev;
     try {
-      const previous = await this.ctx.storage.get<DailyUsage>("readUsage");
+      const previous = await this.loadReadUsage();
       const next = reserveRead(previous, owner, bytes, Date.now());
-      await this.ctx.storage.put("readUsage", next);
+      this.readUsage = next;
+      this.dirtyReads += 1;
+      const cap = dailyHostedLimits(owner);
+      const nearCountLimit = cap.requests - next.count <= READ_USAGE_FLUSH_THRESHOLD;
+      const nearByteLimit = cap.bytes - next.bytes <= Math.max(bytes * READ_USAGE_FLUSH_THRESHOLD, 4 * MIB);
+      if (
+        next.count === 1 ||
+        this.dirtyReads >= READ_USAGE_FLUSH_THRESHOLD ||
+        nearCountLimit ||
+        nearByteLimit
+      ) {
+        await this.ctx.storage.put("readUsage", next);
+        this.dirtyReads = 0;
+        this.readUsageFlushScheduled = false;
+        if (await this.ctx.storage.get<boolean>("readFlushAlarm")) {
+          await this.ctx.storage.delete("readFlushAlarm");
+          const businessAlarmAt = await this.ctx.storage.get<number>("businessAlarmAt");
+          if (businessAlarmAt !== undefined) {
+            await this.ctx.storage.setAlarm(businessAlarmAt);
+          } else {
+            await this.ctx.storage.deleteAlarm();
+          }
+        }
+      } else {
+        this.scheduleReadUsageFlush();
+      }
     } finally {
       release();
+    }
+  }
+
+  private async chargeReadCore(owner: Owner, bytes: number): Promise<void> {
+    // Static asset metering runs OUTSIDE blockConcurrencyWhile so concurrent
+    // GET/HEAD requests never serialize on a remote account usage RPC.
+    const now = Date.now();
+    const previewUsage = await this.loadReadUsage();
+    reserveRead(previewUsage, owner, bytes, now);
+    if (owner.account) {
+      const batch = await this.readBatch.begin(
+        owner.account,
+        owner.id + ":site",
+        { requests: 1, hubRequests: 1, fileReads: 2 },
+        0,
+      );
+      await this.readBatch.finish(batch, { kind: "report", units: {} });
+    }
+    await this.commitReadUsage(owner, bytes);
+  }
+
+  /** Native DO RPC entrypoint for charging a static-asset read without HTTP framing overhead. */
+  async chargeReadRpc(owner: HostingChargeOwner, bytes: number): Promise<HostingChargeResult> {
+    try {
+      await this.chargeReadCore(owner as Owner, bytes);
+      return { status: 204 };
+    } catch (err) {
+      return { status: err instanceof LiveError && err.status === 429 ? 429 : 503 };
     }
   }
 
@@ -263,22 +421,8 @@ export class LiveHosting {
       const path = new URL(request.url).pathname;
       const owner = JSON.parse(request.headers.get("x-owner")!) as Owner;
       if (path === "/charge" && request.method === "POST") {
-        // Static asset metering runs OUTSIDE blockConcurrencyWhile so concurrent
-        // GET/HEAD requests never serialize on a remote account usage RPC.
         const bytes = Number(request.headers.get("x-bytes") ?? NaN);
-        const now = Date.now();
-        const previewUsage = await this.ctx.storage.get<DailyUsage>("readUsage");
-        reserveRead(previewUsage, owner, bytes, now);
-        if (owner.account) {
-          const batch = await this.readBatch.begin(
-            owner.account,
-            owner.id + ":site",
-            { requests: 1, hubRequests: 1, fileReads: 2 },
-            0,
-          );
-          await this.readBatch.finish(batch, { kind: "report", units: {} });
-        }
-        await this.commitReadUsage(owner, bytes);
+        await this.chargeReadCore(owner, bytes);
         return new Response(null, { status: 204 });
       }
       const site = await siteLabel(owner.id);
@@ -334,7 +478,7 @@ export class LiveHosting {
       await this.ctx.storage.put("purged", true);
       await this.ctx.storage.delete("clearOwner");
       await this.ctx.storage.put("site", site);
-      await this.ctx.storage.setAlarm(Date.now() + 60_000);
+      await this.setBusinessAlarm(Date.now() + 60_000);
       await this.clear(site);
       return result(site, owner, null);
     }
@@ -489,7 +633,7 @@ export class LiveHosting {
     } catch {
       // The pointer already committed. Retry unreferenced blob cleanup
       // independently so a failed cleanup cannot trigger a second rollback.
-      await this.ctx.storage.setAlarm(Math.min(Date.now() + 60_000,
+      await this.setBusinessAlarm(Math.min(Date.now() + 60_000,
         updated.owner.expiresAt ? Date.parse(updated.owner.expiresAt) : Infinity));
     }
   }
@@ -501,7 +645,14 @@ export class LiveHosting {
   private async save(site: string, state: State) {
     await this.ctx.storage.put("site", site);
     const at = Math.min(state.reservedUntil ?? state.pending?.until ?? Infinity, state.owner.expiresAt ? Date.parse(state.owner.expiresAt) : Infinity);
-    if (Number.isFinite(at)) await this.ctx.storage.setAlarm(Math.max(Date.now() + 1000, at));
+    if (Number.isFinite(at)) {
+      await this.setBusinessAlarm(Math.max(Date.now() + 1000, at));
+    } else {
+      await this.ctx.storage.delete("businessAlarmAt");
+      if (!(await this.ctx.storage.get<boolean>("readFlushAlarm"))) {
+        await this.ctx.storage.deleteAlarm();
+      }
+    }
     // A reservation, manifest and activation can arrive within a second.
     // R2 throttles rapid writes to the same key. Only retry the same content
     // while still holding the project lock, never a newer release.
@@ -550,7 +701,7 @@ export class LiveHosting {
   }
 
   private async clear(site: string, owner?: Owner) {
-    await this.readBatch.flushOpen().catch(() => {});
+    await this.flushReadUsage().catch(() => {});
     const pendingOwner = owner ?? await this.ctx.storage.get<Owner>("clearOwner");
     if (pendingOwner?.account) {
       await this.ctx.storage.put("clearOwner", pendingOwner);
@@ -565,18 +716,36 @@ export class LiveHosting {
         // Keep site + clearOwner and retry via alarm so abandoned uploads
         // never leak ghost R2 storage billing on a transient usage RPC failure.
         await this.ctx.storage.put("site", site);
-        await this.ctx.storage.setAlarm(Date.now() + 60_000);
+        await this.setBusinessAlarm(Date.now() + 60_000);
         throw err;
       }
       await this.ctx.storage.delete("clearOwner");
     }
+    await this.ctx.storage.delete("readFlushAlarm");
+    await this.ctx.storage.delete("businessAlarmAt");
     await this.ctx.storage.deleteAlarm();
     await this.ctx.storage.delete("site");
   }
 
   async alarm() {
+    const readFlushAlarm = Boolean(await this.ctx.storage.get<boolean>("readFlushAlarm"));
+    await this.persistDirtyReadUsage(false).catch(() => {});
     await this.readBatch.flushOpen().catch(() => {});
+    if (readFlushAlarm) {
+      await this.ctx.storage.delete("readFlushAlarm");
+      const businessAlarmAt = await this.ctx.storage.get<number>("businessAlarmAt");
+      if (businessAlarmAt === undefined) {
+        // Idle read-flush wake on a site with no scheduled business alarm: ZERO R2 calls.
+        return;
+      }
+      if (businessAlarmAt > Date.now()) {
+        // Future business alarm not yet due: re-arm it and return with ZERO R2 calls.
+        await this.ctx.storage.setAlarm(businessAlarmAt);
+        return;
+      }
+    }
     await this.ctx.blockConcurrencyWhile(async () => {
+      await this.ctx.storage.delete("businessAlarmAt");
       const site = await this.ctx.storage.get<string>("site");
       if (!site) return;
       const state = await readState(this.bucket, site);
@@ -590,12 +759,12 @@ export class LiveHosting {
         const expiresAt = Date.parse(current?.expiresAt ?? "");
         if (!current || current.id !== state.owner.id || current.slug !== state.owner.slug ||
             (current.isAnonymous ? !Number.isFinite(expiresAt) : !!current.expiresAt)) {
-          await this.ctx.storage.setAlarm(Date.now() + CONFIG_RETRY_MS);
+          await this.setBusinessAlarm(Date.now() + CONFIG_RETRY_MS);
           return;
         }
         if (current.isAnonymous && expiresAt <= Date.now()) {
           if (expiresAt + CLAIM_GRACE_MS <= Date.now()) return this.clear(site, state.owner);
-          await this.ctx.storage.setAlarm(expiresAt + CLAIM_GRACE_MS);
+          await this.setBusinessAlarm(expiresAt + CLAIM_GRACE_MS);
           return;
         }
         state.owner = { account: current.account, tier: current.tier, id: current.id, slug: current.slug, expiresAt: current.expiresAt, isAnonymous: current.isAnonymous };

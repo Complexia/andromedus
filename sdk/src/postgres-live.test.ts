@@ -270,7 +270,7 @@ describe("andromedus postgres CLI", () => {
       expect(d.err.join("\n")).toContain("Set DATABASE_URL");
       const e = cliIo(cwd);
       expect(await runCli(["postgres", "nope"], e.io)).toBe(1);
-      expect(e.err.join("\n")).toContain("Usage: andromedus postgres setup|relay");
+      expect(e.err.join("\n")).toContain("Usage: andromedus postgres scaffold|setup|relay");
     } finally {
       rmSync(cwd, { recursive: true, force: true });
     }

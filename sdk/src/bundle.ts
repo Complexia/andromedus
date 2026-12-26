@@ -4,6 +4,16 @@ import { dirname, resolve } from "node:path";
 import { discoverFunctionFiles } from "./codegen.js";
 import type { BackendManifest } from "./dev-functions.js";
 
+async function loadEsbuild(): Promise<typeof import("esbuild")> {
+  try {
+    return await import("esbuild");
+  } catch (err) {
+    throw new Error(
+      `esbuild is required to bundle or deploy Andromedus functions. Install it with "bun add -d esbuild" or "npm install --save-dev esbuild". (${err instanceof Error ? err.message : String(err)})`,
+    );
+  }
+}
+
 const NONDETERMINISTIC_RE = /\b(?:Date|Math\.random|crypto|performance)\b/;
 const TRUSTED_BUILDER_MODULES = new Set(["andromedus", "andromedus/functions", "andromedus/server"]);
 const TRUSTED_VALIDATOR_MODULES = new Set(["andromedus", "andromedus/values", "andromedus/server"]);
@@ -1804,7 +1814,7 @@ async function resolveTrustedLocalBuilderExports(
     : resolved.endsWith(".ts") || resolved.endsWith(".mts") || resolved.endsWith(".cts")
       ? "ts"
       : "js";
-  const { transform } = await import("esbuild");
+  const { transform } = await loadEsbuild();
   let jsCode: string;
   try {
     jsCode = (await transform(rawSrc, { loader, format: "esm", target: "es2022" })).code;
@@ -2202,7 +2212,7 @@ export async function extractFastPlansFromSource(
   loader: "ts" | "tsx" | "js" = "ts",
   sourceFilePath?: string,
 ): Promise<Record<string, FastPlan>> {
-  const { transform } = await import("esbuild");
+  const { transform } = await loadEsbuild();
   let jsCode: string;
   try {
     const transformed = await transform(sourceCode, {
@@ -2690,7 +2700,7 @@ export function isModuleDeterministic(
 
 /** Build the hosted entrypoint in the user's project. No env values or source maps are embedded. */
 export async function bundleFunctions(functionsDir: string, manifest: BackendManifest): Promise<string> {
-  const { build } = await import("esbuild");
+  const { build } = await loadEsbuild();
   const { modules, schemaFile, httpFile } = discoverFunctionFiles(functionsDir);
   const entries = [
     ...manifest.queries,
@@ -2746,9 +2756,12 @@ export async function bundleFunctions(functionsDir: string, manifest: BackendMan
     platform: "browser",
     target: "es2022",
     external: ["cloudflare:workers"],
-    alias: Object.fromEntries(
-      ["functions", "server", "schema", "values"].map((file) => ["andromedus/" + file, sdkFile(file)]),
-    ),
+    alias: {
+      andromedus: sdkFile("index"),
+      ...Object.fromEntries(
+        ["functions", "server", "schema", "values", "reactivity"].map((file) => ["andromedus/" + file, sdkFile(file)]),
+      ),
+    },
     logLevel: "silent",
     legalComments: "none",
     minify: true,

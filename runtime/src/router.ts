@@ -1,14 +1,23 @@
+import { applyGrant, closeScopedHubs, rememberRing, scopedHub, scopedTopics, socketHub } from "./managed-scopes";
 import { meter, type MeterRequest } from "./account-usage";
 import { mintClientToken } from "./client-tokens";
 import {
   buildCorsHeaders,
   isOriginAllowed,
+  serializeCachePrincipal,
   timingSafeEqualStrings,
   verifyApiKey,
+  verifyConsoleObsJwt,
   verifyHmacToken,
   verifyJwt,
 } from "./auth";
-import { buildRuntimeContext, getCachedProjectConfig, getProjectConfig, invalidateProjectConfig } from "./config-store";
+import {
+  buildRuntimeContext,
+  getCachedProjectConfig,
+  getProjectConfig,
+  invalidateProjectConfig,
+  probeControlPlane,
+} from "./config-store";
 import { hostingRequest, isHostedOrigin, refreshHostedShadow, revokeHosting } from "./hosting";
 import { MAX_PUBLISH_BATCH_ITEMS, validateQueueName, validateWorkflowId, type ExportedDeployment } from "./hub-core";
 import { TIER_REQUESTS_PER_MINUTE } from "./limits";
@@ -22,6 +31,7 @@ import {
 } from "./sharding";
 import {
   INTERNAL_BASE_URL_HEADER,
+  INTERNAL_CONSOLE_OBSERVER_HEADER,
   INTERNAL_CONTEXT_HEADER,
   INTERNAL_SECRET_AUTHED_HEADER,
   INTERNAL_SUBPROTOCOL_HEADER,
@@ -198,6 +208,9 @@ type HubRpcStub = DurableObjectStub & {
     count: number,
     flush?: boolean,
   ) => Promise<void>;
+  getDeploymentReleaseRpc?: (
+    context: ReturnType<typeof buildRuntimeContext>,
+  ) => Promise<{ release: string; deploymentEpoch: number } | null>;
   exportDeploymentRpc?: (
     context: ReturnType<typeof buildRuntimeContext>,
   ) => Promise<ExportedDeployment | null>;
@@ -325,6 +338,8 @@ const edgeQueryCache = new EdgeQueryCache();
 const hubGeneration = new Map<string, number>();
 const wsActiveUntil = new Map<string, number>();
 const pendingEdgeHits = new Map<string, PendingEdgeHits>();
+const pendingEdgeHitTimers = new Set<string>();
+let edgeStateEpoch = 0;
 const recentlyBilledEdgeHubs = new Map<
   string,
   { project: LiveProjectConfig; hub: string; at: number }
@@ -332,6 +347,7 @@ const recentlyBilledEdgeHubs = new Map<
 
 const SHARD_SYNC_META_TTL_MS = 5_000;
 const MAX_SHARD_SYNC_CACHE_ENTRIES = 1024;
+const MAX_WS_ACTIVE_ENTRIES = 4096;
 
 const projectGlobalRelease = new Map<string, { release: string; deploymentEpoch: number; cachedAt: number }>();
 const projectGlobalDeployment = new Map<string, { deployment: ExportedDeployment; cachedAt: number }>();
@@ -348,10 +364,12 @@ function setBoundedMapEntry<V>(map: Map<string, V>, key: string, value: V, maxEn
 }
 
 export function resetRouterEdgeState(): void {
+  edgeStateEpoch++;
   edgeQueryCache.clear();
   hubGeneration.clear();
   wsActiveUntil.clear();
   pendingEdgeHits.clear();
+  pendingEdgeHitTimers.clear();
   recentlyBilledEdgeHubs.clear();
   projectGlobalRelease.clear();
   projectGlobalDeployment.clear();
@@ -427,12 +445,31 @@ function recordPendingEdgeHit(
   entry.project = project;
   entry.count += 1;
   if (entry.count >= EDGE_HITS_FLUSH_THRESHOLD) {
+    pendingEdgeHitTimers.delete(hubKey);
     const flushPromise = flushEdgeHitsForKey(env, hubKey, false);
     if (ctx && typeof ctx.waitUntil === "function") {
       ctx.waitUntil(flushPromise);
     } else {
       void flushPromise;
     }
+  } else if (ctx && typeof ctx.waitUntil === "function" && !pendingEdgeHitTimers.has(hubKey)) {
+    pendingEdgeHitTimers.add(hubKey);
+    const epoch = edgeStateEpoch;
+    const wait =
+      typeof scheduler !== "undefined" && typeof scheduler.wait === "function"
+        ? scheduler.wait(EDGE_HITS_DEBOUNCE_MS)
+        : new Promise<void>((resolve) => setTimeout(resolve, EDGE_HITS_DEBOUNCE_MS));
+    ctx.waitUntil(
+      wait
+        .then(() => {
+          pendingEdgeHitTimers.delete(hubKey);
+          if (epoch !== edgeStateEpoch) return;
+          return flushEdgeHitsForKey(env, hubKey, false);
+        })
+        .catch(() => {
+          pendingEdgeHitTimers.delete(hubKey);
+        }),
+    );
   }
 }
 
@@ -516,13 +553,33 @@ async function flushEdgeHitsForProject(
   await Promise.all([...keys].map((k) => flushEdgeHitsForKey(env, k, forceFlushBatch)));
 }
 
-async function flushAllEdgeHits(env: LiveEnv, forceFlushBatch = false): Promise<void> {
-  const keys = new Set<string>(pendingEdgeHits.keys());
+async function flushEdgeHitsForOwner(
+  env: LiveEnv,
+  owner: string,
+  forceFlushBatch = false,
+): Promise<void> {
+  const keys = new Set<string>();
+  for (const [k, entry] of pendingEdgeHits.entries()) {
+    if (entry.project.account?.owner === owner) keys.add(k);
+  }
   if (forceFlushBatch) {
-    for (const k of recentlyBilledEdgeHubs.keys()) keys.add(k);
+    for (const [k, entry] of recentlyBilledEdgeHubs.entries()) {
+      if (entry.project.account?.owner === owner) keys.add(k);
+    }
   }
   if (keys.size === 0) return;
   await Promise.all([...keys].map((k) => flushEdgeHitsForKey(env, k, forceFlushBatch)));
+}
+
+async function fetchGlobalDeploymentRelease(
+  env: LiveEnv,
+  project: LiveProjectConfig,
+): Promise<{ release: string; deploymentEpoch: number } | null | undefined> {
+  const globalStub = getHubStub(env, project, "global") as HubRpcStub;
+  if (typeof globalStub.getDeploymentReleaseRpc === "function") {
+    return await globalStub.getDeploymentReleaseRpc(cachedRuntimeContext(project, "global"));
+  }
+  return undefined;
 }
 
 function onProjectDeploymentChanged(projectId: string, release?: string | null, nowMs = Date.now()): void {
@@ -616,7 +673,7 @@ async function ensureShardSynced(
   nowMs: number,
   forceRefresh = false,
 ): Promise<void> {
-  if (hub === "global") return;
+  if (hub === "global" || functionsDisabled(env)) return;
   const shardKey = edgeHubKey(project.id, hub);
 
   let knownGlobal = projectGlobalRelease.get(project.id);
@@ -624,14 +681,34 @@ async function ensureShardSynced(
     projectGlobalRelease.delete(project.id);
     knownGlobal = undefined;
   }
-  let knownShard = syncedShardRelease.get(shardKey);
-  if (knownShard && nowMs - knownShard.cachedAt > SHARD_SYNC_META_TTL_MS) {
-    syncedShardRelease.delete(shardKey);
-    knownShard = undefined;
-  }
+  const knownShard = forceRefresh ? undefined : syncedShardRelease.get(shardKey);
 
   if (!forceRefresh && knownGlobal && knownShard && knownShard.release === knownGlobal.release) {
     return;
+  }
+
+  // When we already know this shard's release, check lightweight release metadata
+  // from global before exporting the full (up to 768 KiB) bundle.
+  if (!forceRefresh && !knownGlobal && knownShard) {
+    const meta = await fetchGlobalDeploymentRelease(env, project);
+    if (meta === null) return;
+    if (meta !== undefined) {
+      knownGlobal = { release: meta.release, deploymentEpoch: meta.deploymentEpoch, cachedAt: nowMs };
+      setBoundedMapEntry(
+        projectGlobalRelease,
+        project.id,
+        knownGlobal,
+        MAX_SHARD_SYNC_CACHE_ENTRIES,
+      );
+      if (
+        knownShard.release === meta.release &&
+        (knownShard.deploymentEpoch === 0 || knownShard.deploymentEpoch === meta.deploymentEpoch)
+      ) {
+        knownShard.cachedAt = nowMs;
+        knownShard.deploymentEpoch = meta.deploymentEpoch;
+        return;
+      }
+    }
   }
 
   let cachedDep = projectGlobalDeployment.get(project.id);
@@ -1116,7 +1193,7 @@ async function forwardRawToHub(
   if (contentType) headers.set("content-type", contentType);
   const contentLength = request.headers.get("content-length");
   if (contentLength) headers.set("content-length", contentLength);
-  headers.set(INTERNAL_CONTEXT_HEADER, JSON.stringify(buildRuntimeContext(project, hub)));
+  headers.set(INTERNAL_CONTEXT_HEADER, serializedRuntimeContext(project, hub));
   if (extraHeaders) {
     for (const [k, v] of Object.entries(extraHeaders)) {
       headers.set(k, v);
@@ -1364,6 +1441,221 @@ function getControlPlaneSecret(env: LiveEnv): string | undefined {
   return env.DURANGO_LIVE_CONTROL_SECRET?.trim() || env.DURANGO_CONTROL_PLANE_SECRET?.trim() || undefined;
 }
 
+const DEFAULT_CONSOLE_ALLOWED_ORIGINS = [
+  "https://andromedus.dev",
+  "https://www.andromedus.dev",
+  "https://durango.sh",
+];
+
+function isLoopbackHost(hostname: string): boolean {
+  const h = hostname.trim().toLowerCase();
+  return h === "localhost" || h === "127.0.0.1" || h === "::1" || h === "[::1]";
+}
+
+function isAllowedConsoleOrigin(origin: string | null, requestUrl: URL, env: LiveEnv): boolean {
+  if (!origin) return true;
+  let parsed: URL;
+  try {
+    parsed = new URL(origin);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return false;
+  }
+
+  const allowed = [...DEFAULT_CONSOLE_ALLOWED_ORIGINS];
+  const configured = [env.LIVE_CONSOLE_ORIGIN, env.LIVE_CONSOLE_ORIGINS]
+    .filter((v): v is string => typeof v === "string" && v.trim().length > 0)
+    .flatMap((v) => v.split(",").map((part) => part.trim()).filter(Boolean));
+  for (const entry of configured) {
+    allowed.push(entry);
+  }
+  if (env.DURANGO_CONTROL_PLANE_URL) {
+    try {
+      const cpUrl = new URL(env.DURANGO_CONTROL_PLANE_URL);
+      if (cpUrl.protocol === "http:" || cpUrl.protocol === "https:") {
+        allowed.push(cpUrl.origin);
+      }
+    } catch {
+      // Ignore invalid control plane URL
+    }
+  }
+
+  if (isOriginAllowed(origin, allowed)) {
+    return true;
+  }
+
+  if (isLoopbackHost(parsed.hostname)) {
+    const isDevRuntime =
+      isLoopbackHost(requestUrl.hostname) ||
+      !env.LIVE_DOMAIN?.trim() ||
+      isLoopbackHost(env.LIVE_DOMAIN);
+    if (isDevRuntime) return true;
+    if (env.DURANGO_CONTROL_PLANE_URL) {
+      try {
+        if (isLoopbackHost(new URL(env.DURANGO_CONTROL_PLANE_URL).hostname)) {
+          return true;
+        }
+      } catch {
+        // Ignore invalid URL
+      }
+    }
+  }
+
+  return false;
+}
+
+function extractConsoleWsCredentials(request: Request): {
+  token: string | null;
+  offeredV1Subprotocol: boolean;
+} {
+  let token: string | null = null;
+  let offeredV1Subprotocol = false;
+
+  const protoHeader = request.headers.get("sec-websocket-protocol");
+  if (protoHeader) {
+    const protocols = protoHeader
+      .split(",")
+      .map((p) => p.trim())
+      .filter(Boolean);
+    for (const proto of protocols) {
+      if (proto === WS_SUBPROTOCOL_V1) {
+        offeredV1Subprotocol = true;
+      } else if (proto.startsWith(WS_SUBPROTOCOL_AUTH_PREFIX)) {
+        const value = proto.slice(WS_SUBPROTOCOL_AUTH_PREFIX.length).trim();
+        if (value && !token) token = value;
+      }
+    }
+  }
+
+  if (!token) {
+    token = extractBearerToken(request);
+  }
+
+  return { token, offeredV1Subprotocol };
+}
+
+async function handleInternalConsoleWs(
+  request: Request,
+  url: URL,
+  slug: string,
+  env: LiveEnv,
+  deps: { fetchImpl: typeof fetch; now: () => number },
+): Promise<Response> {
+  const secret = getControlPlaneSecret(env);
+  if (!secret) {
+    return jsonWithCors(
+      { error: "unavailable", message: "Control plane secret is not configured." },
+      503,
+    );
+  }
+
+  if (!SLUG_RE.test(slug)) {
+    return jsonWithCors({ error: "not_found", message: "Route not found." }, 404);
+  }
+
+  const origin = request.headers.get("origin");
+  if (origin && !isAllowedConsoleOrigin(origin, url, env)) {
+    return jsonWithCors({ error: "forbidden", message: "Console origin not allowed." }, 403);
+  }
+
+  if (request.headers.get("upgrade")?.toLowerCase() !== "websocket") {
+    return jsonWithCors(
+      { error: "upgrade_required", message: "Connect to /ws with a WebSocket upgrade." },
+      426,
+      undefined,
+      { upgrade: "websocket" },
+    );
+  }
+
+  const { token, offeredV1Subprotocol } = extractConsoleWsCredentials(request);
+  if (!token) {
+    return jsonWithCors(
+      { error: "unauthorized", message: "Missing console observer authentication token." },
+      401,
+    );
+  }
+
+  let verified: Awaited<ReturnType<typeof verifyConsoleObsJwt>>;
+  try {
+    verified = await verifyConsoleObsJwt(token, secret, slug, {
+      nowSec: Math.floor(deps.now() / 1000),
+    });
+  } catch (err) {
+    if (err instanceof LiveError) {
+      return jsonWithCors({ error: err.code, message: err.message }, err.status);
+    }
+    return jsonWithCors({ error: "unauthorized", message: "Invalid console observer token." }, 401);
+  }
+
+  let project: LiveProjectConfig | null;
+  try {
+    project = await getProjectConfig(slug, env, deps);
+  } catch (err) {
+    if (err instanceof LiveError) {
+      return jsonWithCors({ error: err.code, message: err.message }, err.status);
+    }
+    return jsonWithCors({ error: "unavailable", message: "Failed to load project configuration." }, 503);
+  }
+  if (!project) {
+    return jsonWithCors({ error: "not_found", message: `Project ${JSON.stringify(slug)} not found.` }, 404);
+  }
+  if (verified.projectId !== project.id) {
+    return jsonWithCors(
+      { error: "forbidden", message: "Console observer token projectId does not match project." },
+      403,
+    );
+  }
+
+  let resolvedHub: string;
+  try {
+    const requestedHub = url.searchParams.get("hub");
+    const requestedShardKey = url.searchParams.get("shardKey");
+    resolvedHub = resolveHubName({
+      hub: requestedHub ?? (requestedShardKey ? undefined : verified.hub),
+      shardKey: requestedShardKey,
+      shardConfig: project.shardConfig,
+      maxShards: project.limits.maxShards,
+    });
+  } catch (err) {
+    if (err instanceof LiveError) {
+      return jsonWithCors({ error: err.code, message: err.message }, err.status);
+    }
+    return jsonWithCors({ error: "invalid", message: "Invalid hub or shard parameters." }, 400);
+  }
+
+  const forwardHeaders = new Headers(request.headers);
+  for (const key of [...forwardHeaders.keys()]) {
+    if (key.toLowerCase().startsWith("x-durango-live-")) {
+      forwardHeaders.delete(key);
+    }
+  }
+  forwardHeaders.set(INTERNAL_CONTEXT_HEADER, JSON.stringify(buildRuntimeContext(project, resolvedHub)));
+  forwardHeaders.set("x-durango-live-console-read", "1");
+  forwardHeaders.set(INTERNAL_CONSOLE_OBSERVER_HEADER, "1");
+  const serializedUser = JSON.stringify({
+    user: { id: verified.sub },
+    expiresAt: verified.expiresAt,
+  }).replace(/[^\x20-\x7e]/g, (ch) => "\\u" + ch.charCodeAt(0).toString(16).padStart(4, "0"));
+  forwardHeaders.set(INTERNAL_USER_HEADER, serializedUser);
+  if (offeredV1Subprotocol) {
+    forwardHeaders.set(INTERNAL_SUBPROTOCOL_HEADER, WS_SUBPROTOCOL_V1);
+  }
+
+  try {
+    const stub = getHubStub(env, project, resolvedHub);
+    const forwardUrl = new URL("https://durango-live.internal/__live/ws");
+    forwardUrl.search = url.search;
+    return await stub.fetch(new Request(forwardUrl.toString(), { method: "GET", headers: forwardHeaders }));
+  } catch (err) {
+    if (err instanceof LiveError) {
+      return jsonWithCors({ error: err.code, message: err.message }, err.status);
+    }
+    return jsonWithCors({ error: "unavailable", message: "Failed to route console WebSocket to hub." }, 503);
+  }
+}
+
 async function handleInternalProjectProxy(
   request: Request,
   url: URL,
@@ -1537,9 +1829,16 @@ export async function handleWorkerFetch(
   const now = deps?.now ?? (() => Date.now());
   const fetchImpl = deps?.fetchImpl ?? fetch;
 
-  // 1. Health check
+  // 1. Health checks. /healthz only shows that the Worker runs. /readyz also
+  // does a project lookup, which every hosted project request depends on.
   if (url.pathname === "/healthz" && request.method === "GET") {
     return jsonWithCors({ ok: true, service: "durango-live", ts: now() }, 200);
+  }
+  if (url.pathname === "/readyz" && request.method === "GET") {
+    const problem = await probeControlPlane(env, { fetchImpl, now });
+    return problem
+      ? jsonWithCors({ ok: false, error: "unavailable", message: problem }, 503)
+      : jsonWithCors({ ok: true, service: "durango-live", ts: now() }, 200);
   }
 
   if (url.pathname === "/v1/internal/usage" && request.method === "POST") {
@@ -1552,7 +1851,7 @@ export async function handleWorkerFetch(
           !["shadow", "enforce", "prepaid"].includes(account.mode) ||
           !["summary", "project", "projects", "history", "restore", "limit", "credit", "admit", "purge", "setup", "enable", "disable", "authorize", "reverse"].includes(op?.kind))
         throw new LiveError("invalid", "Invalid account operation.");
-      await flushAllEdgeHits(env, true);
+      await flushEdgeHitsForOwner(env, account.owner, true);
       const result = await meter(env, account, op, op.kind === "admit" && op.project ? op.project + ":mail" : undefined);
       return Response.json(result ?? { ok: true }, { headers: { "cache-control": "no-store" } });
     } catch (err) {
@@ -1662,6 +1961,7 @@ export async function handleWorkerFetch(
           }
         }
       }
+      closedSockets += await closeScopedHubs(env, projectId);
       return jsonWithCors(
         { ok: true, projectId, slug: slug ?? null, purgedHubs, totalHubs: hubs.length, closedSockets, deletedR2Objects },
         200,
@@ -1746,6 +2046,7 @@ export async function handleWorkerFetch(
           }
         }
       }
+      closedSockets += await closeScopedHubs(env, projectId, { reason, suspend, current });
       const ok = hostingOk && disconnectedHubs === hubs.length && (!slug || !!current);
       return jsonWithCors({ ok, projectId, slug: slug ?? null, closedSockets, totalHubs: hubs.length, disconnectedHubs }, ok ? 200 : 503);
     } catch (err) {
@@ -1766,11 +2067,25 @@ export async function handleWorkerFetch(
     }
     const slug = decodedSlug.trim().toLowerCase();
     const subpath = internalProjectMatch[2] && internalProjectMatch[2].length > 0 ? internalProjectMatch[2] : "/";
+    if (
+      subpath === "/ws" &&
+      request.method === "GET" &&
+      request.headers.get("upgrade")?.toLowerCase() === "websocket"
+    ) {
+      return handleInternalConsoleWs(request, url, slug, env, { fetchImpl, now });
+    }
     return handleInternalProjectProxy(request, url, slug, subpath, env, { fetchImpl, now });
   }
 
   // 3. Project route parsing (path-routed OR subdomain-routed)
-  const route = parseProjectRoute(url, env.LIVE_DOMAIN);
+  // Opt-in SDK base URL. Only realtime routes can reach the isolated binding.
+  const scoped = url.pathname.startsWith("/scoped/v1/projects/");
+  const target = scoped ? new URL(url) : url;
+  if (scoped) target.pathname = target.pathname.slice("/scoped".length);
+  const route = parseProjectRoute(target, env.LIVE_DOMAIN);
+  if (scoped && (!route || !["/ws", "/tokens", "/scope", "/publish", "/publish/batch", "/invalidate"].includes(route.subpath))) {
+    return jsonWithCors({ error: "not_found" }, 404);
+  }
   if (!route) {
     return jsonWithCors({ error: "not_found", message: "Route not found." }, 404);
   }
@@ -1861,6 +2176,16 @@ export async function handleWorkerFetch(
     return jsonWithCors({ error: "forbidden", message: "Origin not allowed." }, 403);
   }
 
+  if (scoped) {
+    if (!env.LIVE_SCOPED_HUB) return jsonWithCors({ error: "unavailable" }, 503, corsHeaders);
+    if (project.isAnonymous) return jsonWithCors({ error: "forbidden", message: "Claim the project first." }, 403, corsHeaders);
+    if (["hub", "shardKey", "topic"].some(key => url.searchParams.has(key)))
+      return jsonWithCors({ error: "invalid", message: "Scoped routing uses signed tenant topics." }, 400, corsHeaders);
+    // Keep all existing project auth, origin, payload, plan and rate checks.
+    // The hub name also separates accounting sources from regular sockets.
+    env = { ...env, LIVE_HUB: env.LIVE_SCOPED_HUB };
+  }
+
   // Anonymous signing keys are rotated at ownership transfer. Only a locally
   // valid credential can trigger this extra lookup, never ordinary public reads.
   const verifySandboxSigner = async (previous: LiveProjectConfig) => {
@@ -1904,7 +2229,7 @@ export async function handleWorkerFetch(
         const verified = await verifyJwt(
           token,
           { projectId: project.id, authConfig: project.authConfig, signingSecret: project.signingSecret, managedSigningSecret: project.managedSigningSecret },
-          { nowSec: Math.floor(now() / 1000), fetchImpl },
+          { nowSec: Math.floor(now() / 1000), fetchImpl, scopedRealtime: scoped },
         );
         await verifySandboxSigner(project);
         user = verified.user;
@@ -1915,7 +2240,7 @@ export async function handleWorkerFetch(
         }
         return jsonWithCors({ error: "unauthorized", message: "Invalid authentication token." }, 401, corsHeaders);
       }
-    } else if (project.authConfig.mode !== "open" && !project.authConfig.allowAnonymous) {
+    } else if (scoped || (project.authConfig.mode !== "open" && !project.authConfig.allowAnonymous)) {
       return jsonWithCors(
         { error: "unauthorized", message: "Authentication token required for this project." },
         401,
@@ -1928,7 +2253,7 @@ export async function handleWorkerFetch(
 
     let resolvedHub: string;
     try {
-      resolvedHub = resolveHubName({
+      resolvedHub = scoped ? socketHub(project, user, expiresAt, now()) : resolveHubName({
         hub: url.searchParams.get("hub"),
         shardKey: url.searchParams.get("shardKey"),
         topic: url.searchParams.get("topic"),
@@ -1961,8 +2286,8 @@ export async function handleWorkerFetch(
 
     try {
       invalidateEdgeCacheForHub(project.id, resolvedHub);
-      wsActiveUntil.set(edgeHubKey(project.id, resolvedHub), now() + EDGE_WS_SUPPRESS_MS);
-      if (resolvedHub !== "global") {
+      setBoundedMapEntry(wsActiveUntil, edgeHubKey(project.id, resolvedHub), now() + EDGE_WS_SUPPRESS_MS, MAX_WS_ACTIVE_ENTRIES);
+      if (!scoped && resolvedHub !== "global") {
         await ensureShardSynced(env, project, resolvedHub, now());
       }
       const stub = getHubStub(env, project, resolvedHub);
@@ -1979,11 +2304,22 @@ export async function handleWorkerFetch(
   }
 
   // 4b. Token-or-secret routes (signed upload, signed/public download, external workflow callbacks)
-  const serverKey =
-    extractBearerToken(request) ||
+  const explicitServerKey =
     request.headers.get("x-andromedus-key")?.trim() ||
     request.headers.get("x-durango-live-key")?.trim() ||
     null;
+  const bearerToken = extractBearerToken(request);
+  const hasPublishableKeyHeader =
+    request.headers.has("x-andromedus-publishable-key") ||
+    request.headers.has("x-durango-publishable-key");
+  // Browser /fn/* calls send a publishable key header plus a 3-part Bearer JWT.
+  // Skip hashing JWTs as server API keys so they don't waste SHA-256 digests.
+  const bearerLooksLikeJwt =
+    bearerToken !== null &&
+    /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(bearerToken);
+  const serverKey =
+    explicitServerKey ||
+    (hasPublishableKeyHeader && bearerLooksLikeJwt ? null : bearerToken);
   const matchedServerKey = await verifyApiKey(serverKey, project.apiKeys, ["server", "admin"]);
   const previewId = request.headers.get("x-andromedus-preview");
   const hosting = route.subpath.startsWith("/hosting/");
@@ -2037,8 +2373,15 @@ export async function handleWorkerFetch(
       }
       const args = { method:request.method, headers, url:url.origin + route.subpath.slice(5) + url.search,
         body: request.method === "GET" ? undefined : await readBoundedText(request, project.limits.maxPayloadBytes) };
+      const isMutatingHttp = request.method !== "GET";
+      if (isMutatingHttp) {
+        invalidateEdgeCacheForHub(project.id, "global");
+      }
       const res = await forwardRpc(env, project, "global", "POST", "/__live/fn/httpRouter",
         { call:{path:"@http", args}, user:null, server:false, baseUrl:projectBaseUrl(url, route, project) });
+      if (isMutatingHttp) {
+        invalidateEdgeCacheForHub(project.id, "global");
+      }
       if (!res.ok) return attachCorsToResponse(res, corsHeaders);
       const {value,traceId} = await res.json<{value:{status:number;body:string;type?:string};traceId:string}>();
       if (!value || !Number.isInteger(value.status) || value.status < 200 || value.status > 599 || typeof value.body !== "string")
@@ -2133,7 +2476,7 @@ export async function handleWorkerFetch(
             serializedArgs = undefined;
           }
           if (serializedArgs !== undefined) {
-            const userKey = user ? JSON.stringify(user) : "";
+            const userKey = serializeCachePrincipal(user);
             cacheKey = `${project.id}\0${targetHub}\0${fnPath}\0${serializedArgs}\0${isServer ? "1" : "0"}\0${userKey}`;
           }
         }
@@ -2521,16 +2864,32 @@ export async function handleWorkerFetch(
       return attachCorsToResponse(res, corsHeaders);
     }
 
+    if (scoped && request.method === "POST") {
+      const config = project;
+      const send = (hub: string, path: string, payload: unknown) => forwardRpc(env, config, hub, "POST", path, payload);
+      if (route.subpath === "/scope") {
+        const body = await readOptionalJsonObject(request, Math.min(maxJsonBytes, 16_384));
+        return jsonWithCors(await applyGrant(project, body, send), 200, corsHeaders);
+      }
+      if (route.subpath !== "/tokens") await rememberRing(project, send);
+    }
+
     // POST /tokens: short-lived client tokens granting topics (client-tokens.ts)
     if (route.subpath === "/tokens" && request.method === "POST") {
       const body = await readOptionalJsonObject(request, maxJsonBytes);
+      if (scoped) {
+        scopedTopics(body.topics);
+        const jti = crypto.randomUUID();
+        const issued = await mintClientToken(project, body, now(), jti);
+        return jsonWithCors({ ...issued, jti }, 200, corsHeaders);
+      }
       return jsonWithCors(await mintClientToken(project, body, now()), 200, corsHeaders);
     }
 
     // POST /publish
     if (route.subpath === "/publish" && request.method === "POST") {
       const body = await readOptionalJsonObject(request, maxJsonBytes);
-      const hub = resolveHubName({
+      const hub = scoped ? scopedHub(project, body.topic) : resolveHubName({
         hub: typeof body.hub === "string" ? body.hub : undefined,
         shardKey: typeof body.shardKey === "string" ? body.shardKey : undefined,
         topic: typeof body.topic === "string" ? body.topic : undefined,
@@ -2585,7 +2944,7 @@ export async function handleWorkerFetch(
         }
         const itemHub = typeof rec.hub === "string" ? rec.hub : undefined;
         const itemShardKey = typeof rec.shardKey === "string" ? rec.shardKey : undefined;
-        const hub = resolveHubName({
+        const hub = scoped ? scopedHub(project, rec.topic) : resolveHubName({
           hub: itemHub ?? (itemShardKey ? undefined : defaultHub),
           shardKey: itemShardKey ?? (itemHub ? undefined : defaultShardKey),
           topic: rec.topic,
@@ -2662,12 +3021,12 @@ export async function handleWorkerFetch(
       const explicitHub = typeof body.hub === "string" ? body.hub : undefined;
       const explicitShardKey = typeof body.shardKey === "string" ? body.shardKey : undefined;
 
-      if (
+      if (!scoped && (
         explicitHub ||
         explicitShardKey ||
         project.shardConfig.strategy !== "auto" ||
         project.shardConfig.shardCount <= 1
-      ) {
+      )) {
         const hub = resolveHubName({
           hub: explicitHub,
           shardKey: explicitShardKey,
@@ -2685,7 +3044,7 @@ export async function handleWorkerFetch(
         if (typeof t !== "string") {
           throw new LiveError("invalid", "Each topic in invalidate must be a string.");
         }
-        const hub = resolveHubName({
+        const hub = scoped ? scopedHub(project, t) : resolveHubName({
           topic: t,
           shardConfig: project.shardConfig,
           maxShards: project.limits.maxShards,
@@ -2697,14 +3056,23 @@ export async function handleWorkerFetch(
 
       const mergedSeqs: Record<string, number> = {};
       let mergedDelivered = 0;
-      for (const [hub, topics] of byHub.entries()) {
-        const res = await forwardRpc(env, project, hub, "POST", "/__live/invalidate", { topics });
-        if (!res.ok) {
-          return attachCorsToResponse(res, corsHeaders);
+      const hubEntries = [...byHub.entries()];
+      const FANOUT_BATCH_SIZE = 16;
+      for (let i = 0; i < hubEntries.length; i += FANOUT_BATCH_SIZE) {
+        const slice = hubEntries.slice(i, i + FANOUT_BATCH_SIZE);
+        const responses = await Promise.all(
+          slice.map(async ([hub, topics]) =>
+            forwardRpc(env, project, hub, "POST", "/__live/invalidate", { topics }),
+          ),
+        );
+        for (const res of responses) {
+          if (!res.ok) {
+            return attachCorsToResponse(res, corsHeaders);
+          }
+          const data = (await res.json()) as { seqs: Record<string, number>; delivered: number };
+          Object.assign(mergedSeqs, data.seqs);
+          mergedDelivered += data.delivered;
         }
-        const data = (await res.json()) as { seqs: Record<string, number>; delivered: number };
-        Object.assign(mergedSeqs, data.seqs);
-        mergedDelivered += data.delivered;
       }
       return jsonWithCors({ seqs: mergedSeqs, delivered: mergedDelivered }, 200, corsHeaders);
     }

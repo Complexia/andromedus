@@ -97,6 +97,11 @@ describe("schema: defineTable, defineSchema & DataModel typing", () => {
     type TableNames = TableNamesInDataModel<DM>;
     assertType<AssertEqual<TableNames, "tasks" | "users">>(true);
 
+    type TaskIndexNames = keyof DM["tasks"]["indexes"] & string;
+    assertType<AssertEqual<TaskIndexNames, "by_done" | "by_title">>(true);
+    type UserIndexNames = keyof DM["users"]["indexes"] & string;
+    assertType<AssertEqual<UserIndexNames, "by_email">>(true);
+
     type TaskDoc = Doc<DM, "tasks">;
     assertType<
       AssertEqual<

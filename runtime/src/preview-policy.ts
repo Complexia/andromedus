@@ -1,3 +1,4 @@
+import { bytesToHex, computeHmacSha256 } from "./auth";
 import { LiveError, type LiveEnv } from "./types";
 
 // Unclaimed projects are web previews, not general file distribution. The
@@ -37,9 +38,8 @@ export async function reportLink(env: LiveEnv, slug: string, release: string): P
   const secret = env.DURANGO_LIVE_CONTROL_SECRET?.trim();
   if (!secret) return null;
   const encoder = new TextEncoder();
-  const key = await crypto.subtle.importKey("raw", encoder.encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
-  const digest = await crypto.subtle.sign("HMAC", key, encoder.encode("andromedus-report:v1:" + slug + ":" + release));
-  const sig = Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, "0")).join("");
+  const digest = await computeHmacSha256(secret, encoder.encode("andromedus-report:v1:" + slug + ":" + release));
+  const sig = bytesToHex(digest);
   return "https://andromedus.dev/api/live/report?" + new URLSearchParams({ project: slug, release, sig });
 }
 

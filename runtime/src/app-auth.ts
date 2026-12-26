@@ -1,4 +1,4 @@
-import { bytesToHex, sha256Hex } from "./auth";
+import { bytesToHex, computeHmacSha256, sha256Hex } from "./auth";
 import { getProjectConfig } from "./config-store";
 import { previewsDisabled } from "./hosted-budgets";
 import { isHostedOrigin } from "./hosting";
@@ -11,7 +11,7 @@ export async function hostedAuth(request: Request, env: LiveEnv, send: (url: str
   const match = /^\/__andromedus\/auth\/([a-z0-9-]{2,48})\/(session|guest|send-code|verify-code|exchange|sign-out|verify-magic|password|security|mfa-(?:start|enroll|disable|verify)|passkey-(?:start|register|delete|options|login))$/.exec(url.pathname);
   const reject = (status: number) => new Response(null, { status, headers: { "cache-control": "no-store" } });
   if (request.method !== "POST" || !match || url.origin !== request.headers.get("origin") ||
-      request.headers.get("content-type") !== "application/json") return reject(403);
+      !/^application\/json(?:\s*;|$)/i.test(request.headers.get("content-type") ?? "")) return reject(403);
   const slug = match[1]!;
   const action = match[2]!;
   const project = await getProjectConfig(slug, env);
@@ -35,11 +35,10 @@ export async function hostedAuth(request: Request, env: LiveEnv, send: (url: str
   if (ip && secret) {
     const timestamp = Date.now().toString();
     const encoder = new TextEncoder();
-    const key = await crypto.subtle.importKey("raw", encoder.encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
     const data = JSON.stringify(["amd-client-ip", timestamp, slug, action, url.origin, ip]);
-    const tag = await crypto.subtle.sign("HMAC", key, encoder.encode(data));
+    const tag = await computeHmacSha256(secret, encoder.encode(data));
     headers.set("x-amd-client-ip", ip);
-    headers.set("x-amd-proof", timestamp + "." + bytesToHex(new Uint8Array(tag)));
+    headers.set("x-amd-proof", timestamp + "." + bytesToHex(tag));
   }
   const response = await send(`https://andromedus.dev/api/live/app-auth/${slug}/${action}`, {
     method: "POST", body: request.body, headers, redirect: "manual",

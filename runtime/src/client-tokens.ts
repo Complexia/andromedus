@@ -51,6 +51,7 @@ export async function mintClientToken(
   project: Pick<LiveProjectConfig, "authConfig" | "signingSecret">,
   body: Record<string, unknown>,
   nowMs: number,
+  scopedJti?: string,
 ): Promise<ClientTokenResult> {
   const mode = project.authConfig.mode;
   if (mode !== "hs256" && mode !== "mixed" && mode !== "open") {
@@ -83,6 +84,11 @@ export async function mintClientToken(
 
   const iat = Math.floor(nowMs / 1000);
   const payload: Record<string, unknown> = { sub: id, iat, exp: iat + ttl };
+  if (scopedJti) {
+    if (ttl > 900 || topicPrefixes) throw new LiveError("invalid", "Scoped tokens require exact topics and a lifetime of at most 900 seconds.");
+    payload.andromedusScoped = true;
+    payload.jti = scopedJti;
+  }
   if (name !== undefined) payload.name = name;
   if (email !== undefined) payload.email = email;
   if (topics) payload.topics = topics;

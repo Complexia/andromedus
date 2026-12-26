@@ -1,10 +1,18 @@
 // Shared wire protocol, client, server, and domain types for andromedus.
+import type { QueryReactivitySpec } from "./reactivity.js";
 
-export type LiveConnectionStatus = "idle" | "connecting" | "connected" | "reconnecting";
+export type LiveConnectionStatus =
+  | "idle"
+  | "connecting"
+  | "connected"
+  | "reconnecting"
+  | "disconnected";
 
 export type LiveTier = "free" | "pro" | "scale";
 
 export type LiveAuthTransport = "subprotocol" | "query" | "message" | "header";
+
+export type LiveTokenRotationMode = "in-band" | "reconnect-overlap";
 
 export type LiveFunctionTransport = "auto" | "ws" | "http";
 
@@ -148,21 +156,24 @@ export type ClientLiveMessage =
       idempotencyKey?: string;
       expectedVersion?: string;
       expectedSubject?: string | null;
+      subscription?: string;
       withMeta?: boolean;
     }
   | { type: "ping" };
 
+export interface ServerHelloMessage {
+  type: "hello";
+  connId: string;
+  project: string;
+  hub: string;
+  user: LiveUser | null;
+  expiresAt: number | null;
+  serverTime?: number;
+  rpc?: boolean;
+}
+
 export type ServerLiveMessage =
-  | {
-      type: "hello";
-      connId: string;
-      project: string;
-      hub: string;
-      user: LiveUser | null;
-      expiresAt: number | null;
-      serverTime?: number;
-      rpc?: boolean;
-    }
+  | ServerHelloMessage
   | {
       type: "auth_ok";
       user: LiveUser | null;
@@ -203,6 +214,7 @@ export type ServerLiveMessage =
       value: unknown;
       tables?: string[];
       tableSeq?: Record<string, number>;
+      reactivity?: QueryReactivitySpec;
       traceId?: string;
       deduplicated?: boolean;
       commitSeq?: number;
@@ -235,6 +247,7 @@ export interface WebSocketCloseEventLike {
 
 export interface WebSocketLike {
   readonly readyState: number;
+  readonly protocol?: string;
   send(data: string): void;
   close(code?: number, reason?: string): void;
   addEventListener(type: "open", listener: () => void): void;

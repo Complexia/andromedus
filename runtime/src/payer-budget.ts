@@ -58,6 +58,8 @@ function buildScopes(request: Reservation): Array<[string, number]> | null {
   return scopes;
 }
 
+const payerSqlState = new WeakMap<LiveSql, { initialized: boolean; lastCleanedDay: number }>();
+
 export function updateBudget(sql: LiveSql, request: Reservation, now: number): boolean {
   const { day, id, limit, maximum, charged } = request;
   if (
@@ -67,20 +69,28 @@ export function updateBudget(sql: LiveSql, request: Reservation, now: number): b
     return false;
   const scopes = buildScopes(request);
   if (scopes === null) return false;
+  let state = payerSqlState.get(sql);
+  if (!state) {
+    state = { initialized: false, lastCleanedDay: -1 };
+    payerSqlState.set(sql, state);
+  }
   return sql.transactionSync!(() => {
-    sql.exec(
-      "CREATE TABLE IF NOT EXISTS _payer_daily (day INTEGER PRIMARY KEY, cents INTEGER, ceiling INTEGER)",
-    );
-    sql.exec("CREATE TABLE IF NOT EXISTS _payer_pending (id TEXT PRIMARY KEY, day INTEGER, maximum INTEGER)");
-    sql.exec("CREATE INDEX IF NOT EXISTS _payer_pending_day ON _payer_pending(day)");
-    sql.exec(
-      "CREATE TABLE IF NOT EXISTS _payer_scope_daily (scope TEXT PRIMARY KEY, day INTEGER, cents INTEGER, ceiling INTEGER)",
-    );
-    sql.exec("CREATE INDEX IF NOT EXISTS _payer_scope_daily_day ON _payer_scope_daily(day)");
-    sql.exec(
-      "CREATE TABLE IF NOT EXISTS _payer_pending_scopes (id TEXT NOT NULL, scope TEXT NOT NULL, day INTEGER NOT NULL, PRIMARY KEY (id, scope))",
-    );
-    sql.exec("CREATE INDEX IF NOT EXISTS _payer_pending_scopes_day ON _payer_pending_scopes(day)");
+    if (!state.initialized) {
+      sql.exec(
+        "CREATE TABLE IF NOT EXISTS _payer_daily (day INTEGER PRIMARY KEY, cents INTEGER, ceiling INTEGER)",
+      );
+      sql.exec("CREATE TABLE IF NOT EXISTS _payer_pending (id TEXT PRIMARY KEY, day INTEGER, maximum INTEGER)");
+      sql.exec("CREATE INDEX IF NOT EXISTS _payer_pending_day ON _payer_pending(day)");
+      sql.exec(
+        "CREATE TABLE IF NOT EXISTS _payer_scope_daily (scope TEXT PRIMARY KEY, day INTEGER, cents INTEGER, ceiling INTEGER)",
+      );
+      sql.exec("CREATE INDEX IF NOT EXISTS _payer_scope_daily_day ON _payer_scope_daily(day)");
+      sql.exec(
+        "CREATE TABLE IF NOT EXISTS _payer_pending_scopes (id TEXT NOT NULL, scope TEXT NOT NULL, day INTEGER NOT NULL, PRIMARY KEY (id, scope))",
+      );
+      sql.exec("CREATE INDEX IF NOT EXISTS _payer_pending_scopes_day ON _payer_pending_scopes(day)");
+      state.initialized = true;
+    }
     if (charged !== undefined) {
       if (!Number.isSafeInteger(charged) || charged < 0 || charged > maximum) return false;
       const pending = sql.exec(
@@ -107,16 +117,19 @@ export function updateBudget(sql: LiveSql, request: Reservation, now: number): b
       }
       return true;
     }
-    sql.exec("DELETE FROM _payer_daily WHERE day<?", day);
-    sql.exec("DELETE FROM _payer_scope_daily WHERE day<?", day);
-    sql.exec(
-      "DELETE FROM _payer_pending WHERE rowid IN (SELECT rowid FROM _payer_pending WHERE day<? LIMIT 16)",
-      day,
-    );
-    sql.exec(
-      "DELETE FROM _payer_pending_scopes WHERE rowid IN (SELECT rowid FROM _payer_pending_scopes WHERE day<? LIMIT 32)",
-      day,
-    );
+    if (state.lastCleanedDay !== day) {
+      sql.exec("DELETE FROM _payer_daily WHERE day<?", day);
+      sql.exec("DELETE FROM _payer_scope_daily WHERE day<?", day);
+      sql.exec(
+        "DELETE FROM _payer_pending WHERE rowid IN (SELECT rowid FROM _payer_pending WHERE day<? LIMIT 16)",
+        day,
+      );
+      sql.exec(
+        "DELETE FROM _payer_pending_scopes WHERE rowid IN (SELECT rowid FROM _payer_pending_scopes WHERE day<? LIMIT 32)",
+        day,
+      );
+      state.lastCleanedDay = day;
+    }
     // An older Worker with a higher limit cannot undo a lower cap during a rollout.
     sql.exec(
       `INSERT INTO _payer_daily VALUES (?,0,?) ON CONFLICT(day) DO UPDATE

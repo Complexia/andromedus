@@ -20,6 +20,7 @@ import {
 } from "./hub-core";
 import {
   INTERNAL_BASE_URL_HEADER,
+  INTERNAL_CONSOLE_OBSERVER_HEADER,
   INTERNAL_CONTEXT_HEADER,
   INTERNAL_SECRET_AUTHED_HEADER,
   INTERNAL_SUBPROTOCOL_HEADER,
@@ -103,7 +104,9 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
 
   private async armReads() {
     if (this.readWake) return;
-    const at = this.readWake = Date.now() + 300;
+    const now = Date.now();
+    const batchDue = this.batch.nextFlushAt();
+    const at = this.readWake = batchDue !== null ? Math.max(now + 300, batchDue) : now + 300;
     try {
       const alarm = await this.ctx.storage.getAlarm();
       if (!alarm || alarm > at) await this.ctx.storage.setAlarm(at);
@@ -130,7 +133,7 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
     const active: string[] = [];
     for (const ws of this.ctx.getWebSockets()) {
       const attachment = wrapWebSocket(ws).getAttachment();
-      if (attachment && ws.readyState === WebSocket.OPEN) active.push(attachment.connId);
+      if (attachment && !attachment.consoleObserver && ws.readyState === WebSocket.OPEN) active.push(attachment.connId);
     }
     let failed = false;
     try {
@@ -240,6 +243,13 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
     this.writes += cursor.rowsWritten;
   }
 
+  protected execMeasured<T extends Record<string, unknown>>(query: string, ...params: unknown[]): T[] {
+    const cursor = this.ctx.storage.sql.exec(query, ...params);
+    const rows = cursor.toArray();
+    this.measure(query, cursor);
+    return rows as unknown as T[];
+  }
+
   private readonly core: StandaloneLiveHubCore;
 
   constructor(ctx: DurableObjectState, env: LiveEnv) {
@@ -263,12 +273,8 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
         this.releases.set(day + ":" + release, { day, id: release });
       },
       sql: {
-        exec: <T extends Record<string, unknown>>(query: string, ...params: unknown[]) => {
-          const cursor = this.ctx.storage.sql.exec(query, ...params);
-          const rows = cursor.toArray();
-          this.measure(query, cursor);
-          return rows as unknown as T[];
-        },
+        exec: <T extends Record<string, unknown>>(query: string, ...params: unknown[]) =>
+          this.execMeasured<T>(query, ...params),
         execBounded: <T extends Record<string, unknown>>(maxRows: number, query: string, ...params: unknown[]) => {
           const cursor = this.ctx.storage.sql.exec(query, ...params);
           const rows: T[] = [];
@@ -342,14 +348,22 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
     });
   }
 
+  private payerSql?: {
+    exec: <T extends Record<string, unknown>>(query: string, ...params: unknown[]) => T[];
+    transactionSync: <T>(fn: () => T) => T;
+  };
+
   async providerBudget(request: Reservation) {
     if (!this.ctx.id.equals(this.env.LIVE_HUB.idFromName(payerName(request.payer)))) return false;
-    const storage = this.ctx.storage;
-    return updateBudget({
-      exec: <T extends Record<string, unknown>>(query: string, ...params: unknown[]) =>
-        storage.sql.exec(query, ...params).toArray() as unknown as T[],
-      transactionSync: fn => storage.transactionSync(fn),
-    }, request, Date.now());
+    if (!this.payerSql) {
+      const storage = this.ctx.storage;
+      this.payerSql = {
+        exec: <T extends Record<string, unknown>>(query: string, ...params: unknown[]) =>
+          storage.sql.exec(query, ...params).toArray() as unknown as T[],
+        transactionSync: fn => storage.transactionSync(fn),
+      };
+    }
+    return updateBudget(this.payerSql, request, Date.now());
   }
 
   async fnInvokeRpc(
@@ -377,7 +391,9 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
         () => this.core.invokeHostedFunctionDirect(context, kind, call, user, server, baseUrl),
         false,
       );
-      const wsActive = this.ctx.getWebSockets().length > 0;
+      const wsActive = this.ctx
+        .getWebSockets()
+        .some((ws) => !wrapWebSocket(ws).getAttachment()?.consoleObserver);
       return {
         status: res.status,
         json: res.json,
@@ -425,6 +441,13 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
     }
   }
 
+  async getDeploymentReleaseRpc(
+    context: LiveHubRuntimeContext,
+  ): Promise<{ release: string; deploymentEpoch: number } | null> {
+    this.core.applyRuntimeContextForRpc(context);
+    return this.core.getDeploymentRelease();
+  }
+
   async exportDeploymentRpc(context: LiveHubRuntimeContext): Promise<ExportedDeployment | null> {
     this.core.applyRuntimeContextForRpc(context);
     return this.core.exportDeployment();
@@ -467,7 +490,7 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
     }
   }
 
-  private async measured<T>(context: LiveHubRuntimeContext, units: Counters, growth: number,
+  protected async measured<T>(context: LiveHubRuntimeContext, units: Counters, growth: number,
     run: () => Promise<T>, freeing = false): Promise<T> {
     const { account, projectId, hub, unmetered } = context;
     if (!account || unmetered) {
@@ -535,6 +558,15 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
     }
   }
 
+  // Called synchronously with accept after async admission has finished.
+  protected authorizeSocket?(_ws: WebSocket, _attachment: StandaloneSocketAttachment): void;
+
+  protected stopDelivery(ws: WebSocket) {
+    // Topic indexes can retain the handle until webSocketClose runs.
+    const handle = socketHandleCache.get(ws);
+    if (handle) handle.send = () => { throw new Error("Socket retired"); };
+  }
+
   private async execute(request: Request): Promise<Response> {
     const url = new URL(request.url);
     if (url.pathname === "/__live/ws") {
@@ -555,12 +587,16 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
         );
       }
 
-      if (!this.core.canAcceptConnection()) {
+      const consoleObserver = request.headers.get(INTERNAL_CONSOLE_OBSERVER_HEADER) === "1";
+
+      if (!this.core.canAcceptConnection({ consoleObserver })) {
         const limit = this.core.getLimits().maxConnectionsPerProject;
         return Response.json(
           {
             error: "limit_exceeded",
-            message: `Project connection limit reached (max ${limit}).`,
+            message: consoleObserver
+              ? "Console observer connection limit reached."
+              : `Project connection limit reached (max ${limit}).`,
           },
           { status: 429, headers: { "cache-control": "no-store" } },
         );
@@ -570,12 +606,12 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
       const [client, server] = Object.values(pair) as [WebSocket, WebSocket];
       const { user, expiresAt } = parseUserHeader(request.headers.get(INTERNAL_USER_HEADER));
       const baseUrl = request.headers.get(INTERNAL_BASE_URL_HEADER) ?? undefined;
-      const attachment = this.core.createAttachment(user, expiresAt, baseUrl);
+      const attachment = this.core.createAttachment(user, expiresAt, baseUrl, { consoleObserver });
 
       const context = this.core.getRuntimeContext();
       const scope = context.projectId + ":ws:" + encodeURIComponent(context.hub);
       const source = scope + ":" + attachment.connId;
-      const meterAccount = context.unmetered ? undefined : context.account;
+      const meterAccount = consoleObserver || context.unmetered ? undefined : context.account;
       if (meterAccount) {
         this.socketGeneration++;
         await this.armSockets(meterAccount, scope, socketInterval);
@@ -583,6 +619,7 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
       }
       try {
         this.core.assertSameAccess(context);
+        this.authorizeSocket?.(server, attachment);
         this.ctx.acceptWebSocket(server);
       } catch (err) {
         if (meterAccount) {
@@ -611,13 +648,29 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
   }
 
   override async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
+    await this.dispatchWebSocketMessage(ws, message);
+  }
+
+  protected async dispatchWebSocketMessage(
+    ws: WebSocket,
+    message: string | ArrayBuffer,
+    preDecoded?: ReturnType<typeof decodeWsFrame>,
+  ): Promise<void> {
     try {
+      const socket = wrapWebSocket(ws);
+      const attachment = socket.getAttachment();
+      if (attachment?.consoleObserver) {
+        const context = this.core.getRuntimeContext();
+        const decoded = preDecoded ?? decodeWsFrame(message, context.limits.maxPayloadBytes);
+        await this.core.onMessage(socket, message, decoded);
+        return;
+      }
       const context = await this.backgroundContext();
-      const decoded = decodeWsFrame(message, context.limits.maxPayloadBytes);
+      const decoded = preDecoded ?? decodeWsFrame(message, context.limits.maxPayloadBytes);
       const growth = isWriteWsFrame(decoded) ? 1 : 0;
       await this.measured(context, { messages: 1 }, growth, async () => {
         this.core.assertSameAccess(context);
-        await this.core.onMessage(wrapWebSocket(ws), message, decoded);
+        await this.core.onMessage(socket, message, decoded);
       });
     } catch {
       ws.close(1013, "Account unavailable or usage limit reached");
@@ -639,7 +692,7 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
     socketAttachmentCache.delete(ws);
     socketHandleCache.delete(ws);
     const context = this.core.getRuntimeContext();
-    if (attachment && context.account && !context.unmetered) {
+    if (attachment && !attachment.consoleObserver && context.account && !context.unmetered) {
       const scope = attachment.projectId + ":ws:" + encodeURIComponent(context.hub);
       try {
         await meter(this.env, context.account, { kind: "report", units: {}, snapshot: { sockets: 0 } },
@@ -673,8 +726,15 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
       if (this.retryAt || check || this.readWake) {
         if (this.readWake && this.readWake <= Date.now()) {
           this.readWake = 0;
-          this.core.flushDeferredObservability();
-          await this.batch.flushOpen();
+          const batchClosed = await this.batch.flushIfDue();
+          if (batchClosed) {
+            this.core.flushDeferredObservability();
+          } else {
+            const nextDue = this.batch.nextFlushAt();
+            if (nextDue !== null) {
+              this.readWake = Math.max(Date.now() + 1_000, nextDue);
+            }
+          }
         }
         if (this.retryAt) await this.flush();
         const due = await this.core.syncAlarm();

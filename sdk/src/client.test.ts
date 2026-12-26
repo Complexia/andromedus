@@ -33,6 +33,7 @@ class MockWebSocket implements WebSocketLike {
   readonly url: string;
   readonly protocols?: string | string[];
   readonly options?: WebSocketConstructorOptions;
+  protocol = WS_SUBPROTOCOL_V1;
   readyState = 0; // CONNECTING
   readonly sent: string[] = [];
   closedWith: { code?: number; reason?: string } | null = null;
@@ -1813,6 +1814,1130 @@ describe("Track 5 hardening: AppError parity, WS RPC timeout, WS auth errors & s
       { kind: "ephemeral", seq: 0, event: "chunk", payload: { n: 3 } },
     ]);
     expect(client.getTopicSeq("stream:1")).toBe(5);
+
+    unsub();
+    client.disconnect();
+  });
+
+  test("supports custom wsPath in buildLiveWebSocketUrl and AndromedusClient", async () => {
+    resetMocks();
+    expect(
+      buildLiveWebSocketUrl({
+        url: "https://api.andromedus.dev",
+        wsPath: "/v1/internal/projects/my-app/ws",
+        hub: "shard-2",
+      }),
+    ).toBe("wss://api.andromedus.dev/v1/internal/projects/my-app/ws?hub=shard-2");
+
+    expect(
+      buildLiveWebSocketUrl({
+        url: "https://gateway.example.com/v1/projects/old",
+        wsPath: "custom/gateway/ws?mode=obs",
+        shardKey: "room-42",
+      }),
+    ).toBe("wss://gateway.example.com/custom/gateway/ws?mode=obs&shardKey=room-42");
+
+    const client = createAndromedusClient({
+      url: "https://api.andromedus.dev",
+      wsPath: "/v1/internal/projects/my-app/ws",
+      hub: "shard-1",
+      token: "console-jwt-1",
+      WebSocket: MockWebSocket,
+      lifecycle: { subscribe: () => () => {} },
+      pingIntervalMs: 0,
+    });
+
+    client.connect();
+    await flushMicrotasks();
+
+    expect(MockWebSocket.instances).toHaveLength(1);
+    expect(MockWebSocket.instances[0]!.url).toBe(
+      "wss://api.andromedus.dev/v1/internal/projects/my-app/ws?hub=shard-1",
+    );
+    expect(MockWebSocket.instances[0]!.protocols).toEqual([
+      WS_SUBPROTOCOL_V1,
+      `${WS_SUBPROTOCOL_AUTH_PREFIX}console-jwt-1`,
+    ]);
+
+    client.disconnect();
+  });
+
+  test("tokenRotation reconnect-overlap swaps seamlessly after subscribed ACKs without sending in-band auth", async () => {
+    resetMocks();
+    let tokenCounter = 1;
+    const closeEvents: Array<{ code: number; reason: string }> = [];
+    const statuses: LiveConnectionStatus[] = [];
+
+    const client = createAndromedusClient({
+      url: "https://api.andromedus.dev",
+      wsPath: "/v1/internal/projects/acme/ws",
+      tokenRotation: "reconnect-overlap",
+      getToken: async () => `jwt-overlap-${tokenCounter++}`,
+      onClose: (ev) => {
+        closeEvents.push(ev);
+      },
+      WebSocket: MockWebSocket,
+      lifecycle: { subscribe: () => () => {} },
+      pingIntervalMs: 0,
+    });
+    client.onStatus((s) => statuses.push(s));
+
+    const eventsA: LiveEventMessage[] = [];
+    const eventsB: LiveEventMessage[] = [];
+    const unsubA = client.subscribe("room:a", { onEvent: (e) => eventsA.push(e) });
+    const unsubB = client.subscribe("room:b", { onEvent: (e) => eventsB.push(e) });
+    await flushMicrotasks();
+
+    expect(MockWebSocket.instances).toHaveLength(1);
+    const ws1 = MockWebSocket.instances[0]!;
+    expect(ws1.protocols).toEqual([WS_SUBPROTOCOL_V1, `${WS_SUBPROTOCOL_AUTH_PREFIX}jwt-overlap-1`]);
+    ws1.simulateOpen();
+    ws1.simulateServerMessage({
+      type: "hello",
+      connId: "c1",
+      project: "acme",
+      hub: "global",
+      user: { id: "u1" },
+      expiresAt: Date.now() + 300_000,
+    });
+    ws1.simulateServerMessage({ type: "subscribed", topic: "room:a", seq: 4, peers: [] });
+    ws1.simulateServerMessage({ type: "subscribed", topic: "room:b", seq: 9, peers: [] });
+    ws1.simulateServerMessage({
+      type: "event",
+      topic: "room:a",
+      seq: 5,
+      kind: "delta",
+      event: "msg",
+      payload: { n: 1 },
+      ts: 100,
+    });
+    expect(client.getTopicSeq("room:a")).toBe(5);
+    expect(client.getTopicSeq("room:b")).toBe(9);
+
+    // Trigger overlap token refresh via refreshAuth()
+    const rotatePromise = client.refreshAuth();
+    await flushMicrotasks();
+
+    // New socket opened with fresh token; old socket is STILL open and no in-band auth was sent
+    expect(MockWebSocket.instances).toHaveLength(2);
+    const ws2 = MockWebSocket.instances[1]!;
+    expect(ws2.protocols).toEqual([WS_SUBPROTOCOL_V1, `${WS_SUBPROTOCOL_AUTH_PREFIX}jwt-overlap-2`]);
+    expect(ws1.closedWith).toBeNull();
+    expect(ws1.sentJson().some((m: any) => m.type === "auth")).toBe(false);
+
+    // Open ws2: subscribes all active topics passing latest `since` cursors
+    ws2.simulateOpen();
+    expect(ws2.sentJson()).toEqual([
+      { type: "subscribe", topic: "room:a", since: 5 },
+      { type: "subscribe", topic: "room:b", since: 9 },
+    ]);
+    expect(ws2.sentJson().some((m: any) => m.type === "auth")).toBe(false);
+
+    // Partial ACK: old socket must STILL stay open until ALL topics are acked
+    ws2.simulateServerMessage({
+      type: "hello",
+      connId: "c2",
+      project: "acme",
+      hub: "global",
+      user: { id: "u1" },
+      expiresAt: Date.now() + 600_000,
+    });
+    ws2.simulateServerMessage({ type: "subscribed", topic: "room:a", seq: 5, peers: [] });
+    expect(ws1.closedWith).toBeNull();
+
+    // Buffer an event on ws2 before final ACK
+    ws2.simulateServerMessage({
+      type: "event",
+      topic: "room:a",
+      seq: 6,
+      kind: "delta",
+      event: "msg",
+      payload: { n: 2 },
+      ts: 101,
+    });
+
+    // Final ACK completes swap seamlessly and closes ws1
+    ws2.simulateServerMessage({ type: "subscribed", topic: "room:b", seq: 9, peers: [] });
+    const nextAuth = await rotatePromise;
+
+    expect(nextAuth.authenticated).toBe(true);
+    expect(ws1.closedWith).toEqual({ code: 1000, reason: "token_rotated" });
+    // Seamless swap did NOT trigger onClose or drop to reconnecting
+    expect(closeEvents).toEqual([]);
+    expect(statuses).not.toContain("reconnecting");
+    expect(client.getStatus()).toBe("connected");
+    // Buffered event delivered once, and subsequent events on ws2 work
+    expect(eventsA.map((e) => e.payload)).toEqual([{ n: 1 }, { n: 2 }]);
+    ws2.simulateServerMessage({
+      type: "event",
+      topic: "room:b",
+      seq: 10,
+      kind: "delta",
+      event: "ping",
+      payload: { ok: true },
+      ts: 102,
+    });
+    expect(eventsB.map((e) => e.payload)).toEqual([{ ok: true }]);
+
+    // If a subsequent pending overlap socket fails before swap, active ws2 stays open
+    const failedRotate = client.setToken("jwt-overlap-bad");
+    await flushMicrotasks();
+    expect(MockWebSocket.instances).toHaveLength(3);
+    const ws3 = MockWebSocket.instances[2]!;
+    ws3.simulateDrop(4001, "token_invalid");
+    await expect(failedRotate).rejects.toMatchObject({ code: "unauthorized" });
+    expect(ws2.closedWith).toBeNull();
+    expect(client.getStatus()).toBe("connected");
+
+    unsubA();
+    unsubB();
+    client.disconnect();
+  });
+
+  test("onClose can return 'stop' to halt retries on authoritative close codes and 'retry' to reconnect", async () => {
+    resetMocks();
+    const seen: Array<{ code: number; reason: string }> = [];
+    const client = createAndromedusClient({
+      url: "https://api.andromedus.dev",
+      project: "acme",
+      WebSocket: MockWebSocket,
+      lifecycle: { subscribe: () => () => {} },
+      pingIntervalMs: 0,
+      baseBackoffMs: 10,
+      maxBackoffMs: 20,
+      onClose: (event) => {
+        seen.push(event);
+        if (event.code === 4001) return "stop";
+        return "retry";
+      },
+    });
+
+    const unsub = client.subscribe("chat:1", { onEvent: () => {} });
+    await flushMicrotasks();
+
+    // 1. Transient close (1006) -> onClose returns "retry" -> schedules reconnect
+    const ws1 = MockWebSocket.instances[0]!;
+    ws1.simulateOpen();
+    ws1.simulateDrop(1006, "network_lost");
+    expect(seen).toEqual([{ code: 1006, reason: "network_lost" }]);
+    expect(client.getStatus()).toBe("reconnecting");
+
+    await new Promise((r) => setTimeout(r, 40));
+    expect(MockWebSocket.instances).toHaveLength(2);
+    const ws2 = MockWebSocket.instances[1]!;
+    ws2.simulateOpen();
+    expect(client.getStatus()).toBe("connected");
+
+    // 2. Authoritative close (4001) -> onClose returns "stop" -> stops retrying, status becomes "idle"
+    ws2.simulateDrop(4001, "scope_revoked");
+    expect(seen).toEqual([
+      { code: 1006, reason: "network_lost" },
+      { code: 4001, reason: "scope_revoked" },
+    ]);
+    expect(client.getStatus()).toBe("idle");
+
+    await new Promise((r) => setTimeout(r, 40));
+    expect(MockWebSocket.instances).toHaveLength(2);
+
+    // 3. Explicit connect() resumes connecting cleanly; manual disconnect() does not invoke onClose
+    client.connect();
+    await flushMicrotasks();
+    expect(MockWebSocket.instances).toHaveLength(3);
+    const ws3 = MockWebSocket.instances[2]!;
+    ws3.simulateOpen();
+    client.disconnect();
+    expect(seen).toHaveLength(2);
+
+    unsub();
+  });
+});
+
+describe("AndromedusClient 0.10.3 convergence fixes & hooks", () => {
+  test("preserves topicSeq across reconnect with same-sub JWT, guards non-finite seq, and clears on sub change or clearTopicCursors()", async () => {
+    resetMocks();
+    const jwtAlice1 = makeUnsignedJwt({ sub: "u_alice", exp: Math.floor(Date.now() / 1000) + 60, jti: "1" });
+    const jwtAlice2 = makeUnsignedJwt({ sub: "u_alice", exp: Math.floor(Date.now() / 1000) + 120, jti: "2" });
+    const jwtBob = makeUnsignedJwt({ sub: "u_bob", exp: Math.floor(Date.now() / 1000) + 180, jti: "3" });
+    let nextToken = jwtAlice1;
+
+    const client = createAndromedusClient({
+      url: "https://api.andromedus.dev",
+      project: "acme",
+      getToken: async () => nextToken,
+      WebSocket: MockWebSocket,
+      lifecycle: { subscribe: () => () => {} },
+      baseBackoffMs: 10,
+      maxBackoffMs: 20,
+      pingIntervalMs: 0,
+    });
+
+    const events: LiveEventMessage[] = [];
+    const unsub = client.subscribe("chat:1", { onEvent: (e) => events.push(e) });
+    await flushMicrotasks();
+
+    const ws1 = MockWebSocket.instances[0]!;
+    ws1.simulateOpen();
+    ws1.simulateServerMessage({ type: "subscribed", topic: "chat:1", seq: 10, peers: [] });
+    ws1.simulateServerMessage({
+      type: "event",
+      topic: "chat:1",
+      seq: 12,
+      kind: "delta",
+      event: "msg",
+      payload: { id: "m1" },
+      ts: 100,
+    });
+    expect(client.getTopicSeq("chat:1")).toBe(12);
+
+    // Non-finite / undefined seq frames must NEVER corrupt topicSeq
+    ws1.simulateServerMessage({ type: "subscribed", topic: "chat:1", seq: undefined as unknown as number, peers: [] });
+    ws1.simulateServerMessage({
+      type: "event",
+      topic: "chat:1",
+      seq: undefined as unknown as number,
+      kind: "delta",
+      event: "legacy",
+      payload: { id: "m_legacy" },
+      ts: 101,
+    });
+    ws1.simulateServerMessage({ type: "resync", topic: "chat:1", seq: Number.NaN });
+    expect(client.getTopicSeq("chat:1")).toBe(12);
+    expect(events).toHaveLength(2);
+
+    // Reconnect with fresh same-sub JWT preserves topicSeq and sends `since: 12`
+    nextToken = jwtAlice2;
+    ws1.simulateDrop(1006, "network");
+    await new Promise((r) => setTimeout(r, 40));
+    expect(MockWebSocket.instances).toHaveLength(2);
+    const ws2 = MockWebSocket.instances[1]!;
+    ws2.simulateOpen();
+    expect(client.getTopicSeq("chat:1")).toBe(12);
+    expect(ws2.sentJson()).toEqual([{ type: "subscribe", topic: "chat:1", since: 12 }]);
+
+    // Explicit clearTopicCursors() wipes topicSeq so reconnect subscribes without `since`
+    client.clearTopicCursors();
+    expect(client.getTopicSeq("chat:1")).toBeUndefined();
+    ws2.simulateServerMessage({ type: "subscribed", topic: "chat:1", seq: 20, peers: [] });
+    expect(client.getTopicSeq("chat:1")).toBe(20);
+
+    // Switching to a different JWT `sub` clears topicSeq on reconnect
+    nextToken = jwtBob;
+    ws2.simulateDrop(1006, "network");
+    await new Promise((r) => setTimeout(r, 40));
+    expect(MockWebSocket.instances).toHaveLength(3);
+    const ws3 = MockWebSocket.instances[2]!;
+    ws3.simulateOpen();
+    expect(client.getTopicSeq("chat:1")).toBeUndefined();
+    expect(ws3.sentJson()).toEqual([{ type: "subscribe", topic: "chat:1" }]);
+
+    unsub();
+    client.disconnect();
+  });
+
+  test("getToken error + disconnect() in onError does not schedule reconnect, and AbortSignal aborts on disconnect/dispose/offline", async () => {
+    resetMocks();
+    // 1. getToken rejects and onError calls disconnect() -> must NOT schedule reconnect
+    let tokenCalls = 0;
+    const client1 = createAndromedusClient({
+      url: "https://api.andromedus.dev",
+      project: "acme",
+      getToken: async () => {
+        tokenCalls += 1;
+        throw new Error("auth_service_down");
+      },
+      WebSocket: MockWebSocket,
+      lifecycle: { subscribe: () => () => {} },
+      baseBackoffMs: 10,
+      maxBackoffMs: 20,
+      pingIntervalMs: 0,
+    });
+    client1.onError(() => {
+      client1.disconnect();
+    });
+    client1.connect();
+    await flushMicrotasks();
+    expect(tokenCalls).toBe(1);
+    expect(client1.getStatus()).toBe("idle");
+    await new Promise((r) => setTimeout(r, 50));
+    expect(tokenCalls).toBe(1);
+    expect(MockWebSocket.instances).toHaveLength(0);
+
+    // 2. AbortSignal passed to getToken is aborted on disconnect() and dispose()
+    const signals: AbortSignal[] = [];
+    const client2 = createAndromedusClient({
+      url: "https://api.andromedus.dev",
+      project: "acme",
+      getToken: (signal) => {
+        if (signal) signals.push(signal);
+        return new Promise<string | null>(() => {});
+      },
+      WebSocket: MockWebSocket,
+      lifecycle: { subscribe: () => () => {} },
+      pingIntervalMs: 0,
+    });
+    client2.connect();
+    await flushMicrotasks();
+    expect(signals).toHaveLength(1);
+    expect(signals[0]!.aborted).toBe(false);
+    client2.disconnect();
+    expect(signals[0]!.aborted).toBe(true);
+
+    client2.connect();
+    await flushMicrotasks();
+    expect(signals).toHaveLength(2);
+    expect(signals[1]!.aborted).toBe(false);
+    client2.dispose();
+    expect(signals[1]!.aborted).toBe(true);
+
+    // 3. disconnectOnOffline aborts in-flight getToken on offline
+    let offlineCb: (() => void) | undefined;
+    let onlineCb: (() => void) | undefined;
+    const offlineSignals: AbortSignal[] = [];
+    const client3 = createAndromedusClient({
+      url: "https://api.andromedus.dev",
+      project: "acme",
+      disconnectOnOffline: true,
+      getToken: (signal) => {
+        if (signal) offlineSignals.push(signal);
+        return new Promise<string | null>(() => {});
+      },
+      WebSocket: MockWebSocket,
+      lifecycle: {
+        subscribe: (h) => {
+          offlineCb = h.onOffline;
+          onlineCb = h.onOnline;
+          return () => {};
+        },
+      },
+      pingIntervalMs: 0,
+    });
+    client3.connect();
+    await flushMicrotasks();
+    expect(offlineSignals).toHaveLength(1);
+    expect(offlineSignals[0]!.aborted).toBe(false);
+    offlineCb?.();
+    expect(offlineSignals[0]!.aborted).toBe(true);
+    expect(client3.getStatus()).toBe("reconnecting");
+    onlineCb?.();
+    await flushMicrotasks();
+    expect(offlineSignals).toHaveLength(2);
+    client3.disconnect();
+  });
+
+  test("primary loss during rotation cancels the pending socket and replays from the last delivered cursor", async () => {
+    resetMocks();
+    const client = createAndromedusClient({
+      url: "https://api.andromedus.dev",
+      project: "acme",
+      token: "tok-1",
+      tokenRotation: "reconnect-overlap",
+      WebSocket: MockWebSocket,
+      lifecycle: { subscribe: () => () => {} },
+      waitForHello: true,
+      pingIntervalMs: 0,
+      baseBackoffMs: 10,
+      maxBackoffMs: 20,
+    });
+    const topic = "chat:1";
+    const hello = (socket: MockWebSocket) => {
+      socket.simulateOpen();
+      socket.simulateServerMessage({
+        type: "hello", project: "acme", hub: "global", connId: "c1",
+        user: { id: "u1" }, expiresAt: Date.now() + 60_000,
+      });
+    };
+    try {
+      client.subscribe(topic, { onEvent: () => {} });
+      await flushMicrotasks();
+      const primary = MockWebSocket.instances[0]!;
+      hello(primary);
+      primary.simulateServerMessage({ type: "subscribed", topic, seq: 10, peers: [] });
+      const rotation = client.setToken("tok-2").then(() => "swapped", () => "aborted");
+      await flushMicrotasks();
+      const pending = MockWebSocket.instances[1]!;
+      hello(pending);
+      primary.simulateDrop();
+      pending.simulateServerMessage({ type: "subscribed", topic, seq: 11, peers: [] });
+      expect(await rotation).toBe("aborted");
+      expect(pending.readyState).toBe(3);
+      expect(client.getTopicSeq(topic)).toBe(10);
+      await new Promise(resolve => setTimeout(resolve, 40));
+      expect(MockWebSocket.instances).toHaveLength(3);
+      const replacement = MockWebSocket.instances[2]!;
+      hello(replacement);
+      expect(replacement.sentJson()).toEqual([{ type: "subscribe", topic, since: 10 }]);
+    } finally {
+      client.dispose();
+    }
+  });
+
+  test("rotateTokenWithOverlap rejects topic error frames and forwards pending 4001 close to onClose({ pending: true })", async () => {
+    resetMocks();
+    const closeEvents: Array<{ code: number; reason: string; pending?: boolean }> = [];
+    let stopOn4001 = false;
+
+    const client = createAndromedusClient({
+      url: "https://api.andromedus.dev",
+      project: "acme",
+      token: "tok-1",
+      tokenRotation: "reconnect-overlap",
+      onClose: (ev) => {
+        closeEvents.push(ev);
+        if (stopOn4001 && ev.code === 4001) return "stop";
+      },
+      WebSocket: MockWebSocket,
+      lifecycle: { subscribe: () => () => {} },
+      pingIntervalMs: 0,
+      baseBackoffMs: 10,
+      maxBackoffMs: 20,
+    });
+
+    const unsub = client.subscribe("room:secret", { onEvent: () => {} });
+    await flushMicrotasks();
+
+    const ws1 = MockWebSocket.instances[0]!;
+    ws1.simulateOpen();
+    ws1.simulateServerMessage({
+      type: "hello",
+      connId: "c1",
+      project: "acme",
+      hub: "global",
+      user: { id: "u1" },
+      expiresAt: Date.now() + 60_000,
+    });
+    ws1.simulateServerMessage({ type: "subscribed", topic: "room:secret", seq: 5, peers: [] });
+
+    // 1. Server sends `{ type: "error", topic: "room:secret" }` on pending overlap socket -> MUST reject, NOT ACK!
+    const errRotate = client.setToken("tok-2");
+    await flushMicrotasks();
+    const ws2 = MockWebSocket.instances[1]!;
+    ws2.simulateOpen();
+    ws2.simulateServerMessage({
+      type: "hello",
+      connId: "c2",
+      project: "acme",
+      hub: "global",
+      user: { id: "u1" },
+      expiresAt: Date.now() + 60_000,
+    });
+    ws2.simulateServerMessage({
+      type: "error",
+      code: "forbidden",
+      message: "Topic access denied",
+      topic: "room:secret",
+    });
+    await expect(errRotate).rejects.toMatchObject({ code: "forbidden", topic: "room:secret" });
+    expect(ws1.closedWith).toBeNull();
+    expect(ws2.readyState).toBe(3);
+    expect(client.getStatus()).toBe("connected");
+
+    // 2. Pending overlap socket closes with 4001 while onClose does NOT stop -> forwards pending: true, primary stays open
+    const fail4001Continue = client.setToken("tok-3");
+    await flushMicrotasks();
+    const ws3 = MockWebSocket.instances[2]!;
+    ws3.simulateDrop(4001, "scope_revoked");
+    await expect(fail4001Continue).rejects.toMatchObject({ code: "unauthorized" });
+    expect(closeEvents).toEqual([{ code: 4001, reason: "scope_revoked", pending: true }]);
+    expect(ws1.closedWith).toBeNull();
+    expect(client.getStatus()).toBe("connected");
+
+    // 3. Pending overlap socket closes with 4001 while onClose returns "stop" -> tears down primary cleanly and halts retries
+    stopOn4001 = true;
+    const fail4001Stop = client.setToken("tok-4");
+    await flushMicrotasks();
+    const ws4 = MockWebSocket.instances[3]!;
+    ws4.simulateDrop(4001, "scope_revoked");
+    await expect(fail4001Stop).rejects.toMatchObject({ code: "unauthorized" });
+    expect(closeEvents).toEqual([
+      { code: 4001, reason: "scope_revoked", pending: true },
+      { code: 4001, reason: "scope_revoked", pending: true },
+    ]);
+    expect(ws1.closedWith).toEqual({ code: 1000, reason: "stopped_by_close" });
+    expect(client.getStatus()).toBe("idle");
+
+    await new Promise((r) => setTimeout(r, 40));
+    expect(MockWebSocket.instances).toHaveLength(4);
+
+    unsub();
+    client.disconnect();
+  });
+
+  test("waitForHello and validateHello defer subscribe until valid hello on initial connect and overlap rotation", async () => {
+    resetMocks();
+    let expectedProject = "acme";
+    const errors: AndromedusError[] = [];
+
+    const client = createAndromedusClient({
+      url: "https://api.andromedus.dev",
+      project: "acme",
+      token: "tok-1",
+      tokenRotation: "reconnect-overlap",
+      validateHello: (hello, ws) =>
+        hello.project === expectedProject && hello.user?.id === "u1" && ws.protocol === WS_SUBPROTOCOL_V1,
+      WebSocket: MockWebSocket,
+      lifecycle: { subscribe: () => () => {} },
+      baseBackoffMs: 10,
+      maxBackoffMs: 20,
+      pingIntervalMs: 0,
+    });
+    client.onError((e) => errors.push(e));
+
+    const unsub = client.subscribe("room:1", { onEvent: () => {} });
+    await flushMicrotasks();
+
+    // 1. Initial connect: open does NOT send subscribe before hello
+    const ws1 = MockWebSocket.instances[0]!;
+    ws1.simulateOpen();
+    expect(ws1.sentJson()).toEqual([]);
+
+    // Invalid project in hello -> closes socket without ever subscribing, then retries
+    ws1.simulateServerMessage({
+      type: "hello",
+      connId: "c1",
+      project: "wrong-project",
+      hub: "global",
+      user: { id: "u1" },
+      expiresAt: null,
+    });
+    expect(ws1.sentJson()).toEqual([]);
+    expect(ws1.closedWith).toEqual({ code: 4002, reason: "invalid_hello" });
+    expect(errors.at(-1)?.code).toBe("unauthorized");
+
+    // 2. Reconnect receives valid hello -> subscribes immediately after hello
+    await new Promise((r) => setTimeout(r, 40));
+    expect(MockWebSocket.instances).toHaveLength(2);
+    const ws2 = MockWebSocket.instances[1]!;
+    ws2.simulateOpen();
+    expect(ws2.sentJson()).toEqual([]);
+    ws2.simulateServerMessage({
+      type: "hello",
+      connId: "c2",
+      project: "acme",
+      hub: "global",
+      user: { id: "u1" },
+      expiresAt: null,
+    });
+    expect(ws2.sentJson()).toEqual([{ type: "subscribe", topic: "room:1" }]);
+    ws2.simulateServerMessage({ type: "subscribed", topic: "room:1", seq: 7, peers: [] });
+
+    // 3. Overlap rotation: waits for hello before subscribing; rejects invalid protocol
+    const badOverlap = client.setToken("tok-bad-proto");
+    await flushMicrotasks();
+    const ws3 = MockWebSocket.instances[2]!;
+    ws3.protocol = "wrong.protocol";
+    ws3.simulateOpen();
+    expect(ws3.sentJson()).toEqual([]);
+    ws3.simulateServerMessage({
+      type: "hello",
+      connId: "c3",
+      project: "acme",
+      hub: "global",
+      user: { id: "u1" },
+      expiresAt: null,
+    });
+    await expect(badOverlap).rejects.toMatchObject({ code: "unauthorized" });
+    expect(ws3.sentJson()).toEqual([]);
+    expect(ws2.closedWith).toBeNull();
+
+    // 4. Valid overlap rotation: waits for hello, then subscribes with since: 7 and swaps cleanly
+    const goodOverlap = client.setToken("tok-good");
+    await flushMicrotasks();
+    const ws4 = MockWebSocket.instances[3]!;
+    ws4.simulateOpen();
+    expect(ws4.sentJson()).toEqual([]);
+    ws4.simulateServerMessage({
+      type: "hello",
+      connId: "c4",
+      project: "acme",
+      hub: "global",
+      user: { id: "u1" },
+      expiresAt: null,
+    });
+    expect(ws4.sentJson()).toEqual([{ type: "subscribe", topic: "room:1", since: 7 }]);
+    ws4.simulateServerMessage({ type: "subscribed", topic: "room:1", seq: 7, peers: [] });
+    await goodOverlap;
+    expect(ws2.closedWith).toEqual({ code: 1000, reason: "token_rotated" });
+
+    unsub();
+    client.disconnect();
+  });
+
+  test("strictFrames closes socket on malformed JSON, duplicate hello, server error, and unexpected unsubscribed", async () => {
+    resetMocks();
+    const cases: Array<{
+      name: string;
+      trigger: (ws: MockWebSocket) => void;
+      expectedReason: string;
+    }> = [
+      {
+        name: "malformed JSON",
+        trigger: (ws) => ws.simulateServerMessage("{not valid json"),
+        expectedReason: "malformed_frame",
+      },
+      {
+        name: "duplicate hello",
+        trigger: (ws) =>
+          ws.simulateServerMessage({
+            type: "hello",
+            connId: "c_dup",
+            project: "acme",
+            hub: "global",
+            user: null,
+            expiresAt: null,
+          }),
+        expectedReason: "duplicate_hello",
+      },
+      {
+        name: "post-hello error",
+        trigger: (ws) =>
+          ws.simulateServerMessage({
+            type: "error",
+            code: "forbidden",
+            message: "nope",
+            topic: "room:1",
+          }),
+        expectedReason: "server_error",
+      },
+      {
+        name: "unexpected unsubscribed on active topic",
+        trigger: (ws) =>
+          ws.simulateServerMessage({
+            type: "unsubscribed",
+            topic: "room:1",
+            reason: "unauthorized",
+          }),
+        expectedReason: "unexpected_unsubscribed",
+      },
+    ];
+
+    for (const c of cases) {
+      resetMocks();
+      const errors: AndromedusError[] = [];
+      const client = createAndromedusClient({
+        url: "https://api.andromedus.dev",
+        project: "acme",
+        strictFrames: true,
+        WebSocket: MockWebSocket,
+        lifecycle: { subscribe: () => () => {} },
+        baseBackoffMs: 1000,
+        pingIntervalMs: 0,
+      });
+      client.onError((e) => errors.push(e));
+      const unsub = client.subscribe("room:1", { onEvent: () => {} });
+      await flushMicrotasks();
+
+      const ws = MockWebSocket.instances[0]!;
+      ws.simulateOpen();
+      ws.simulateServerMessage({
+        type: "hello",
+        connId: "c1",
+        project: "acme",
+        hub: "global",
+        user: null,
+        expiresAt: null,
+      });
+      ws.simulateServerMessage({ type: "subscribed", topic: "room:1", seq: 1, peers: [] });
+
+      c.trigger(ws);
+      expect(ws.closedWith).toEqual({ code: 4002, reason: c.expectedReason });
+      expect(errors.length).toBeGreaterThanOrEqual(1);
+
+      unsub();
+      client.disconnect();
+    }
+
+    // Normal unsubscribed ACK after client unsub() must NOT close socket
+    resetMocks();
+    const clientOk = createAndromedusClient({
+      url: "https://api.andromedus.dev",
+      project: "acme",
+      strictFrames: true,
+      idleCloseMs: Infinity,
+      WebSocket: MockWebSocket,
+      lifecycle: { subscribe: () => () => {} },
+      pingIntervalMs: 0,
+    });
+    const unsub1 = clientOk.subscribe("room:1", { onEvent: () => {} });
+    const unsub2 = clientOk.subscribe("room:2", { onEvent: () => {} });
+    await flushMicrotasks();
+    const wsOk = MockWebSocket.instances[0]!;
+    wsOk.simulateOpen();
+    wsOk.simulateServerMessage({
+      type: "hello",
+      connId: "c_ok",
+      project: "acme",
+      hub: "global",
+      user: null,
+      expiresAt: null,
+    });
+    wsOk.simulateServerMessage({ type: "subscribed", topic: "room:1", seq: 1, peers: [] });
+    wsOk.simulateServerMessage({ type: "subscribed", topic: "room:2", seq: 1, peers: [] });
+    unsub1();
+    wsOk.simulateServerMessage({ type: "unsubscribed", topic: "room:1" });
+    expect(wsOk.closedWith).toBeNull();
+    unsub2();
+    clientOk.disconnect();
+  });
+
+  test("handshakeTimeoutMs covers token fetch, hello, and initial subscribed ACKs", async () => {
+    resetMocks();
+    // 1. Times out during slow getToken and aborts signal
+    const signals: AbortSignal[] = [];
+    const timeoutErrors: AndromedusError[] = [];
+    const clientTokenTimeout = createAndromedusClient({
+      url: "https://api.andromedus.dev",
+      project: "acme",
+      handshakeTimeoutMs: 30,
+      baseBackoffMs: 1000,
+      getToken: (signal) => {
+        if (signal) signals.push(signal);
+        return new Promise<string | null>(() => {});
+      },
+      WebSocket: MockWebSocket,
+      lifecycle: { subscribe: () => () => {} },
+      pingIntervalMs: 0,
+    });
+    clientTokenTimeout.onError((e) => timeoutErrors.push(e));
+    clientTokenTimeout.connect();
+    await new Promise((r) => setTimeout(r, 60));
+    expect(signals).toHaveLength(1);
+    expect(signals[0]!.aborted).toBe(true);
+    expect(timeoutErrors.some((e) => e.code === "timeout")).toBe(true);
+    expect(clientTokenTimeout.getStatus()).toBe("reconnecting");
+    clientTokenTimeout.disconnect();
+
+    // 2. Times out when subscribed ACK never arrives
+    resetMocks();
+    const ackErrors: AndromedusError[] = [];
+    const clientAckTimeout = createAndromedusClient({
+      url: "https://api.andromedus.dev",
+      project: "acme",
+      handshakeTimeoutMs: 30,
+      baseBackoffMs: 1000,
+      WebSocket: MockWebSocket,
+      lifecycle: { subscribe: () => () => {} },
+      pingIntervalMs: 0,
+    });
+    clientAckTimeout.onError((e) => ackErrors.push(e));
+    const unsub = clientAckTimeout.subscribe("room:slow", { onEvent: () => {} });
+    await flushMicrotasks();
+    const ws1 = MockWebSocket.instances[0]!;
+    ws1.simulateOpen();
+    ws1.simulateServerMessage({
+      type: "hello",
+      connId: "c1",
+      project: "acme",
+      hub: "global",
+      user: null,
+      expiresAt: null,
+    });
+    await new Promise((r) => setTimeout(r, 60));
+    expect(ws1.closedWith).toEqual({ code: 4000, reason: "handshake_timeout" });
+    expect(ackErrors.some((e) => e.code === "timeout")).toBe(true);
+    unsub();
+    clientAckTimeout.disconnect();
+  });
+
+  test("passive subscribe({ onPresence }) observes peers without publishing, and sendPresence publishes & re-publishes on reconnect", async () => {
+    resetMocks();
+    const acks: [string, number][] = [];
+    const client = createAndromedusClient({
+      onSubscribed: (topic, seq) => acks.push([topic, seq]),
+      url: "https://api.andromedus.dev",
+      project: "acme",
+      WebSocket: MockWebSocket,
+      lifecycle: { subscribe: () => () => {} },
+      baseBackoffMs: 10,
+      maxBackoffMs: 20,
+      pingIntervalMs: 0,
+    });
+
+    const observedPeers: LivePresencePeer[][] = [];
+    const unsub = client.subscribe("doc:passive", {
+      onEvent: () => {},
+      onPresence: (peers) => observedPeers.push(peers),
+    });
+    await flushMicrotasks();
+
+    const ws1 = MockWebSocket.instances[0]!;
+    ws1.simulateOpen();
+    // Passive observer MUST only subscribe — NEVER send `{ type: "presence" }`!
+    expect(ws1.sentJson()).toEqual([{ type: "subscribe", topic: "doc:passive" }]);
+
+    const initialPeers: LivePresencePeer[] = [
+      { id: "p1", userId: "u1", name: "Ada", data: { view: "editor" }, updatedAt: 100 },
+    ];
+    ws1.simulateServerMessage({ type: "subscribed", topic: "doc:passive", seq: 3, peers: initialPeers });
+    expect(observedPeers).toEqual([initialPeers]);
+    ws1.simulateServerMessage({ type: "subscribed", topic: "doc:unknown", seq: 4, peers: [] });
+    expect(acks).toEqual([["doc:passive", 3]]);
+
+    const updatedPeers: LivePresencePeer[] = [
+      ...initialPeers,
+      { id: "p2", userId: "u2", name: "Grace", data: { view: "comments" }, updatedAt: 200 },
+    ];
+    ws1.simulateServerMessage({ type: "presence", topic: "doc:passive", peers: updatedPeers });
+    expect(observedPeers).toEqual([initialPeers, updatedPeers]);
+
+    // Explicitly calling sendPresence sends `{ type: "presence" }` and re-publishes on reconnect
+    client.sendPresence("doc:passive", { typing: true });
+    expect(ws1.sentJson()).toEqual([
+      { type: "subscribe", topic: "doc:passive" },
+      { type: "presence", topic: "doc:passive", data: { typing: true } },
+    ]);
+
+    ws1.simulateDrop(1006, "net");
+    await new Promise((r) => setTimeout(r, 40));
+    const ws2 = MockWebSocket.instances[1]!;
+    ws2.simulateOpen();
+    expect(ws2.sentJson()).toEqual([
+      { type: "subscribe", topic: "doc:passive", since: 3 },
+      { type: "presence", topic: "doc:passive", data: { typing: true } },
+    ]);
+
+    // Unsubscribing cleans up local presence and sends unsubscribe
+    unsub();
+    expect(ws2.sentJson().at(-1)).toEqual({ type: "unsubscribe", topic: "doc:passive" });
+    client.disconnect();
+  });
+
+  test("maxReconnectAttempts, stableResetMs, wake()/reconnect(), and disconnectOnOffline manage lifecycle cleanly", async () => {
+    resetMocks();
+    let maxReached = 0;
+    const statuses: LiveConnectionStatus[] = [];
+    let offlineCb: (() => void) | undefined;
+    let onlineCb: (() => void) | undefined;
+
+    const client = createAndromedusClient({
+      url: "https://api.andromedus.dev",
+      project: "acme",
+      maxReconnectAttempts: 2,
+      stableResetMs: 50,
+      disconnectOnOffline: true,
+      onMaxReconnectAttempts: () => {
+        maxReached += 1;
+      },
+      WebSocket: MockWebSocket,
+      lifecycle: {
+        subscribe: (h) => {
+          offlineCb = h.onOffline;
+          onlineCb = h.onOnline;
+          return () => {};
+        },
+      },
+      baseBackoffMs: 10,
+      maxBackoffMs: 15,
+      pingIntervalMs: 0,
+    });
+    client.onStatus((s) => statuses.push(s));
+
+    const unsub = client.subscribe("feed:1", { onEvent: () => {} });
+    await flushMicrotasks();
+
+    // Flap open-then-drop BEFORE stableResetMs (50ms) -> reconnectAttempt MUST NOT reset!
+    // Initial attempt (0) fails -> schedules attempt 1
+    const ws1 = MockWebSocket.instances[0]!;
+    ws1.simulateOpen();
+    ws1.simulateServerMessage({ type: "subscribed", topic: "feed:1", seq: 1, peers: [] });
+    ws1.simulateDrop(1006, "flap1");
+    await new Promise((r) => setTimeout(r, 30));
+
+    // Attempt 1 fails -> schedules attempt 2
+    expect(MockWebSocket.instances).toHaveLength(2);
+    const ws2 = MockWebSocket.instances[1]!;
+    ws2.simulateOpen();
+    ws2.simulateServerMessage({ type: "subscribed", topic: "feed:1", seq: 1, peers: [] });
+    ws2.simulateDrop(1006, "flap2");
+    await new Promise((r) => setTimeout(r, 35));
+
+    // Attempt 2 fails -> hits maxReconnectAttempts (2) -> status "disconnected" + callback
+    expect(MockWebSocket.instances).toHaveLength(3);
+    const ws3 = MockWebSocket.instances[2]!;
+    ws3.simulateDrop(1006, "flap3");
+    expect(client.getStatus()).toBe("disconnected");
+    expect(maxReached).toBe(1);
+    expect(statuses).toContain("disconnected");
+
+    await new Promise((r) => setTimeout(r, 40));
+    expect(MockWebSocket.instances).toHaveLength(3); // Stopped retrying
+
+    // wake() resets reconnectAttempt and reconnects!
+    client.wake();
+    await flushMicrotasks();
+    expect(MockWebSocket.instances).toHaveLength(4);
+    const ws4 = MockWebSocket.instances[3]!;
+    ws4.simulateOpen();
+    ws4.simulateServerMessage({ type: "subscribed", topic: "feed:1", seq: 1, peers: [] });
+    // Stay healthy past stableResetMs (50ms) -> resets reconnectAttempt back to 0
+    await new Promise((r) => setTimeout(r, 70));
+
+    // disconnectOnOffline actively closes ws4 on offline, then online reconnects
+    offlineCb?.();
+    expect(ws4.closedWith).toEqual({ code: 1000, reason: "offline" });
+    expect(client.getStatus()).toBe("reconnecting");
+
+    onlineCb?.();
+    await flushMicrotasks();
+    expect(MockWebSocket.instances).toHaveLength(5);
+    const ws5 = MockWebSocket.instances[4]!;
+    ws5.simulateOpen();
+    expect(client.getStatus()).toBe("connected");
+
+    // reconnect() forces a clean reconnect
+    client.reconnect();
+    await flushMicrotasks();
+    expect(ws5.closedWith).toEqual({ code: 1000, reason: "reconnect" });
+    expect(MockWebSocket.instances).toHaveLength(6);
+
+    unsub();
+    client.disconnect();
+  });
+
+  test("onReady reports reconnected, seamless, and caughtUpViaSince (including resync and seq regression)", async () => {
+    resetMocks();
+    const readyEvents: Array<{ reconnected: boolean; seamless: boolean; caughtUpViaSince: boolean }> = [];
+
+    const client = createAndromedusClient({
+      url: "https://api.andromedus.dev",
+      project: "acme",
+      token: "tok-1",
+      tokenRotation: "reconnect-overlap",
+      onReady: (info) => readyEvents.push(info),
+      WebSocket: MockWebSocket,
+      lifecycle: { subscribe: () => () => {} },
+      baseBackoffMs: 10,
+      maxBackoffMs: 20,
+      pingIntervalMs: 0,
+    });
+
+    const unsubA = client.subscribe("room:a", { onEvent: () => {} });
+    const unsubB = client.subscribe("room:b", { onEvent: () => {} });
+    await flushMicrotasks();
+
+    // 1. Initial connect: fires only after ALL topics are ACKed
+    const ws1 = MockWebSocket.instances[0]!;
+    ws1.simulateOpen();
+    ws1.simulateServerMessage({ type: "subscribed", topic: "room:a", seq: 10, peers: [] });
+    expect(readyEvents).toHaveLength(0);
+    ws1.simulateServerMessage({ type: "subscribed", topic: "room:b", seq: 20, peers: [] });
+    expect(readyEvents).toEqual([{ reconnected: false, seamless: false, caughtUpViaSince: false }]);
+
+    // 2. Reconnect with `since` for both topics, no resync, no regression -> caughtUpViaSince: true
+    ws1.simulateDrop(1006, "net");
+    await new Promise((r) => setTimeout(r, 40));
+    const ws2 = MockWebSocket.instances[1]!;
+    ws2.simulateOpen();
+    ws2.simulateServerMessage({ type: "subscribed", topic: "room:a", seq: 10, peers: [] });
+    ws2.simulateServerMessage({ type: "subscribed", topic: "room:b", seq: 22, peers: [] });
+    expect(readyEvents.at(-1)).toEqual({ reconnected: true, seamless: false, caughtUpViaSince: true });
+
+    // 3. Reconnect with `resync` frame -> caughtUpViaSince: false
+    ws2.simulateDrop(1006, "net");
+    await new Promise((r) => setTimeout(r, 40));
+    const ws3 = MockWebSocket.instances[2]!;
+    ws3.simulateOpen();
+    ws3.simulateServerMessage({ type: "resync", topic: "room:a", seq: 50 });
+    ws3.simulateServerMessage({ type: "subscribed", topic: "room:a", seq: 50, peers: [] });
+    ws3.simulateServerMessage({ type: "subscribed", topic: "room:b", seq: 22, peers: [] });
+    expect(readyEvents.at(-1)).toEqual({ reconnected: true, seamless: false, caughtUpViaSince: false });
+
+    // 4. Reconnect with sequence regression (frame.seq < requestedSince) -> caughtUpViaSince: false
+    ws3.simulateDrop(1006, "net");
+    await new Promise((r) => setTimeout(r, 40));
+    const ws4 = MockWebSocket.instances[3]!;
+    ws4.simulateOpen();
+    ws4.simulateServerMessage({ type: "subscribed", topic: "room:a", seq: 5, peers: [] }); // 5 < 50!
+    ws4.simulateServerMessage({ type: "subscribed", topic: "room:b", seq: 22, peers: [] });
+    expect(readyEvents.at(-1)).toEqual({ reconnected: true, seamless: false, caughtUpViaSince: false });
+
+    // 5. Seamless overlap rotation -> seamless: true, caughtUpViaSince: true
+    const rot = client.setToken("tok-2");
+    await flushMicrotasks();
+    const ws5 = MockWebSocket.instances[4]!;
+    ws5.simulateOpen();
+    ws5.simulateServerMessage({
+      type: "hello",
+      connId: "c5",
+      project: "acme",
+      hub: "global",
+      user: { id: "u1" },
+      expiresAt: null,
+    });
+    ws5.simulateServerMessage({ type: "subscribed", topic: "room:a", seq: 5, peers: [] });
+    ws5.simulateServerMessage({ type: "subscribed", topic: "room:b", seq: 22, peers: [] });
+    await rot;
+    expect(readyEvents.at(-1)).toEqual({ reconnected: true, seamless: true, caughtUpViaSince: true });
+
+    unsubA();
+    unsubB();
+    client.disconnect();
+  });
+
+  test("supports getTokenExpiresAt, dynamic tokenRefreshLeadMs, and scheduleTokenRefreshAt for non-JWT overlap grants", async () => {
+    resetMocks();
+    let tokenSeq = 1;
+    let grantExpiresAt: number | null = Date.now() + 90;
+    const observedTtls: number[] = [];
+
+    const client = createAndromedusClient({
+      url: "https://api.andromedus.dev",
+      project: "acme",
+      tokenRotation: "reconnect-overlap",
+      getToken: async () => `opaque-grant-${tokenSeq++}`,
+      getTokenExpiresAt: () => grantExpiresAt,
+      tokenRefreshLeadMs: (ttlMs) => {
+        observedTtls.push(ttlMs);
+        return Math.min(20_000, Math.floor(ttlMs * 0.5));
+      },
+      WebSocket: MockWebSocket,
+      lifecycle: { subscribe: () => () => {} },
+      pingIntervalMs: 0,
+    });
+
+    const unsub = client.subscribe("room:grant", { onEvent: () => {} });
+    await flushMicrotasks();
+
+    const ws1 = MockWebSocket.instances[0]!;
+    ws1.simulateOpen();
+    ws1.simulateServerMessage({
+      type: "hello",
+      connId: "c1",
+      project: "acme",
+      hub: "global",
+      user: { id: "u1" },
+      expiresAt: null, // non-JWT grant with no hello.expiresAt
+    });
+    ws1.simulateServerMessage({ type: "subscribed", topic: "room:grant", seq: 1, peers: [] });
+
+    // Wait for dynamic lead (~45ms) to trigger overlap rotation automatically
+    await new Promise((r) => setTimeout(r, 95));
+    expect(observedTtls.length).toBeGreaterThanOrEqual(1);
+    expect(MockWebSocket.instances).toHaveLength(2);
+    const ws2 = MockWebSocket.instances[1]!;
+    expect(ws2.protocols).toEqual([WS_SUBPROTOCOL_V1, `${WS_SUBPROTOCOL_AUTH_PREFIX}opaque-grant-2`]);
+
+    // Complete swap with far-future grant, then test explicit scheduleTokenRefreshAt()
+    grantExpiresAt = Date.now() + 60_000;
+    ws2.simulateOpen();
+    ws2.simulateServerMessage({
+      type: "hello",
+      connId: "c2",
+      project: "acme",
+      hub: "global",
+      user: { id: "u1" },
+      expiresAt: null,
+    });
+    ws2.simulateServerMessage({ type: "subscribed", topic: "room:grant", seq: 1, peers: [] });
+    await flushMicrotasks();
+
+    // Explicitly reschedule proactive refresh for 60ms from now (lead 50% -> ~30ms)
+    client.scheduleTokenRefreshAt(Date.now() + 60);
+    await new Promise((r) => setTimeout(r, 80));
+    expect(MockWebSocket.instances).toHaveLength(3);
+    expect(MockWebSocket.instances[2]!.protocols).toEqual([
+      WS_SUBPROTOCOL_V1,
+      `${WS_SUBPROTOCOL_AUTH_PREFIX}opaque-grant-3`,
+    ]);
 
     unsub();
     client.disconnect();

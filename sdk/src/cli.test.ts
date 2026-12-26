@@ -72,7 +72,7 @@ describe("andromedus CLI", () => {
       const h = createTestIo(dir);
       expect(await runCli(["--help"], h.io)).toBe(0);
       const helpText = h.out.join("\n");
-      expect(helpText).toContain("andromedus v0.9.1");
+      expect(helpText).toContain("andromedus v0.10.5");
       expect(helpText).toContain("dev --cloud");
       expect(helpText).toContain("claim [token]");
       expect(helpText).toContain("codegen [--dir <dir>] [--check]");
@@ -88,7 +88,7 @@ describe("andromedus CLI", () => {
 
       const v = createTestIo(dir);
       expect(await runCli(["-v"], v.io)).toBe(0);
-      expect(v.out).toEqual(["0.9.1"]);
+      expect(v.out).toEqual(["0.10.5"]);
 
       const c = createTestIo(dir);
       expect(await runCli(["console"], c.io)).toBe(0);
@@ -865,7 +865,7 @@ describe("andromedus CLI — Phase 2 backend-as-code commands", () => {
               credentials: {
                 publishableKey: "and_pub_prev_42",
                 secretKey: "and_sec_prev_42",
-                signingSecret: "and_jwt_prev_42",
+                signingSecret: crypto.randomUUID(),
               },
               claim: {
                 token: "clm_prev_42",
@@ -1753,4 +1753,22 @@ export const greeting = query({
       rmSync(dir, { recursive: true, force: true });
     }
   });
+});
+
+test("postgres scaffold produces reviewable scoped files offline and refuses overwrite", async () => {
+  const cwd = mkdtempSync(join(tmpdir(), "scoped-starter-"));
+  try {
+    const args = ["postgres", "scaffold", "--table", "notes", "--tenant-column", "team_id", "--schema", "app"];
+    const { io } = createTestIo(cwd, { DIRECT_DATABASE_URL: "never-copy-this" });
+    expect(await runCli([...args, "--apply"], io)).toBe(1);
+    expect(await runCli(args, io)).toBe(0);
+    const path = (file: string) => join(cwd, "andromedus-relay", file);
+    expect(readFileSync(path("migration.sql"), "utf8")).toContain('ON "app"."notes"');
+    const relay = readFileSync(path("relay.mjs"), "utf8");
+    expect(relay).toContain('const schema = "app"');
+    expect(relay).not.toContain("never-copy-this");
+    writeFileSync(path("migration.sql"), "edited");
+    expect(await runCli(args, io)).toBe(1);
+    expect(readFileSync(path("migration.sql"), "utf8")).toBe("edited");
+  } finally { rmSync(cwd, { recursive: true, force: true }); }
 });

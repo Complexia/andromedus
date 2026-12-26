@@ -226,6 +226,60 @@ afterEach(() => {
 });
 
 describe("Worker entrypoint routing, auth, CORS, cache invalidation, and Server API", () => {
+  test("GET /readyz does a real project lookup and fails when it breaks", async () => {
+    let answer: () => Response = () => Response.json({ code: "not_found" }, { status: 404 });
+    const seen: { url: string; authorization: string | null }[] = [];
+    const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
+      seen.push({ url: String(input), authorization: new Headers(init?.headers).get("authorization") });
+      return answer();
+    }) as unknown as typeof fetch;
+    const env: LiveEnv = {
+      LIVE_HUB: createMockLiveHubNamespace().namespace,
+      DURANGO_CONTROL_PLANE_URL: "https://andromedus.dev",
+      DURANGO_LIVE_CONTROL_SECRET: "ctrl_secret_xyz",
+      LIVE_DOMAIN: "api.andromedus.dev",
+    };
+    let nowMs = 1_000_000;
+    const ready = (e = env) =>
+      handleWorkerFetch(new Request("https://api.andromedus.dev/readyz"), e, { fetchImpl, now: () => nowMs });
+
+    // Repeated hits reuse one answer until it expires.
+    expect((await ready()).status).toBe(200);
+    nowMs += 9_999;
+    expect((await ready()).status).toBe(200);
+    expect(seen).toEqual([
+      { url: "https://andromedus.dev/api/live/internal/projects/api", authorization: "Bearer ctrl_secret_xyz" },
+    ]);
+
+    // The two outages from 2026-12-23, a wrong host's generic 404, and a network error.
+    for (const broken of [
+      () => Response.json({ code: "unconfigured" }, { status: 503 }),
+      () => new Response("Forbidden", { status: 403 }),
+      () => new Response("<h1>Not found</h1>", { status: 404 }),
+      () => Response.json({ ok: true }),
+      () => {
+        throw new Error("connection refused");
+      },
+    ]) {
+      nowMs += 10_000;
+      answer = broken;
+      expect((await ready()).status).toBe(503);
+    }
+
+    // A burst after expiry sends one lookup. The others get the last answer.
+    nowMs += 10_000;
+    const before = seen.length;
+    const burst = await Promise.all([ready(), ready(), ready()]);
+    expect(burst.map((r) => r.status)).toEqual([503, 503, 503]);
+    expect(seen.length).toBe(before + 1);
+
+    nowMs += 10_000;
+    answer = () => Response.json({ code: "not_found" }, { status: 404 });
+    expect((await ready()).status).toBe(200);
+    nowMs += 10_000;
+    expect((await ready({ ...env, DURANGO_CONTROL_PLANE_URL: undefined })).status).toBe(503);
+  });
+
   test("GET /healthz and POST /v1/internal/cache/invalidate work with control plane auth", async () => {
     const mockNs = createMockLiveHubNamespace();
     const { config } = await makeProjectConfig();

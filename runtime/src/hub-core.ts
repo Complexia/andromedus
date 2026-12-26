@@ -29,8 +29,10 @@ import {
   type RowChange,
 } from "./reactivity";
 import {
+  blobToFloat32Array,
   buildFtsStatementsForTable,
   computeVectorSimilarity,
+  decodeVectorBlob,
   diffAndCompileSqliteSchema,
   ftsTableName,
   rankFullTextRows,
@@ -409,6 +411,17 @@ export function validateStepName(name: string): string {
   return name;
 }
 
+// Cloudflare can turn a Worker's x-real-ip into the CF-Connecting-IP that our
+// own services trust, so a project must not choose who a request came from.
+// Cloudflare Access service tokens are ordinary credentials and pass through.
+export function isClientIdentityHeader(name: string): boolean {
+  const lower = name.toLowerCase();
+  if (lower === "cf-access-client-id" || lower === "cf-access-client-secret") return false;
+  return /^(?:x-real-ip|x-client-ip|true-client-ip|forwarded|x-forwarded-.*|cf-.*|x-amd-(?:client-ip|proof)|x-durango-origin-secret)$/.test(
+    lower,
+  );
+}
+
 export function validateWebhookUrl(url: string | null | undefined): string | null {
   if (url === undefined || url === null || url === "") return null;
   if (typeof url !== "string") {
@@ -714,6 +727,16 @@ function userClaimsGrantTopic(user: LiveUser, topic: string): boolean {
  *   unauthenticated allowed only in `open` mode; otherwise requires signed-in user.
  * - Any other topic: public.
  */
+export const CONSOLE_OBS_TOPICS = new Set<string>([
+  "__internal:obs:logs",
+  "__internal:obs:ops",
+  "__internal:obs:data",
+]);
+
+export type ConsoleObsTopic = "__internal:obs:logs" | "__internal:obs:ops" | "__internal:obs:data";
+
+const MAX_CONSOLE_OBSERVERS_PER_HUB = 50;
+
 export function defaultTopicAllowed(
   topic: string,
   user: LiveUser | null,
@@ -721,6 +744,9 @@ export function defaultTopicAllowed(
   allowAnonymous = true,
   scopedTopicPrefixes?: readonly string[],
 ): boolean {
+  if (topic.startsWith("__internal:obs:")) {
+    return false;
+  }
   if (authMode !== "open" && !allowAnonymous && !user) {
     return false;
   }
@@ -843,6 +869,7 @@ export interface StandaloneSocketAttachment {
   querySubs?: SocketQuerySubRecord[];
   connectedAt?: number;
   baseUrl?: string;
+  consoleObserver?: boolean;
 }
 
 export interface LiveSocketHandle {
@@ -1509,6 +1536,12 @@ export class StandaloneLiveHubCore {
   private activeLogMeta: { userId?: string | null; impersonated?: boolean } | null = null;
   private readonly wsMsgWindows = new Map<string, { windowStart: number; count: number }>();
   private readonly wsRpcWindows = new Map<string, { windowStart: number; count: number }>();
+  private topicIndexesHydrated = false;
+  private readonly topicSockets = new Map<string, Set<LiveSocketHandle>>();
+  private readonly topicPresence = new Map<string, Set<LiveSocketHandle>>();
+  private consoleObsHydrated = false;
+  private readonly consoleObsTopicCounts = new Map<string, number>();
+  private unnotifiedExecLogCount = 0;
   private readonly inFlightStorageBytes = new Map<string, number>();
   private inFlightUploadBodyBytes = 0;
   private readonly inFlightUploadJtis = new Set<string>();
@@ -1777,6 +1810,7 @@ export class StandaloneLiveHubCore {
     for (const ws of openSockets) {
       const att = ws.getAttachment();
       if (att) {
+        this.unindexSocketAll(ws, att);
         this.wsMsgWindows.delete(att.connId);
         this.wsRpcWindows.delete(att.connId);
       }
@@ -1787,12 +1821,18 @@ export class StandaloneLiveHubCore {
         failedSockets++;
       }
     }
+    this.topicSockets.clear();
+    this.topicPresence.clear();
+    this.topicIndexesHydrated = false;
     return { closedSockets, failedSockets };
   }
 
   async purgeAllData(): Promise<{ purged: boolean; closedSockets: number; deletedR2Objects: number }> {
     this.hosted.changed(true);
     this.liveQueries.clear();
+    this.topicSockets.clear();
+    this.topicPresence.clear();
+    this.topicIndexesHydrated = false;
     this.pendingCommitChanges.clear();
     this.pendingExecLogs.length = 0;
     this.analytics.clearPending();
@@ -2046,6 +2086,15 @@ export class StandaloneLiveHubCore {
       ON live_queue_messages(status, available_at)
     `);
     this.sql.exec(`
+      CREATE INDEX IF NOT EXISTS live_queue_messages_status_locked
+      ON live_queue_messages(status, locked_until)
+      WHERE locked_until IS NOT NULL
+    `);
+    this.sql.exec(`
+      CREATE INDEX IF NOT EXISTS live_queue_messages_queue_status
+      ON live_queue_messages(queue, status)
+    `);
+    this.sql.exec(`
       CREATE TABLE IF NOT EXISTS live_queue_dlq (
         id TEXT PRIMARY KEY,
         queue TEXT NOT NULL,
@@ -2077,6 +2126,18 @@ export class StandaloneLiveHubCore {
         updated_at INTEGER NOT NULL,
         completed_at INTEGER
       )
+    `);
+    this.sql.exec(`
+      CREATE INDEX IF NOT EXISTS live_workflow_instances_status_wake
+      ON live_workflow_instances(status, wake_at)
+    `);
+    this.sql.exec(`
+      CREATE INDEX IF NOT EXISTS live_workflow_instances_status_wait_timeout
+      ON live_workflow_instances(status, waiting_timeout_at)
+    `);
+    this.sql.exec(`
+      CREATE INDEX IF NOT EXISTS live_workflow_instances_status_updated
+      ON live_workflow_instances(status, updated_at)
     `);
     this.sql.exec(`
       CREATE TABLE IF NOT EXISTS live_workflow_steps (
@@ -2211,6 +2272,14 @@ export class StandaloneLiveHubCore {
       ON _live_storage_files(created_at)
     `);
     this.sql.exec(`
+      CREATE INDEX IF NOT EXISTS _live_storage_files_backend_size
+      ON _live_storage_files(storage_backend, size_bytes)
+    `);
+    this.sql.exec(`
+      CREATE INDEX IF NOT EXISTS _live_storage_files_owner_created
+      ON _live_storage_files(owner_id, created_at)
+    `);
+    this.sql.exec(`
       CREATE TABLE IF NOT EXISTS _live_storage_blobs (
         id TEXT PRIMARY KEY,
         data_base64 TEXT NOT NULL
@@ -2230,6 +2299,10 @@ export class StandaloneLiveHubCore {
         expires_at INTEGER NOT NULL,
         created_at INTEGER NOT NULL
       )
+    `);
+    this.sql.exec(`
+      CREATE INDEX IF NOT EXISTS _live_storage_multiparts_expires
+      ON _live_storage_multiparts(expires_at)
     `);
     this.sql.exec(`
       CREATE TABLE IF NOT EXISTS _live_storage_multipart_parts (
@@ -2360,6 +2433,15 @@ export class StandaloneLiveHubCore {
           this.flushPendingExecLogs();
         }
         this.analytics.record(ts, kind, durationMs, entry.ok, Boolean(userId));
+        const notified = this.broadcastConsoleObs("__internal:obs:logs", "logs.updated", () => ({
+          count: 1,
+          latestTs: ts,
+        }));
+        if (notified > 0) {
+          this.unnotifiedExecLogCount = 0;
+        } else {
+          this.unnotifiedExecLogCount += 1;
+        }
         return;
       }
 
@@ -2402,6 +2484,10 @@ export class StandaloneLiveHubCore {
         MAX_EXEC_LOG_ROWS,
       );
       this.analytics.record(ts, kind, durationMs, entry.ok, Boolean(userId));
+      this.broadcastConsoleObs("__internal:obs:logs", "logs.updated", () => ({
+        count: 1,
+        latestTs: ts,
+      }));
     } catch {
       // Observability logging must never break primary operations.
     }
@@ -2410,6 +2496,8 @@ export class StandaloneLiveHubCore {
   private flushPendingExecLogs(): void {
     if (this.pendingExecLogs.length === 0 || !this.schemaInitialized) return;
     const batch = this.pendingExecLogs.splice(0, this.pendingExecLogs.length);
+    const unnotifiedCount = this.unnotifiedExecLogCount;
+    this.unnotifiedExecLogCount = 0;
     const write = () => {
       for (let i = 0; i < batch.length; i++) {
         const row = batch[i]!;
@@ -2446,6 +2534,13 @@ export class StandaloneLiveHubCore {
     try {
       if (this.sql.transactionSync) this.sql.transactionSync(write);
       else write();
+      if (unnotifiedCount > 0 && batch.length > 0) {
+        const latestTs = batch[batch.length - 1]!.ts;
+        this.broadcastConsoleObs("__internal:obs:logs", "logs.updated", () => ({
+          count: unnotifiedCount,
+          latestTs,
+        }));
+      }
     } catch {
       // Observability logging must never break primary operations.
     }
@@ -2565,16 +2660,109 @@ export class StandaloneLiveHubCore {
   // WebSocket lifecycle, limits, & in-band auth refresh
   // -------------------------------------------------------------------------
 
-  canAcceptConnection(): boolean {
+  private ensureConsoleObsHydrated(): void {
+    if (this.consoleObsHydrated) return;
+    this.consoleObsHydrated = true;
+    this.consoleObsTopicCounts.clear();
+    const sockets = this.sockets.list();
+    for (let i = 0; i < sockets.length; i++) {
+      const att = sockets[i]!.getAttachment();
+      if (!att?.consoleObserver) continue;
+      for (let j = 0; j < att.topics.length; j++) {
+        const t = att.topics[j]!;
+        if (CONSOLE_OBS_TOPICS.has(t)) {
+          this.consoleObsTopicCounts.set(t, (this.consoleObsTopicCounts.get(t) ?? 0) + 1);
+        }
+      }
+    }
+  }
+
+  /**
+   * Zero-overhead ephemeral console observability broadcaster.
+   * When no consoleObserver socket is subscribed to `topic`, returns immediately in O(1)
+   * with zero payload evaluation, zero serialization, zero SQLite writes, and zero customer metering.
+   */
+  broadcastConsoleObs(
+    topic: ConsoleObsTopic,
+    event: string,
+    payloadOrFactory: Record<string, unknown> | (() => Record<string, unknown>),
+  ): number {
+    if (!this.consoleObsHydrated) {
+      this.ensureConsoleObsHydrated();
+    }
+    if ((this.consoleObsTopicCounts.get(topic) ?? 0) === 0) {
+      return 0;
+    }
+
+    const now = this.now();
+    const sockets = this.sockets.list();
+    let encoded: string | undefined;
+    let delivered = 0;
+    let needsRehydrate = false;
+
+    for (let i = 0; i < sockets.length; i++) {
+      const ws = sockets[i]!;
+      const att = ws.getAttachment();
+      if (!att?.consoleObserver || !att.topics.includes(topic)) continue;
+      if (att.expiresAt !== null && now >= att.expiresAt) {
+        needsRehydrate = true;
+        try {
+          ws.close(4001, "Console observer token expired");
+        } catch {
+          // Ignore closed socket
+        }
+        continue;
+      }
+      if (encoded === undefined) {
+        const payload = typeof payloadOrFactory === "function" ? payloadOrFactory() : payloadOrFactory;
+        encoded = JSON.stringify({
+          type: "event",
+          topic,
+          seq: 0,
+          kind: "ephemeral",
+          event,
+          payload,
+          ts: now,
+        } satisfies ServerLiveMessage);
+      }
+      try {
+        ws.send(encoded);
+        delivered += 1;
+      } catch {
+        needsRehydrate = true;
+      }
+    }
+
+    if (needsRehydrate || delivered === 0) {
+      this.consoleObsHydrated = false;
+    }
+    return delivered;
+  }
+
+  canAcceptConnection(opts?: { consoleObserver?: boolean }): boolean {
+    const sockets = this.sockets.list();
+    if (opts?.consoleObserver) {
+      let observerCount = 0;
+      for (let i = 0; i < sockets.length; i++) {
+        if (sockets[i]!.getAttachment()?.consoleObserver) observerCount += 1;
+      }
+      return observerCount < MAX_CONSOLE_OBSERVERS_PER_HUB;
+    }
     if (this.context.unmetered) return true;
-    return this.sockets.list().length < this.context.limits.maxConnectionsPerProject;
+    let customerCount = 0;
+    for (let i = 0; i < sockets.length; i++) {
+      if (!sockets[i]!.getAttachment()?.consoleObserver) customerCount += 1;
+    }
+    return customerCount < this.context.limits.maxConnectionsPerProject;
   }
 
   createAttachment(
     user: LiveUser | null,
     expiresAt: number | null,
     baseUrl?: string,
+    opts?: { consoleObserver?: boolean },
   ): StandaloneSocketAttachment {
+    const consoleObserver = opts?.consoleObserver === true;
     return {
       connId: crypto.randomUUID(),
       projectId: this.context.projectId,
@@ -2584,7 +2772,7 @@ export class StandaloneLiveHubCore {
       expiresAt,
       topics: [],
       presence: {},
-      connectedAt: this.now(),
+      ...(consoleObserver ? { consoleObserver: true } : { connectedAt: this.now() }),
       ...(baseUrl ? { baseUrl } : {}),
     };
   }
@@ -2592,6 +2780,19 @@ export class StandaloneLiveHubCore {
   onConnect(ws: LiveSocketHandle): void {
     const att = ws.getAttachment();
     if (!att) return;
+    if (att.consoleObserver) {
+      this.consoleObsHydrated = false;
+      this.send(ws, {
+        type: "hello",
+        connId: att.connId,
+        project: att.projectSlug,
+        hub: att.hub,
+        user: att.user,
+        expiresAt: att.expiresAt,
+        rpc: false,
+      } as ServerLiveMessage);
+      return;
+    }
     if (att.connectedAt === undefined) {
       att.connectedAt = this.now();
       ws.setAttachment(att);
@@ -2605,6 +2806,7 @@ export class StandaloneLiveHubCore {
       expiresAt: att.expiresAt,
       rpc: true,
     } as ServerLiveMessage);
+    this.broadcastConsoleObs("__internal:obs:ops", "ops.updated", () => ({ kind: "socket.connect" }));
   }
 
   private send(ws: LiveSocketHandle, msg: ServerLiveMessage): boolean {
@@ -2821,25 +3023,110 @@ export class StandaloneLiveHubCore {
     return { seq, ts };
   }
 
+  private ensureTopicIndexesHydrated(): void {
+    if (this.topicIndexesHydrated) return;
+    this.topicIndexesHydrated = true;
+    this.topicSockets.clear();
+    this.topicPresence.clear();
+    const sockets = this.sockets.list();
+    for (let i = 0; i < sockets.length; i++) {
+      const ws = sockets[i]!;
+      const att = ws.getAttachment();
+      if (!att || att.consoleObserver) continue;
+      for (let j = 0; j < att.topics.length; j++) {
+        const topic = att.topics[j]!;
+        let set = this.topicSockets.get(topic);
+        if (!set) {
+          set = new Set();
+          this.topicSockets.set(topic, set);
+        }
+        set.add(ws);
+      }
+      for (const topic of Object.keys(att.presence)) {
+        let set = this.topicPresence.get(topic);
+        if (!set) {
+          set = new Set();
+          this.topicPresence.set(topic, set);
+        }
+        set.add(ws);
+      }
+    }
+  }
+
+  private indexSocketTopic(ws: LiveSocketHandle, topic: string): void {
+    if (!this.topicIndexesHydrated) return;
+    let set = this.topicSockets.get(topic);
+    if (!set) {
+      set = new Set();
+      this.topicSockets.set(topic, set);
+    }
+    set.add(ws);
+  }
+
+  private unindexSocketTopic(ws: LiveSocketHandle, topic: string): void {
+    if (!this.topicIndexesHydrated) return;
+    const set = this.topicSockets.get(topic);
+    if (!set) return;
+    set.delete(ws);
+    if (set.size === 0) this.topicSockets.delete(topic);
+  }
+
+  private indexSocketPresence(ws: LiveSocketHandle, topic: string): void {
+    if (!this.topicIndexesHydrated) return;
+    let set = this.topicPresence.get(topic);
+    if (!set) {
+      set = new Set();
+      this.topicPresence.set(topic, set);
+    }
+    set.add(ws);
+  }
+
+  private unindexSocketPresence(ws: LiveSocketHandle, topic: string): void {
+    if (!this.topicIndexesHydrated) return;
+    const set = this.topicPresence.get(topic);
+    if (!set) return;
+    set.delete(ws);
+    if (set.size === 0) this.topicPresence.delete(topic);
+  }
+
+  private unindexSocketAll(ws: LiveSocketHandle, att: StandaloneSocketAttachment): void {
+    if (!this.topicIndexesHydrated) return;
+    for (let i = 0; i < att.topics.length; i++) {
+      this.unindexSocketTopic(ws, att.topics[i]!);
+    }
+    for (const topic of Object.keys(att.presence)) {
+      this.unindexSocketPresence(ws, topic);
+    }
+  }
+
   private broadcastToTopic(topic: string, msg: ServerLiveMessage, changedTables?: Set<string>): number {
+    this.ensureTopicIndexesHydrated();
+    const bucket = this.topicSockets.get(topic);
+    if (!bucket || bucket.size === 0) return 0;
+
     let encoded: string | undefined;
     const authMode = this.context.authConfig.mode;
     const allowAnonymous = this.context.authConfig.allowAnonymous;
     const scopedTopicPrefixes = this.context.authConfig.scopedTopicPrefixes;
     let delivered = 0;
     const presenceChangedTopics = new Set<string>();
-    const sockets = this.sockets.list();
-    for (let i = 0; i < sockets.length; i++) {
-      const ws = sockets[i]!;
+    const targets = [...bucket];
+    for (let i = 0; i < targets.length; i++) {
+      const ws = targets[i]!;
       const att = ws.getAttachment();
-      if (!att || !att.topics.includes(topic)) continue;
+      if (!att || att.consoleObserver || !att.topics.includes(topic)) {
+        this.unindexSocketTopic(ws, topic);
+        continue;
+      }
       const { user } = this.effectiveSocketUser(att);
       if (!defaultTopicAllowed(topic, user, authMode, allowAnonymous, scopedTopicPrefixes)) {
         att.topics = att.topics.filter((t) => t !== topic);
+        this.unindexSocketTopic(ws, topic);
         if (Object.prototype.hasOwnProperty.call(att.presence, topic)) {
           const nextPresence = { ...att.presence };
           delete nextPresence[topic];
           att.presence = nextPresence;
+          this.unindexSocketPresence(ws, topic);
           presenceChangedTopics.add(topic);
         }
         ws.setAttachment(att);
@@ -2872,13 +3159,17 @@ export class StandaloneLiveHubCore {
   }
 
   peersForTopic(topic: string): PresencePeer[] {
+    this.ensureTopicIndexesHydrated();
+    const bucket = this.topicPresence.get(topic);
+    if (!bucket || bucket.size === 0) return [];
+
     const authMode = this.context.authConfig.mode;
     const allowAnonymous = this.context.authConfig.allowAnonymous;
     const scopedTopicPrefixes = this.context.authConfig.scopedTopicPrefixes;
     const peers: PresencePeer[] = [];
-    for (const ws of this.sockets.list()) {
+    for (const ws of bucket) {
       const att = ws.getAttachment();
-      if (!att) continue;
+      if (!att || att.consoleObserver) continue;
       const entry = Object.prototype.hasOwnProperty.call(att.presence, topic) ? att.presence[topic] : undefined;
       if (!entry) continue;
       const { user } = this.effectiveSocketUser(att);
@@ -2901,6 +3192,94 @@ export class StandaloneLiveHubCore {
       topic,
       peers: this.peersForTopic(topic),
     });
+    this.broadcastConsoleObs("__internal:obs:ops", "ops.updated", () => ({
+      kind: "presence.updated",
+      topic,
+    }));
+  }
+
+  private handleConsoleObserverMessage(
+    ws: LiveSocketHandle,
+    att: StandaloneSocketAttachment,
+    decoded: DecodedWsFrame,
+  ): void {
+    const now = this.now();
+    if (att.expiresAt !== null && now >= att.expiresAt) {
+      this.consoleObsHydrated = false;
+      try {
+        ws.close(4001, "Console observer token expired");
+      } catch {
+        // Ignore closed socket
+      }
+      return;
+    }
+
+    if (!decoded.ok) {
+      if (decoded.code === "payload_too_large") {
+        this.send(ws, {
+          type: "error",
+          code: "payload_too_large",
+          message: `Frame (${decoded.byteLength} bytes) exceeds the ${decoded.maxBytes} byte limit.`,
+        });
+      } else {
+        this.send(ws, { type: "error", code: "invalid", message: decoded.message });
+      }
+      return;
+    }
+
+    if (decoded.kind === "ping_text") {
+      try {
+        ws.send("pong");
+      } catch {
+        // Ignore closed socket
+      }
+      return;
+    }
+
+    const msg = decoded.msg;
+    if (msg.type === "ping") {
+      this.send(ws, { type: "pong", ts: now });
+      return;
+    }
+
+    if (msg.type === "subscribe") {
+      const topic = typeof msg.topic === "string" ? msg.topic : "";
+      if (!CONSOLE_OBS_TOPICS.has(topic)) {
+        this.send(ws, {
+          type: "error",
+          code: "forbidden",
+          message: "Console observers may only subscribe to __internal:obs:* topics.",
+          ...(topic ? { topic } : {}),
+        });
+        return;
+      }
+      if (!att.topics.includes(topic)) {
+        att.topics = [...att.topics, topic];
+        this.indexSocketTopic(ws, topic);
+        ws.setAttachment(att);
+        this.consoleObsHydrated = false;
+      }
+      this.send(ws, { type: "subscribed", topic, seq: 0, peers: [] });
+      return;
+    }
+
+    if (msg.type === "unsubscribe") {
+      const topic = msg.topic;
+      if (typeof topic !== "string") return;
+      if (att.topics.includes(topic)) {
+        att.topics = att.topics.filter((t) => t !== topic);
+        ws.setAttachment(att);
+        this.consoleObsHydrated = false;
+      }
+      this.send(ws, { type: "unsubscribed", topic });
+      return;
+    }
+
+    this.send(ws, {
+      type: "error",
+      code: "forbidden",
+      message: `Message type ${JSON.stringify(msg.type)} is not allowed on console observer sockets.`,
+    });
   }
 
   private effectiveSocketUser(att: StandaloneSocketAttachment): { user: LiveUser | null; expired: boolean } {
@@ -2916,12 +3295,29 @@ export class StandaloneLiveHubCore {
     raw: string | ArrayBuffer,
     preDecoded?: DecodedWsFrame,
   ): Promise<void> {
-    if (this.context.status === "suspended" || this.isProjectExpired()) {
-      const att = ws.getAttachment();
-      if (att) {
-        this.wsMsgWindows.delete(att.connId);
-        this.wsRpcWindows.delete(att.connId);
+    const att = ws.getAttachment();
+    if (!att) return;
+
+    if (att.consoleObserver) {
+      if (this.isProjectExpired()) {
+        this.consoleObsHydrated = false;
+        try {
+          ws.close(1008, "Project expired");
+        } catch {
+          // Ignore closed socket
+        }
+        return;
       }
+      const maxBytes = this.context.limits.maxPayloadBytes;
+      const decoded = preDecoded ?? decodeWsFrame(raw, maxBytes);
+      this.handleConsoleObserverMessage(ws, att, decoded);
+      return;
+    }
+
+    if (this.context.status === "suspended" || this.isProjectExpired()) {
+      this.unindexSocketAll(ws, att);
+      this.wsMsgWindows.delete(att.connId);
+      this.wsRpcWindows.delete(att.connId);
       try {
         ws.close(1008, this.context.status === "suspended" ? "Project suspended" : "Project expired");
       } catch {
@@ -2929,9 +3325,6 @@ export class StandaloneLiveHubCore {
       }
       return;
     }
-
-    const att = ws.getAttachment();
-    if (!att) return;
 
     // Decode ONCE with O(1) pre-encode size check, then classify strictly from parsed.type
     // (never raw string prefix sniffing, which lets duplicate-key frames bypass control limits).
@@ -2982,6 +3375,7 @@ export class StandaloneLiveHubCore {
       } else {
         wsWindow.count += 1;
         if (wsWindow.count > WS_MSG_LIMIT * 3) {
+          this.unindexSocketAll(ws, att);
           this.wsMsgWindows.delete(att.connId);
           this.wsRpcWindows.delete(att.connId);
           try {
@@ -3072,10 +3466,12 @@ export class StandaloneLiveHubCore {
             keptTopics.push(topic);
           } else {
             revokedTopics.push(topic);
+            this.unindexSocketTopic(ws, topic);
             if (Object.prototype.hasOwnProperty.call(att.presence, topic)) {
               const nextPresence = { ...att.presence };
               delete nextPresence[topic];
               att.presence = nextPresence;
+              this.unindexSocketPresence(ws, topic);
               presenceChangedTopics.push(topic);
             }
           }
@@ -3154,6 +3550,7 @@ export class StandaloneLiveHubCore {
           return;
         }
         att.topics = [...att.topics, topic];
+        this.indexSocketTopic(ws, topic);
         ws.setAttachment(att);
       }
 
@@ -3254,10 +3651,12 @@ export class StandaloneLiveHubCore {
       if (typeof topic !== "string") return;
       const hadPresence = Object.prototype.hasOwnProperty.call(att.presence, topic);
       att.topics = att.topics.filter((t) => t !== topic);
+      this.unindexSocketTopic(ws, topic);
       if (hadPresence) {
         const nextPresence = { ...att.presence };
         delete nextPresence[topic];
         att.presence = nextPresence;
+        this.unindexSocketPresence(ws, topic);
       }
       ws.setAttachment(att);
       this.send(ws, { type: "unsubscribed", topic });
@@ -3284,10 +3683,12 @@ export class StandaloneLiveHubCore {
         if (att.topics.includes(topic) || Object.prototype.hasOwnProperty.call(att.presence, topic)) {
           const hadPresence = Object.prototype.hasOwnProperty.call(att.presence, topic);
           att.topics = att.topics.filter((t) => t !== topic);
+          this.unindexSocketTopic(ws, topic);
           if (hadPresence) {
             const nextPresence = { ...att.presence };
             delete nextPresence[topic];
             att.presence = nextPresence;
+            this.unindexSocketPresence(ws, topic);
           }
           ws.setAttachment(att);
           if (hadPresence) this.broadcastPresence(topic);
@@ -3303,7 +3704,8 @@ export class StandaloneLiveHubCore {
         return;
       }
 
-      if (!att.topics.includes(topic)) {
+      const needsAutoSubscribe = !att.topics.includes(topic);
+      if (needsAutoSubscribe) {
         const maxTopics = this.context.limits.maxTopicsPerSocket;
         if (att.topics.length >= maxTopics) {
           this.send(ws, {
@@ -3314,7 +3716,6 @@ export class StandaloneLiveHubCore {
           });
           return;
         }
-        att.topics = [...att.topics, topic];
       }
 
       const data = msg.data && typeof msg.data === "object" && !Array.isArray(msg.data) ? msg.data : {};
@@ -3346,10 +3747,15 @@ export class StandaloneLiveHubCore {
         return;
       }
 
+      if (needsAutoSubscribe) {
+        att.topics = [...att.topics, topic];
+        this.indexSocketTopic(ws, topic);
+      }
       att.presence = {
         ...att.presence,
         [topic]: { data, updatedAt: this.now() },
       };
+      this.indexSocketPresence(ws, topic);
       ws.setAttachment(att);
       this.broadcastPresence(topic);
       return;
@@ -3583,6 +3989,7 @@ export class StandaloneLiveHubCore {
       const release = detail.release ?? "";
       const deps = "dependencies" in result && Array.isArray(result.dependencies) ? result.dependencies : [];
       const deltaSpec = "deltaSpec" in result ? (result.deltaSpec as LiveQueryDeltaSpec | undefined) : undefined;
+      const principalIndependent = "principalIndependent" in result && result.principalIndependent === true;
       const group = this.liveQueries.subscribe({
         connId: att.connId,
         subId,
@@ -3592,6 +3999,7 @@ export class StandaloneLiveHubCore {
         args,
         serializedArgs,
         user,
+        principalIndependent,
         dependencies: deps,
         deltaSpec,
       });
@@ -3793,9 +4201,16 @@ export class StandaloneLiveHubCore {
   onDisconnect(ws: LiveSocketHandle): void {
     const att = ws.getAttachment();
     if (!att) return;
+    if (att.consoleObserver) {
+      att.topics = [];
+      ws.setAttachment(att);
+      this.consoleObsHydrated = false;
+      return;
+    }
     this.wsMsgWindows.delete(att.connId);
     this.wsRpcWindows.delete(att.connId);
     this.liveQueries.disconnect(att.connId);
+    this.unindexSocketAll(ws, att);
     let attachmentDirty = false;
     if (typeof att.connectedAt === "number" && Number.isFinite(att.connectedAt)) {
       const elapsedSec = Math.max(0, (this.now() - att.connectedAt) / 1000);
@@ -3806,18 +4221,16 @@ export class StandaloneLiveHubCore {
       }
     }
     const topicsWithPresence = Object.keys(att.presence);
-    if (topicsWithPresence.length === 0) {
-      if (attachmentDirty) {
-        ws.setAttachment(att);
-      }
-      return;
-    }
+    const hadTopics = att.topics.length > 0;
     att.presence = {};
     att.topics = [];
-    ws.setAttachment(att);
+    if (attachmentDirty || hadTopics || topicsWithPresence.length > 0) {
+      ws.setAttachment(att);
+    }
     for (const topic of topicsWithPresence) {
       this.broadcastPresence(topic);
     }
+    this.broadcastConsoleObs("__internal:obs:ops", "ops.updated", () => ({ kind: "socket.disconnect" }));
   }
 
   // -------------------------------------------------------------------------
@@ -4828,7 +5241,12 @@ export class StandaloneLiveHubCore {
       hosted,
     );
 
-    return this.getJob(id)!;
+    const created = this.getJob(id)!;
+    this.broadcastConsoleObs("__internal:obs:ops", "ops.updated", () => ({
+      kind: "job.scheduled",
+      jobId: id,
+    }));
+    return created;
   }
 
   async cancelJob(id: string): Promise<{ canceled: boolean }> {
@@ -4843,6 +5261,10 @@ export class StandaloneLiveHubCore {
       id,
     );
     await this.syncAlarm();
+    this.broadcastConsoleObs("__internal:obs:ops", "ops.updated", () => ({
+      kind: "job.canceled",
+      jobId: id,
+    }));
     return { canceled: true };
   }
 
@@ -5073,12 +5495,18 @@ export class StandaloneLiveHubCore {
       }
     }
 
+    const jobsRan = ran;
     this.sql.exec(
       `DELETE FROM _live_jobs WHERE status IN ('completed', 'failed', 'canceled') AND id NOT IN (
         SELECT id FROM _live_jobs WHERE status IN ('completed', 'failed', 'canceled') ORDER BY updated_at DESC LIMIT ?
       )`,
       RETAINED_FINISHED_JOBS,
     );
+    if (jobsRan > 0) {
+      this.broadcastConsoleObs("__internal:obs:ops", "ops.updated", () => ({
+        kind: "job.executed",
+      }));
+    }
 
     const queueStats = await this.processDueQueues();
     ran += queueStats.ran;
@@ -5187,6 +5615,10 @@ export class StandaloneLiveHubCore {
     const res = this.insertQueueMessage(input.queue, input.body, input, now);
     if (!res.deduplicated) {
       await this.syncAlarm();
+      this.broadcastConsoleObs("__internal:obs:ops", "ops.updated", () => ({
+        kind: "queue.enqueue",
+        queue: input.queue,
+      }));
     }
     return res;
   }
@@ -5234,6 +5666,10 @@ export class StandaloneLiveHubCore {
     }
     if (insertedAny) {
       await this.syncAlarm();
+      this.broadcastConsoleObs("__internal:obs:ops", "ops.updated", () => ({
+        kind: "queue.enqueue",
+        queue: input.queue,
+      }));
     }
     return { ids, deduplicated };
   }
@@ -5318,6 +5754,10 @@ export class StandaloneLiveHubCore {
     this.assertDatabaseStorageBudget();
     this.replayDlqRow(row, this.now());
     await this.syncAlarm();
+    this.broadcastConsoleObs("__internal:obs:ops", "ops.updated", () => ({
+      kind: "queue.dlq",
+      queue,
+    }));
     return true;
   }
 
@@ -5337,6 +5777,10 @@ export class StandaloneLiveHubCore {
       this.replayDlqRow(row, now);
     }
     await this.syncAlarm();
+    this.broadcastConsoleObs("__internal:obs:ops", "ops.updated", () => ({
+      kind: "queue.dlq",
+      queue,
+    }));
     return { replayed: rows.length };
   }
 
@@ -5346,18 +5790,23 @@ export class StandaloneLiveHubCore {
       this.sql.exec<{ c: number }>(`SELECT COUNT(*) AS c FROM live_queue_dlq WHERE queue = ?`, queue)[0]?.c ?? 0;
     if (count > 0) {
       this.sql.exec(`DELETE FROM live_queue_dlq WHERE queue = ?`, queue);
+      this.broadcastConsoleObs("__internal:obs:ops", "ops.updated", () => ({
+        kind: "queue.dlq",
+        queue,
+      }));
     }
     return { purged: count };
   }
 
   private moveQueueMessageToDlq(row: QueueMessageRow, attempts: number, lastError: string | null, now: number): void {
     const policy = row.hosted ? JSON.parse(row.hosted) : null;
+    const targetQueue = policy?.deadLetterQueue ?? row.queue;
     this.sql.exec(
       `INSERT OR REPLACE INTO live_queue_dlq
         (id, queue, body, attempts, last_error, webhook_url, original_created_at, dead_lettered_at, hosted)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       row.id,
-      policy?.deadLetterQueue ?? row.queue,
+      targetQueue,
       row.body,
       attempts,
       lastError,
@@ -5373,6 +5822,10 @@ export class StandaloneLiveHubCore {
       )`,
       MAX_QUEUE_DLQ_ROWS,
     );
+    this.broadcastConsoleObs("__internal:obs:ops", "ops.updated", () => ({
+      kind: "queue.dlq",
+      queue: targetQueue,
+    }));
   }
 
   private async processDueQueues(): Promise<{ ran: number; succeeded: number; failed: number }> {
@@ -5636,6 +6089,12 @@ export class StandaloneLiveHubCore {
       if (quotaExceeded) break;
     }
 
+    if (succeeded > 0) {
+      this.broadcastConsoleObs("__internal:obs:ops", "ops.updated", () => ({
+        kind: "queue.ack",
+      }));
+    }
+
     return { ran, succeeded, failed };
   }
 
@@ -5674,6 +6133,11 @@ export class StandaloneLiveHubCore {
     } catch {
       // Best-effort broadcast
     }
+    this.broadcastConsoleObs("__internal:obs:ops", "ops.updated", () => ({
+      kind: "workflow.status",
+      workflowId: status.id,
+      status: status.status,
+    }));
   }
 
   private insertWorkflow(input: { id?: string; name: string; params?: unknown }, hosted = false) {
@@ -6632,6 +7096,7 @@ export class StandaloneLiveHubCore {
         if (typeof v !== "string") continue;
         const lower = k.toLowerCase();
         if (
+          isClientIdentityHeader(lower) ||
           lower === "x-andromedus-signature" ||
           lower === "x-andromedus-timestamp" ||
           lower === "x-durango-live-signature" ||
@@ -6982,7 +7447,14 @@ export class StandaloneLiveHubCore {
     return this.runWithExecLog(
       "schema_apply",
       "schema",
-      () => this.applySchemaInner(snapshotOrInput, options),
+      () => {
+        const res = this.applySchemaInner(snapshotOrInput, options);
+        this.broadcastConsoleObs("__internal:obs:data", "data.updated", () => ({
+          tables: [],
+          schemaChanged: true,
+        }));
+        return res;
+      },
       (res) => ({
         target: `v${res.version}`,
         detail: {
@@ -7162,14 +7634,43 @@ export class StandaloneLiveHubCore {
   // Phase 4: Point-in-Time Snapshots & Restore
   // -------------------------------------------------------------------------
 
+  private normalizeBlobRowForJsonExport(
+    row: Record<string, unknown>,
+    vectorFields: readonly string[],
+  ): Record<string, unknown> {
+    if (vectorFields.length === 0) return row;
+    let copy: Record<string, unknown> | null = null;
+    for (let i = 0; i < vectorFields.length; i++) {
+      const field = vectorFields[i]!;
+      const raw = row[field];
+      if (raw instanceof Uint8Array || raw instanceof ArrayBuffer) {
+        const decoded = decodeVectorBlob(raw);
+        if (decoded) {
+          if (!copy) copy = { ...row };
+          copy[field] = JSON.stringify(decoded);
+        }
+      }
+    }
+    return copy ?? row;
+  }
+
   // One synchronous read of the current hub. Never include credentials, jobs, storage or system tables.
   exportApplication() {
     const schema = this.getSchema();
     const tables = Object.create(null) as Record<string, Record<string, unknown>[]>;
+    const specByName = new Map<string, SchemaTableSpec>();
+    for (const t of schema.snapshot?.tables ?? []) {
+      specByName.set(t.name.toLowerCase(), t);
+    }
     let remaining = MAX_DB_QUERY_RESULT_BYTES;
     for (const table of schema.tables) {
       const name = validateTableName(table.name);
-      const rows = this.execUserSqlBounded(`SELECT * FROM "${name}" LIMIT ${MAX_DB_QUERY_ROWS + 1}`, [], MAX_DB_QUERY_ROWS, remaining);
+      const rawRows = this.execUserSqlBounded(`SELECT * FROM "${name}" LIMIT ${MAX_DB_QUERY_ROWS + 1}`, [], MAX_DB_QUERY_ROWS, remaining);
+      const spec = specByName.get(name.toLowerCase());
+      const vectorFields = (spec?.vectorIndexes ?? []).map((vi) => vi.vectorField);
+      const rows = vectorFields.length > 0
+        ? rawRows.map((r) => this.normalizeBlobRowForJsonExport(r, vectorFields))
+        : rawRows;
       remaining -= textEncoder.encode(JSON.stringify(rows)).length;
       if (remaining < 0) throw new LiveError("payload_too_large", "Export exceeds 4 MiB.", 413);
       tables[name] = rows;
@@ -7236,6 +7737,7 @@ export class StandaloneLiveHubCore {
           Boolean(table.clustered) ||
           (typeof masterRow.sql === "string" && /\bWITHOUT\s+ROWID\b/i.test(masterRow.sql));
         const collected: Record<string, unknown>[] = [];
+        const vectorFields = (table.vectorIndexes ?? []).map((vi) => vi.vectorField);
         try {
           if (isWithoutRowId) {
             const tableInfo = this.sql.exec<{ name: string; pk: number }>(`PRAGMA table_info("${safeName}")`);
@@ -7270,7 +7772,7 @@ export class StandaloneLiveHubCore {
                     );
               if (page.length === 0) break;
               for (const rawRow of page) {
-                const cleanRow: Record<string, unknown> = { ...rawRow };
+                const cleanRow = this.normalizeBlobRowForJsonExport({ ...rawRow }, vectorFields);
                 estimatedBytes += estimateSqlRowBytes(cleanRow) + 1;
                 if (estimatedBytes > maxSnapshotBytes) {
                   throw new LiveError(
@@ -7305,10 +7807,11 @@ export class StandaloneLiveHubCore {
                   lastRowId = rowIdVal;
                   hasCursor = true;
                 }
-                const cleanRow: Record<string, unknown> = {};
+                const rawClean: Record<string, unknown> = {};
                 for (const [k, v] of Object.entries(rawRow)) {
-                  if (k !== "__live_rowid") cleanRow[k] = v;
+                  if (k !== "__live_rowid") rawClean[k] = v;
                 }
+                const cleanRow = this.normalizeBlobRowForJsonExport(rawClean, vectorFields);
                 estimatedBytes += estimateSqlRowBytes(cleanRow) + 1;
                 if (estimatedBytes > maxSnapshotBytes) {
                   throw new LiveError(
@@ -7426,6 +7929,10 @@ export class StandaloneLiveHubCore {
         const restore = () => this.restoreSnapshotInner(snapshotId);
         const { result, broadcast } = this.sql.transactionSync ? this.sql.transactionSync(restore) : restore();
         broadcast();
+        this.broadcastConsoleObs("__internal:obs:data", "data.updated", () => ({
+          tables: result.restoredTables,
+          schemaChanged: true,
+        }));
         return result;
       },
       (res) => ({
@@ -7836,44 +8343,99 @@ export class StandaloneLiveHubCore {
       MAX_DB_QUERY_RESULT_BYTES,
     );
 
-    const scored: Array<{ _id: string; _score: number }> = [];
-    for (const row of candidates) {
+    // Bounded top-K binary min-heap (root is the worst item currently in top-K)
+    // avoids allocating and sorting all 5,000 candidates when limit << candidates.
+    const isWorse = (a: { _id: string; _score: number }, b: { _id: string; _score: number }): boolean =>
+      a._score !== b._score ? a._score < b._score : a._id.localeCompare(b._id) > 0;
+    const heap: Array<{ _id: string; _score: number }> = [];
+    const siftUp = (idx: number) => {
+      let i = idx;
+      while (i > 0) {
+        const parent = (i - 1) >>> 1;
+        if (!isWorse(heap[i]!, heap[parent]!)) break;
+        const tmp = heap[parent]!;
+        heap[parent] = heap[i]!;
+        heap[i] = tmp;
+        i = parent;
+      }
+    };
+    const siftDown = (idx: number) => {
+      let i = idx;
+      const n = heap.length;
+      while (true) {
+        const left = (i << 1) + 1;
+        const right = left + 1;
+        let worst = i;
+        if (left < n && isWorse(heap[left]!, heap[worst]!)) worst = left;
+        if (right < n && isWorse(heap[right]!, heap[worst]!)) worst = right;
+        if (worst === i) break;
+        const tmp = heap[i]!;
+        heap[i] = heap[worst]!;
+        heap[worst] = tmp;
+        i = worst;
+      }
+    };
+
+    for (let r = 0; r < candidates.length; r++) {
+      const row = candidates[r]!;
       const rawVec = row[vectorIndex.vectorField];
-      let parsedVec: unknown = rawVec;
-      if (typeof rawVec === "string") {
-        parsedVec = safeParseJson<unknown>(rawVec, null);
-      }
-      if (!Array.isArray(parsedVec) || parsedVec.length !== vectorIndex.dimensions) {
-        continue;
-      }
-      let allFinite = true;
-      for (let i = 0; i < parsedVec.length; i++) {
-        if (typeof parsedVec[i] !== "number" || !Number.isFinite(parsedVec[i])) {
-          allFinite = false;
-          break;
+      let candidateVec: ArrayLike<number> | null = null;
+      if (rawVec instanceof Uint8Array || rawVec instanceof ArrayBuffer) {
+        const f32 = blobToFloat32Array(rawVec);
+        if (f32 && f32.length === vectorIndex.dimensions) {
+          let allFinite = true;
+          for (let i = 0; i < f32.length; i++) {
+            if (!Number.isFinite(f32[i]!)) {
+              allFinite = false;
+              break;
+            }
+          }
+          if (allFinite) candidateVec = f32;
+        }
+      } else {
+        let parsedVec: unknown = rawVec;
+        if (typeof rawVec === "string") {
+          parsedVec = safeParseJson<unknown>(rawVec, null);
+        }
+        if (Array.isArray(parsedVec) && parsedVec.length === vectorIndex.dimensions) {
+          let allFinite = true;
+          for (let i = 0; i < parsedVec.length; i++) {
+            if (typeof parsedVec[i] !== "number" || !Number.isFinite(parsedVec[i])) {
+              allFinite = false;
+              break;
+            }
+          }
+          if (allFinite) candidateVec = parsedVec as number[];
         }
       }
-      if (!allFinite) continue;
+      if (!candidateVec) continue;
 
-      const score = computeVectorSimilarity(input.vector, parsedVec as number[], metric);
+      const score = computeVectorSimilarity(input.vector, candidateVec, metric);
       if (minScore !== undefined && score < minScore) continue;
-      scored.push({
-        _id: String(row._id ?? ""),
-        _score: score,
-      });
+      if (heap.length >= limit && score < heap[0]!._score) continue;
+      const id = String(row._id ?? "");
+      if (heap.length < limit) {
+        heap.push({ _id: id, _score: score });
+        siftUp(heap.length - 1);
+      } else {
+        const entry = { _id: id, _score: score };
+        if (isWorse(heap[0]!, entry)) {
+          heap[0] = entry;
+          siftDown(0);
+        }
+      }
     }
 
-    scored.sort((a, b) => {
+    if (heap.length === 0) {
+      return { hits: [] };
+    }
+
+    heap.sort((a, b) => {
       if (b._score !== a._score) return b._score - a._score;
       return a._id.localeCompare(b._id);
     });
 
-    const topScored = scored.slice(0, limit);
-    if (topScored.length === 0) {
-      return { hits: [] };
-    }
-
-    const topIds = topScored.map((h) => h._id).filter((id) => id.length > 0);
+    const topIds = heap.map((h) => h._id).filter((id) => id.length > 0);
     const fullRows = this.execUserSqlBounded(
       `SELECT * FROM "${tableSpec.name}" WHERE "_id" IN (${topIds.map(() => "?").join(", ")})`,
       topIds,
@@ -7882,10 +8444,20 @@ export class StandaloneLiveHubCore {
     for (const row of fullRows) {
       byId.set(String(row._id ?? ""), row);
     }
+    const vectorCols = (tableSpec.vectorIndexes ?? []).map((vi) => vi.vectorField);
     const hits: DbVectorSearchHit[] = [];
-    for (const item of topScored) {
-      const doc = byId.get(item._id);
-      if (doc) {
+    for (const item of heap) {
+      const rawDoc = byId.get(item._id);
+      if (rawDoc) {
+        const doc: Record<string, unknown> = { ...rawDoc };
+        for (let v = 0; v < vectorCols.length; v++) {
+          const field = vectorCols[v]!;
+          const rawVal = doc[field];
+          if (rawVal instanceof Uint8Array || rawVal instanceof ArrayBuffer) {
+            const decoded = decodeVectorBlob(rawVal);
+            if (decoded) doc[field] = decoded;
+          }
+        }
         hits.push({ _id: item._id, _score: item._score, doc });
       }
     }
@@ -9386,11 +9958,9 @@ export class StandaloneLiveHubCore {
   }
 
   private hasTopicSubscribers(topic: string): boolean {
-    for (const ws of this.sockets.list()) {
-      const att = ws.getAttachment();
-      if (att && att.topics.includes(topic)) return true;
-    }
-    return false;
+    this.ensureTopicIndexesHydrated();
+    const bucket = this.topicSockets.get(topic);
+    return bucket !== undefined && bucket.size > 0;
   }
 
   private validateRowChanges(changes: unknown, maxCount = MAX_CDC_BATCH_SIZE): RowChange[] {
@@ -10030,6 +10600,9 @@ export class StandaloneLiveHubCore {
 
     this.hosted.changed();
     broadcast();
+    this.broadcastConsoleObs("__internal:obs:data", "data.updated", () => ({
+      tables: invalidatedTables,
+    }));
 
     // Dispatch fine-grained reactive deltas & targeted invalidations
     this.ensureReactivityHydrated();
@@ -10086,10 +10659,12 @@ export class StandaloneLiveHubCore {
 
   getStats(): HubStats {
     const sockets = this.sockets.list();
+    let customerConnections = 0;
     const topics: Record<string, number> = Object.create(null);
     for (const ws of sockets) {
       const att = ws.getAttachment();
-      if (!att) continue;
+      if (!att || att.consoleObserver) continue;
+      customerConnections += 1;
       for (const topic of att.topics) {
         topics[topic] = (topics[topic] ?? 0) + 1;
       }
@@ -10120,7 +10695,7 @@ export class StandaloneLiveHubCore {
       projectId: this.context.projectId,
       projectSlug: this.context.projectSlug,
       hub: this.context.hub,
-      connections: sockets.length,
+      connections: customerConnections,
       subscribedTopics: Object.keys(topics).length,
       topics,
       stateEntries,
@@ -10208,9 +10783,12 @@ export class StandaloneLiveHubCore {
     const sockets = this.sockets.list();
     // Each socket contributes once even when it appears in multiple rooms.
     const connections = new Map<string, number>();
+    let activeConnections = 0;
     let anonymousConnections = 0;
     for (const socket of sockets) {
       const att = socket.getAttachment();
+      if (att?.consoleObserver) continue;
+      activeConnections++;
       if (!att?.user?.id || (att.expiresAt !== null && att.expiresAt <= fetchedAt)) {
         anonymousConnections++;
         continue;
@@ -10227,7 +10805,7 @@ export class StandaloneLiveHubCore {
       ...this.analytics.read(fetchedAt),
       hub: this.context.hub,
       fetchedAt,
-      activeConnections: sockets.length,
+      activeConnections,
       anonymousConnections,
       connectedUsers: connections.size,
       users,
@@ -10236,12 +10814,14 @@ export class StandaloneLiveHubCore {
 
   getObsPresence(): ObsPresenceResult {
     const sockets = this.sockets.list();
+    let totalConnections = 0;
     let totalSubscriptions = 0;
     const roomMap = new Map<string, LivePresencePeer[]>();
 
     for (const ws of sockets) {
       const att = ws.getAttachment();
-      if (!att) continue;
+      if (!att || att.consoleObserver) continue;
+      totalConnections += 1;
       totalSubscriptions += att.topics.length;
       for (const [topic, entry] of Object.entries(att.presence)) {
         const list = roomMap.get(topic) ?? [];
@@ -10264,7 +10844,7 @@ export class StandaloneLiveHubCore {
       .sort((a, b) => (b.peerCount !== a.peerCount ? b.peerCount - a.peerCount : a.topic.localeCompare(b.topic)));
 
     return {
-      totalConnections: sockets.length,
+      totalConnections,
       totalSubscriptions,
       rooms,
     };
@@ -10385,19 +10965,20 @@ export class StandaloneLiveHubCore {
   getObsUsage(): ObsUsageResult {
     const now = this.now();
     const sockets = this.sockets.list();
+    let activeConnections = 0;
     let totalTopicSubscriptions = 0;
     let totalWsSeconds = this.getPersistedWsSeconds();
 
     for (const ws of sockets) {
       const att = ws.getAttachment();
-      if (!att) continue;
+      if (!att || att.consoleObserver) continue;
+      activeConnections += 1;
       totalTopicSubscriptions += att.topics.length;
       if (typeof att.connectedAt === "number" && Number.isFinite(att.connectedAt)) {
         totalWsSeconds += Math.max(0, (now - att.connectedAt) / 1000);
       }
     }
 
-    const activeConnections = sockets.length;
     const estimatedWsHours = Number((totalWsSeconds / 3600).toFixed(6));
     const eventsInRingBuffer =
       this.sql.exec<{ c: number }>(`SELECT COUNT(*) AS c FROM _live_events`)[0]?.c ?? 0;
@@ -11140,6 +11721,11 @@ export class StandaloneLiveHubCore {
     if (tables.size) {
       this.hosted.changed(false, changes);
       this.recordCommitChanges(commitSeq, changes);
+      if (tableUpdates.length > 0) {
+        this.broadcastConsoleObs("__internal:obs:data", "data.updated", () => ({
+          tables: [...tables],
+        }));
+      }
     }
     for (let i = 0; i < tableUpdates.length; i++) {
       const u = tableUpdates[i]!;
@@ -11273,6 +11859,15 @@ export class StandaloneLiveHubCore {
         }
       }
     }
+  }
+
+  getDeploymentRelease(): { release: string; deploymentEpoch: number } | null {
+    const codeRow = this.sql.exec<{ release: string }>(
+      `SELECT release FROM _live_fn_code WHERE id = 1`,
+    )[0];
+    if (!codeRow) return null;
+    const deploymentEpoch = this.getDeploymentEpoch() || 1;
+    return { release: codeRow.release, deploymentEpoch };
   }
 
   exportDeployment(): ExportedDeployment | null {
@@ -11491,6 +12086,7 @@ export class StandaloneLiveHubCore {
         _preSerialized: _p,
         dependencies: _d,
         deltaSpec: _ds,
+        principalIndependent: _pi,
         ...publicResult
       } = result as Record<string, unknown>;
       const tables = Array.isArray(publicResult.tables)
@@ -11590,7 +12186,7 @@ export class StandaloneLiveHubCore {
                 headers: { "content-type": "application/json", "cache-control": "no-store" },
               });
             }
-            const { _preSerialized: _p, dependencies: _d, deltaSpec: _ds, ...publicResult } = result as Record<string, unknown>;
+            const { _preSerialized: _p, dependencies: _d, deltaSpec: _ds, principalIndependent: _pi, ...publicResult } = result as Record<string, unknown>;
             return jsonResponse({ ...publicResult, traceId });
           } catch (err) {
             const error = err instanceof LiveError ? err : new LiveError("invalid", "Function could not complete.");

@@ -311,13 +311,13 @@ export type IndexRangeOp =
   | { readonly op: "lt"; readonly field: string; readonly value: unknown }
   | { readonly op: "lte"; readonly field: string; readonly value: unknown };
 
-export interface IndexRangeBuilder {
+export interface IndexRangeBuilder<TField extends string = string> {
   readonly clauses: readonly IndexRangeOp[];
-  eq(field: string, value: unknown): IndexRangeBuilder;
-  gt(field: string, value: unknown): IndexRangeBuilder;
-  gte(field: string, value: unknown): IndexRangeBuilder;
-  lt(field: string, value: unknown): IndexRangeBuilder;
-  lte(field: string, value: unknown): IndexRangeBuilder;
+  eq(field: TField, value: unknown): IndexRangeBuilder<TField>;
+  gt(field: TField, value: unknown): IndexRangeBuilder<TField>;
+  gte(field: TField, value: unknown): IndexRangeBuilder<TField>;
+  lt(field: TField, value: unknown): IndexRangeBuilder<TField>;
+  lte(field: TField, value: unknown): IndexRangeBuilder<TField>;
 }
 
 export function createIndexRangeBuilder(
@@ -600,18 +600,36 @@ export function isAppError(value: unknown): value is AppError {
   );
 }
 
-export interface TableQueryBuilder<TDoc extends Record<string, unknown>> {
-  withIndex(
-    indexName: string,
-    range?: (q: IndexRangeBuilder) => IndexRangeBuilder,
-  ): TableQueryBuilder<TDoc>;
+type IndexFieldNames<
+  TIndexes extends Record<string, readonly string[]>,
+  Idx extends string,
+> = Idx extends "by_id"
+  ? "_id"
+  : Idx extends "by_creation_time"
+    ? "_creationTime"
+    : Idx extends keyof TIndexes
+      ? TIndexes[Idx] extends readonly (infer F extends string)[]
+        ? F | "_creationTime"
+        : string
+      : string;
+
+export interface TableQueryBuilder<
+  TDoc extends Record<string, unknown>,
+  TIndexes extends Record<string, readonly string[]> = Record<string, readonly string[]>,
+> {
+  withIndex<Idx extends (keyof TIndexes & string) | "by_id" | "by_creation_time">(
+    indexName: Idx,
+    range?: (
+      q: IndexRangeBuilder<IndexFieldNames<TIndexes, Idx>>,
+    ) => IndexRangeBuilder<IndexFieldNames<TIndexes, Idx>>,
+  ): TableQueryBuilder<TDoc, TIndexes>;
   withSearchIndex(
     indexName: string,
     query: (q: SearchQueryBuilder) => SearchQueryBuilder,
-  ): TableQueryBuilder<TDoc>;
-  filter(predicate: (q: FilterBuilder) => FilterExpression): TableQueryBuilder<TDoc>;
-  where(match: Partial<TDoc>): TableQueryBuilder<TDoc>;
-  order(direction: "asc" | "desc", field?: keyof TDoc & string): TableQueryBuilder<TDoc>;
+  ): TableQueryBuilder<TDoc, TIndexes>;
+  filter(predicate: (q: FilterBuilder) => FilterExpression): TableQueryBuilder<TDoc, TIndexes>;
+  where(match: Partial<TDoc>): TableQueryBuilder<TDoc, TIndexes>;
+  order(direction: "asc" | "desc", field?: keyof TDoc & string): TableQueryBuilder<TDoc, TIndexes>;
   take(n: number): Promise<TDoc[]>;
   first(): Promise<TDoc | null>;
   unique(): Promise<TDoc | null>;
@@ -626,7 +644,9 @@ export interface DatabaseReader<DM extends GenericDataModel = GenericDataModel> 
     table: T,
     id: Id<T> | string,
   ): Promise<Doc<DM, T> | null>;
-  query<T extends TableNamesInDataModel<DM>>(table: T): TableQueryBuilder<Doc<DM, T>>;
+  query<T extends TableNamesInDataModel<DM>>(
+    table: T,
+  ): TableQueryBuilder<Doc<DM, T>, DM[T]["indexes"]>;
   vectorSearch<T extends TableNamesInDataModel<DM>>(
     table: T,
     indexName: string,

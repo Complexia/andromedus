@@ -1,3 +1,4 @@
+import { createRealtimeGrants } from "./realtime.js";
 import {
   getFunctionPath,
   type FunctionArgs,
@@ -477,6 +478,8 @@ export interface CreateHostedClientTokenInput {
 
 export interface HostedClientToken {
   token: string;
+  /** Present on /scoped. Register this grant ID before releasing the token. */
+  jti?: string;
   /** Expiry as epoch milliseconds. */
   expiresAt: number;
 }
@@ -600,6 +603,7 @@ export class AndromedusServer {
   readonly db: AndromedusDbClient;
   readonly cdc: AndromedusCdcClient;
   readonly tokens: AndromedusTokensClient;
+  readonly grants: ReturnType<typeof createRealtimeGrants>;
   readonly reactivity: AndromedusReactivityClient;
   readonly storage: AndromedusStorageClient;
   readonly snapshots: AndromedusSnapshotsClient;
@@ -610,6 +614,9 @@ export class AndromedusServer {
     }
     this.baseUrl = resolveApiBase(options.url, options.project);
     this.secretKey = options.secretKey;
+    this.grants = createRealtimeGrants({
+      url: this.baseUrl, projectSlug: "", serverKey: this.secretKey,
+    }, { fetch: options.fetch, timeoutMs: options.timeoutMs });
     const resolvedFetch = options.fetch ?? globalThis.fetch?.bind(globalThis);
     if (!resolvedFetch) {
       throw new AndromedusError("unavailable", "No `fetch` implementation available. Pass `fetch` in options.");
@@ -1673,17 +1680,41 @@ function constantTimeEqual(a: Uint8Array, b: Uint8Array): boolean {
   return diff === 0;
 }
 
+const hmacKeyCache = new Map<string, Promise<CryptoKey>>();
+const MAX_HMAC_KEY_CACHE = 64;
+
+function importHmacKeyCached(secret: string): Promise<CryptoKey> {
+  const cached = hmacKeyCache.get(secret);
+  if (cached) {
+    hmacKeyCache.delete(secret);
+    hmacKeyCache.set(secret, cached);
+    return cached;
+  }
+  const keyPromise = globalThis.crypto.subtle
+    .importKey(
+      "raw",
+      textEncoder.encode(secret),
+      { name: "HMAC", hash: "SHA-256" },
+      false,
+      ["sign"],
+    )
+    .catch((err) => {
+      if (hmacKeyCache.get(secret) === keyPromise) hmacKeyCache.delete(secret);
+      throw err;
+    });
+  if (hmacKeyCache.size >= MAX_HMAC_KEY_CACHE) {
+    const oldest = hmacKeyCache.keys().next().value;
+    if (oldest !== undefined) hmacKeyCache.delete(oldest);
+  }
+  hmacKeyCache.set(secret, keyPromise);
+  return keyPromise;
+}
+
 async function hmacSha256(secret: string, data: Uint8Array): Promise<Uint8Array> {
   if (!globalThis.crypto?.subtle) {
     throw new AndromedusError("unavailable", "Web Crypto API (`crypto.subtle`) is required.");
   }
-  const key = await globalThis.crypto.subtle.importKey(
-    "raw",
-    textEncoder.encode(secret),
-    { name: "HMAC", hash: "SHA-256" },
-    false,
-    ["sign"],
-  );
+  const key = await importHmacKeyCached(secret);
   const sig = await globalThis.crypto.subtle.sign("HMAC", key, data as BufferSource);
   return new Uint8Array(sig);
 }

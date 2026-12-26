@@ -129,8 +129,11 @@ export function renderIntrospection(schema: string, columns: Column[], requested
     const idColumn = pk[0]!.column_name;
     const functionName = "andromedus_capture_" + createHash("sha256").update(name).digest("hex").slice(0, 16);
     const setup = generatePostgresOutboxSql({ schema, idColumn, functionName });
-    // Shared table and index, one trigger function per table to support heterogeneous primary keys.
-    if (!captured.length) sql.push(...setup.slice(0, 2).map(stmt => stmt + ";"));
+    // Shared table and indexes, one trigger function per table to support heterogeneous primary keys.
+    if (!captured.length) {
+      sql.push(setup[0]! + ";", setup[1]! + ";");
+      if (setup[3]) sql.push(setup[3] + ";");
+    }
     sql.push(setup[2]! + ";", ...attachPostgresOutboxTriggersSql([name], { schema, functionName }).map(stmt => stmt + ";"));
     captured.push(name);
   }

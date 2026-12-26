@@ -5,6 +5,7 @@ import { existsSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+import { scaffoldScopedRelay } from "./scoped-starter.js";
 import type { CliIo } from "./cli.js";
 import {
   attachPostgresOutboxTriggersSql,
@@ -326,7 +327,19 @@ export async function runPostgresCommand(
   asJson: boolean,
   deps: PostgresCliDeps = {},
 ): Promise<number> {
+  if (sub === "scaffold") {
+    if (flags.apply) throw new Error("Scaffolding only generates files. Review migration.sql before applying it.");
+    const table = option(flags, "table");
+    const tenantColumn = option(flags, "tenant-column");
+    if (!table || !tenantColumn) throw new Error("Provide --table and --tenant-column.");
+    const dir = scaffoldScopedRelay(io.cwd, option(flags, "dir") ?? "andromedus-relay", {
+      schema: option(flags, "schema"), table, tenantColumn,
+      prefix: option(flags, "prefix") ?? "team", suffix: option(flags, "suffix") ?? table,
+    });
+    io.stdout(asJson ? JSON.stringify({ ok: true, dir }) : "Created " + dir + ". Review migration.sql and follow README.md.");
+    return 0;
+  }
   if (sub === "setup") return runSetup(flags, io, asJson, deps);
   if (sub === "relay") return runRelay(flags, io, deps);
-  throw new Error("Usage: andromedus postgres setup|relay (see andromedus help).");
+  throw new Error("Usage: andromedus postgres scaffold|setup|relay (see andromedus help).");
 }

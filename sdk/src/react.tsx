@@ -375,6 +375,39 @@ export function useLiveStatus(opts?: LiveHookOptions): LiveConnectionStatus {
   return useSyncExternalStore(subscribe, getSnapshot, getServerSnapshot);
 }
 
+/**
+ * Lazy connection-status subscription used by query hooks: components that never
+ * read `liveStatus` pay zero re-renders on WebSocket reconnect transitions.
+ */
+function useLazyLiveStatus(client: DurangoLiveClient): () => LiveConnectionStatus {
+  const trackedRef = useRef(false);
+  const subscribe = useCallback(
+    (onStoreChange: () => void) => {
+      let initialized = false;
+      return client.onStatus(() => {
+        if (!initialized) {
+          initialized = true;
+          return;
+        }
+        if (trackedRef.current) {
+          onStoreChange();
+        }
+      });
+    },
+    [client],
+  );
+  const getSnapshot = useCallback(
+    (): LiveConnectionStatus | null => (trackedRef.current ? client.getStatus() : null),
+    [client],
+  );
+  const getServerSnapshot = useCallback((): LiveConnectionStatus | null => null, []);
+  useSyncExternalStore(subscribe, getSnapshot, getServerSnapshot);
+  return useCallback((): LiveConnectionStatus => {
+    trackedRef.current = true;
+    return client.getStatus();
+  }, [client]);
+}
+
 /** Observe the current Andromedus session auth state (`{ user, expiresAt, authenticated }`). */
 export function useLiveAuth(opts?: LiveHookOptions): LiveAuthState {
   const client = useLiveClient(opts);
@@ -465,13 +498,15 @@ interface LiveQueryMeta {
 // TanStack deduplicates the fetch across all observers. Keep its subscription metadata
 // with that same Query so a second observer still receives updates after the first leaves.
 const liveMeta = new WeakMap<object, LiveQueryMeta>();
-function useQueryMeta(qc: ReturnType<typeof useQueryClient>, key: QueryKey) {
-  const keyHash = hashKey(key);
+function useQueryMeta(qc: ReturnType<typeof useQueryClient>, key: QueryKey, enabled = true) {
+  const keyHash = enabled ? hashKey(key) : "";
   const get = useCallback(() => {
+    if (!enabled) return undefined;
     const q = qc.getQueryCache().get(keyHash);
     return q ? liveMeta.get(q) : undefined;
-  }, [qc, keyHash]);
+  }, [qc, keyHash, enabled]);
   const listen = useCallback((change: () => void) => {
+    if (!enabled) return () => {};
     const cache = qc.getQueryCache();
     return cache.subscribe(event => {
       if (event.query.queryHash !== keyHash) return;
@@ -482,8 +517,27 @@ function useQueryMeta(qc: ReturnType<typeof useQueryClient>, key: QueryKey) {
         change();
       }
     });
-  }, [qc, keyHash]);
+  }, [qc, keyHash, enabled]);
   return useSyncExternalStore(listen, get, get);
+}
+
+// Deduplicate per-event row.diff patching & fallback invalidations when multiple
+// components mount the same query key simultaneously.
+const handledQueryEventByCache = new WeakMap<LiveEventMessage, WeakMap<object, Set<string>>>();
+function claimQueryEvent(
+  qc: ReturnType<typeof useQueryClient>,
+  msg: LiveEventMessage,
+  scope: number,
+  queryKey: QueryKey,
+): boolean {
+  let byQc = handledQueryEventByCache.get(msg);
+  if (!byQc) handledQueryEventByCache.set(msg, (byQc = new WeakMap()));
+  let keys = byQc.get(qc);
+  if (!keys) byQc.set(qc, (keys = new Set()));
+  const token = `${scope}\0${hashKey(queryKey)}`;
+  if (keys.has(token)) return false;
+  keys.add(token);
+  return true;
 }
 
 function startSeq(meta: LiveQueryMeta | undefined, topic: string) {
@@ -541,9 +595,9 @@ export function useLiveSnapshot<R extends SnapshotRefs>(
   return useLiveQuery(ref,input,options);
 }
 
-export interface UseTypedLiveQueryOptions<TData = unknown>
+export interface UseTypedLiveQueryOptions<TData = unknown, TSelected = TData>
   extends Omit<
-      UseQueryOptions<TData, AndromedusError, TData, QueryKey>,
+      UseQueryOptions<TData, AndromedusError, TSelected, QueryKey>,
       "queryKey" | "queryFn"
     >,
     LiveHookOptions {
@@ -571,11 +625,14 @@ export function useLiveQuery<
 >(
   options: UseLiveQueryOptions<TQueryFnData, TError, TData, TQueryKey>,
 ): UseQueryResult<TData, TError> & { liveStatus: LiveConnectionStatus };
-export function useLiveQuery<Ref extends FunctionReference<"query", "public", any, any>>(
+export function useLiveQuery<
+  Ref extends FunctionReference<"query", "public", any, any>,
+  TSelected = FunctionReturnType<Ref>,
+>(
   fnRef: Ref,
   args?: FunctionArgs<Ref> | "skip",
-  options?: UseTypedLiveQueryOptions<FunctionReturnType<Ref>>,
-): UseQueryResult<FunctionReturnType<Ref>, AndromedusError> & {
+  options?: UseTypedLiveQueryOptions<FunctionReturnType<Ref>, TSelected>,
+): UseQueryResult<TSelected, AndromedusError> & {
   liveStatus: LiveConnectionStatus;
 };
 export function useLiveQuery(
@@ -583,7 +640,7 @@ export function useLiveQuery(
     | UseLiveQueryOptions<any, any, any, any>
     | FunctionReference<"query", "public", any, any>,
   secondArg?: unknown,
-  thirdArg?: UseTypedLiveQueryOptions<any>,
+  thirdArg?: UseTypedLiveQueryOptions<any, any>,
 ): UseQueryResult<any, any> & { liveStatus: LiveConnectionStatus } {
   const isFnMode = isFunctionReference(firstArg);
   const fnOptions = isFnMode ? thirdArg : undefined;
@@ -667,9 +724,9 @@ export function useLiveQuery(
   }
 
   const query = useQuery<any, any, any, QueryKey>(resolvedQueryOptions);
-  const liveStatus = useLiveStatus({ client });
+  const readLiveStatus = useLazyLiveStatus(client);
 
-  const meta = useQueryMeta(queryClient, fnQueryKey);
+  const meta = useQueryMeta(queryClient, fnQueryKey, isFnMode);
   const reactivitySpec = meta?.reactivity;
   const reactivitySpecRef = useRef(reactivitySpec);
   reactivitySpecRef.current = reactivitySpec;
@@ -748,6 +805,7 @@ export function useLiveQuery(
           if (client.getCacheScope() !== scope || subscribedKey !== queryKeyRef.current) return;
           if (isFnModeRef.current) {
             if (refreshHosted(queryClientRef.current, scope, msg)) return;
+            if (!claimQueryEvent(queryClientRef.current, msg, scope, queryKeyRef.current)) return;
             const spec = reactivitySpecRef.current;
             const diffPayload = msg.payload;
             if (
@@ -817,7 +875,11 @@ export function useLiveQuery(
     };
   }, []);
 
-  return { ...query, liveStatus };
+  return Object.defineProperty({ ...query }, "liveStatus", {
+    enumerable: true,
+    configurable: true,
+    get: readLiveStatus,
+  }) as UseQueryResult<any, any> & { liveStatus: LiveConnectionStatus };
 }
 
 function buildFnQueryKey(
@@ -904,10 +966,18 @@ export interface OptimisticLocalStore {
     queryKey: QueryKey;
     value: FunctionReturnType<Ref> | undefined;
   }>;
-  updatePaginatedQuery<Ref extends FunctionReference<"query", "public", any, any>>(
+  updatePaginatedQuery<
+    Ref extends FunctionReference<"query", "public", any, PaginateResult<any>>,
+  >(
     fnRef: Ref,
-    args: Record<string, unknown> | undefined,
-    updater: (pages: PaginatedPage<any>[]) => PaginatedPage<any>[],
+    args: Omit<FunctionArgs<Ref>, "paginationOpts" | "cursor" | "limit"> | undefined,
+    updater: (
+      pages: PaginatedPage<
+        FunctionReturnType<Ref> extends PaginateResult<infer TItem> ? TItem : Record<string, unknown>
+      >[],
+    ) => PaginatedPage<
+      FunctionReturnType<Ref> extends PaginateResult<infer TItem> ? TItem : Record<string, unknown>
+    >[],
   ): void;
 }
 
@@ -977,7 +1047,7 @@ export function useLivePaginatedQuery<
     client: options.client,
   });
   const queryClient = useQueryClient();
-  const liveStatus = useLiveStatus({ client });
+  const readLiveStatus = useLazyLiveStatus(client);
 
   const fnPath = getFunctionPath(fnRef);
   const isSkipped = args === "skip";
@@ -1150,6 +1220,7 @@ export function useLivePaginatedQuery<
         onEvent: (msg) => {
           if (client.getCacheScope() !== scope || subscribedKey !== queryKeyRef.current) return;
           if (refreshHosted(queryClientRef.current, scope, msg)) return;
+          if (!claimQueryEvent(queryClientRef.current, msg, scope, queryKeyRef.current)) return;
           const spec = reactivitySpecRef.current;
           const diffPayload = msg.payload;
           if (
@@ -1305,15 +1376,22 @@ export function useLivePaginatedQuery<
   const isLoading = status === "LoadingFirstPage" || status === "LoadingMore";
   const error = query.error ?? loadMoreError;
 
-  return {
-    results,
-    pages,
-    status,
-    isLoading,
-    loadMore,
-    error,
-    liveStatus,
-  };
+  return Object.defineProperty(
+    {
+      results,
+      pages,
+      status,
+      isLoading,
+      loadMore,
+      error,
+    },
+    "liveStatus",
+    {
+      enumerable: true,
+      configurable: true,
+      get: readLiveStatus,
+    },
+  ) as UseLivePaginatedQueryResult<TItem>;
 }
 
 export interface UseLiveMutationOptions<Args = any, Return = any> extends LiveHookOptions {
@@ -1733,6 +1811,8 @@ export function usePresence<T extends Record<string, unknown> = Record<string, u
   const enabled = opts?.enabled ?? true;
   const [peers, setPeers] = useState<LivePresencePeer<T>[]>([]);
   const handleRef = useRef<PresenceHandle<T> | null>(null);
+  const myStateRef = useRef(myState);
+  myStateRef.current = myState;
   const serializedState = JSON.stringify(myState ?? {});
 
   useEffect(() => {
@@ -1740,7 +1820,7 @@ export function usePresence<T extends Record<string, unknown> = Record<string, u
       setPeers([]);
       return;
     }
-    const initial = JSON.parse(serializedState) as T;
+    const initial = (myStateRef.current ?? {}) as T;
     const handle = client.joinPresence<T>(topic, initial, (nextPeers) => {
       setPeers(nextPeers);
     });
@@ -1760,7 +1840,7 @@ export function usePresence<T extends Record<string, unknown> = Record<string, u
     if (prevSerializedRef.current === serializedState) return;
     prevSerializedRef.current = serializedState;
     if (!enabled || !topic || !handleRef.current) return;
-    handleRef.current.update(JSON.parse(serializedState) as T);
+    handleRef.current.update((myStateRef.current ?? {}) as T);
   }, [enabled, serializedState, topic]);
 
   const update = useCallback((next: T) => {

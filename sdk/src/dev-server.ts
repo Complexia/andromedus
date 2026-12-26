@@ -2654,12 +2654,7 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
               persistStartupCache(cwd, cacheRoot, resolvedFnDir, fingerprint, loaded);
             }
           } else {
-            try {
-              rmSync(loaded.revDir, { recursive: true, force: true });
-            } catch {
-              // Ignore cleanup errors
-            }
-            await backend.load();
+            backend.applyLoaded(loaded);
           }
           startupCacheStatus = "miss";
         }
@@ -3072,16 +3067,13 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
       if (kind === "query") {
         const result = await backend.runQuery(path, args, { user, allowInternal: false });
         if (!connections.has(conn)) return;
-        const tableSeq = Object.fromEntries(
-          result.tables.map((t) => [t, storage.latestSeq(DEFAULT_HUB, `${TABLE_TOPIC_PREFIX}${t}`)]),
-        );
         sendWs(conn.ws, {
           type: "rpc_res",
           id: rawId,
           ok: true,
           value: result.value === undefined ? null : result.value,
           tables: result.tables,
-          tableSeq,
+          ...(result.reactivity !== undefined ? { reactivity: result.reactivity } : {}),
         });
         return;
       }

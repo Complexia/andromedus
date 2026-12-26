@@ -1,5 +1,5 @@
 import type { CapabilityRequest } from "./capabilities";
-import { sha256Hex } from "./auth";
+import { serializeCachePrincipal, sha256Hex } from "./auth";
 import { InvocationSlots } from "./invocation-slots";
 import {
   FunctionDatabase,
@@ -299,6 +299,7 @@ interface QueryCacheEntry {
   tablesJson: string;
   dependencies: ReadDependency[];
   deltaSpec?: FastQueryDeltaSpec;
+  principalIndependent?: boolean;
   size: number;
   indexedKeys: string[];
 }
@@ -330,7 +331,13 @@ class QueryResultCache {
   }
 
   get(key: string): QueryCacheEntry | undefined {
-    return this.items.get(key);
+    const entry = this.items.get(key);
+    if (entry) {
+      // LRU touch
+      this.items.delete(key);
+      this.items.set(key, entry);
+    }
+    return entry;
   }
 
   private removeKey(key: string, entry: QueryCacheEntry) {
@@ -356,6 +363,7 @@ class QueryResultCache {
     tables: string[],
     dependencies: ReadDependency[],
     deltaSpec?: FastQueryDeltaSpec,
+    principalIndependent?: boolean,
   ): QueryCacheEntry {
     const tablesJson = JSON.stringify(tables);
     const size = key.length + valueJson.length + tablesJson.length;
@@ -366,6 +374,7 @@ class QueryResultCache {
       tablesJson,
       dependencies,
       ...(deltaSpec ? { deltaSpec } : {}),
+      ...(principalIndependent ? { principalIndependent: true } : {}),
       size,
       indexedKeys: [],
     };
@@ -438,6 +447,19 @@ class QueryResultCache {
             const set = this.eqIndex.get(`${change.table}\0${field}\0${String(val)}`);
             if (set) {
               for (const k of set) candidates.add(k);
+            }
+            // SQLite stores booleans as 0/1; raw SQL mutations emit numeric 0/1
+            // while query predicates may index boolean true/false.
+            if (val === 0 || val === 1) {
+              const boolSet = this.eqIndex.get(`${change.table}\0${field}\0${val === 1 ? "true" : "false"}`);
+              if (boolSet) {
+                for (const k of boolSet) candidates.add(k);
+              }
+            } else if (typeof val === "boolean") {
+              const numSet = this.eqIndex.get(`${change.table}\0${field}\0${val ? "1" : "0"}`);
+              if (numSet) {
+                for (const k of numSet) candidates.add(k);
+              }
             }
           }
         }
@@ -1027,13 +1049,37 @@ export class HostedFunctions {
     const prior = receipt();
     if (prior) return prior;
 
-    // Fast path for deterministic, pure queries: per-principal, predicate-tracked cache
-    // and in-flight singleflight coalescing. Always preserves auth, active checks, daily
-    // attempt budgets, and exact per-call metering.
-    const queryCacheKey =
+    // Fast path for deterministic, pure queries: predicate-tracked cache and
+    // in-flight singleflight coalescing. Valid FastQueryPlans are provably
+    // principal-independent (the bundler forbids ctx.user and runFastPlan takes
+    // no user), so they share a cross-user `*` cache key after visibility checks
+    // pass. Non-FastPlan isolate queries remain strictly principal-isolated.
+    const principalQueryCacheKey =
       kind === "query"
-        ? `${current.release}\0${path}\0${serialized}\0${server ? "1" : "0"}\0${user ? JSON.stringify(user) : ""}`
+        ? `${current.release}\0${path}\0${serialized}\0${server ? "1" : "0"}\0${serializeCachePrincipal(user)}`
         : undefined;
+    const sharedQueryCacheKey =
+      kind === "query" && path !== "@snapshot"
+        ? `${current.release}\0${path}\0${serialized}\0*`
+        : undefined;
+
+    let warmFastPlan: FastPlan | undefined;
+    let warmValidatedArgs: Record<string, unknown> | null = null;
+    let warmFastQueryEligible = false;
+    if ((kind === "query" || kind === "mutation") && path !== "@snapshot" && this.cachedPlans?.release === current.release) {
+      const candidate = this.cachedPlans.plans.get(path);
+      if (candidate && candidate.kind === kind) {
+        const snapshot = this.getActiveSchema();
+        const vArgs = validateFastArgs(candidate.args, args);
+        if (vArgs !== null && canRunFastPlan(candidate, snapshot)) {
+          warmFastPlan = candidate;
+          warmValidatedArgs = vArgs;
+          if (kind === "query") warmFastQueryEligible = true;
+        }
+      }
+    }
+
+    let queryCacheKey = warmFastQueryEligible ? sharedQueryCacheKey : principalQueryCacheKey;
     if (queryCacheKey !== undefined) {
       const hit = this.queryCache.get(queryCacheKey);
       if (hit) {
@@ -1049,6 +1095,7 @@ export class HostedFunctions {
           tableSeq,
           dependencies: hit.dependencies,
           ...(hit.deltaSpec ? { deltaSpec: hit.deltaSpec } : {}),
+          ...(hit.principalIndependent ? { principalIndependent: true } : {}),
           _preSerialized: { valueJson: hit.valueJson, tablesJson: hit.tablesJson },
         };
       }
@@ -1070,6 +1117,7 @@ export class HostedFunctions {
               tableSeq,
               dependencies: shared.dependencies,
               ...(shared.deltaSpec ? { deltaSpec: shared.deltaSpec } : {}),
+              ...(shared.principalIndependent ? { principalIndependent: true } : {}),
               _preSerialized: { valueJson: shared.valueJson, tablesJson: shared.tablesJson },
             };
           }
@@ -1080,46 +1128,72 @@ export class HostedFunctions {
     // Bundle-time declarative fast path (zero isolate hop, synchronous in-DO execution).
     let alreadyChargedAttempt0 = false;
     if ((kind === "query" || kind === "mutation") && path !== "@snapshot") {
-      let plansMap: Map<string, FastPlan> | undefined;
-      if (this.cachedPlans?.release === current.release) {
-        plansMap = this.cachedPlans.plans;
-      } else {
+      let fastPlan = warmFastPlan;
+      let validatedArgs = warmValidatedArgs;
+      if (this.cachedPlans?.release !== current.release) {
         // Charge attempt budget BEFORE any isolate work on cold restart.
         this.deps.charge("attempts");
         alreadyChargedAttempt0 = true;
         const loaded = this.getFastPlansSyncOrLoad(current.release);
-        plansMap = loaded instanceof Promise ? await loaded : loaded;
+        const plansMap = loaded instanceof Promise ? await loaded : loaded;
         check();
         const replayAfterPlans = receipt();
         if (replayAfterPlans) return replayAfterPlans;
-      }
-      const fastPlan = plansMap?.get(path);
-      if (fastPlan && fastPlan.kind === kind) {
-        const snapshot = this.getActiveSchema();
-        const validatedArgs = validateFastArgs(fastPlan.args, args);
-        if (validatedArgs !== null && canRunFastPlan(fastPlan, snapshot)) {
-          if (!alreadyChargedAttempt0) {
-            this.deps.charge("attempts");
-            alreadyChargedAttempt0 = true;
-          }
-          this.deps.onIsolate?.(current.release);
-          const fastResult = this.runFastPlan(
-            fastPlan,
-            validatedArgs,
-            snapshot,
-            current,
-            maxPayload,
-            trace,
-            queryCacheKey,
-            path,
-            acknowledge,
-            key,
-            fingerprint,
-          );
-          if (fastResult !== null) {
-            return fastResult;
+        const candidate = plansMap?.get(path);
+        if (candidate && candidate.kind === kind) {
+          const snapshot = this.getActiveSchema();
+          const vArgs = validateFastArgs(candidate.args, args);
+          if (vArgs !== null && canRunFastPlan(candidate, snapshot)) {
+            fastPlan = candidate;
+            validatedArgs = vArgs;
+            if (kind === "query" && sharedQueryCacheKey !== undefined) {
+              queryCacheKey = sharedQueryCacheKey;
+              const hitAfterColdLoad = this.queryCache.get(sharedQueryCacheKey);
+              if (hitAfterColdLoad) {
+                this.deps.onIsolate?.(current.release);
+                trace.readTables = hitAfterColdLoad.tables;
+                const tableSeq = Object.fromEntries(
+                  hitAfterColdLoad.tables.map((table) => [table, this.deps.latestSeq("__fn:dirty:" + table)]),
+                );
+                return {
+                  value: hitAfterColdLoad.value,
+                  tables: hitAfterColdLoad.tables,
+                  tableSeq,
+                  dependencies: hitAfterColdLoad.dependencies,
+                  ...(hitAfterColdLoad.deltaSpec ? { deltaSpec: hitAfterColdLoad.deltaSpec } : {}),
+                  ...(hitAfterColdLoad.principalIndependent ? { principalIndependent: true } : {}),
+                  _preSerialized: { valueJson: hitAfterColdLoad.valueJson, tablesJson: hitAfterColdLoad.tablesJson },
+                };
+              }
+            }
           }
         }
+      }
+      if (fastPlan && validatedArgs !== null) {
+        const snapshot = this.getActiveSchema();
+        if (!alreadyChargedAttempt0) {
+          this.deps.charge("attempts");
+          alreadyChargedAttempt0 = true;
+        }
+        this.deps.onIsolate?.(current.release);
+        const fastResult = this.runFastPlan(
+          fastPlan,
+          validatedArgs,
+          snapshot,
+          current,
+          maxPayload,
+          trace,
+          kind === "query" ? sharedQueryCacheKey : queryCacheKey,
+          path,
+          acknowledge,
+          key,
+          fingerprint,
+        );
+        if (fastResult !== null) {
+          return fastResult;
+        }
+        // Fallback to isolate execution must stay strictly principal-isolated.
+        queryCacheKey = principalQueryCacheKey;
       }
     }
 
@@ -1177,6 +1251,7 @@ export class HostedFunctions {
               tableSeq,
               dependencies: hitAfterWait.dependencies,
               ...(hitAfterWait.deltaSpec ? { deltaSpec: hitAfterWait.deltaSpec } : {}),
+              ...(hitAfterWait.principalIndependent ? { principalIndependent: true } : {}),
               _preSerialized: { valueJson: hitAfterWait.valueJson, tablesJson: hitAfterWait.tablesJson },
             };
           }
@@ -1540,6 +1615,23 @@ export class HostedFunctions {
           }
           rawResult = cnt;
         } else {
+          const tableSpecForProj = snapshot.tables.find((t) => t.name === plan.table);
+          let selectColumns: string[] | undefined;
+          if (tableSpecForProj) {
+            if ((plan.terminal === "first" || plan.terminal === "unique") && plan.fieldExtract) {
+              if (hasColumn(tableSpecForProj, plan.fieldExtract.field)) {
+                selectColumns = [plan.fieldExtract.field];
+              }
+            } else if (
+              plan.terminal !== "first" &&
+              plan.terminal !== "unique" &&
+              plan.projection &&
+              plan.projection.length > 0 &&
+              plan.projection.every((pf) => hasColumn(tableSpecForProj, pf.sourceField))
+            ) {
+              selectColumns = [...new Set(plan.projection.map((pf) => pf.sourceField))];
+            }
+          }
           const readLimit =
             plan.terminal === "first"
               ? 1
@@ -1557,6 +1649,7 @@ export class HostedFunctions {
             ...(plan.order ? { order: plan.order } : {}),
             ...(plan.orderField ? { field: plan.orderField } : {}),
             ...(readLimit !== undefined ? { limit: readLimit } : {}),
+            ...(selectColumns ? { columns: selectColumns } : {}),
           }) as Array<Record<string, unknown>>;
 
           if (plan.terminal === "unique") {
@@ -1676,7 +1769,7 @@ export class HostedFunctions {
       let preSerialized: { valueJson: string; tablesJson: string };
       if (queryCacheKey !== undefined) {
         this.deterministicPaths.add(path);
-        const entry = this.queryCache.put(queryCacheKey, finalValue, valueJson, tables, dependencies, deltaSpec);
+        const entry = this.queryCache.put(queryCacheKey, finalValue, valueJson, tables, dependencies, deltaSpec, true);
         preSerialized = { valueJson: entry.valueJson, tablesJson: entry.tablesJson };
       } else {
         preSerialized = { valueJson, tablesJson: JSON.stringify(tables) };
@@ -1688,6 +1781,7 @@ export class HostedFunctions {
         tableSeq,
         dependencies,
         deltaSpec,
+        principalIndependent: true,
         _preSerialized: preSerialized,
       };
     }
@@ -1833,7 +1927,13 @@ export class HostedFunctions {
           } catch {
             rejectInvalidMutation();
           }
-          db.exec({ op: "replace", table: plan.table, id: String(row._id), value: validatedFields! });
+          db.exec({
+            op: "patch",
+            table: plan.table,
+            id: String(row._id),
+            patch: patchValues,
+            value: validatedFields!,
+          });
           const postRow: Record<string, unknown> = {
             _id: row._id,
             _creationTime: row._creationTime,

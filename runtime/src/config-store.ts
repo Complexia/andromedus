@@ -99,6 +99,7 @@ export function invalidateProjectConfig(slug?: string): void {
   } else {
     positiveConfigCache.clear();
     negativeConfigCache.clear();
+    probe = undefined;
   }
 }
 
@@ -118,9 +119,31 @@ function normalizeProjectConfig(
   const status = raw.status === "suspended" ? "suspended" : "active";
   const isAnonymous = typeof raw.isAnonymous === "boolean" ? raw.isAnonymous : false;
   const unmetered = opts?.allowUnmetered === true && raw.unmetered === true;
-  const account = !unmetered && !isAnonymous && typeof raw.ownerId === "string" && raw.ownerId &&
-    (raw.usageMode === "shadow" || raw.usageMode === "enforce" || raw.usageMode === "prepaid")
-    ? { owner: raw.ownerId, tier, periodStart: Number(raw.usagePeriodStart) || undefined, periodEnd: Number(raw.usagePeriodEnd) || undefined, revision: Number(raw.usageRevision) || 0, mode: raw.usageMode } as const
+  const rawAccount =
+    opts?.allowUnmetered === true && raw.account && typeof raw.account === "object"
+      ? (raw.account as Record<string, unknown>)
+      : undefined;
+  const accountOwner =
+    typeof raw.ownerId === "string" && raw.ownerId
+      ? raw.ownerId
+      : typeof rawAccount?.owner === "string" && rawAccount.owner
+        ? rawAccount.owner
+        : undefined;
+  const accountMode =
+    raw.usageMode === "shadow" || raw.usageMode === "enforce" || raw.usageMode === "prepaid"
+      ? raw.usageMode
+      : rawAccount?.mode === "shadow" || rawAccount?.mode === "enforce" || rawAccount?.mode === "prepaid"
+        ? rawAccount.mode
+        : undefined;
+  const account = !unmetered && !isAnonymous && accountOwner && accountMode
+    ? {
+        owner: accountOwner,
+        tier: isValidTier(rawAccount?.tier) ? rawAccount.tier : tier,
+        periodStart: Number(raw.usagePeriodStart ?? rawAccount?.periodStart) || undefined,
+        periodEnd: Number(raw.usagePeriodEnd ?? rawAccount?.periodEnd) || undefined,
+        revision: Number(raw.usageRevision ?? rawAccount?.revision) || 0,
+        mode: accountMode,
+      } as const
     : undefined;
   const rawLimits =
     raw.limits && typeof raw.limits === "object" ? (raw.limits as Record<string, unknown>) : undefined;
@@ -278,7 +301,10 @@ export function buildRuntimeContext(project: LiveProjectConfig, hub: string): Li
     tier: project.tier,
     hub,
     limits: project.limits,
-    authConfig: project.authConfig,
+    // Expired scoped sockets must lose access even on an otherwise open project.
+    authConfig: /^scoped-\d+$/.test(hub)
+      ? { ...project.authConfig, mode: project.authConfig.mode === "open" ? "mixed" : project.authConfig.mode, allowAnonymous: false }
+      : project.authConfig,
     signingSecret: project.signingSecret,
     ...(project.managedSigningSecret && { managedSigningSecret: project.managedSigningSecret }),
     webhookUrl: project.webhookUrl ?? null,
@@ -290,15 +316,80 @@ export function buildRuntimeContext(project: LiveProjectConfig, hub: string): Li
   };
 }
 
+type ControlPlaneEnv = Pick<
+  LiveEnv,
+  "DURANGO_CONTROL_PLANE_URL" | "DURANGO_LIVE_CONTROL_SECRET" | "DURANGO_CONTROL_PLANE_SECRET"
+>;
+
+/** Requests one project from the control plane. Returns null when no control plane is configured. */
+async function requestProject(slug: string, env: ControlPlaneEnv, fetchImpl: typeof fetch): Promise<Response | null> {
+  const baseUrl = env.DURANGO_CONTROL_PLANE_URL?.trim().replace(/\/+$/, "");
+  if (!baseUrl) return null;
+
+  const headers = new Headers({ accept: "application/json" });
+  const controlSecret =
+    env.DURANGO_LIVE_CONTROL_SECRET?.trim() || env.DURANGO_CONTROL_PLANE_SECRET?.trim();
+  if (controlSecret) {
+    headers.set("authorization", `Bearer ${controlSecret}`);
+  }
+
+  try {
+    return await fetchImpl(`${baseUrl}/api/live/internal/projects/${encodeURIComponent(slug)}`, {
+      method: "GET",
+      headers,
+      redirect: "manual",
+      signal: AbortSignal.timeout(5_000),
+    });
+  } catch (err) {
+    throw new LiveError(
+      "unavailable",
+      `Control plane lookup failed: ${err instanceof Error ? err.message : String(err)}`,
+      503,
+    );
+  }
+}
+
+// Reserved by the control plane, so no customer project can ever use it.
+const PROBE_SLUG = "api";
+const PROBE_TTL_MS = 10_000;
+let probe: { checkedAt: number; problem: string | null } | undefined;
+
+/**
+ * Looks up a project that cannot exist, skipping the config cache. Resolves to
+ * null when the control plane gives its own "not found" answer, or to the
+ * problem. Each isolate reuses an answer for 10 seconds, so a public endpoint
+ * can call this without passing every hit on.
+ */
+export async function probeControlPlane(
+  env: ControlPlaneEnv,
+  opts?: { fetchImpl?: typeof fetch; now?: () => number },
+): Promise<string | null> {
+  const nowMs = (opts?.now ?? Date.now)();
+  if (probe && nowMs - probe.checkedAt < PROBE_TTL_MS) return probe.problem;
+  // Others get the last answer while this request refreshes it. Never share the
+  // pending lookup: Workers cancels it if the request that started it goes away.
+  if (probe) probe.checkedAt = nowMs;
+  const problem = await runProbe(env, opts?.fetchImpl ?? fetch);
+  probe = { checkedAt: nowMs, problem };
+  return problem;
+}
+
+async function runProbe(env: ControlPlaneEnv, fetchImpl: typeof fetch): Promise<string | null> {
+  try {
+    const res = await requestProject(PROBE_SLUG, env, fetchImpl);
+    if (!res) return "Control plane URL is not configured.";
+    // A wrong host also answers 404. Only the project lookup sends this code.
+    const body = (await res.json().catch(() => null)) as { code?: unknown } | null;
+    if (res.status === 404 && body?.code === "not_found") return null;
+    return `Control plane returned an unexpected HTTP ${res.status}.`;
+  } catch (err) {
+    return err instanceof Error ? err.message : "Control plane lookup failed.";
+  }
+}
+
 export async function getProjectConfig(
   slug: string,
-  env: Pick<
-    LiveEnv,
-    | "DURANGO_CONTROL_PLANE_URL"
-    | "DURANGO_LIVE_CONTROL_SECRET"
-    | "DURANGO_CONTROL_PLANE_SECRET"
-    | "DURANGO_LIVE_STATIC_PROJECTS_JSON"
-  >,
+  env: ControlPlaneEnv & Pick<LiveEnv, "DURANGO_LIVE_STATIC_PROJECTS_JSON">,
   opts?: { fetchImpl?: typeof fetch; now?: () => number; ttlMs?: number; bypassCache?: boolean },
 ): Promise<LiveProjectConfig | null> {
   const normalizedSlug = slug.trim().toLowerCase();
@@ -325,35 +416,8 @@ export async function getProjectConfig(
     return staticProject;
   }
 
-  const baseUrl = env.DURANGO_CONTROL_PLANE_URL?.trim().replace(/\/+$/, "");
-  if (!baseUrl) {
-    return null;
-  }
-
-  const fetchImpl = opts?.fetchImpl ?? fetch;
-  const targetUrl = `${baseUrl}/api/live/internal/projects/${encodeURIComponent(normalizedSlug)}`;
-  const headers = new Headers({ accept: "application/json" });
-  const controlSecret =
-    env.DURANGO_LIVE_CONTROL_SECRET?.trim() || env.DURANGO_CONTROL_PLANE_SECRET?.trim();
-  if (controlSecret) {
-    headers.set("authorization", `Bearer ${controlSecret}`);
-  }
-
-  let res: Response;
-  try {
-    res = await fetchImpl(targetUrl, {
-      method: "GET",
-      headers,
-      redirect: "manual",
-      signal: AbortSignal.timeout(5_000),
-    });
-  } catch (err) {
-    throw new LiveError(
-      "unavailable",
-      `Control plane lookup failed: ${err instanceof Error ? err.message : String(err)}`,
-      503,
-    );
-  }
+  const res = await requestProject(normalizedSlug, env, opts?.fetchImpl ?? fetch);
+  if (!res) return null;
 
   if (res.status === 404) {
     setNegativeConfigCacheEntry(normalizedSlug, nowMs, Math.min(ttlMs, DEFAULT_NEGATIVE_CACHE_TTL_MS));

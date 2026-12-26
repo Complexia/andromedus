@@ -863,3 +863,191 @@ test("payg tier gets paid daily ceilings and multi-shard hubs divide daily/month
   db.close();
   payerDb.close();
 });
+
+test("UsageBatch.flushIfDue keeps an active window open under continuous traffic and closes once idle", async () => {
+  let now = 1_000_000;
+  let admissions = 0;
+  let reports = 0;
+  const scheduled: Array<() => Promise<void>> = [];
+  const batch = new UsageBatch(
+    async () => {
+      admissions++;
+      return { grant: 100_000 };
+    },
+    async () => {
+      reports++;
+    },
+    (cb) => {
+      scheduled.push(cb);
+    },
+    () => now,
+  );
+  const account = { owner: "o-active", tier: "pro" as const, mode: "enforce" as const, revision: 1 };
+
+  // Seed hot traffic (two calls 100ms apart so window stays open)
+  const w0 = await batch.begin(account, "p:global", { requests: 1 }, 0);
+  await batch.finish(w0, { kind: "report", units: {} });
+  now += 100;
+  const w1 = await batch.begin(account, "p:global", { requests: 1 }, 0);
+  await batch.finish(w1, { kind: "report", units: {} });
+  expect(batch.hasOpen()).toBe(true);
+  const reportsBeforeSteady = reports;
+
+  // Simulate steady traffic arriving every 100ms with durable alarm checks at 300ms intervals
+  for (let i = 0; i < 10; i++) {
+    now += 100;
+    const w = await batch.begin(account, "p:global", { requests: 1 }, 0);
+    await batch.finish(w, { kind: "report", units: {} });
+    // Alarm check during active traffic must NOT flush the open window
+    const closed = await batch.flushIfDue();
+    expect(closed).toBe(false);
+    expect(batch.hasOpen()).toBe(true);
+  }
+  expect(reports).toBe(reportsBeforeSteady);
+  expect(admissions).toBe(2);
+
+  // Advance past idle window -> flushIfDue now closes and settles once
+  const dueAt = batch.nextFlushAt()!;
+  expect(dueAt).toBeGreaterThan(now);
+  now = dueAt;
+  const closedAfterIdle = await batch.flushIfDue();
+  expect(closedAfterIdle).toBe(true);
+  expect(batch.hasOpen()).toBe(false);
+  expect(reports).toBe(reportsBeforeSteady + 1);
+});
+
+test("LiveUsage native DO RPC (meterRpc & sliceRpc) preserves LiveError status/code, releases deadlines, and falls back to fetch", async () => {
+  const { account } = ledger("free", "enforce");
+  const makeUsageDo = (idName: string, envRef: { current?: Parameters<typeof meter>[0] }) => {
+    const store = new Map<string, unknown>();
+    const kv: SyncKvStorage = {
+      get: <T>(k: string) => structuredClone(store.get(k)) as T | undefined,
+      put: (k, v) => { store.set(k, structuredClone(v)); },
+      delete: (k) => store.delete(k),
+      list: <T>(opts?: SyncKvListOptions) => [...store]
+        .filter(([k]) => k.startsWith(opts?.prefix ?? "") && (!opts?.startAfter || k > opts.startAfter))
+        .sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)
+        .slice(0, opts?.limit)
+        .map(([k, v]) => [k, structuredClone(v)] as [string, T]),
+    };
+    const ctx = {
+      id: { toString: () => idName, equals: (other: unknown) => String(other) === idName },
+      blockConcurrencyWhile: (cb: () => Promise<unknown>) => cb(),
+      storage: {
+        kv,
+        transactionSync: <T>(fn: () => T) => fn(),
+        getAlarm: async () => null,
+        setAlarm: async () => {},
+      },
+    } as unknown as DurableObjectState;
+    return new LiveUsage(ctx, envRef.current!);
+  };
+
+  const envRef: { current?: Parameters<typeof meter>[0] } = {};
+  let meterRpcCalls = 0;
+  let sliceRpcCalls = 0;
+  let fetchCalls = 0;
+  const instances = new Map<string, LiveUsage>();
+  const getUsage = (name: string) => {
+    let inst = instances.get(name);
+    if (!inst) {
+      inst = makeUsageDo(name, envRef);
+      instances.set(name, inst);
+    }
+    return inst;
+  };
+
+  let exposeRpc = true;
+  envRef.current = {
+    ANDROMEDUS_FREE_DAILY_CENTS: "100",
+    LIVE_USAGE: {
+      idFromName: (name: string) => name,
+      get: (id: unknown) => {
+        const inst = getUsage(String(id));
+        if (!exposeRpc) {
+          return {
+            fetch: (url: string, init?: RequestInit) => {
+              fetchCalls += 1;
+              return inst.fetch(new Request(url, init));
+            },
+          };
+        }
+        return {
+          fetch: (url: string, init?: RequestInit) => {
+            fetchCalls += 1;
+            return inst.fetch(new Request(url, init));
+          },
+          meterRpc: (input: Parameters<LiveUsage["meterRpc"]>[0]) => {
+            meterRpcCalls += 1;
+            return inst.meterRpc(input);
+          },
+          sliceRpc: (input: Parameters<LiveUsage["sliceRpc"]>[0]) => {
+            sliceRpcCalls += 1;
+            return inst.sliceRpc(input);
+          },
+        };
+      },
+    },
+  } as unknown as Parameters<typeof meter>[0];
+
+  // 1. Free account admission triggers meterRpc -> refill -> sliceRpc with 0 fetch() calls!
+  const res = await meter(envRef.current, account, { kind: "admit", units: { requests: 1 } }, "p1:global");
+  expect(res).toBeDefined();
+  expect(meterRpcCalls).toBe(1);
+  expect(sliceRpcCalls).toBe(1);
+  expect(fetchCalls).toBe(0);
+
+  // 2. LiveError status & code survive DO RPC serialization (storage_quota_exceeded -> 429)
+  try {
+    await meter(envRef.current, account, { kind: "reserve", bytes: 1024 ** 4, id: "huge" }, "p1:global");
+    expect.unreachable("should throw storage_quota_exceeded");
+  } catch (err) {
+    expect((err as { code?: string; status?: number }).code).toBe("storage_quota_exceeded");
+    expect((err as { code?: string; status?: number }).status).toBe(429);
+  }
+
+  // 3. Deadline timer is released cleanly on meterRpc success, error envelope, and transport rejection
+  const schedule = globalThis.setTimeout;
+  const cancel = globalThis.clearTimeout;
+  const outstanding = new Set<unknown>();
+  try {
+    globalThis.setTimeout = ((cb: () => void, ms: number) => {
+      const t = schedule(cb, ms);
+      if (ms === 5000) outstanding.add(t);
+      return t;
+    }) as typeof setTimeout;
+    globalThis.clearTimeout = ((t: ReturnType<typeof setTimeout>) => {
+      outstanding.delete(t);
+      cancel(t);
+    }) as typeof clearTimeout;
+
+    for (const mode of ["ok", "err", "throw"] as const) {
+      const rpcEnv = {
+        LIVE_USAGE: {
+          idFromName: () => "x",
+          get: () => ({
+            meterRpc: async () => {
+              expect(outstanding.size).toBe(1);
+              if (mode === "throw") throw new Error("rpc transport failed");
+              if (mode === "err") return { ok: false, status: 429, code: "limit_exceeded", message: "Quota hit" };
+              return { ok: true, value: { ok: true } };
+            },
+          }),
+        },
+      } as unknown as Parameters<typeof meter>[0];
+      const p = meter(rpcEnv, account, { kind: "summary" });
+      if (mode === "ok") await p;
+      else await expect(p).rejects.toThrow();
+      expect(outstanding.size).toBe(0);
+    }
+  } finally {
+    globalThis.setTimeout = schedule;
+    globalThis.clearTimeout = cancel;
+  }
+
+  // 4. Fallback to .fetch() works seamlessly when meterRpc / sliceRpc are absent
+  exposeRpc = false;
+  const fallbackSummary = await meter(envRef.current, account, { kind: "summary" }, "p1:global");
+  expect(fallbackSummary).toBeDefined();
+  expect(fetchCalls).toBe(1);
+});

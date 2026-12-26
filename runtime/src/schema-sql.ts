@@ -1246,12 +1246,55 @@ export function diffAndCompileSqliteSchema(
 }
 
 // ---------------------------------------------------------------------------
-// Vector Similarity & Full-Text Fallback Scoring
+// Vector Similarity, Binary Vector BLOB Helpers & Full-Text Fallback Scoring
 // ---------------------------------------------------------------------------
 
+/**
+ * Returns a zero-copy `Float32Array` view over a SQLite vector BLOB (`Uint8Array`
+ * from bun:sqlite or `ArrayBuffer` from Cloudflare DO SQLite). Copies into an
+ * aligned buffer only when `byteOffset % 4 !== 0`.
+ */
+export function blobToFloat32Array(raw: unknown): Float32Array | null {
+  let bytes: Uint8Array;
+  if (raw instanceof Uint8Array) {
+    bytes = raw;
+  } else if (raw instanceof ArrayBuffer) {
+    bytes = new Uint8Array(raw);
+  } else if (ArrayBuffer.isView(raw)) {
+    bytes = new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength);
+  } else {
+    return null;
+  }
+  if (bytes.byteLength === 0 || (bytes.byteLength & 3) !== 0) {
+    return null;
+  }
+  if ((bytes.byteOffset & 3) === 0) {
+    return new Float32Array(bytes.buffer, bytes.byteOffset, bytes.byteLength >>> 2);
+  }
+  const aligned = new Uint8Array(bytes.byteLength);
+  aligned.set(bytes);
+  return new Float32Array(aligned.buffer);
+}
+
+/**
+ * Decodes a binary Float32 vector BLOB (`Uint8Array` or `ArrayBuffer`) into a
+ * plain JavaScript `number[]`, returning `null` if malformed or containing non-finite floats.
+ */
+export function decodeVectorBlob(raw: Uint8Array | ArrayBuffer): number[] | null {
+  const floats = blobToFloat32Array(raw);
+  if (!floats) return null;
+  const out = new Array<number>(floats.length);
+  for (let i = 0; i < floats.length; i++) {
+    const v = floats[i]!;
+    if (!Number.isFinite(v)) return null;
+    out[i] = v;
+  }
+  return out;
+}
+
 export function computeVectorSimilarity(
-  a: readonly number[],
-  b: readonly number[],
+  a: ArrayLike<number>,
+  b: ArrayLike<number>,
   metric: VectorMetric = "cosine",
 ): number {
   if (a.length !== b.length) {

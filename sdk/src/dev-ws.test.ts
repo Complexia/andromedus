@@ -9,6 +9,9 @@ import {
 } from "./dev-ws.js";
 import { WS_SUBPROTOCOL_V1 } from "./types.js";
 
+// RFC 6455 section 1.3 example handshake.
+const exampleNonce = "dGhlIHNhbXBsZSBub25jZQ==";
+
 function encodeMaskedClientFrame(opcode: number, payload: Buffer, fin = true, mask = Buffer.from([0x37, 0xfa, 0x21, 0x3d])): Buffer {
   const len = payload.byteLength;
   let headerLen = 2;
@@ -102,7 +105,7 @@ async function startEchoServer(maxFrameBytes?: number) {
 
 describe("dev-ws RFC 6455 WebSocket server", () => {
   test("computes RFC 6455 §1.3 test vector Sec-WebSocket-Accept", () => {
-    expect(computeWebSocketAccept("dGhlIHNhbXBsZSBub25jZQ==")).toBe("s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
+    expect(computeWebSocketAccept(exampleNonce)).toBe("s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
   });
 
   test("handles handshake, subprotocol echo, masked text, fragmentation, ping/pong, and close", async () => {
@@ -124,7 +127,7 @@ describe("dev-ws RFC 6455 WebSocket server", () => {
         rawChunks = Buffer.concat([rawChunks, chunk]);
       });
 
-      const key = "dGhlIHNhbXBsZSBub25jZQ==";
+      const key = exampleNonce;
       socket.write(
         [
           "GET /ws HTTP/1.1",
@@ -197,7 +200,7 @@ describe("dev-ws RFC 6455 WebSocket server", () => {
         s1Buf = Buffer.concat([s1Buf, c]);
       });
       s1.write(
-        "GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+        "GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: " + exampleNonce + "\r\nSec-WebSocket-Version: 13\r\n\r\n",
       );
       await new Promise((r) => setTimeout(r, 40));
       // Send unmasked server-style frame from client
@@ -209,7 +212,7 @@ describe("dev-ws RFC 6455 WebSocket server", () => {
       // 2. Oversized frame (>64 bytes) -> 1009
       const s2 = netConnect({ host: "127.0.0.1", port: srv.port });
       s2.write(
-        "GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+        "GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: " + exampleNonce + "\r\nSec-WebSocket-Version: 13\r\n\r\n",
       );
       await new Promise((r) => setTimeout(r, 40));
       s2.write(encodeMaskedClientFrame(0x1, Buffer.alloc(100, 0x61), true));
@@ -274,7 +277,7 @@ describe("dev-ws RFC 6455 WebSocket server", () => {
           `Host: 127.0.0.1:${srv.port}`,
           "Upgrade: websocket",
           "Connection: Upgrade",
-          "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==",
+          "Sec-WebSocket-Key: " + exampleNonce,
           "Sec-WebSocket-Version: 13",
           "",
           "",

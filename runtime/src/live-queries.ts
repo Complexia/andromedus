@@ -1,6 +1,7 @@
+import { serializeCachePrincipal } from "./auth";
 import { matchesReadDependency, type ReadDependency, type RowChange } from "./reactivity";
 import type { LiveSocketHandle } from "./hub-core";
-import type { SchemaColumnSpec, SchemaSnapshot, SchemaTableSpec } from "./schema-sql";
+import { decodeVectorBlob, type SchemaColumnSpec, type SchemaSnapshot, type SchemaTableSpec } from "./schema-sql";
 import type { LiveUser, QueryDeltaOp } from "./types";
 
 export interface SocketQuerySubRecord {
@@ -45,6 +46,7 @@ export interface LiveQueryGroup {
   path: string;
   args: Record<string, unknown>;
   user: LiveUser | null;
+  principalIndependent?: boolean;
   dependencies: ReadDependency[];
   deltaSpec?: LiveQueryDeltaSpec;
   indexedKeys: string[];
@@ -150,7 +152,11 @@ function decodeRawSqliteRow(
         return { ok: false };
       }
     } else if (col.sqlType === "JSON") {
-      if (typeof raw === "string") {
+      if (raw instanceof Uint8Array || raw instanceof ArrayBuffer) {
+        const decoded = decodeVectorBlob(raw);
+        if (!decoded) return { ok: false };
+        out[col.name] = decoded;
+      } else if (typeof raw === "string") {
         try {
           out[col.name] = JSON.parse(raw);
         } catch {
@@ -192,6 +198,8 @@ function normalizeChangeRow(
     }
     if (val === null || val === undefined) continue;
     if (col.sqlType === "BOOLEAN" && typeof val === "number") {
+      needsDecode = true;
+    } else if (col.sqlType === "JSON" && (val instanceof Uint8Array || val instanceof ArrayBuffer)) {
       needsDecode = true;
     } else if (col.sqlType === "JSON" && typeof val === "string") {
       if (isStrictStructuredJsonColumn(col)) {
@@ -460,8 +468,14 @@ export class LiveQueryRegistry {
     this.hydrated = false;
   }
 
-  static groupKey(release: string, path: string, serializedArgs: string, user: LiveUser | null): string {
-    return `${release}\0${path}\0${serializedArgs}\0${user ? JSON.stringify(user) : ""}`;
+  static groupKey(
+    release: string,
+    path: string,
+    serializedArgs: string,
+    user: LiveUser | null,
+    principalIndependent = false,
+  ): string {
+    return `${release}\0${path}\0${serializedArgs}\0${principalIndependent ? "*" : serializeCachePrincipal(user)}`;
   }
 
   private indexGroup(group: LiveQueryGroup): void {
@@ -529,13 +543,21 @@ export class LiveQueryRegistry {
     args: Record<string, unknown>;
     serializedArgs: string;
     user: LiveUser | null;
+    principalIndependent?: boolean;
     dependencies: ReadDependency[];
     deltaSpec?: LiveQueryDeltaSpec;
   }): LiveQueryGroup {
     // Replace any existing subscription with the same (connId, subId)
     this.unsubscribe(params.connId, params.subId);
 
-    const key = LiveQueryRegistry.groupKey(params.release, params.path, params.serializedArgs, params.user);
+    const principalIndependent = params.principalIndependent === true;
+    const key = LiveQueryRegistry.groupKey(
+      params.release,
+      params.path,
+      params.serializedArgs,
+      params.user,
+      principalIndependent,
+    );
     let group = this.groups.get(key);
     if (!group) {
       group = {
@@ -543,7 +565,8 @@ export class LiveQueryRegistry {
         release: params.release,
         path: params.path,
         args: params.args,
-        user: params.user,
+        user: principalIndependent ? null : params.user,
+        ...(principalIndependent ? { principalIndependent: true } : {}),
         dependencies: params.dependencies,
         ...(params.deltaSpec !== undefined ? { deltaSpec: params.deltaSpec } : {}),
         indexedKeys: [],

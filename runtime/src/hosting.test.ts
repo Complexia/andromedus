@@ -393,12 +393,13 @@ describe("shareable static hosting", () => {
 
 describe("durable hosting budgets", () => {
   test("shell, frame, release and HEAD share one daily budget while reports and deletion remain available", async () => {
-    const { records, stage, open, frame, call } = await fixture();
+    const { writer, records, stage, open, frame, call } = await fixture();
     const active = await stage("home");
     await active.upload();
     await active.publish();
     const day = Math.floor(Date.now() / 86_400_000);
     records.set("readUsage", { day, count: 24_998, bytes: 0 });
+    writer.resetReadUsageCache();
     expect((await open("/", { method: "HEAD" })).status).toBe(200);
     expect(records.get("readUsage")).toEqual({ day, count: 24_999, bytes: 0 });
     expect(await (await frame()).text()).toBe("home");
@@ -409,17 +410,20 @@ describe("durable hosting budgets", () => {
     }
     expect((await open("/__andromedus/report")).status).toBe(303);
     records.set("readUsage", { day, count: 1, bytes: 512 * 1024 ** 2 - 3 });
+    writer.resetReadUsageCache();
     expect((await frame()).status).toBe(429);
     records.set("readUsage", { day: day - 1, count: 25_000, bytes: 512 * 1024 ** 2 });
+    writer.resetReadUsageCache();
     expect((await frame()).status).toBe(200);
     expect(records.get("readUsage")).toEqual({ day, count: 1, bytes: 4 });
     records.set("readUsage", { day, count: -1, bytes: 0 });
+    writer.resetReadUsageCache();
     expect((await frame()).status).toBe(503);
     expect((await call("delete", {})).status).toBe(200);
   });
 
   test("claiming a free account raises the ceilings but retains counters and limits", async () => {
-    const { env, project, records, stage, open, frame, call } = await fixture();
+    const { env, writer, project, records, stage, open, frame, call } = await fixture();
     const active = await stage("home");
     await active.upload();
     await active.publish();
@@ -427,9 +431,11 @@ describe("durable hosting budgets", () => {
     invalidateProjectConfig(project.slug);
     const day = Math.floor(Date.now() / 86_400_000);
     records.set("readUsage", { day, count: 99_999, bytes: 0 });
+    writer.resetReadUsageCache();
     expect((await open()).status).toBe(200);
     expect((await frame()).status).toBe(429);
     records.set("readUsage", { day, count: 1, bytes: 2_048 * 1024 ** 2 });
+    writer.resetReadUsageCache();
     expect((await open()).status).toBe(429);
     records.set("usage", { start: Date.now(), operations: 48_000, bytes: 0 });
     expect((await call("reserve", {}, undefined, false)).status).toBe(429);
@@ -608,7 +614,7 @@ describe("durable hosting budgets", () => {
   });
 
   test("payg tier receives paid daily read and upload ceilings distinct from free", async () => {
-    const { env, project, records, stage, open, frame, call } = await fixture();
+    const { env, writer, project, records, stage, open, frame, call } = await fixture();
     const active = await stage("home");
     await active.upload();
     await active.publish();
@@ -617,8 +623,10 @@ describe("durable hosting budgets", () => {
     const day = Math.floor(Date.now() / 86_400_000);
     // Free caps at 100_000 requests and 2_048 MiB; PAYG allows 500_000 requests and 25_600 MiB.
     records.set("readUsage", { day, count: 100_000, bytes: 2_048 * 1024 ** 2 });
+    writer.resetReadUsageCache();
     expect((await open()).status).toBe(200);
     records.set("readUsage", { day, count: 499_999, bytes: 0 });
+    writer.resetReadUsageCache();
     expect((await open()).status).toBe(200);
     expect((await frame()).status).toBe(429);
     // Free upload ops cap at 48_000 (factor 4); PAYG allows 192_000 (factor 16).
@@ -757,5 +765,154 @@ describe("durable hosting budgets", () => {
     expect(ledgerFiles()).toBe(activeBytes.length);
     expect([...map.keys()].some((k) => k.endsWith(extraHash))).toBe(false);
     expect([...map.keys()].some((k) => k.endsWith(activeHash))).toBe(true);
+  });
+
+  test("buffered readUsage avoids per-hit storage writes, flushes on threshold/flush/alarm with zero R2 calls, and supports RPC + fetch fallback", async () => {
+    const id = crypto.randomUUID();
+    const slug = "buffered-reads-" + id;
+    const server = crypto.randomUUID();
+    const futureExpiry = new Date(Date.now() + 3_600_000).toISOString();
+    const project = {
+      id,
+      slug,
+      isAnonymous: true,
+      expiresAt: futureExpiry,
+      status: "active",
+      allowedOrigins: [],
+      apiKeys: [{ id: "server", role: "server", keyHash: await sha256Hex(server) }],
+    };
+
+    const r2Map = new Map<string, Uint8Array>();
+    const records = new Map<string, unknown>();
+    const reviewed = new Map<string, R2PutOptions["customMetadata"]>();
+    let readUsagePuts = 0;
+    let r2Ops = 0;
+
+    const ctx = {
+      blockConcurrencyWhile: (cb: () => Promise<unknown>) => cb(),
+      storage: {
+        get: (key: string) => records.get(key),
+        put: (key: string, value: unknown) => {
+          if (key === "readUsage") readUsagePuts += 1;
+          records.set(key, value);
+        },
+        delete: (key: string) => records.delete(key),
+        getAlarm: () => (records.get("alarm") as number | undefined) ?? null,
+        setAlarm: (at: number) => records.set("alarm", at),
+        deleteAlarm: () => records.delete("alarm"),
+      },
+    } as unknown as DurableObjectState;
+
+    let useRpc = true;
+    let rpcCalls = 0;
+    let fetchChargeCalls = 0;
+
+    const env = {
+      DURANGO_LIVE_STATIC_PROJECTS_JSON: JSON.stringify([project]),
+      DURANGO_LIVE_CONTROL_SECRET: crypto.randomUUID(),
+      LIVE_HOSTING: {
+        idFromName: (name: string) => name,
+        get: () =>
+          useRpc
+            ? {
+                fetch: (req: Request) => writer.fetch(req),
+                chargeReadRpc: (owner: Parameters<LiveHosting["chargeReadRpc"]>[0], bytes: number) => {
+                  rpcCalls += 1;
+                  return writer.chargeReadRpc(owner, bytes);
+                },
+              }
+            : {
+                fetch: (req: Request) => {
+                  if (new URL(req.url).pathname === "/charge") fetchChargeCalls += 1;
+                  return writer.fetch(req);
+                },
+              },
+      },
+      STORAGE_BUCKET: {
+        put(key: string, value: string | Uint8Array, options?: R2PutOptions) {
+          r2Ops += 1;
+          if (options?.customMetadata) reviewed.set(key, options.customMetadata);
+          r2Map.set(key, typeof value === "string" ? new TextEncoder().encode(value) : value);
+        },
+        get(key: string) {
+          r2Ops += 1;
+          const bytes = r2Map.get(key);
+          return bytes ? { body: bytes, json: () => JSON.parse(new TextDecoder().decode(bytes)) } : null;
+        },
+        list({ prefix }: { prefix: string }) {
+          r2Ops += 1;
+          return {
+            objects: [...r2Map]
+              .filter(([key]) => key.startsWith(prefix))
+              .map(([key, data]) => ({ key, size: data.length, customMetadata: reviewed.get(key) ?? {} })),
+          };
+        },
+        delete(keys: string | string[]) {
+          r2Ops += 1;
+          for (const key of [keys].flat()) r2Map.delete(key);
+        },
+      },
+    } as unknown as LiveEnv;
+
+    const writer = new LiveHosting(ctx, env);
+    const call = (action: string, data?: unknown) =>
+      handleWorkerFetch(
+        new Request("https://edge.invalid/v1/projects/" + slug + "/hosting/" + action, {
+          method: data instanceof Uint8Array ? "PUT" : data === undefined ? "GET" : "POST",
+          body: data instanceof Uint8Array ? data : JSON.stringify(data),
+          headers: { Authorization: "Bearer " + server, "x-andromedus-preview": id },
+        }),
+        env,
+      );
+    const html = new TextEncoder().encode("<h1>buffered</h1>");
+    const hash = await sha256Hex("<h1>buffered</h1>");
+    const prep = await (await call("prepare", { files: [{ path: "index.html", sha256: hash, size: html.length }] })).json() as {
+      url: string;
+      uploadId: string;
+    };
+    expect((await call("upload/" + prep.uploadId + "/" + hash, html)).status).toBe(200);
+    expect((await call("publish", { uploadId: prep.uploadId })).status).toBe(200);
+
+    const guest = prep.url.replace("://amd-", "://amdp-");
+    const hit = () => serveHosted(new Request(guest + "/", { headers: { "sec-fetch-dest": "iframe", accept: "text/html" } }), env);
+
+    // Hit 1 (count === 1): persists immediately via chargeReadRpc
+    expect((await hit()).status).toBe(200);
+    expect(rpcCalls).toBe(1);
+    expect(fetchChargeCalls).toBe(0);
+    expect(readUsagePuts).toBe(1);
+    expect((records.get("readUsage") as { count: number }).count).toBe(1);
+
+    // Hits 2..64 (63 reads): buffered in memory -> ZERO additional storage puts!
+    for (let i = 0; i < 63; i++) {
+      expect((await hit()).status).toBe(200);
+    }
+    expect(readUsagePuts).toBe(1);
+    expect((records.get("readUsage") as { count: number }).count).toBe(1);
+    expect(records.get("readFlushAlarm")).toBe(true);
+
+    // Hit 65 (dirtyReads reaches 64): flushes immediately to storage!
+    expect((await hit()).status).toBe(200);
+    expect(readUsagePuts).toBe(2);
+    expect((records.get("readUsage") as { count: number }).count).toBe(65);
+    expect(records.get("readFlushAlarm")).toBeUndefined();
+
+    // Hits 66..68 via .fetch() fallback (when chargeReadRpc is absent)
+    useRpc = false;
+    for (let i = 0; i < 3; i++) {
+      expect((await hit()).status).toBe(200);
+    }
+    expect(fetchChargeCalls).toBe(3);
+    expect(readUsagePuts).toBe(2);
+    expect(records.get("readFlushAlarm")).toBe(true);
+
+    // Read-flush alarm wake flushes readUsage, re-arms future business alarm, and makes ZERO R2 calls!
+    const r2BeforeAlarm = r2Ops;
+    await writer.alarm();
+    expect(r2Ops).toBe(r2BeforeAlarm);
+    expect(readUsagePuts).toBe(3);
+    expect((records.get("readUsage") as { count: number }).count).toBe(68);
+    expect(records.get("readFlushAlarm")).toBeUndefined();
+    expect(records.get("alarm")).toBe(Date.parse(futureExpiry));
   });
 });

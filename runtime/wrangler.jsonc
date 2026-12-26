@@ -1,12 +1,14 @@
 {
   "$schema": "node_modules/wrangler/config-schema.json",
-  "name": "durango-live",
+  "name": "andromedus-edge",
   "main": "src/index.ts",
   "compatibility_date": "2026-08-01",
+  "compatibility_flags": ["global_fetch_strictly_public"],
   "workers_dev": true,
   "worker_loaders": [{ "binding": "FUNCTION_LOADER" }],
   "durable_objects": {
     "bindings": [
+      { "name": "LIVE_SCOPED_HUB", "class_name": "ScopedRealtimeHub" },
       { "name": "LIVE_USAGE", "class_name": "LiveUsage" },
       {
         "name": "LIVE_HUB",
@@ -21,7 +23,7 @@
   "r2_buckets": [
     {
       "binding": "STORAGE_BUCKET",
-      "bucket_name": "andromedus-storage"
+      "bucket_name": "andromedus-files"
     }
   ],
   "migrations": [
@@ -33,13 +35,12 @@
       "tag": "v2",
       "new_sqlite_classes": ["LiveHosting"]
     },
-    { "tag": "v3", "new_sqlite_classes": ["LiveUsage"] }
+    { "tag": "v3", "new_sqlite_classes": ["LiveUsage"] },
+    { "tag": "v4", "new_sqlite_classes": ["ScopedRealtimeHub"] }
   ],
   "vars": {
-    "LIVE_DOMAIN": "api.andromedus.dev",
-    "LIVE_DISABLE_ANONYMOUS_PREVIEWS": "false",
-    "LIVE_DISABLE_HOSTED_FUNCTIONS": "false",
-    "DURANGO_CONTROL_PLANE_URL": "https://durango.sh"
+    "LIVE_DISABLE_ANONYMOUS_PREVIEWS": "true",
+    "LIVE_DISABLE_HOSTED_FUNCTIONS": "true"
   },
   "observability": {
     "enabled": true

@@ -1,6 +1,6 @@
 {
   "name": "andromedus",
-  "version": "0.9.1",
+  "version": "0.10.5",
   "description": "Universal, zero-lock-in realtime edge SDK and CLI for Andromedus (powered by Durango): pub/sub, presence, hot SQLite state, queues, and durable workflows.",
   "homepage": "https://andromedus.dev",
   "repository": {
@@ -19,6 +19,7 @@
   },
   "files": [
     "dist",
+    "examples/scoped-postgres.mjs",
     "MCP.md",
     "HOSTED.md",
     "README.md",
@@ -77,6 +78,11 @@
       "import": "./dist/reactivity.js",
       "default": "./dist/reactivity.js"
     },
+    "./realtime": {
+      "types": "./dist/realtime.d.ts",
+      "import": "./dist/realtime.js",
+      "default": "./dist/realtime.js"
+    },
     "./postgres": {
       "types": "./dist/postgres.d.ts",
       "import": "./dist/postgres.js",
@@ -131,7 +137,7 @@
     "react-dom": "^19.0.0",
     "typescript": "^5.9.3"
   },
-  "dependencies": {
+  "optionalDependencies": {
     "esbuild": "0.28.2"
   }
 }

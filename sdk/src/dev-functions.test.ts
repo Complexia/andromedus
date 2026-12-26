@@ -616,6 +616,8 @@ export const hello = query({
       // Allow OS file watcher (e.g. macOS FSEvents) a brief moment to attach before editing
       await new Promise((resolve) => setTimeout(resolve, 120));
 
+      // Ignore any initial notifications from staging the project on disk.
+      reloads.length = 0;
       // Edit greeter.ts -> triggers hot-reload + __fn:reload broadcast
       writeFileSync(
         join(functionsDir, "greeter.ts"),
@@ -629,7 +631,7 @@ export const hello = query({
 `,
       );
 
-      await waitFor(() => reloads.length >= 1, 4_000);
+      await waitFor(() => reloads.some(info => info.changedFiles.includes("greeter.ts")), 4_000);
       const r2 = await runtime.runQuery<string>("greeter:hello", { name: "World" });
       expect(r2.value).toBe("v2:World!");
       expect(mock.published.some((p) => p.topic === "__fn:reload" && p.event === "functions.reloaded")).toBe(true);

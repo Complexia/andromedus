@@ -1,4 +1,4 @@
-import { LiveError, type LiveEnv, type LiveTier } from "./types";
+import { LiveError, type LiveEnv, type LiveErrorCode, type LiveTier } from "./types";
 // Account capacity is independent of legacy per-project limits.
 const capacity = {
   free: [100, 0.5], payg: [500, 10], pro: [10_000, 100], scale: [50_000, 1024],
@@ -233,6 +233,10 @@ class NeedsSlice extends Error {
 type Slice = { day: number; amount: number };
 type Allocation = Slice & { sequence: number };
 type SliceRequest = { holder: string; sequence: number; day: number };
+export type SliceRequestInput = SliceRequest & { minimum: number };
+export type UsageRpcEnvelope<T = unknown> =
+  | { ok: true; value: T }
+  | { ok: false; status: number; code: LiveErrorCode; message: string };
 const UNSETTLED_RETENTION_MS = 7 * day;
 const RELEASE_RETENTION_DAYS = 7;
 const LATE_RETENTION_MS = 7 * day;
@@ -766,11 +770,31 @@ export class LiveUsage {
     const sequence = previous?.day === today ? previous.sequence + 1 : 1;
     const request: SliceRequest = { holder: this.ctx.id.toString(), day: today, sequence };
     this.allocating = (async () => {
-      const response = await ns.get(ns.idFromName("platform:free")).fetch("https://usage.internal/slice", {
-        method: "POST", body: JSON.stringify({ minimum, ...request }), signal: AbortSignal.timeout(3000),
-      });
-      if (!response.ok) throw new LiveError("limit_exceeded", "Daily Free capacity reached.", response.status);
-      const slice = await response.json<Slice>();
+      const stub = ns.get(ns.idFromName("platform:free")) as DurableObjectStub & {
+        sliceRpc?: (input: SliceRequestInput) => Promise<UsageRpcEnvelope<Slice>>;
+      };
+      let slice: Slice;
+      if (typeof stub.sliceRpc === "function") {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          const timeout = new Promise<never>((_, reject) => {
+            timer = setTimeout(() => reject(new LiveError("unavailable", "Daily Free capacity unavailable.", 503)), 3000);
+          });
+          const envelope = await Promise.race([stub.sliceRpc({ minimum, ...request }), timeout]);
+          if (!envelope.ok) {
+            throw new LiveError("limit_exceeded", "Daily Free capacity reached.", envelope.status);
+          }
+          slice = envelope.value;
+        } finally {
+          clearTimeout(timer);
+        }
+      } else {
+        const response = await stub.fetch("https://usage.internal/slice", {
+          method: "POST", body: JSON.stringify({ minimum, ...request }), signal: AbortSignal.timeout(3000),
+        });
+        if (!response.ok) throw new LiveError("limit_exceeded", "Daily Free capacity reached.", response.status);
+        slice = await response.json<Slice>();
+      }
       if (slice.day === today) kv.put("allocation", { ...slice, sequence,
         amount: slice.amount + (previous?.day === today ? previous.amount : 0) });
     })();
@@ -858,44 +882,82 @@ export class LiveUsage {
     if (this.reviewAt) await this.wake(this.reviewAt);
   }
 
+  private sliceCore(allocation: SliceRequestInput): Slice {
+    const { storage } = this.ctx;
+    const ns = this.env.LIVE_USAGE;
+    const configured = this.env.ANDROMEDUS_FREE_DAILY_CENTS;
+    const daily = configured === undefined ? undefined : Number(configured);
+    if (!ns || !this.ctx.id.equals(ns.idFromName("platform:free")) || !Number.isSafeInteger(daily) || !daily) {
+      throw new LiveError("unavailable", "Free capacity unavailable.", 503);
+    }
+    return storage.transactionSync(() =>
+      allocateSlice(storage.kv, daily, allocation.minimum, Date.now(), allocation));
+  }
+
+  private async meterCore(input: MeterRequest): Promise<unknown> {
+    const { storage } = this.ctx;
+    let scheduled = false;
+    const enqueue = (job: Job) => {
+      storage.kv.put("job:" + job.id, job);
+      scheduled = true;
+    };
+    const ns = this.env.LIVE_USAGE;
+    const configured = this.env.ANDROMEDUS_FREE_DAILY_CENTS;
+    const daily = configured === undefined ? undefined : Number(configured);
+    const apply = () => storage.transactionSync(() => accountOperation(storage.kv, input, Date.now(),
+      this.env.DURANGO_CONTROL_PLANE_URL && this.env.DURANGO_LIVE_CONTROL_SECRET ? enqueue : undefined,
+      { daily, idle: this.env.ANDROMEDUS_IDLE_PAUSE === "1" }));
+    let value;
+    for (let tries = 0; ; tries++) {
+      try { value = apply(); break; }
+      catch (error) {
+        if (!(error instanceof NeedsSlice) || !ns) throw error;
+        if (tries >= 3) throw new LiveError("unavailable", "Retry capacity check.", 503);
+        await this.refill(ns, error.amount);
+      }
+    }
+    if (this.env.ANDROMEDUS_IDLE_PAUSE === "1") {
+      const reviewAt = storage.kv.get<State>("live")?.reviewAt;
+      if (reviewAt && reviewAt !== this.reviewAt && !scheduled) await this.wake(reviewAt);
+      this.reviewAt = reviewAt;
+    }
+    if (scheduled || storage.kv.get("live:prune") || storage.kv.get("preview:prune")) await this.wake(Date.now() + 1000);
+    return value;
+  }
+
+  /** Native DO RPC entrypoint for account metering (preserves LiveError status & code). */
+  async meterRpc(input: MeterRequest): Promise<UsageRpcEnvelope> {
+    try {
+      const value = await this.meterCore(input);
+      return { ok: true, value };
+    } catch (err) {
+      if (err instanceof LiveError) {
+        return { ok: false, status: err.status, code: err.code, message: err.message };
+      }
+      throw err;
+    }
+  }
+
+  /** Native DO RPC entrypoint for Free daily slice allocation. */
+  async sliceRpc(input: SliceRequestInput): Promise<UsageRpcEnvelope<Slice>> {
+    try {
+      const value = this.sliceCore(input);
+      return { ok: true, value };
+    } catch (err) {
+      if (err instanceof LiveError) {
+        return { ok: false, status: err.status, code: err.code, message: err.message };
+      }
+      throw err;
+    }
+  }
+
   async fetch(request: Request) {
     const input = await request.json<MeterRequest>();
     try {
-      const { storage } = this.ctx;
-      let scheduled = false;
-      const enqueue = (job: Job) => {
-        storage.kv.put("job:" + job.id, job);
-        scheduled = true;
-      };
-      const ns = this.env.LIVE_USAGE;
-      const configured = this.env.ANDROMEDUS_FREE_DAILY_CENTS;
-      const daily = configured === undefined ? undefined : Number(configured);
       if (new URL(request.url).pathname === "/slice") {
-        if (!ns || !this.ctx.id.equals(ns.idFromName("platform:free")) || !Number.isSafeInteger(daily) || !daily)
-          throw new LiveError("unavailable", "Free capacity unavailable.", 503);
-        const allocation = input as unknown as SliceRequest & { minimum: number };
-        return Response.json(storage.transactionSync(() =>
-          allocateSlice(storage.kv, daily, allocation.minimum, Date.now(), allocation)));
+        return Response.json(this.sliceCore(input as unknown as SliceRequestInput));
       }
-      const apply = () => storage.transactionSync(() => accountOperation(storage.kv, input, Date.now(),
-        this.env.DURANGO_CONTROL_PLANE_URL && this.env.DURANGO_LIVE_CONTROL_SECRET ? enqueue : undefined,
-        { daily, idle: this.env.ANDROMEDUS_IDLE_PAUSE === "1" }));
-      let value;
-      for (let tries = 0; ; tries++) {
-        try { value = apply(); break; }
-        catch (error) {
-          if (!(error instanceof NeedsSlice) || !ns) throw error;
-          if (tries >= 3) throw new LiveError("unavailable", "Retry capacity check.", 503);
-          await this.refill(ns, error.amount);
-        }
-      }
-      if (this.env.ANDROMEDUS_IDLE_PAUSE === "1") {
-        const reviewAt = storage.kv.get<State>("live")?.reviewAt;
-        if (reviewAt && reviewAt !== this.reviewAt && !scheduled) await this.wake(reviewAt);
-        this.reviewAt = reviewAt;
-      }
-      if (scheduled || storage.kv.get("live:prune") || storage.kv.get("preview:prune")) await this.wake(Date.now() + 1000);
-      return Response.json(value);
+      return Response.json(await this.meterCore(input));
     } catch (err) {
       if (err instanceof LiveError) return Response.json({ error: err.code, message: err.message }, { status: err.status });
       throw err;
@@ -910,10 +972,27 @@ export async function meter(env: LiveEnv, account: UsageAccount | undefined, op:
   const controller = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    timer = setTimeout(() => controller.abort(), 5000);
     const ns = env.LIVE_USAGE;
     if (!ns) throw new Error("Missing usage binding");
-    const response = await ns.get(ns.idFromName("account:" + account.owner)).fetch("https://usage.internal/", {
+    const stub = ns.get(ns.idFromName("account:" + account.owner)) as DurableObjectStub & {
+      meterRpc?: (input: MeterRequest) => Promise<UsageRpcEnvelope<AdmissionResult & { message?: string; socketsPending?: boolean }>>;
+    };
+    if (typeof stub.meterRpc === "function") {
+      const timeout = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new LiveError("unavailable", "Account usage unavailable.", 503)), 5000);
+      });
+      const envelope = await Promise.race([stub.meterRpc({ account, op, source }), timeout]);
+      if (!envelope.ok) {
+        throw new LiveError(
+          envelope.code || (envelope.status === 429 ? "limit_exceeded" : "unavailable"),
+          envelope.message ?? "Usage unavailable.",
+          envelope.status,
+        );
+      }
+      return envelope.value;
+    }
+    timer = setTimeout(() => controller.abort(), 5000);
+    const response = await stub.fetch("https://usage.internal/", {
       method: "POST", body: JSON.stringify({ account, op, source }), signal: controller.signal,
     });
     const body = await response.json<AdmissionResult & { message?: string; socketsPending?: boolean }>();

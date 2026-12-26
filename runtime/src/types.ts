@@ -114,6 +114,7 @@ export interface LiveEnv {
   LIVE_GRANTS?: string;
   LIVE_PROVIDER_ACCOUNTS?: string;
   LIVE_HUB: DurableObjectNamespace;
+  LIVE_SCOPED_HUB?: DurableObjectNamespace;
   LIVE_HOSTING?: DurableObjectNamespace;
   STORAGE_BUCKET?: R2Bucket;
   DURANGO_CONTROL_PLANE_URL?: string;
@@ -121,6 +122,8 @@ export interface LiveEnv {
   DURANGO_CONTROL_PLANE_SECRET?: string;
   DURANGO_LIVE_STATIC_PROJECTS_JSON?: string;
   LIVE_DOMAIN?: string;
+  LIVE_CONSOLE_ORIGIN?: string;
+  LIVE_CONSOLE_ORIGINS?: string;
 }
 
 export type LiveErrorCode =
@@ -493,6 +496,7 @@ export const INTERNAL_CONTEXT_HEADER = "x-durango-live-context";
 export const INTERNAL_USER_HEADER = "x-durango-live-user";
 export const INTERNAL_SUBPROTOCOL_HEADER = "x-durango-live-subprotocol";
 export const INTERNAL_SECRET_AUTHED_HEADER = "x-durango-live-secret-authed";
+export const INTERNAL_CONSOLE_OBSERVER_HEADER = "x-durango-live-console-observer";
 export const INTERNAL_BASE_URL_HEADER = "x-durango-live-base-url";
 export const WS_SUBPROTOCOL_V1 = "durango-live.v1";
 export const WS_SUBPROTOCOL_PK_PREFIX = "durango-live.pk.";

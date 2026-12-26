@@ -83,3 +83,19 @@ test("pausing anonymous previews stops guest sign-in and refresh but still permi
   expect((await auth("sign-out")).status).toBe(200);
   expect(actions).toEqual(["sign-out"]);
 });
+
+test("first-party auth accepts application/json with charset parameter", async () => {
+  const id = crypto.randomUUID();
+  const slug = "charset-" + id;
+  const env = {
+    DURANGO_LIVE_STATIC_PROJECTS_JSON: JSON.stringify([{ id, slug, status: "active" }]),
+  } as LiveEnv;
+  const origin = "https://" + (await siteLabel(id)).replace("amd-", "amdp-") + ".durango.run";
+  const req = new Request(origin + "/__andromedus/auth/" + slug + "/session", {
+    method: "POST",
+    body: "{}",
+    headers: { origin, "content-type": "application/json; charset=utf-8" },
+  });
+  const res = await hostedAuth(req, env, async () => Response.json({ session: null }));
+  expect(res.status).toBe(200);
+});

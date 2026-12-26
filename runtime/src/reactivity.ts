@@ -721,6 +721,7 @@ export class EdgeReactivityRegistry {
   private readonly subscriptions = new Map<string, QueryReactivitySpec>();
   private readonly tableIndex = new Map<string, Set<string>>();
   private readonly now: () => number;
+  private earliestExpiry = Infinity;
 
   private totalChangesProcessed = 0;
   private totalDeltasPushed = 0;
@@ -853,6 +854,9 @@ export class EdgeReactivityRegistry {
 
     this.subscriptions.set(subscriptionId, spec);
     this.addToTableIndex(spec);
+    if (spec.expiresAt < this.earliestExpiry) {
+      this.earliestExpiry = spec.expiresAt;
+    }
     return spec;
   }
 
@@ -865,6 +869,9 @@ export class EdgeReactivityRegistry {
     }
     this.subscriptions.set(spec.subscriptionId, spec);
     this.addToTableIndex(spec);
+    if (spec.expiresAt < this.earliestExpiry) {
+      this.earliestExpiry = spec.expiresAt;
+    }
   }
 
   get(subscriptionId: string): QueryReactivitySpec | null {
@@ -900,14 +907,21 @@ export class EdgeReactivityRegistry {
   }
 
   pruneExpired(now = this.now()): string[] {
+    if (this.subscriptions.size === 0 || now < this.earliestExpiry) {
+      return [];
+    }
     const removed: string[] = [];
+    let nextEarliest = Infinity;
     for (const [id, spec] of this.subscriptions.entries()) {
       if (spec.expiresAt <= now) {
         this.subscriptions.delete(id);
         this.removeFromTableIndex(spec);
         removed.push(id);
+      } else if (spec.expiresAt < nextEarliest) {
+        nextEarliest = spec.expiresAt;
       }
     }
+    this.earliestExpiry = nextEarliest;
     return removed;
   }
 

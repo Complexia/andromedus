@@ -331,9 +331,9 @@ describe("postgres: SQL generators", () => {
 
   test("generatePostgresOutboxSql emits table, partial index, and trigger function", () => {
     const stmts = generatePostgresOutboxSql();
-    expect(stmts).toHaveLength(3);
+    expect(stmts).toHaveLength(4);
 
-    const [tableSql, indexSql, fnSql] = stmts;
+    const [tableSql, indexSql, fnSql, publishedIndexSql] = stmts;
     expect(tableSql).toContain('CREATE TABLE IF NOT EXISTS "public"."_andromedus_outbox"');
     expect(tableSql).toContain('"seq" BIGSERIAL PRIMARY KEY');
     expect(tableSql).toContain(`CHECK ("op" IN ('insert', 'update', 'delete'))`);
@@ -343,6 +343,8 @@ describe("postgres: SQL generators", () => {
 
     expect(indexSql).toContain('CREATE INDEX IF NOT EXISTS "idx__andromedus_outbox_unpublished"');
     expect(indexSql).toContain('ON "public"."_andromedus_outbox" ("seq") WHERE "published_at" IS NULL');
+    expect(publishedIndexSql).toContain('CREATE INDEX IF NOT EXISTS "idx__andromedus_outbox_published_at"');
+    expect(publishedIndexSql).toContain('ON "public"."_andromedus_outbox" ("published_at") WHERE "published_at" IS NOT NULL');
 
     expect(fnSql).toContain('CREATE OR REPLACE FUNCTION "public"."andromedus_capture_change"()');
     expect(fnSql).toContain("to_jsonb(NEW)");
@@ -400,15 +402,15 @@ describe("postgres: SQL generators", () => {
 
   test("generatePostgresFullSetupSql combines Postgres schema DDL, outbox SQL, and triggers", () => {
     const full = generatePostgresFullSetupSql(appSchema);
-    // 2 CREATE TABLE + 2 CREATE INDEX + 3 outbox stmts + 4 trigger stmts = 11
-    expect(full).toHaveLength(11);
+    // 2 CREATE TABLE + 2 CREATE INDEX + 4 outbox stmts + 4 trigger stmts = 12
+    expect(full).toHaveLength(12);
     expect(full[0]).toContain('CREATE TABLE IF NOT EXISTS "tasks"');
     expect(full[0]).toContain("BIGINT NOT NULL"); // Postgres dialect mapping
     expect(full.some((s) => s.includes('CREATE TABLE IF NOT EXISTS "public"."_andromedus_outbox"'))).toBe(true);
     expect(full.some((s) => s.includes('CREATE TRIGGER "andromedus_outbox_users"'))).toBe(true);
 
     const withoutDdl = generatePostgresFullSetupSql(appSchema, { includeSchemaDdl: false });
-    expect(withoutDdl).toHaveLength(7); // 3 outbox + 4 triggers
+    expect(withoutDdl).toHaveLength(8); // 4 outbox + 4 triggers
 
     const fromSnapshot = generatePostgresFullSetupSql(appSchema.toSnapshot());
     expect(fromSnapshot).toEqual(full);

@@ -58,6 +58,30 @@ export class UsageBatch {
     if (batch) await this.close(batch);
   }
 
+  /**
+   * Returns the next timestamp when the currently open window should close
+   * (either its idle timeout or its hard deadline), or `null` if no window is open.
+   */
+  nextFlushAt(): number | null {
+    const batch = this.current;
+    if (!batch || batch.closed) return null;
+    return Math.min(batch.deadline, batch.last + batch.idle);
+  }
+
+  /**
+   * Closes the currently open window only if its idle timeout or hard deadline
+   * has elapsed. Returns `true` when no open window remains, or `false` if the
+   * window is still actively receiving traffic and should remain open.
+   */
+  async flushIfDue(): Promise<boolean> {
+    const batch = this.current;
+    if (!batch || batch.closed) return true;
+    const dueAt = Math.min(batch.deadline, batch.last + batch.idle);
+    if (this.now() < dueAt) return false;
+    await this.close(batch);
+    return true;
+  }
+
   hasOpen(): boolean {
     return this.current !== undefined && !this.current.closed;
   }

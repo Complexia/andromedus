@@ -967,3 +967,161 @@ counts, failure summaries, request traces and preview comparisons. Use
 and forking. Builds execute project code locally and can publish data publicly.
 See the [tool reference](https://github.com/Complexia/andromedus/blob/main/sdk/MCP.md)
 for setup and arguments.
+
+## Topic-only Postgres notifications and revocable grants
+
+For apps that reread private data through their own API, use the same migration on
+an existing Postgres database or a managed Neon database. Use a direct connection
+for LISTEN. This mode stores topic names and delivery metadata only. Keep personal
+data out of topic names. Existing row capture and WAL processing remain separate.
+
+### Generate a scoped relay
+
+With the SDK and `pg` installed in your server app, run:
+
+```sh
+andromedus postgres scaffold --table notes --tenant-column team_id --prefix team --suffix notes
+```
+
+This creates a new `andromedus-relay/` directory without contacting Postgres.
+Use `--dir` for a different destination and `--schema` for a non-public schema.
+Review `migration.sql` and apply it once to your existing table. Provide
+`DIRECT_DATABASE_URL` (self-hosted or a direct Neon URL with TLS),
+`ANDROMEDUS_PROJECT` and `ANDROMEDUS_SECRET_KEY` to the relay process.
+Run `node andromedus-relay/relay.mjs` separately from your web server.
+The default endpoint is managed scoped realtime. For a dedicated Worker set
+`ANDROMEDUS_REALTIME_URL` to its origin. Keep server credentials out of the browser.
+
+Register a subscriber for `team:blue:notes` as described below. Commit an edit
+to a row with `team_id = 'blue'`. Expect an invalidation, then reread the row
+through your authorized API. Repeat with a rollback and expect no event.
+
+### Integrate an existing outbox
+
+For an existing `seq bigint` outbox with `owner_user_id text`, `suffixes text[]`,
+`topics text[]`, and epoch-millisecond `created_at` and nullable `published_at`,
+keep the existing triggers. Add a pending index on seq where published_at is
+null and an index on published_at for cleanup.
+
+```ts
+import { createInvalidationStore } from "andromedus/postgres";
+import { invalidateRealtimeTopics } from "andromedus/realtime";
+
+const store = createInvalidationStore({ schema: "app", table: "events", layout: "audience-ms" });
+// tx is a checked-out client between BEGIN and COMMIT. Keep lookup and ACK in this transaction.
+await store.flush(tx, {
+  resolveAudience: owner => lookupAuthorizedRoot(tx, owner),
+  invalidate: topics => invalidateRealtimeTopics(topics, { config }),
+});
+```
+
+Returning null discards owner hints. Throw on transient lookup failures. Explicit
+topics must already be authorized by the writer. Use the optional `normalize`
+callback for application-specific filtering. Supply your channel to the relay.
+Use `store.prune(pool)` periodically. Pending rows have no expiry unless you
+explicitly set `stalePendingMaxAgeMs`. Sample `store.backlog(pool)` outside the
+write path. Its default count caps at 1,000 and reports `truncated`.
+`relay.stats` exposes cumulative failed batches, unconfirmed row attempts,
+reconnects and total nonempty batch duration, plus the oldest acknowledged
+row age in the last published audience batch. These timings end at the relay,
+before client-side refetch. Exclude `lastError` when exporting metrics.
+
+### Manual setup
+
+```ts
+import { generateInvalidationSql, flushInvalidations, pruneInvalidations,
+  createRealtimeOutboxRelay } from "andromedus/postgres";
+import { Client } from "pg";
+
+// Apply this SQL once in a migration. Every writer needs access to the outbox and sequence.
+const migration = generateInvalidationSql({
+  table: "notes", tenantColumn: "team_id", prefix: "team", suffix: "notes",
+});
+
+const relay = createRealtimeOutboxRelay({
+  channel: "andromedus_invalidations", connectionString: directUrl,
+  createListenerClient: connectionString => new Client({connectionString, keepAlive:true}),
+  processBatch: async () => {
+    const db = await pool.connect();
+    try {
+      await db.query("BEGIN");
+      const result = await flushInvalidations(db, {
+        config: {url, projectSlug: project, serverKey: secretKey},
+      });
+      await db.query("COMMIT");
+      return result;
+    } catch (error) {
+      await db.query("ROLLBACK");
+      throw error;
+    } finally { db.release(); }
+  },
+  prune: () => pruneInvalidations(pool),
+});
+await relay.start(); // stop with await relay.stop() during shutdown
+```
+
+Use one rule per table. Identifiers are lowercase, with up to 53 characters for
+the table. Use trusted opaque tenant IDs of 1–120 letters, digits, dots, underscores
+or hyphens, with at most 128 characters in the complete topic including separators. Null and unsupported IDs emit no hint. Changing teams invalidates both
+teams. Delivery is at least once. Recheck permissions on every application read.
+Custom outboxes can use the same relay with their own claim and prune operations
+and call `deliverInvalidations` under row locks.
+
+For a dedicated scoped Worker, mint a short-lived JWT with a fresh random `jti`,
+expiry under 15 minutes and exact `topics` including the tenant root. While holding
+the authorization locks, call `live.grants.register({jti, expiry}, bindings)` with
+expiry in epoch milliseconds matching JWT exp. Release the token only after commit.
+Use `await grantBinding("team", id)` from `andromedus/realtime` for each binding
+(up to 100). Call `live.grants.revoke(bindings)` before committing a permission
+change under conflicting locks. Abort on failure. Never retry a registration
+outside its authorizing transaction. A rollback can require clients to reconnect.
+Use reconnect-overlap rotation and stop on close code 4001 until reauthorized.
+
+See [the standalone client](examples/scoped-postgres.mjs) for a complete example.
+The dedicated example uses a static project. For managed projects, use the
+scoped URL and the steps below.
+
+### Managed realtime with immediate revocation
+
+On a claimed project, set `url` to `https://api.andromedus.dev/scoped` on the
+server, Postgres relay and socket client. Pass the project slug separately.
+The regular URL continues to serve ordinary sockets, functions and storage.
+The two endpoints have separate subscriptions and replay history. Use a
+publishable key on the socket when your project has one.
+
+```ts
+import { createLiveServer } from "andromedus/server";
+import { grantBinding } from "andromedus/realtime";
+
+const url = "https://api.andromedus.dev/scoped";
+const live = createLiveServer({ url, project, secretKey });
+
+// In the server transaction, after locking and checking membership.
+const membership = await grantBinding("membership", membershipId);
+const issued = await live.tokens.create({
+  user: { id: userId }, topics: ["team:blue:notes"], expiresInSeconds: 300,
+});
+if (!("jti" in issued) || typeof issued.jti !== "string") throw Error("Expected a scoped token");
+await live.grants.register({ jti: issued.jti, expiry: issued.expiresAt }, [membership]);
+// Return issued.token only after committing.
+
+// In a later transaction, before committing a membership removal.
+await live.grants.revoke([membership]);
+```
+
+Use SDK 0.10.4 or later. Check authorization under conflicting database locks,
+abort on any failed grant operation and mint a fresh token for each retry.
+The hosted mint uses the project's HS256 signing key. With your own issuer,
+sign the usual project JWT with `andromedusScoped: true`, a fresh random
+`jti`, exact `topics`, and `exp` within 15 minutes. Register with expiry in
+milliseconds. Keep server keys out of clients. Scoped tokens cannot be used
+for ordinary requests. Reconnect with a new token on rotation and stop on
+4001 until reauthorized. In-band token changes and function calls are disabled.
+
+Use one tenant per socket. All topics must share a root like `team:blue`.
+The namespace starts with a letter and contains letters, digits, underscores
+or hyphens. The tenant ID may also contain dots. Publish to exact topics.
+The saved project shard count applies up to 64 and the plan limit, in both
+manual and automatic modes. Drain sockets and refresh data after a resize.
+Each hub has its own replay cursors. Grant writes fan out across the ring,
+so start with one shard and increase the count as load grows.

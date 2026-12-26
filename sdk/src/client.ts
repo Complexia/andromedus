@@ -4,7 +4,7 @@ import {
   type FunctionReference,
   type FunctionReturnType,
 } from "./functions.js";
-import type { QueryReactivitySpec } from "./reactivity.js";
+import { compareSqlValues, type QueryReactivitySpec } from "./reactivity.js";
 import {
   AndromedusError,
   WS_SUBPROTOCOL_AUTH_PREFIX,
@@ -21,6 +21,8 @@ import {
   type LivePresencePeer,
   type LiveRoutingOptions,
   type LiveServerError,
+  type LiveTokenRotationMode,
+  type ServerHelloMessage,
   type ServerLiveMessage,
   type WebSocketConstructor,
   type WebSocketLike,
@@ -46,7 +48,19 @@ export type StatusListener = (status: LiveConnectionStatus) => void;
 export type AuthListener = (state: LiveAuthState) => void;
 export type ErrorListener = (error: AndromedusError) => void;
 
-export type TokenProvider = () => string | null | Promise<string | null>;
+export type TokenProvider = (signal?: AbortSignal) => string | null | Promise<string | null>;
+
+export interface LiveCloseEvent {
+  code: number;
+  reason: string;
+  pending?: boolean;
+}
+
+export interface LiveReadyInfo {
+  reconnected: boolean;
+  seamless: boolean;
+  caughtUpViaSince: boolean;
+}
 
 export type ClientFetchLike = (
   input: string | URL | Request,
@@ -67,6 +81,8 @@ export interface AndromedusClientOptions {
   url: string;
   /** Project slug. When set and `url` does not already include `/v1/projects/`, connects to `/v1/projects/:slug/ws`. */
   project?: string;
+  /** Optional explicit WebSocket path override (e.g. `"/v1/internal/projects/:slug/ws"` or custom gateway path). */
+  wsPath?: string;
   /** Public publishable key (`and_pub_...`) for client connections. */
   publishableKey?: string;
   /** Explicit hub name (default `"global"`). */
@@ -77,8 +93,83 @@ export interface AndromedusClientOptions {
   token?: string | null;
   /** Async token fetcher used on connect, reconnect, and proactive before-expiry refresh. */
   getToken?: TokenProvider;
-  /** Milliseconds before token expiry to proactively refresh in-band (default `60_000`). */
-  tokenRefreshLeadMs?: number;
+  /**
+   * How token refresh / rotation is applied to an active WebSocket connection:
+   * - `"in-band"` (default): sends `{ type: "auth", token }` over the existing socket.
+   * - `"reconnect-overlap"`: opens a new pending socket with the fresh token, subscribes all
+   *   active topics (passing `since`), waits for `subscribed` ACKs, swaps seamlessly, and
+   *   closes the old socket without sending `{ type: "auth" }` in-band.
+   */
+  tokenRotation?: LiveTokenRotationMode;
+  /**
+   * Optional callback invoked when a WebSocket closes unexpectedly (including a pending
+   * reconnect-overlap socket with `pending: true`).
+   * Return `"stop"` to suppress automatic reconnects (e.g. on authoritative close codes like `4001`),
+   * or `"retry"` / `void` to continue normal reconnect behavior.
+   */
+  onClose?: (event: LiveCloseEvent) => "retry" | "stop" | void;
+  /**
+   * Milliseconds before token expiry to proactively refresh (default `60_000`).
+   * May also be a function `(ttlMs, expiresAtMs) => leadMs` for dynamic short-lived grant scheduling.
+   */
+  tokenRefreshLeadMs?: number | ((ttlMs: number, expiresAtMs: number) => number);
+  /**
+   * Optional fallback expiry provider (epoch ms) used when neither `hello.expiresAt` nor JWT `exp`
+   * is available (for example, non-JWT opaque grants).
+   */
+  getTokenExpiresAt?: () => number | null;
+  /**
+   * Preserve per-topic replay cursors (`topicSeq`) across reconnects when the refreshed token
+   * belongs to the same subject (`prevSub === nextSub`, default `true`).
+   */
+  preserveCursorsOnReconnect?: boolean;
+  /**
+   * When `true`, wait for the server `hello` frame before sending `{ type: "subscribe" }`
+   * on both initial connect and `reconnect-overlap` rotation (default `false`, or `true` when
+   * `validateHello` is provided unless explicitly set to `false`).
+   */
+  waitForHello?: boolean;
+  /**
+   * Optional validator invoked on the server `hello` frame before subscribing.
+   * Returning `false` closes the socket and fails the connection or overlap rotation attempt.
+   */
+  validateHello?: (hello: ServerHelloMessage, ws: WebSocketLike) => boolean;
+  /**
+   * When `true`, fail and close the socket on post-hello `error`, unexpected `unsubscribed`,
+   * duplicate `hello`, or malformed JSON frames (default `false`).
+   */
+  strictFrames?: boolean;
+  /**
+   * Optional timeout in ms covering `openConnection()` (token fetch + socket connect + `hello`
+   * + all initial `subscribed` ACKs).
+   */
+  handshakeTimeoutMs?: number;
+  /**
+   * Maximum consecutive reconnect attempts before emitting status `"disconnected"` and calling
+   * `onMaxReconnectAttempts` (default `Infinity`). Reset on `wake()`, `reconnect()`, or `connect()`.
+   */
+  maxReconnectAttempts?: number;
+  /** Optional callback invoked when `maxReconnectAttempts` is reached. */
+  onMaxReconnectAttempts?: () => void;
+  /**
+   * Duration in ms of post-handshake uptime required before resetting reconnect backoff to 0
+   * (default `0` = reset immediately on open/handshake).
+   */
+  stableResetMs?: number;
+  /**
+   * When `true`, `onOffline` actively closes the WebSocket and aborts in-flight `getToken` calls
+   * instead of leaving the socket open (default `false`).
+   */
+  disconnectOnOffline?: boolean;
+  /**
+   * Optional callback fired once all active subscribed topics have received their `subscribed` ACK
+   * (both on initial/reconnect handshakes and seamless `reconnect-overlap` rotations).
+   */
+  onReady?: (info: LiveReadyInfo) => void;
+  /** Acknowledgement for an active topic, including subscriptions added after the handshake. */
+  onSubscribed?: (topic: string, seq: number) => void;
+  /** Deadline after a keepalive ping. Any incoming frame counts as a response. */
+  pongTimeoutMs?: number;
   /** Pluggable WebSocket constructor (falls back to `globalThis.WebSocket`). */
   WebSocket?: WebSocketConstructor;
   /** Optional custom `fetch` implementation for Phase 2 function RPC calls (defaults to `globalThis.fetch`). */
@@ -118,11 +209,13 @@ export interface AndromedusClientOptions {
   disconnectOnBackground?: boolean;
 }
 
-export interface SubscribeHandlers<T = unknown> {
+export interface SubscribeHandlers<T = unknown, TPresence = Record<string, unknown>> {
   /** Topic cursor read atomically with the initial query. Zero is a valid cursor. */
   since?: number;
   onEvent?: EventListener<T>;
   onResync?: ResyncListener;
+  /** Passive presence observer: receives `subscribed.peers` and `presence` frames without publishing local presence. */
+  onPresence?: PresenceListener<TPresence>;
 }
 
 export interface PresenceHandle<T extends Record<string, unknown> = Record<string, unknown>> {
@@ -532,6 +625,7 @@ export function buildLiveHttpEndpoint(
 export function buildLiveWebSocketUrl(options: {
   url: string;
   project?: string;
+  wsPath?: string;
   hub?: string;
   shardKey?: string;
   publishableKey?: string;
@@ -567,13 +661,23 @@ export function buildLiveWebSocketUrl(options: {
     parsed.protocol = "ws:";
   }
 
-  const trimmedPath = parsed.pathname.replace(/\/+$/, "");
-  if (options.project && !trimmedPath.includes("/v1/projects/")) {
-    parsed.pathname = `${trimmedPath}/v1/projects/${encodeURIComponent(options.project)}/ws`;
-  } else if (trimmedPath === "" || /\/v1\/projects\/[^/]+$/.test(trimmedPath)) {
-    parsed.pathname = `${trimmedPath}/ws`;
+  const explicitWsPath = options.wsPath?.trim();
+  if (explicitWsPath) {
+    const normalizedWsPath = explicitWsPath.startsWith("/") ? explicitWsPath : `/${explicitWsPath}`;
+    const wsPathUrl = new URL(normalizedWsPath, parsed.origin);
+    parsed.pathname = wsPathUrl.pathname;
+    wsPathUrl.searchParams.forEach((value, key) => {
+      parsed.searchParams.set(key, value);
+    });
   } else {
-    parsed.pathname = trimmedPath;
+    const trimmedPath = parsed.pathname.replace(/\/+$/, "");
+    if (options.project && !trimmedPath.includes("/v1/projects/")) {
+      parsed.pathname = `${trimmedPath}/v1/projects/${encodeURIComponent(options.project)}/ws`;
+    } else if (trimmedPath === "" || /\/v1\/projects\/[^/]+$/.test(trimmedPath)) {
+      parsed.pathname = `${trimmedPath}/ws`;
+    } else {
+      parsed.pathname = trimmedPath;
+    }
   }
 
   const hub = options.hub?.trim();
@@ -639,6 +743,8 @@ export class AndromedusClient {
   private readonly scopeListeners = new Set<() => void>();
   private tokenEpoch = 0;
   private pendingToken?: Promise<string | null>;
+  private tokenAbortController: AbortController | null = null;
+  private connectAbortController: AbortController | null = null;
   private hasResolvedToken: boolean;
 
   readonly getCacheScope = (): number => this.cacheScope;
@@ -648,11 +754,23 @@ export class AndromedusClient {
     return () => { this.scopeListeners.delete(listener); };
   };
 
-  private replaceToken(token: string | null): void {
-    const changed = this.currentToken !== token && this.hasResolvedToken;
+  private isValidSeq(seq: unknown): seq is number {
+    return typeof seq === "number" && Number.isFinite(seq);
+  }
+
+  private replaceToken(token: string | null, opts?: { preserveCursors?: boolean }): void {
+    const prevToken = this.currentToken;
+    const changed = prevToken !== token && this.hasResolvedToken;
     this.currentToken = token;
     this.hasResolvedToken = true;
     if (changed) {
+      if (opts?.preserveCursors && Boolean(prevToken) && Boolean(token)) {
+        const prevSub = jwtPayload(prevToken)?.sub;
+        const nextSub = jwtPayload(token)?.sub;
+        if (prevSub === nextSub) {
+          return;
+        }
+      }
       this.cacheScope = ++nextCacheScope;
       this.topicSeq.clear();
       this.topicPeers.clear();
@@ -660,35 +778,117 @@ export class AndromedusClient {
     }
   }
 
-  private async readToken(): Promise<string | null> {
+  private abortTokenFetch(): void {
+    if (this.connectAbortController) {
+      const ctrl = this.connectAbortController;
+      this.connectAbortController = null;
+      ctrl.abort();
+    }
+    if (this.tokenAbortController) {
+      const ctrl = this.tokenAbortController;
+      this.tokenAbortController = null;
+      this.pendingToken = undefined;
+      ctrl.abort();
+    }
+  }
+
+  private async readToken(signal?: AbortSignal): Promise<string | null> {
     if (!this.getTokenFn) return this.currentToken;
+    if (signal?.aborted) {
+      throw new AndromedusError("timeout", "Auth token fetch was aborted.");
+    }
     const epoch = this.tokenEpoch;
-    const pending = this.pendingToken ??= Promise.resolve(this.getTokenFn()).then(t => t ?? null);
+    if (this.pendingToken) {
+      const pending = this.pendingToken;
+      let token: string | null;
+      if (!signal) {
+        token = await pending;
+      } else {
+        token = await new Promise<string | null>((resolve, reject) => {
+          const onAbort = () => reject(new AndromedusError("timeout", "Auth token fetch was aborted."));
+          signal.addEventListener("abort", onAbort, { once: true });
+          pending.then(
+            (val) => {
+              signal.removeEventListener("abort", onAbort);
+              resolve(val);
+            },
+            (err) => {
+              signal.removeEventListener("abort", onAbort);
+              reject(err);
+            },
+          );
+        });
+      }
+      if (epoch !== this.tokenEpoch) {
+        throw new AndromedusError("unauthorized", "Auth changed while resolving a credential.");
+      }
+      return token;
+    }
+
+    const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+    this.tokenAbortController = controller;
+    const onExternalAbort = () => controller?.abort();
+    if (signal && controller) {
+      signal.addEventListener("abort", onExternalAbort, { once: true });
+    }
+
+    let raw: string | null | Promise<string | null>;
+    try {
+      raw = this.getTokenFn(controller?.signal);
+    } catch (err) {
+      signal?.removeEventListener("abort", onExternalAbort);
+      if (this.tokenAbortController === controller) this.tokenAbortController = null;
+      throw err;
+    }
+
+    const pending = Promise.resolve(raw).then((t) => t ?? null);
+    this.pendingToken = pending;
     try {
       const token = await pending;
+      if (signal?.aborted || controller?.signal.aborted) {
+        throw new AndromedusError("timeout", "Auth token fetch was aborted.");
+      }
       if (epoch !== this.tokenEpoch) {
         throw new AndromedusError("unauthorized", "Auth changed while resolving a credential.");
       }
       return token;
     } finally {
+      signal?.removeEventListener("abort", onExternalAbort);
       if (this.pendingToken === pending) this.pendingToken = undefined;
+      if (this.tokenAbortController === controller) this.tokenAbortController = null;
     }
   }
 
   readonly url: string;
   readonly project?: string;
+  readonly wsPath?: string;
   readonly hub: string;
   readonly shardKey?: string;
   readonly authTransport: LiveAuthTransport;
+  readonly tokenRotation: LiveTokenRotationMode;
   readonly transport: LiveFunctionTransport;
 
   private readonly publishableKey?: string;
   private readonly customHeaders?: Record<string, string>;
   private readonly wsCtor?: WebSocketConstructor;
   private readonly fetchImpl?: ClientFetchLike;
+  private readonly onCloseCallback?: (event: LiveCloseEvent) => "retry" | "stop" | void;
+  private readonly onSubscribed?: AndromedusClientOptions["onSubscribed"];
+  private readonly pongTimeoutMs?: number;
+  private readonly onReadyCallback?: (info: LiveReadyInfo) => void;
+  private readonly onMaxReconnectAttemptsCallback?: () => void;
+  private readonly validateHelloCallback?: (hello: ServerHelloMessage, ws: WebSocketLike) => boolean;
+  private readonly getTokenExpiresAtFn?: () => number | null;
   private readonly fnEndpoints: Record<"query" | "mutation" | "action", string>;
   private readonly baseHeaders: Record<string, string>;
-  private readonly tokenRefreshLeadMs: number;
+  private readonly tokenRefreshLeadMs: number | ((ttlMs: number, expiresAtMs: number) => number);
+  private readonly preserveCursorsOnReconnect: boolean;
+  private readonly waitForHello: boolean;
+  private readonly strictFrames: boolean;
+  private readonly handshakeTimeoutMs: number;
+  private readonly maxReconnectAttempts: number;
+  private readonly stableResetMs: number;
+  private readonly disconnectOnOffline: boolean;
   private readonly idleCloseMs: number;
   private readonly pingIntervalMs: number;
   private readonly baseBackoffMs: number;
@@ -701,24 +901,42 @@ export class AndromedusClient {
   private getTokenFn?: TokenProvider;
   private currentToken: string | null;
   private lastRefreshedToken: string | null = null;
+  private scheduledTokenExpiresAt: number | null = null;
   private authState: LiveAuthState = INITIAL_AUTH_STATE;
 
   private ws: WebSocketLike | null = null;
+  private pendingOverlapWs: WebSocketLike | null = null;
+  private overlapRotationGen = 0;
   private status: LiveConnectionStatus = "idle";
   private explicitlyConnected = false;
+  private stoppedByClose = false;
   private connectGeneration = 0;
   private reconnectAttempt = 0;
   private awaitingInitialMessageAuth = false;
+  private awaitingHello = false;
+  private receivedHello = false;
+  private handshakeCompleted = false;
+  private handshakeSubscribed = false;
+  private hasConnectedOnce = false;
+  private readonly handshakeExpectedTopics = new Set<string>();
+  private readonly handshakeAckedTopics = new Set<string>();
+  private readonly handshakeRequestedSince = new Map<string, number>();
+  private handshakeHadResync = false;
+  private handshakeHadSeqRegression = false;
   private needsPostOpenAuth = false;
   private pausedForBackground = false;
+  private pausedForOffline = false;
   private serverSupportsRpc = false;
   private wsRpcActivated = false;
   private lastSocketAuthError: { error: AndromedusError; emitted: boolean } | null = null;
 
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private pingTimer: ReturnType<typeof setInterval> | null = null;
+  private pongTimer: ReturnType<typeof setTimeout> | null = null;
   private idleCloseTimer: ReturnType<typeof setTimeout> | null = null;
   private tokenRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+  private handshakeTimer: ReturnType<typeof setTimeout> | null = null;
+  private stableResetTimer: ReturnType<typeof setTimeout> | null = null;
   private lifecycleUnsub: (() => void) | null = null;
 
   private inflightRefreshPromise: Promise<LiveAuthState> | null = null;
@@ -756,18 +974,39 @@ export class AndromedusClient {
     }
     this.url = options.url;
     this.project = options.project;
+    this.wsPath = options.wsPath;
     this.publishableKey = options.publishableKey;
     this.hub = options.hub?.trim() || DEFAULT_HUB;
     this.shardKey = options.shardKey;
     this.customHeaders = options.headers;
     this.wsCtor = options.WebSocket;
     this.fetchImpl = options.fetch;
+    this.onCloseCallback = options.onClose;
+    this.onReadyCallback = options.onReady;
+    this.onSubscribed = options.onSubscribed;
+    if (options.pongTimeoutMs !== undefined && (!Number.isSafeInteger(options.pongTimeoutMs) ||
+        options.pongTimeoutMs < 1 || options.pongTimeoutMs > 2147483647)) throw new Error("Invalid pongTimeoutMs");
+    this.pongTimeoutMs = options.pongTimeoutMs;
+    this.onMaxReconnectAttemptsCallback = options.onMaxReconnectAttempts;
+    this.validateHelloCallback = options.validateHello;
+    this.getTokenExpiresAtFn = options.getTokenExpiresAt;
     this.currentToken = options.token ?? null;
     this.getTokenFn = options.getToken;
     this.hasResolvedToken = Boolean(options.token) || !options.getToken;
     this.authTransport = options.authTransport ?? (options.headers ? "header" : "subprotocol");
+    this.tokenRotation = options.tokenRotation ?? "in-band";
     this.transport = options.transport ?? "auto";
     this.tokenRefreshLeadMs = options.tokenRefreshLeadMs ?? DEFAULT_TOKEN_REFRESH_LEAD_MS;
+    this.preserveCursorsOnReconnect = options.preserveCursorsOnReconnect ?? true;
+    this.waitForHello =
+      options.waitForHello !== undefined
+        ? options.waitForHello
+        : Boolean(options.validateHello);
+    this.strictFrames = options.strictFrames ?? false;
+    this.handshakeTimeoutMs = options.handshakeTimeoutMs ?? 0;
+    this.maxReconnectAttempts = options.maxReconnectAttempts ?? Infinity;
+    this.stableResetMs = options.stableResetMs ?? 0;
+    this.disconnectOnOffline = options.disconnectOnOffline ?? false;
     this.idleCloseMs = options.idleCloseMs ?? DEFAULT_IDLE_CLOSE_MS;
     this.pingIntervalMs = options.pingIntervalMs ?? DEFAULT_PING_INTERVAL_MS;
     this.baseBackoffMs = options.baseBackoffMs ?? DEFAULT_BASE_BACKOFF_MS;
@@ -812,6 +1051,23 @@ export class AndromedusClient {
     return this.topicSeq.get(topic);
   }
 
+  /** Reset all tracked per-topic replay sequence cursors (e.g. on scope revocation or account change). */
+  clearTopicCursors(): void {
+    this.topicSeq.clear();
+  }
+
+  /**
+   * Schedule proactive token refresh ahead of `expiresAtMs` (or clear any scheduled refresh when `null`).
+   * Useful when grant expiry comes from an out-of-band token response rather than JWT `exp` or `hello.expiresAt`.
+   */
+  scheduleTokenRefreshAt(expiresAtMs: number | null): void {
+    this.scheduledTokenExpiresAt =
+      typeof expiresAtMs === "number" && Number.isFinite(expiresAtMs) ? expiresAtMs : null;
+    if (this.ws && this.ws.readyState === WS_OPEN) {
+      this.scheduleProactiveRefresh(this.scheduledTokenExpiresAt);
+    }
+  }
+
   getPresence<T = Record<string, unknown>>(topic: string): LivePresencePeer<T>[] {
     return (this.topicPeers.get(topic) ?? []) as LivePresencePeer<T>[];
   }
@@ -854,7 +1110,10 @@ export class AndromedusClient {
 
   connect(): void {
     this.explicitlyConnected = true;
+    this.stoppedByClose = false;
     this.pausedForBackground = false;
+    this.pausedForOffline = false;
+    this.reconnectAttempt = 0;
     this.clearIdleCloseTimer();
     this.attachLifecycle();
     if (!this.ws || this.ws.readyState === WS_CLOSED) {
@@ -862,18 +1121,50 @@ export class AndromedusClient {
     }
   }
 
+  /** Reset reconnect backoff and resume connecting (or ping if already open). */
+  wake(): void {
+    this.reconnectAttempt = 0;
+    this.pausedForOffline = false;
+    this.pausedForBackground = false;
+    if (!this.shouldBeConnected()) return;
+    if (!this.ws || this.ws.readyState === WS_CLOSED) {
+      this.openConnection();
+    } else if (this.ws.readyState === WS_OPEN) {
+      this.sendPingWithWatchdog();
+    }
+  }
+
+  /** Reset reconnect backoff and force a fresh WebSocket connection. */
+  reconnect(): void {
+    this.stoppedByClose = false;
+    this.pausedForOffline = false;
+    this.pausedForBackground = false;
+    this.reconnectNow();
+  }
+
   disconnect(options?: { discardSession?: boolean }): void {
     this.explicitlyConnected = false;
+    this.stoppedByClose = false;
     this.wsRpcActivated = false;
     this.pausedForBackground = false;
+    this.pausedForOffline = false;
     this.serverSupportsRpc = false;
+    this.hasConnectedOnce = false;
     this.connectGeneration += 1;
+    this.abortTokenFetch();
+    this.abortPendingOverlap("client_disconnect");
     this.clearReconnectTimer();
     this.clearPingTimer();
     this.clearIdleCloseTimer();
     this.clearTokenRefreshTimer();
+    this.clearHandshakeTimer();
+    this.clearStableResetTimer();
     this.detachLifecycle();
     this.awaitingInitialMessageAuth = false;
+    this.awaitingHello = false;
+    this.receivedHello = false;
+    this.handshakeCompleted = false;
+    this.handshakeSubscribed = false;
     this.needsPostOpenAuth = false;
     this.lastSocketAuthError = null;
 
@@ -891,12 +1182,26 @@ export class AndromedusClient {
       this.pendingToken = undefined;
       this.getTokenFn = undefined;
       this.currentToken = this.lastRefreshedToken = null;
+      this.scheduledTokenExpiresAt = null;
       this.setAuthState(INITIAL_AUTH_STATE);
       this.cacheScope = ++nextCacheScope;
       this.topicSeq.clear();
       this.topicPeers.clear();
       for (const listener of this.scopeListeners) listener();
     }
+  }
+
+  /** Disconnect, abort any in-flight token fetch, and release all listeners and subscriptions. */
+  dispose(): void {
+    this.disconnect();
+    this.eventListeners.clear();
+    this.resyncListeners.clear();
+    this.presenceListeners.clear();
+    this.statusListeners.clear();
+    this.authListeners.clear();
+    this.errorListeners.clear();
+    this.querySubs.clear();
+    this.localPresence.clear();
   }
 
   // -------------------------------------------------------------------------
@@ -932,11 +1237,35 @@ export class AndromedusClient {
   async setToken(token: string | null): Promise<LiveAuthState> {
     this.tokenEpoch++;
     this.pendingToken = undefined;
+    this.stoppedByClose = false;
     const hadToken = Boolean(this.currentToken);
-    this.replaceToken(token);
+    const prevSub = jwtPayload(this.currentToken)?.sub;
+    const nextSub = jwtPayload(token)?.sub;
+    const preserveCursorsForOverlap =
+      this.tokenRotation === "reconnect-overlap" &&
+      Boolean(token) &&
+      prevSub === nextSub &&
+      Boolean(this.ws && (this.ws.readyState === WS_OPEN || this.ws.readyState === WS_CONNECTING));
+
+    if (preserveCursorsForOverlap) {
+      this.currentToken = token;
+      this.hasResolvedToken = true;
+    } else {
+      this.replaceToken(token);
+    }
 
     if (!token) {
       this.clearAuthAndReconnectOnSignOut(hadToken);
+      return this.authState;
+    }
+
+    if (this.tokenRotation === "reconnect-overlap") {
+      if (this.ws && (this.ws.readyState === WS_OPEN || this.ws.readyState === WS_CONNECTING)) {
+        return this.rotateTokenWithOverlap(token);
+      }
+      if (this.shouldBeConnected()) {
+        this.openConnection();
+      }
       return this.authState;
     }
 
@@ -968,6 +1297,9 @@ export class AndromedusClient {
         return this.setToken(nextToken ?? null);
       }
       if (this.currentToken && this.ws && this.ws.readyState === WS_OPEN) {
+        if (this.tokenRotation === "reconnect-overlap") {
+          return this.rotateTokenWithOverlap(this.currentToken);
+        }
         return this.sendInBandAuth(this.currentToken);
       }
       return this.authState;
@@ -987,7 +1319,10 @@ export class AndromedusClient {
   // Subscriptions & presence
   // -------------------------------------------------------------------------
 
-  subscribe<T = unknown>(topic: string, handlers: SubscribeHandlers<T>): () => void {
+  subscribe<T = unknown, TPresence = Record<string, unknown>>(
+    topic: string,
+    handlers: SubscribeHandlers<T, TPresence>,
+  ): () => void {
     const wasActive = this.isTopicActive(topic);
     const since = handlers.since;
     if (since !== undefined && Number.isSafeInteger(since) && since >= 0) {
@@ -999,6 +1334,7 @@ export class AndromedusClient {
       }
     }
     const wrappedEvent = handlers.onEvent as EventListener | undefined;
+    const wrappedPresence = handlers.onPresence as PresenceListener | undefined;
 
     if (wrappedEvent) {
       let set = this.eventListeners.get(topic);
@@ -1010,23 +1346,68 @@ export class AndromedusClient {
       if (!set) this.resyncListeners.set(topic, (set = new Set()));
       set.add(handlers.onResync);
     }
+    if (wrappedPresence) {
+      let set = this.presenceListeners.get(topic);
+      if (!set) this.presenceListeners.set(topic, (set = new Set()));
+      set.add(wrappedPresence);
+      const existing = this.topicPeers.get(topic);
+      if (existing) handlers.onPresence?.(existing as LivePresencePeer<TPresence>[]);
+    }
 
     this.ensureConnected();
-    if (!wasActive && this.ws?.readyState === WS_OPEN && !this.awaitingInitialMessageAuth) {
+    if (
+      !wasActive &&
+      this.ws?.readyState === WS_OPEN &&
+      !this.awaitingInitialMessageAuth &&
+      !this.awaitingHello
+    ) {
       const since = this.topicSeq.get(topic);
       this.sendMessage({ type: "subscribe", topic, ...(since !== undefined ? { since } : {}) });
+      const presenceData = this.localPresence.get(topic);
+      if (presenceData) {
+        this.sendMessage({ type: "presence", topic, data: presenceData });
+      }
     }
 
     return () => {
       if (wrappedEvent) this.eventListeners.get(topic)?.delete(wrappedEvent);
       if (handlers.onResync) this.resyncListeners.get(topic)?.delete(handlers.onResync);
+      if (wrappedPresence) {
+        this.presenceListeners.get(topic)?.delete(wrappedPresence);
+        if ((this.presenceListeners.get(topic)?.size ?? 0) === 0 && !this.localPresence.has(topic)) {
+          this.topicPeers.delete(topic);
+        }
+      }
       if (!this.isTopicActive(topic)) {
+        this.localPresence.delete(topic);
+        this.topicPeers.delete(topic);
+        if (this.handshakeExpectedTopics.delete(topic)) {
+          this.handshakeAckedTopics.delete(topic);
+          this.handshakeRequestedSince.delete(topic);
+          this.maybeCompleteHandshake();
+        }
         if (this.ws?.readyState === WS_OPEN) {
           this.sendMessage({ type: "unsubscribe", topic });
         }
         this.maybeScheduleIdleClose();
       }
     };
+  }
+
+  /** Update local presence for a topic, send `{ type: "presence" }` when subscribed and ready, and re-publish on reconnect. */
+  sendPresence<T extends Record<string, unknown> = Record<string, unknown>>(
+    topic: string,
+    data: T,
+  ): void {
+    this.localPresence.set(topic, data);
+    if (
+      this.isTopicActive(topic) &&
+      this.ws?.readyState === WS_OPEN &&
+      !this.awaitingInitialMessageAuth &&
+      !this.awaitingHello
+    ) {
+      this.sendMessage({ type: "presence", topic, data });
+    }
   }
 
   joinPresence<T extends Record<string, unknown> = Record<string, unknown>>(
@@ -1045,7 +1426,7 @@ export class AndromedusClient {
     if (existing) listener(existing as LivePresencePeer<T>[]);
 
     this.ensureConnected();
-    if (this.ws?.readyState === WS_OPEN && !this.awaitingInitialMessageAuth) {
+    if (this.ws?.readyState === WS_OPEN && !this.awaitingInitialMessageAuth && !this.awaitingHello) {
       if (!wasActive) {
         const since = this.topicSeq.get(topic);
         this.sendMessage({ type: "subscribe", topic, ...(since !== undefined ? { since } : {}) });
@@ -1058,7 +1439,7 @@ export class AndromedusClient {
       update: (data: T) => {
         if (left) return;
         this.localPresence.set(topic, data);
-        if (this.ws?.readyState === WS_OPEN && !this.awaitingInitialMessageAuth) {
+        if (this.ws?.readyState === WS_OPEN && !this.awaitingInitialMessageAuth && !this.awaitingHello) {
           this.sendMessage({ type: "presence", topic, data });
         }
       },
@@ -1071,6 +1452,11 @@ export class AndromedusClient {
           this.topicPeers.delete(topic);
         }
         if (!this.isTopicActive(topic)) {
+          if (this.handshakeExpectedTopics.delete(topic)) {
+            this.handshakeAckedTopics.delete(topic);
+            this.handshakeRequestedSince.delete(topic);
+            this.maybeCompleteHandshake();
+          }
           if (this.ws?.readyState === WS_OPEN) {
             this.sendMessage({ type: "unsubscribe", topic });
           }
@@ -1104,7 +1490,7 @@ export class AndromedusClient {
       onError,
     });
     this.ensureConnected();
-    if (this.ws?.readyState === WS_OPEN && !this.awaitingInitialMessageAuth) {
+    if (this.ws?.readyState === WS_OPEN && !this.awaitingInitialMessageAuth && !this.awaitingHello) {
       this.sendMessage({ type: "query_subscribe", subId, path, args: safeArgs });
     }
     let active = true;
@@ -1239,6 +1625,7 @@ export class AndromedusClient {
         this.transport === "auto" &&
         this.ws?.readyState === WS_OPEN &&
         !this.awaitingInitialMessageAuth &&
+        !this.awaitingHello &&
         this.serverSupportsRpc
       ) {
         return this.invokeFunctionViaWs<T>(kind, path, args, opts);
@@ -1281,7 +1668,11 @@ export class AndromedusClient {
       if (!token && hadAuth) {
         this.clearAuthAndReconnectOnSignOut(hadAuth);
       } else if (token && token !== prevToken && this.ws?.readyState === WS_OPEN) {
-        void this.sendInBandAuth(token).catch(() => {
+        const rotatePromise =
+          this.tokenRotation === "reconnect-overlap"
+            ? this.rotateTokenWithOverlap(token)
+            : this.sendInBandAuth(token);
+        void rotatePromise.catch(() => {
           // Errors are surfaced via client.onError listeners.
         });
       }
@@ -1392,7 +1783,7 @@ export class AndromedusClient {
     if (signal?.aborted) {
       return Promise.reject(new AndromedusError("timeout", "Andromedus RPC was aborted."));
     }
-    if (this.ws?.readyState === WS_OPEN && !this.awaitingInitialMessageAuth) {
+    if (this.ws?.readyState === WS_OPEN && !this.awaitingInitialMessageAuth && !this.awaitingHello) {
       return Promise.resolve();
     }
     if (timeoutMs !== null && timeoutMs !== undefined && timeoutMs <= 0) {
@@ -1449,6 +1840,7 @@ export class AndromedusClient {
     args?: unknown,
     opts?: {
       signal?: AbortSignal;
+      subscription?: string;
       expectedScope?: number;
       idempotencyKey?: string;
       withMeta?: boolean;
@@ -1507,10 +1899,14 @@ export class AndromedusClient {
         this.clearAuthAndReconnectOnSignOut(hadAuth);
         await this.waitForSocketReady(opts?.signal, remainingTimeoutMs());
       } else if (token && (token !== prevToken || prevExpired) && this.ws?.readyState === WS_OPEN) {
-        await this.sendInBandAuth(token);
+        if (this.tokenRotation === "reconnect-overlap") {
+          await this.rotateTokenWithOverlap(token);
+        } else {
+          await this.sendInBandAuth(token);
+        }
       } else if (this.inflightInBandAuth) {
         await this.inflightInBandAuth;
-      } else if (!this.ws || this.ws.readyState !== WS_OPEN || this.awaitingInitialMessageAuth) {
+      } else if (!this.ws || this.ws.readyState !== WS_OPEN || this.awaitingInitialMessageAuth || this.awaitingHello) {
         await this.waitForSocketReady(opts?.signal, remainingTimeoutMs());
       }
     }
@@ -1548,6 +1944,7 @@ export class AndromedusClient {
       path,
       args: safeArgs,
       ...(opts?.idempotencyKey ? { idempotencyKey: opts.idempotencyKey } : {}),
+      ...(opts?.subscription ? { subscription: opts.subscription } : {}),
       ...(opts?.withMeta ? { withMeta: true } : {}),
     };
 
@@ -1635,7 +2032,6 @@ export class AndromedusClient {
     for (const [topic, set] of this.eventListeners) if (set.size > 0) topics.add(topic);
     for (const [topic, set] of this.resyncListeners) if (set.size > 0) topics.add(topic);
     for (const [topic, set] of this.presenceListeners) if (set.size > 0) topics.add(topic);
-    for (const topic of this.localPresence.keys()) topics.add(topic);
     return [...topics];
   }
 
@@ -1653,15 +2049,14 @@ export class AndromedusClient {
   }
 
   private shouldBeConnected(): boolean {
-    return !this.pausedForBackground && (this.explicitlyConnected || this.hasActiveWork());
+    return !this.pausedForBackground && !this.pausedForOffline && !this.stoppedByClose && (this.explicitlyConnected || this.hasActiveWork());
   }
 
   private isTopicActive(topic: string): boolean {
     return (
       (this.eventListeners.get(topic)?.size ?? 0) > 0 ||
       (this.resyncListeners.get(topic)?.size ?? 0) > 0 ||
-      (this.presenceListeners.get(topic)?.size ?? 0) > 0 ||
-      this.localPresence.has(topic)
+      (this.presenceListeners.get(topic)?.size ?? 0) > 0
     );
   }
 
@@ -1687,7 +2082,15 @@ export class AndromedusClient {
     if (this.lifecycleUnsub || !this.lifecycleAdapter) return;
     this.lifecycleUnsub = this.lifecycleAdapter.subscribe({
       onOnline: () => {
+        this.pausedForOffline = false;
         this.handleResume();
+      },
+      onOffline: () => {
+        this.pausedForOffline = true;
+        this.clearReconnectTimer();
+        if (this.disconnectOnOffline) {
+          this.pauseSocket("offline");
+        }
       },
       onForeground: () => {
         this.pausedForBackground = false;
@@ -1696,7 +2099,7 @@ export class AndromedusClient {
       onBackground: () => {
         if (!this.disconnectOnBackground) return;
         this.pausedForBackground = true;
-        this.pauseSocket();
+        this.pauseSocket("background");
       },
     });
   }
@@ -1708,36 +2111,71 @@ export class AndromedusClient {
     }
   }
 
+  private sendPingWithWatchdog(): void {
+    if (!this.ws || this.ws.readyState !== WS_OPEN) return;
+    const targetWs = this.ws;
+    targetWs.send("ping");
+    if (!this.pongTimer && this.pingIntervalMs > 0) {
+      const timeoutMs = this.pongTimeoutMs ?? Math.min(10_000, Math.max(1_000, Math.floor(this.pingIntervalMs / 2)));
+      this.pongTimer = setTimeout(() => {
+        this.pongTimer = null;
+        if (this.ws === targetWs) {
+          this.reconnectNow(new AndromedusError("timeout", "WebSocket keepalive timed out."));
+        }
+      }, timeoutMs);
+    }
+  }
+
   private handleResume(): void {
     if (!this.shouldBeConnected()) return;
     if (!this.ws || this.ws.readyState === WS_CLOSED) {
       this.reconnectAttempt = 0;
       this.openConnection();
     } else if (this.ws.readyState === WS_OPEN) {
-      this.ws.send("ping");
+      this.sendPingWithWatchdog();
     }
   }
 
-  private pauseSocket(): void {
+  private pauseSocket(reason: "background" | "offline" = "background"): void {
     this.connectGeneration += 1;
+    this.abortTokenFetch();
+    this.abortPendingOverlap(reason);
     this.serverSupportsRpc = false;
+    this.awaitingInitialMessageAuth = false;
+    this.awaitingHello = false;
+    this.receivedHello = false;
+    this.handshakeCompleted = false;
+    this.handshakeSubscribed = false;
+    this.needsPostOpenAuth = false;
     this.clearReconnectTimer();
     this.clearPingTimer();
     this.clearTokenRefreshTimer();
+    this.clearHandshakeTimer();
+    this.clearStableResetTimer();
     const ws = this.ws;
     this.ws = null;
     if (ws && (ws.readyState === WS_OPEN || ws.readyState === WS_CONNECTING)) {
-      ws.close(1000, "background");
+      ws.close(1000, reason);
     }
+    this.rejectPendingAuth(new AndromedusError("network", `WebSocket paused (${reason}).`));
     this.rejectPendingRpcs(new AndromedusError("network", "WebSocket closed while waiting for RPC response."));
     this.rejectReadyWaiters(new AndromedusError("network", "WebSocket closed while waiting for RPC response."));
-    this.setStatus("idle");
+    if (
+      reason === "offline" &&
+      !this.pausedForBackground &&
+      !this.stoppedByClose &&
+      (this.explicitlyConnected || this.hasActiveWork())
+    ) {
+      this.setStatus("reconnecting");
+    } else {
+      this.setStatus("idle");
+    }
   }
 
   private ensureConnected(): void {
     this.clearIdleCloseTimer();
     this.attachLifecycle();
-    if (this.pausedForBackground) return;
+    if (this.pausedForBackground || this.pausedForOffline || this.stoppedByClose) return;
     if (!this.ws || this.ws.readyState === WS_CLOSED) {
       this.openConnection();
     }
@@ -1761,12 +2199,20 @@ export class AndromedusClient {
 
   private reconnectNow(closeError?: AndromedusError): void {
     this.connectGeneration += 1;
+    this.abortTokenFetch();
+    this.abortPendingOverlap("reconnect");
     this.serverSupportsRpc = false;
     this.awaitingInitialMessageAuth = false;
+    this.awaitingHello = false;
+    this.receivedHello = false;
+    this.handshakeCompleted = false;
+    this.handshakeSubscribed = false;
     this.needsPostOpenAuth = false;
     this.lastSocketAuthError = null;
     this.clearReconnectTimer();
     this.clearPingTimer();
+    this.clearHandshakeTimer();
+    this.clearStableResetTimer();
     const ws = this.ws;
     this.ws = null;
     if (ws && (ws.readyState === WS_OPEN || ws.readyState === WS_CONNECTING)) {
@@ -1785,8 +2231,16 @@ export class AndromedusClient {
   }
 
   private flushSubscriptions(): void {
+    this.handshakeExpectedTopics.clear();
+    this.handshakeAckedTopics.clear();
+    this.handshakeRequestedSince.clear();
+    this.handshakeSubscribed = true;
     for (const topic of this.activeTopics()) {
+      this.handshakeExpectedTopics.add(topic);
       const since = this.topicSeq.get(topic);
+      if (since !== undefined) {
+        this.handshakeRequestedSince.set(topic, since);
+      }
       this.sendMessage({ type: "subscribe", topic, ...(since !== undefined ? { since } : {}) });
       const presenceData = this.localPresence.get(topic);
       if (presenceData) {
@@ -1797,6 +2251,102 @@ export class AndromedusClient {
       sub.rows = undefined;
       this.sendMessage({ type: "query_subscribe", subId, path: sub.path, args: sub.args });
     }
+  }
+
+  private hasHandshakeTimeout(): boolean {
+    return this.handshakeTimeoutMs > 0 && Number.isFinite(this.handshakeTimeoutMs);
+  }
+
+  private scheduleStableReset(): void {
+    this.clearStableResetTimer();
+    if (this.stableResetMs <= 0 || !Number.isFinite(this.stableResetMs)) {
+      this.reconnectAttempt = 0;
+      return;
+    }
+    const gen = this.connectGeneration;
+    const targetWs = this.ws;
+    this.stableResetTimer = setTimeout(() => {
+      this.stableResetTimer = null;
+      if (gen === this.connectGeneration && this.ws === targetWs && this.ws?.readyState === WS_OPEN) {
+        this.reconnectAttempt = 0;
+      }
+    }, this.stableResetMs);
+  }
+
+  private maybeCompleteHandshake(): void {
+    if (this.handshakeCompleted) return;
+    if (!this.ws || this.ws.readyState !== WS_OPEN) return;
+    if (this.awaitingInitialMessageAuth || this.awaitingHello) return;
+    if (!this.handshakeSubscribed) return;
+    if ((this.waitForHello || this.hasHandshakeTimeout()) && !this.receivedHello) return;
+    if (this.handshakeExpectedTopics.size === 0 && !this.receivedHello && this.onReadyCallback) {
+      return;
+    }
+    for (const topic of this.handshakeExpectedTopics) {
+      if (!this.handshakeAckedTopics.has(topic)) return;
+    }
+    this.completeHandshake();
+  }
+
+  private completeHandshake(): void {
+    if (this.handshakeCompleted) return;
+    this.handshakeCompleted = true;
+    this.clearHandshakeTimer();
+    const reconnected = this.hasConnectedOnce;
+    this.hasConnectedOnce = true;
+    this.scheduleStableReset();
+    const allTopicsSentSince =
+      this.handshakeExpectedTopics.size > 0 &&
+      [...this.handshakeExpectedTopics].every((t) => this.handshakeRequestedSince.has(t));
+    const caughtUpViaSince =
+      allTopicsSentSince && !this.handshakeHadResync && !this.handshakeHadSeqRegression;
+    this.onReadyCallback?.({
+      reconnected,
+      seamless: false,
+      caughtUpViaSince,
+    });
+  }
+
+  // Browsers only allow application close codes or 1000 from JavaScript.
+  private failCurrentSocket(code = 4002, reason = "protocol_error"): void {
+    this.clearHandshakeTimer();
+    this.clearStableResetTimer();
+    const ws = this.ws;
+    if (!ws) return;
+    if (ws.readyState === WS_OPEN || ws.readyState === WS_CONNECTING) {
+      ws.close(code, reason);
+    }
+  }
+
+  private stopDueToClose(error: AndromedusError): void {
+    this.stoppedByClose = true;
+    this.explicitlyConnected = false;
+    this.connectGeneration += 1;
+    this.abortTokenFetch();
+    this.abortPendingOverlap("stopped_by_close");
+    this.clearReconnectTimer();
+    this.clearPingTimer();
+    this.clearIdleCloseTimer();
+    this.clearTokenRefreshTimer();
+    this.clearHandshakeTimer();
+    this.clearStableResetTimer();
+    this.serverSupportsRpc = false;
+    this.awaitingInitialMessageAuth = false;
+    this.awaitingHello = false;
+    this.receivedHello = false;
+    this.handshakeCompleted = false;
+    this.handshakeSubscribed = false;
+    this.needsPostOpenAuth = false;
+    this.lastSocketAuthError = null;
+    const primaryWs = this.ws;
+    this.ws = null;
+    if (primaryWs && (primaryWs.readyState === WS_OPEN || primaryWs.readyState === WS_CONNECTING)) {
+      primaryWs.close(1000, "stopped_by_close");
+    }
+    this.rejectPendingAuth(error);
+    this.rejectPendingRpcs(error);
+    this.rejectReadyWaiters(error);
+    this.setStatus("idle");
   }
 
   private sendInBandAuth(token: string): Promise<LiveAuthState> {
@@ -1876,13 +2426,43 @@ export class AndromedusClient {
     }
   }
 
+  private resolveTokenExpiresAt(serverExpiresAt: number | null, token: string | null): number | null {
+    if (typeof serverExpiresAt === "number" && Number.isFinite(serverExpiresAt)) {
+      return serverExpiresAt;
+    }
+    const jwtExp = decodeJwtExpMs(token);
+    if (jwtExp !== null) return jwtExp;
+    if (this.getTokenExpiresAtFn) {
+      const customExp = this.getTokenExpiresAtFn();
+      if (typeof customExp === "number" && Number.isFinite(customExp)) {
+        return customExp;
+      }
+    }
+    if (this.scheduledTokenExpiresAt !== null && Number.isFinite(this.scheduledTokenExpiresAt)) {
+      return this.scheduledTokenExpiresAt;
+    }
+    return null;
+  }
+
+  private resolveRefreshLeadMs(ttlMs: number, expiresAt: number): number {
+    if (typeof this.tokenRefreshLeadMs === "function") {
+      const computed = this.tokenRefreshLeadMs(ttlMs, expiresAt);
+      return typeof computed === "number" && Number.isFinite(computed) && computed >= 0
+        ? computed
+        : DEFAULT_TOKEN_REFRESH_LEAD_MS;
+    }
+    return this.tokenRefreshLeadMs;
+  }
+
   private scheduleProactiveRefresh(expiresAt: number | null): void {
     this.clearTokenRefreshTimer();
     if (!this.getTokenFn || !expiresAt || !Number.isFinite(expiresAt)) return;
     if (!this.ws || this.ws.readyState !== WS_OPEN) return;
 
     const now = Date.now();
-    const rawDelay = expiresAt - now - this.tokenRefreshLeadMs;
+    const ttlMs = Math.max(0, expiresAt - now);
+    const leadMs = this.resolveRefreshLeadMs(ttlMs, expiresAt);
+    const rawDelay = expiresAt - now - leadMs;
     const sameAsLast =
       this.lastRefreshedToken !== null &&
       this.currentToken !== null &&
@@ -1905,23 +2485,589 @@ export class AndromedusClient {
     }, delay);
   }
 
+  private abortPendingOverlap(reason = "superseded"): void {
+    this.overlapRotationGen += 1;
+    const pending = this.pendingOverlapWs;
+    this.pendingOverlapWs = null;
+    if (pending && (pending.readyState === WS_OPEN || pending.readyState === WS_CONNECTING)) {
+      try {
+        pending.close(1000, reason);
+      } catch {
+        // Ignore already-closed pending socket
+      }
+    }
+  }
+
+  private buildSocketUpgradeParams(token: string | null, effectiveAuthTransport: LiveAuthTransport) {
+    const protocols: string[] = [WS_SUBPROTOCOL_V1];
+    if (effectiveAuthTransport === "subprotocol") {
+      if (this.publishableKey) {
+        protocols.push(`${WS_SUBPROTOCOL_PK_PREFIX}${this.publishableKey}`);
+      }
+      if (token) {
+        protocols.push(`${WS_SUBPROTOCOL_AUTH_PREFIX}${token}`);
+      }
+    }
+
+    const headers: Record<string, string> = { ...(this.customHeaders ?? {}) };
+    if (effectiveAuthTransport === "header") {
+      if (this.publishableKey) {
+        headers["X-Durango-Publishable-Key"] = this.publishableKey;
+      }
+      if (token) {
+        headers["Authorization"] = `Bearer ${token}`;
+      }
+    }
+
+    const wsUrl = buildLiveWebSocketUrl({
+      url: this.url,
+      project: this.project,
+      wsPath: this.wsPath,
+      hub: this.hub,
+      shardKey: this.shardKey,
+      publishableKey: this.publishableKey,
+      token,
+      includeTokenInQuery: effectiveAuthTransport === "query",
+      includePublishableKeyInQuery:
+        effectiveAuthTransport !== "header" && effectiveAuthTransport !== "subprotocol",
+    });
+
+    const fallbackProtocols =
+      effectiveAuthTransport === "header"
+        ? [
+            WS_SUBPROTOCOL_V1,
+            ...(this.publishableKey ? [`${WS_SUBPROTOCOL_PK_PREFIX}${this.publishableKey}`] : []),
+            ...(this.tokenRotation === "reconnect-overlap" && token
+              ? [`${WS_SUBPROTOCOL_AUTH_PREFIX}${token}`]
+              : []),
+          ]
+        : undefined;
+
+    return { wsUrl, protocols, headers, fallbackProtocols };
+  }
+
+  private startPingTimer(): void {
+    this.clearPingTimer();
+    if (this.pingIntervalMs > 0) {
+      this.pingTimer = setInterval(() => {
+        // Plain "ping" triggers hibernatable WebSocket auto-response ("pong").
+        this.sendPingWithWatchdog();
+      }, this.pingIntervalMs);
+    }
+  }
+
+  private handlePrimarySocketClose(
+    ws: WebSocketLike,
+    event: { code?: number; reason?: string } | undefined,
+    opened: boolean,
+    sentUpgradeToken: string | null,
+  ): void {
+    if (this.ws !== ws) return;
+    const socketAuthErr = this.lastSocketAuthError;
+    this.ws = null;
+    // Reconnect owns replay after primary loss. A late rotation ACK must not
+    // advance the cursor or promote a second socket alongside that reconnect.
+    this.abortPendingOverlap("primary_closed");
+    this.lastSocketAuthError = null;
+    this.serverSupportsRpc = false;
+    this.clearPingTimer();
+    this.clearTokenRefreshTimer();
+    this.clearHandshakeTimer();
+    this.clearStableResetTimer();
+    this.awaitingInitialMessageAuth = false;
+    this.awaitingHello = false;
+    this.receivedHello = false;
+    this.handshakeCompleted = false;
+    this.handshakeSubscribed = false;
+
+    const classifiedAuth = classifyWsCloseAuthError(
+      event,
+      opened,
+      sentUpgradeToken,
+      socketAuthErr,
+    );
+    if (classifiedAuth) {
+      this.setAuthState(INITIAL_AUTH_STATE);
+      if (!classifiedAuth.emitted) {
+        this.emitError(classifiedAuth.error);
+      }
+      this.rejectPendingAuth(classifiedAuth.error);
+      this.rejectPendingRpcs(classifiedAuth.error);
+      this.rejectReadyWaiters(classifiedAuth.error);
+    } else {
+      this.rejectPendingAuth(
+        new AndromedusError("network", "WebSocket closed while waiting for auth acknowledgement."),
+      );
+      this.rejectPendingRpcs(
+        new AndromedusError("network", "WebSocket closed while waiting for RPC response."),
+      );
+      this.rejectReadyWaiters(
+        new AndromedusError("network", "WebSocket closed while waiting for RPC response."),
+      );
+    }
+
+    let closeDecision: "retry" | "stop" | void = undefined;
+    if (this.onCloseCallback) {
+      closeDecision = this.onCloseCallback({
+        code: typeof event?.code === "number" ? event.code : 1006,
+        reason: typeof event?.reason === "string" ? event.reason : "",
+      });
+      if (closeDecision === "stop") {
+        this.stoppedByClose = true;
+        this.explicitlyConnected = false;
+        this.clearReconnectTimer();
+        this.setStatus("idle");
+        return;
+      }
+    }
+
+    if (
+      this.pausedForOffline &&
+      !this.pausedForBackground &&
+      !this.stoppedByClose &&
+      (this.explicitlyConnected || this.hasActiveWork())
+    ) {
+      this.clearReconnectTimer();
+      this.setStatus("reconnecting");
+      return;
+    }
+
+    if (!this.shouldBeConnected() || (classifiedAuth && !this.getTokenFn && closeDecision !== "retry")) {
+      this.setStatus("idle");
+      return;
+    }
+    this.scheduleReconnect();
+  }
+
+  private rotateTokenWithOverlap(token: string): Promise<LiveAuthState> {
+    this.abortPendingOverlap("superseded");
+    const rotationGen = this.overlapRotationGen;
+    const connGen = this.connectGeneration;
+
+    let WebSocketImpl: WebSocketConstructor;
+    try {
+      WebSocketImpl = this.resolveWebSocketCtor();
+    } catch (err) {
+      return Promise.reject(
+        err instanceof AndromedusError
+          ? err
+          : new AndromedusError("unavailable", "Unable to construct WebSocket.", { cause: err }),
+      );
+    }
+
+    // Never send `{ type: "auth" }` in-band when rotating via reconnect-overlap.
+    const effectiveAuthTransport: LiveAuthTransport =
+      this.authTransport === "message" ? "subprotocol" : this.authTransport;
+    const { wsUrl, protocols, headers, fallbackProtocols } = this.buildSocketUpgradeParams(
+      token,
+      effectiveAuthTransport,
+    );
+
+    const { ws: nextWs } = createSocketWithFallback(
+      WebSocketImpl,
+      wsUrl,
+      protocols,
+      Object.keys(headers).length > 0 ? headers : undefined,
+      fallbackProtocols,
+    );
+
+    this.pendingOverlapWs = nextWs;
+
+    return new Promise<LiveAuthState>((resolve, reject) => {
+      let swapped = false;
+      let settled = false;
+      let opened = false;
+      let receivedOverlapHello = false;
+      let sentOverlapSubscribes = false;
+      let overlapHadResync = false;
+      let overlapHadSeqRegression = false;
+      let nextAuthState: LiveAuthState | null = null;
+      let nextServerSupportsRpc = false;
+      let pendingAuthErr: { error: AndromedusError; emitted: boolean } | null = null;
+      const expectedTopics = new Set<string>();
+      const ackedTopics = new Set<string>();
+      const overlapRequestedSince = new Map<string, number>();
+      const bufferedMessages: ServerLiveMessage[] = [];
+      let timer: ReturnType<typeof setTimeout> | null = null;
+
+      const clearTimer = () => {
+        if (timer) {
+          clearTimeout(timer);
+          timer = null;
+        }
+      };
+
+      const failPending = (err: AndromedusError) => {
+        if (settled) return;
+        settled = true;
+        clearTimer();
+        if (this.pendingOverlapWs === nextWs) {
+          this.pendingOverlapWs = null;
+        }
+        if (nextWs.readyState === WS_OPEN || nextWs.readyState === WS_CONNECTING) {
+          try {
+            nextWs.close(1000, "rotation_failed");
+          } catch {
+            // Ignore close failure
+          }
+        }
+        reject(err);
+      };
+
+      const sendOverlapSubscribes = () => {
+        if (sentOverlapSubscribes) return;
+        sentOverlapSubscribes = true;
+        for (const topic of this.activeTopics()) {
+          expectedTopics.add(topic);
+          const since = this.topicSeq.get(topic);
+          if (since !== undefined) {
+            overlapRequestedSince.set(topic, since);
+          }
+          nextWs.send(JSON.stringify({ type: "subscribe", topic, ...(since !== undefined ? { since } : {}) }));
+          const presenceData = this.localPresence.get(topic);
+          if (presenceData) {
+            nextWs.send(JSON.stringify({ type: "presence", topic, data: presenceData }));
+          }
+        }
+        for (const [subId, sub] of this.querySubs) {
+          sub.rows = undefined;
+          nextWs.send(JSON.stringify({ type: "query_subscribe", subId, path: sub.path, args: sub.args }));
+        }
+      };
+
+      const finishSwap = () => {
+        if (settled || swapped) return;
+        if (
+          this.pendingOverlapWs !== nextWs ||
+          rotationGen !== this.overlapRotationGen ||
+          connGen !== this.connectGeneration
+        ) {
+          failPending(new AndromedusError("unavailable", "Token rotation superseded."));
+          return;
+        }
+        swapped = true;
+        settled = true;
+        clearTimer();
+        this.clearHandshakeTimer();
+
+        const oldWs = this.ws;
+        this.pendingOverlapWs = null;
+        this.ws = nextWs;
+        this.lastSocketAuthError = null;
+        this.awaitingInitialMessageAuth = false;
+        this.awaitingHello = false;
+        this.receivedHello = receivedOverlapHello;
+        this.handshakeCompleted = true;
+        this.handshakeSubscribed = true;
+        this.hasConnectedOnce = true;
+        this.needsPostOpenAuth = false;
+        this.serverSupportsRpc = nextServerSupportsRpc;
+        this.setStatus("connected");
+        this.startPingTimer();
+        this.scheduleStableReset();
+
+        // Subscribe any topic added after nextWs opened but before swap completed.
+        for (const topic of this.activeTopics()) {
+          if (!expectedTopics.has(topic)) {
+            const since = this.topicSeq.get(topic);
+            this.sendMessage({ type: "subscribe", topic, ...(since !== undefined ? { since } : {}) });
+            const presenceData = this.localPresence.get(topic);
+            if (presenceData) {
+              this.sendMessage({ type: "presence", topic, data: presenceData });
+            }
+          }
+        }
+
+        if (nextAuthState) {
+          this.setAuthState(nextAuthState);
+          this.scheduleProactiveRefresh(nextAuthState.expiresAt);
+        } else {
+          this.scheduleProactiveRefresh(this.resolveTokenExpiresAt(null, token));
+        }
+
+        if (oldWs && oldWs !== nextWs && (oldWs.readyState === WS_OPEN || oldWs.readyState === WS_CONNECTING)) {
+          oldWs.close(1000, "token_rotated");
+        }
+
+        for (const buffered of bufferedMessages) {
+          this.handleServerMessage(buffered);
+        }
+        bufferedMessages.length = 0;
+
+        this.resolveReadyWaiters();
+        const allTopicsSentSince =
+          expectedTopics.size > 0 &&
+          [...expectedTopics].every((t) => overlapRequestedSince.has(t));
+        const caughtUpViaSince =
+          allTopicsSentSince && !overlapHadResync && !overlapHadSeqRegression;
+        this.onReadyCallback?.({
+          reconnected: true,
+          seamless: true,
+          caughtUpViaSince,
+        });
+        resolve(this.authState);
+      };
+
+      const maybeCompleteSwap = () => {
+        if (!opened || swapped || settled) return;
+        if (this.waitForHello && !receivedOverlapHello) return;
+        if (!sentOverlapSubscribes) return;
+        if (expectedTopics.size === 0) {
+          if (nextAuthState) finishSwap();
+          return;
+        }
+        for (const topic of expectedTopics) {
+          if (!ackedTopics.has(topic)) return;
+        }
+        finishSwap();
+      };
+
+      if (this.authTimeoutMs > 0 && Number.isFinite(this.authTimeoutMs)) {
+        timer = setTimeout(() => {
+          timer = null;
+          failPending(new AndromedusError("timeout", "Timed out waiting for reconnect-overlap token rotation."));
+        }, this.authTimeoutMs);
+      }
+
+      nextWs.addEventListener("open", () => {
+        if (
+          settled ||
+          this.pendingOverlapWs !== nextWs ||
+          rotationGen !== this.overlapRotationGen ||
+          connGen !== this.connectGeneration
+        ) {
+          if (nextWs.readyState === WS_OPEN || nextWs.readyState === WS_CONNECTING) {
+            nextWs.close(1000, "superseded");
+          }
+          return;
+        }
+        opened = true;
+        if (!this.waitForHello || receivedOverlapHello) {
+          sendOverlapSubscribes();
+        }
+        maybeCompleteSwap();
+      });
+
+      nextWs.addEventListener("message", (event) => {
+        if (swapped && this.ws === nextWs) {
+          this.clearPongTimer();
+        }
+        const raw = typeof event.data === "string" ? event.data : "";
+        if (!raw || raw === "pong") return;
+        let msg: ServerLiveMessage;
+        try {
+          msg = JSON.parse(raw) as ServerLiveMessage;
+        } catch {
+          if (this.strictFrames) {
+            const err = new AndromedusError("invalid", "Received malformed JSON frame from server.");
+            this.emitError(err);
+            if (swapped) {
+              if (this.ws === nextWs) this.failCurrentSocket(4002, "malformed_frame");
+            } else {
+              failPending(err);
+            }
+          }
+          return;
+        }
+        if (swapped) {
+          if (this.ws !== nextWs) return;
+          this.handleServerMessage(msg);
+          return;
+        }
+        if (this.pendingOverlapWs !== nextWs || settled) return;
+
+        if (msg.type === "hello") {
+          if (receivedOverlapHello && this.strictFrames) {
+            const err = new AndromedusError("invalid", "Received duplicate hello frame.");
+            this.emitError(err);
+            failPending(err);
+            return;
+          }
+          receivedOverlapHello = true;
+          if (this.validateHelloCallback) {
+            let valid = false;
+            try {
+              valid = Boolean(this.validateHelloCallback(msg, nextWs));
+            } catch {
+              valid = false;
+            }
+            if (!valid) {
+              const err = new AndromedusError("unauthorized", "Server hello validation failed.", {
+                status: 401,
+              });
+              this.emitError(err);
+              failPending(err);
+              return;
+            }
+          }
+          nextServerSupportsRpc = (msg as { rpc?: boolean }).rpc === true;
+          const expiresAt = this.resolveTokenExpiresAt(msg.expiresAt, token);
+          nextAuthState = {
+            authenticated: Boolean(msg.user),
+            user: msg.user,
+            expiresAt,
+          };
+          if (opened && !sentOverlapSubscribes) {
+            sendOverlapSubscribes();
+          }
+          maybeCompleteSwap();
+          return;
+        }
+        if (msg.type === "subscribed") {
+          const reqSince = overlapRequestedSince.get(msg.topic);
+          if (reqSince !== undefined && this.isValidSeq(msg.seq) && msg.seq < reqSince) {
+            overlapHadSeqRegression = true;
+          }
+          ackedTopics.add(msg.topic);
+          bufferedMessages.push(msg);
+          maybeCompleteSwap();
+          return;
+        }
+        if (msg.type === "resync") {
+          overlapHadResync = true;
+          bufferedMessages.push(msg);
+          return;
+        }
+        if (msg.type === "error") {
+          const err = new AndromedusError(normalizeServerErrorCode(msg.code), msg.message, {
+            topic: msg.topic,
+          });
+          this.emitError(err);
+          failPending(err);
+          return;
+        }
+        if (msg.type === "unsubscribed" && this.strictFrames) {
+          const err = new AndromedusError(
+            "invalid",
+            msg.reason || `Server unexpectedly unsubscribed topic "${msg.topic}".`,
+            { topic: msg.topic },
+          );
+          this.emitError(err);
+          failPending(err);
+          return;
+        }
+        bufferedMessages.push(msg);
+      });
+
+      nextWs.addEventListener("close", (event) => {
+        if (swapped) {
+          this.handlePrimarySocketClose(nextWs, event, opened, token);
+          return;
+        }
+        if (settled) return;
+        const wasAbortedByClient =
+          this.pendingOverlapWs !== nextWs ||
+          rotationGen !== this.overlapRotationGen ||
+          connGen !== this.connectGeneration;
+        if (wasAbortedByClient) {
+          failPending(new AndromedusError("unavailable", "Token rotation aborted."));
+          return;
+        }
+        const closeCode = typeof event?.code === "number" ? event.code : 1006;
+        const closeReason = typeof event?.reason === "string" ? event.reason : "";
+        const classified = classifyWsCloseAuthError(event, opened, token, pendingAuthErr);
+        const err =
+          classified?.error ??
+          new AndromedusError("network", "Pending rotation WebSocket closed before completing.");
+        if (classified && !classified.emitted) {
+          this.emitError(classified.error);
+        }
+        let closeDecision: "retry" | "stop" | void = undefined;
+        if (this.onCloseCallback) {
+          closeDecision = this.onCloseCallback({
+            code: closeCode,
+            reason: closeReason,
+            pending: true,
+          });
+        }
+        failPending(err);
+        if (closeDecision === "stop") {
+          this.stopDueToClose(err);
+        }
+      });
+
+      nextWs.addEventListener("error", (event) => {
+        const authErr = extractWsErrorEventAuthError(event);
+        if (swapped) {
+          if (this.ws !== nextWs) return;
+          if (authErr && !this.lastSocketAuthError) {
+            this.lastSocketAuthError = { error: authErr, emitted: false };
+          }
+          return;
+        }
+        if (authErr && !pendingAuthErr) {
+          pendingAuthErr = { error: authErr, emitted: false };
+        }
+      });
+    });
+  }
+
   private openConnection(): void {
     if (!this.shouldBeConnected()) return;
     this.clearReconnectTimer();
+    this.clearHandshakeTimer();
+    this.clearStableResetTimer();
 
     const gen = ++this.connectGeneration;
     this.setStatus(this.reconnectAttempt > 0 ? "reconnecting" : "connecting");
+    this.receivedHello = false;
+    this.awaitingHello = false;
+    this.handshakeCompleted = false;
+    this.handshakeSubscribed = false;
+    this.handshakeExpectedTopics.clear();
+    this.handshakeAckedTopics.clear();
+    this.handshakeRequestedSince.clear();
+    this.handshakeHadResync = false;
+    this.handshakeHadSeqRegression = false;
+
+    const connectAbort = typeof AbortController !== "undefined" ? new AbortController() : null;
+    this.connectAbortController = connectAbort;
+
+    if (this.hasHandshakeTimeout()) {
+      this.handshakeTimer = setTimeout(() => {
+        this.handshakeTimer = null;
+        if (gen !== this.connectGeneration || this.handshakeCompleted) return;
+        const err = new AndromedusError(
+          "timeout",
+          `WebSocket handshake timed out after ${this.handshakeTimeoutMs}ms.`,
+        );
+        const currentWs = this.ws;
+        if (!currentWs) {
+          this.connectGeneration += 1;
+          connectAbort?.abort();
+          this.abortTokenFetch();
+          this.emitError(err);
+          this.rejectPendingAuth(err);
+          this.rejectReadyWaiters(err);
+          if (!this.shouldBeConnected()) return;
+          this.scheduleReconnect();
+          return;
+        }
+        connectAbort?.abort();
+        this.abortTokenFetch();
+        this.emitError(err);
+        this.rejectPendingAuth(err);
+        this.rejectReadyWaiters(err);
+        if (gen !== this.connectGeneration || !this.shouldBeConnected()) return;
+        if (currentWs.readyState === WS_OPEN || currentWs.readyState === WS_CONNECTING) {
+          currentWs.close(4000, "handshake_timeout");
+        } else {
+          this.scheduleReconnect();
+        }
+      }, this.handshakeTimeoutMs);
+    }
 
     const start = async () => {
       let token = this.currentToken;
       if (this.getTokenFn) {
         try {
-          const fetched = await this.readToken();
+          const fetched = await this.readToken(connectAbort?.signal);
           if (gen !== this.connectGeneration || !this.shouldBeConnected()) return;
           token = fetched ?? null;
-          this.replaceToken(token);
+          this.replaceToken(token, { preserveCursors: this.preserveCursorsOnReconnect });
         } catch (err) {
           if (gen !== this.connectGeneration) return;
+          this.clearHandshakeTimer();
           const liveErr =
             err instanceof AndromedusError
               ? err
@@ -1930,6 +3076,7 @@ export class AndromedusClient {
                 });
           this.emitError(liveErr);
           this.rejectReadyWaiters(liveErr);
+          if (gen !== this.connectGeneration || !this.shouldBeConnected()) return;
           this.scheduleReconnect();
           return;
         }
@@ -1941,6 +3088,7 @@ export class AndromedusClient {
       try {
         WebSocketImpl = this.resolveWebSocketCtor();
       } catch (err) {
+        this.clearHandshakeTimer();
         const liveErr =
           err instanceof AndromedusError
             ? err
@@ -1951,42 +3099,14 @@ export class AndromedusClient {
         return;
       }
 
-      const protocols: string[] = [WS_SUBPROTOCOL_V1];
-      if (this.authTransport === "subprotocol") {
-        if (this.publishableKey) {
-          protocols.push(`${WS_SUBPROTOCOL_PK_PREFIX}${this.publishableKey}`);
-        }
-        if (token) {
-          protocols.push(`${WS_SUBPROTOCOL_AUTH_PREFIX}${token}`);
-        }
-      }
-
-      const headers: Record<string, string> = { ...(this.customHeaders ?? {}) };
-      if (this.authTransport === "header") {
-        if (this.publishableKey) {
-          headers["X-Durango-Publishable-Key"] = this.publishableKey;
-        }
-        if (token) {
-          headers["Authorization"] = `Bearer ${token}`;
-        }
-      }
-
-      const wsUrl = buildLiveWebSocketUrl({
-        url: this.url,
-        project: this.project,
-        hub: this.hub,
-        shardKey: this.shardKey,
-        publishableKey: this.publishableKey,
+      const effectiveAuthTransport: LiveAuthTransport =
+        this.tokenRotation === "reconnect-overlap" && this.authTransport === "message"
+          ? "subprotocol"
+          : this.authTransport;
+      const { wsUrl, protocols, headers, fallbackProtocols } = this.buildSocketUpgradeParams(
         token,
-        includeTokenInQuery: this.authTransport === "query",
-        includePublishableKeyInQuery:
-          this.authTransport !== "header" && this.authTransport !== "subprotocol",
-      });
-
-      const fallbackProtocols =
-        this.authTransport === "header" && this.publishableKey
-          ? [WS_SUBPROTOCOL_V1, `${WS_SUBPROTOCOL_PK_PREFIX}${this.publishableKey}`]
-          : undefined;
+        effectiveAuthTransport,
+      );
 
       const { ws, headersSent } = createSocketWithFallback(
         WebSocketImpl,
@@ -2004,7 +3124,9 @@ export class AndromedusClient {
       this.ws = ws;
       this.lastSocketAuthError = null;
       const shouldSendMessageAuthOnOpen =
-        Boolean(token) && (this.authTransport === "message" || (this.authTransport === "header" && !headersSent));
+        this.tokenRotation !== "reconnect-overlap" &&
+        Boolean(token) &&
+        (this.authTransport === "message" || (this.authTransport === "header" && !headersSent));
       const sentUpgradeToken = shouldSendMessageAuthOnOpen ? null : token;
       let opened = false;
       this.awaitingInitialMessageAuth = shouldSendMessageAuthOnOpen;
@@ -2013,91 +3135,65 @@ export class AndromedusClient {
         if (this.ws !== ws) return;
         opened = true;
         this.lastSocketAuthError = null;
-        this.reconnectAttempt = 0;
+        if (this.stableResetMs <= 0 && !this.waitForHello && !this.hasHandshakeTimeout()) {
+          this.reconnectAttempt = 0;
+        }
         this.serverSupportsRpc = false;
         this.setStatus("connected");
+        this.startPingTimer();
 
-        if (this.pingIntervalMs > 0) {
-          this.clearPingTimer();
-          this.pingTimer = setInterval(() => {
-            if (this.ws && this.ws.readyState === WS_OPEN) {
-              // Plain "ping" triggers hibernatable WebSocket auto-response ("pong").
-              this.ws.send("ping");
-            }
-          }, this.pingIntervalMs);
-        }
-
-        if (this.needsPostOpenAuth && this.currentToken) {
+        if (this.needsPostOpenAuth && this.currentToken && this.tokenRotation !== "reconnect-overlap") {
           this.needsPostOpenAuth = false;
           this.awaitingInitialMessageAuth = true;
+          this.awaitingHello = this.waitForHello;
           this.sendMessage({ type: "auth", token: this.currentToken });
           return;
         }
 
         if (shouldSendMessageAuthOnOpen && this.currentToken) {
+          this.awaitingHello = this.waitForHello;
           this.sendMessage({ type: "auth", token: this.currentToken });
           return;
         }
 
         this.awaitingInitialMessageAuth = false;
+        if (this.waitForHello && !this.receivedHello) {
+          this.awaitingHello = true;
+          return;
+        }
+        this.awaitingHello = false;
         this.flushSubscriptions();
         this.resolveReadyWaiters();
+        if (this.getTokenExpiresAtFn || this.scheduledTokenExpiresAt !== null) {
+          const fallbackExp = this.resolveTokenExpiresAt(null, this.currentToken);
+          if (fallbackExp !== null) {
+            this.scheduleProactiveRefresh(fallbackExp);
+          }
+        }
+        this.maybeCompleteHandshake();
       });
 
       ws.addEventListener("message", (event) => {
         if (this.ws !== ws) return;
+        this.clearPongTimer();
         const raw = typeof event.data === "string" ? event.data : "";
         if (!raw || raw === "pong") return;
         let msg: ServerLiveMessage;
         try {
           msg = JSON.parse(raw) as ServerLiveMessage;
         } catch {
+          if (this.strictFrames) {
+            const err = new AndromedusError("invalid", "Received malformed JSON frame from server.");
+            this.emitError(err);
+            this.failCurrentSocket(4002, "malformed_frame");
+          }
           return;
         }
         this.handleServerMessage(msg);
       });
 
       ws.addEventListener("close", (event) => {
-        if (this.ws !== ws) return;
-        const socketAuthErr = this.lastSocketAuthError;
-        this.ws = null;
-        this.lastSocketAuthError = null;
-        this.serverSupportsRpc = false;
-        this.clearPingTimer();
-        this.clearTokenRefreshTimer();
-        this.awaitingInitialMessageAuth = false;
-
-        const classifiedAuth = classifyWsCloseAuthError(
-          event,
-          opened,
-          sentUpgradeToken,
-          socketAuthErr,
-        );
-        if (classifiedAuth) {
-          this.setAuthState(INITIAL_AUTH_STATE);
-          if (!classifiedAuth.emitted) {
-            this.emitError(classifiedAuth.error);
-          }
-          this.rejectPendingAuth(classifiedAuth.error);
-          this.rejectPendingRpcs(classifiedAuth.error);
-          this.rejectReadyWaiters(classifiedAuth.error);
-        } else {
-          this.rejectPendingAuth(
-            new AndromedusError("network", "WebSocket closed while waiting for auth acknowledgement."),
-          );
-          this.rejectPendingRpcs(
-            new AndromedusError("network", "WebSocket closed while waiting for RPC response."),
-          );
-          this.rejectReadyWaiters(
-            new AndromedusError("network", "WebSocket closed while waiting for RPC response."),
-          );
-        }
-
-        if (!this.shouldBeConnected()) {
-          this.setStatus("idle");
-          return;
-        }
-        this.scheduleReconnect();
+        this.handlePrimarySocketClose(ws, event, opened, sentUpgradeToken);
       });
 
       ws.addEventListener("error", (event) => {
@@ -2115,23 +3211,54 @@ export class AndromedusClient {
   private handleServerMessage(msg: ServerLiveMessage): void {
     switch (msg.type) {
       case "hello": {
+        if (this.receivedHello && this.strictFrames) {
+          const err = new AndromedusError("invalid", "Received duplicate hello frame.");
+          this.emitError(err);
+          this.failCurrentSocket(4002, "duplicate_hello");
+          return;
+        }
+        this.receivedHello = true;
+        if (this.validateHelloCallback && this.ws) {
+          let valid = false;
+          try {
+            valid = Boolean(this.validateHelloCallback(msg, this.ws));
+          } catch {
+            valid = false;
+          }
+          if (!valid) {
+            const err = new AndromedusError("unauthorized", "Server hello validation failed.", {
+              status: 401,
+            });
+            this.emitError(err);
+            this.failCurrentSocket(4002, "invalid_hello");
+            return;
+          }
+        }
         this.serverSupportsRpc = (msg as { rpc?: boolean }).rpc === true;
-        const expiresAt = msg.expiresAt ?? decodeJwtExpMs(this.currentToken);
+        const expiresAt = this.resolveTokenExpiresAt(msg.expiresAt, this.currentToken);
         const nextAuth: LiveAuthState = {
           authenticated: Boolean(msg.user),
           user: msg.user,
           expiresAt,
         };
         this.setAuthState(nextAuth);
+        if (this.awaitingHello) {
+          this.awaitingHello = false;
+          if (!this.awaitingInitialMessageAuth) {
+            this.flushSubscriptions();
+            this.resolveReadyWaiters();
+          }
+        }
         if (!this.awaitingInitialMessageAuth) {
           this.scheduleProactiveRefresh(expiresAt);
+          this.maybeCompleteHandshake();
         }
         break;
       }
 
       case "auth_ok": {
         this.lastSocketAuthError = null;
-        const expiresAt = msg.expiresAt ?? decodeJwtExpMs(this.currentToken);
+        const expiresAt = this.resolveTokenExpiresAt(msg.expiresAt, this.currentToken);
         const nextAuth: LiveAuthState = {
           authenticated: Boolean(msg.user),
           user: msg.user,
@@ -2141,8 +3268,11 @@ export class AndromedusClient {
         this.resolvePendingAuth(nextAuth);
         if (this.awaitingInitialMessageAuth) {
           this.awaitingInitialMessageAuth = false;
-          this.flushSubscriptions();
-          this.resolveReadyWaiters();
+          if (!this.awaitingHello) {
+            this.flushSubscriptions();
+            this.resolveReadyWaiters();
+            this.maybeCompleteHandshake();
+          }
         }
         this.scheduleProactiveRefresh(expiresAt);
         break;
@@ -2158,7 +3288,9 @@ export class AndromedusClient {
         if (this.awaitingInitialMessageAuth) {
           this.awaitingInitialMessageAuth = false;
           this.setAuthState(INITIAL_AUTH_STATE);
-          this.flushSubscriptions();
+          if (!this.awaitingHello) {
+            this.flushSubscriptions();
+          }
           this.rejectReadyWaiters(err);
         }
         break;
@@ -2166,24 +3298,38 @@ export class AndromedusClient {
 
       case "subscribed": {
         const prior = this.topicSeq.get(msg.topic);
-        this.topicSeq.set(msg.topic, msg.seq);
+        const hasValidSeq = this.isValidSeq(msg.seq);
+        if (!this.handshakeCompleted && this.handshakeExpectedTopics.has(msg.topic)) {
+          const requestedSince = this.handshakeRequestedSince.get(msg.topic);
+          if (requestedSince !== undefined && hasValidSeq && msg.seq < requestedSince) {
+            this.handshakeHadSeqRegression = true;
+          }
+          this.handshakeAckedTopics.add(msg.topic);
+        }
+        if (hasValidSeq) {
+          this.topicSeq.set(msg.topic, msg.seq);
+        }
         // Older servers skip replay at zero. A reset, a missing replay, or a
         // legacy query without a cursor needs one fresh read after subscribe.
-        if (prior !== msg.seq && (prior !== undefined ||
+        if (hasValidSeq && prior !== msg.seq && (prior !== undefined ||
           (msg.seq > 0 && /^__fn:(sub|table|dirty):/.test(msg.topic)))) {
           for (const listener of this.resyncListeners.get(msg.topic) ?? []) {
             listener(msg.topic, msg.seq);
           }
         }
-        this.topicPeers.set(msg.topic, msg.peers);
-        for (const listener of this.presenceListeners.get(msg.topic) ?? []) {
-          listener(msg.peers);
+        if (Array.isArray(msg.peers)) {
+          this.topicPeers.set(msg.topic, msg.peers);
+          for (const listener of this.presenceListeners.get(msg.topic) ?? []) {
+            listener(msg.peers);
+          }
         }
+        if (hasValidSeq && this.onSubscribed && this.isTopicActive(msg.topic)) this.onSubscribed(msg.topic, msg.seq);
+        this.maybeCompleteHandshake();
         break;
       }
 
       case "event": {
-        if (msg.kind !== "ephemeral") {
+        if (msg.kind !== "ephemeral" && this.isValidSeq(msg.seq)) {
           const prev = this.topicSeq.get(msg.topic) ?? 0;
           if (msg.seq <= prev) return;
           this.topicSeq.set(msg.topic, msg.seq);
@@ -2203,7 +3349,12 @@ export class AndromedusClient {
       }
 
       case "resync": {
-        this.topicSeq.set(msg.topic, msg.seq);
+        if (!this.handshakeCompleted) {
+          this.handshakeHadResync = true;
+        }
+        if (this.isValidSeq(msg.seq)) {
+          this.topicSeq.set(msg.topic, msg.seq);
+        }
         for (const listener of this.resyncListeners.get(msg.topic) ?? []) {
           listener(msg.topic, msg.seq);
         }
@@ -2211,9 +3362,11 @@ export class AndromedusClient {
       }
 
       case "presence": {
-        this.topicPeers.set(msg.topic, msg.peers);
-        for (const listener of this.presenceListeners.get(msg.topic) ?? []) {
-          listener(msg.peers);
+        if (Array.isArray(msg.peers)) {
+          this.topicPeers.set(msg.topic, msg.peers);
+          for (const listener of this.presenceListeners.get(msg.topic) ?? []) {
+            listener(msg.peers);
+          }
         }
         break;
       }
@@ -2242,7 +3395,7 @@ export class AndromedusClient {
         const sub = this.querySubs.get(msg.subId);
         if (!sub) break;
         if (!sub.rows) {
-          if (this.ws?.readyState === WS_OPEN && !this.awaitingInitialMessageAuth) {
+          if (this.ws?.readyState === WS_OPEN && !this.awaitingInitialMessageAuth && !this.awaitingHello) {
             this.sendMessage({
               type: "query_subscribe",
               subId: msg.subId,
@@ -2299,14 +3452,7 @@ export class AndromedusClient {
             } else if (bNull) {
               return isDesc ? -1 : 1;
             } else {
-              let cmp = 0;
-              if (typeof aKey === "number" && typeof bKey === "number") {
-                cmp = aKey < bKey ? -1 : aKey > bKey ? 1 : 0;
-              } else {
-                const aStr = String(aKey);
-                const bStr = String(bKey);
-                cmp = aStr < bStr ? -1 : aStr > bStr ? 1 : 0;
-              }
+              const cmp = compareSqlValues(aKey, bKey);
               if (cmp !== 0) {
                 return isDesc ? -cmp : cmp;
               }
@@ -2348,6 +3494,7 @@ export class AndromedusClient {
             value: msg.value,
             ...(msg.tables !== undefined ? { tables: msg.tables } : {}),
             ...(msg.tableSeq !== undefined ? { tableSeq: msg.tableSeq } : {}),
+            ...(msg.reactivity !== undefined ? { reactivity: msg.reactivity } : {}),
           });
         } else {
           pending.reject(normalizeWireError(msg, msg.message || "RPC failed."));
@@ -2360,21 +3507,44 @@ export class AndromedusClient {
 
       case "error": {
         const serverErr: LiveServerError = msg;
-        this.emitError(
-          new AndromedusError(normalizeServerErrorCode(serverErr.code), serverErr.message, {
-            topic: serverErr.topic,
-          }),
-        );
+        const err = new AndromedusError(normalizeServerErrorCode(serverErr.code), serverErr.message, {
+          topic: serverErr.topic,
+        });
+        this.emitError(err);
+        if (this.strictFrames) {
+          this.failCurrentSocket(4002, "server_error");
+        }
         break;
       }
 
-      case "unsubscribed":
+      case "unsubscribed": {
+        if (this.strictFrames && (this.isTopicActive(msg.topic) || Boolean(msg.reason))) {
+          const err = new AndromedusError(
+            "invalid",
+            msg.reason || `Server unexpectedly unsubscribed topic "${msg.topic}".`,
+            { topic: msg.topic },
+          );
+          this.emitError(err);
+          this.failCurrentSocket(4002, "unexpected_unsubscribed");
+        }
+        break;
+      }
+
       case "pong":
         break;
     }
   }
 
   private scheduleReconnect(): void {
+    if (
+      Number.isFinite(this.maxReconnectAttempts) &&
+      this.reconnectAttempt >= this.maxReconnectAttempts
+    ) {
+      this.clearReconnectTimer();
+      this.setStatus("disconnected");
+      this.onMaxReconnectAttemptsCallback?.();
+      return;
+    }
     this.setStatus("reconnecting");
     const base = Math.min(this.maxBackoffMs, this.baseBackoffMs * 2 ** this.reconnectAttempt);
     const jitter = Math.floor(Math.random() * Math.min(1_000, base * 0.3));
@@ -2393,7 +3563,15 @@ export class AndromedusClient {
     }
   }
 
+  private clearPongTimer(): void {
+    if (this.pongTimer) {
+      clearTimeout(this.pongTimer);
+      this.pongTimer = null;
+    }
+  }
+
   private clearPingTimer(): void {
+    this.clearPongTimer();
     if (this.pingTimer) {
       clearInterval(this.pingTimer);
       this.pingTimer = null;
@@ -2411,6 +3589,20 @@ export class AndromedusClient {
     if (this.tokenRefreshTimer) {
       clearTimeout(this.tokenRefreshTimer);
       this.tokenRefreshTimer = null;
+    }
+  }
+
+  private clearHandshakeTimer(): void {
+    if (this.handshakeTimer) {
+      clearTimeout(this.handshakeTimer);
+      this.handshakeTimer = null;
+    }
+  }
+
+  private clearStableResetTimer(): void {
+    if (this.stableResetTimer) {
+      clearTimeout(this.stableResetTimer);
+      this.stableResetTimer = null;
     }
   }
 }

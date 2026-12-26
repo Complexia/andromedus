@@ -25,6 +25,18 @@ export interface CapabilityRequest {
   input: Record<string, unknown>;
 }
 
+let cachedGrantsRaw: string | undefined;
+let cachedGrantsParsed: Grant[] = [];
+
+function parseGrants(raw: string | undefined): Grant[] {
+  const source = raw ?? "[]";
+  if (source === cachedGrantsRaw) return cachedGrantsParsed;
+  const parsed = JSON.parse(source) as Grant[];
+  cachedGrantsRaw = source;
+  cachedGrantsParsed = parsed;
+  return parsed;
+}
+
 // Trusted adapter must enforce the per-call maximum, idempotency, recipient
 // policy and actual billing. Never pass service credentials to an isolate.
 export function provider(env: {
@@ -39,7 +51,7 @@ export function provider(env: {
     now: number,
     report?: (reserved: number, charged?: number) => void,
   ) => {
-    const grants: Grant[] = JSON.parse(env.LIVE_GRANTS ?? "[]");
+    const grants: Grant[] = parseGrants(env.LIVE_GRANTS);
     const grant = grants.find(
       (g) => g.project === request.project && g.release === request.release && g.path === request.path,
     );

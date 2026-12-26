@@ -1876,7 +1876,6 @@ export class BackendRuntime {
    * Load (or reload) functions, schema, HTTP router, and crons from disk.
    */
   async load(): Promise<BackendManifest> {
-    const prevRevDir = this.activeRevDir;
     const nextRev = ++this.revision;
 
     const loaded = await stageAndLoadFunctions({
@@ -1886,6 +1885,18 @@ export class BackendRuntime {
       moduleAliases: this.moduleAliases,
     });
 
+    return this.applyLoaded(loaded, nextRev);
+  }
+
+  /**
+   * Apply an already-staged function load result without re-transpiling on disk.
+   */
+  applyLoaded(
+    loaded: Awaited<ReturnType<typeof stageAndLoadFunctions>>,
+    rev?: number,
+  ): BackendManifest {
+    const prevRevDir = this.activeRevDir;
+    const nextRev = rev ?? ++this.revision;
     this.activeRevDir = loaded.revDir;
 
     let tables: string[] = [];

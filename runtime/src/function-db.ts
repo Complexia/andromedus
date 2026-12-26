@@ -1,6 +1,12 @@
 import type { DbSearchInput, DbSearchResult, DbVectorSearchInput, DbVectorSearchResult, LiveSql } from "./hub-core";
 import { matchesReadDependency, type IndexRangeOp, type ReadDependency, type RowChange } from "./reactivity";
-import type { SchemaColumnSpec, SchemaSnapshot, SchemaTableSpec } from "./schema-sql";
+import {
+  decodeVectorBlob,
+  type SchemaColumnSpec,
+  type SchemaSnapshot,
+  type SchemaTableSpec,
+  type SchemaVectorIndexSpec,
+} from "./schema-sql";
 import { LiveError } from "./types";
 
 export interface SearchOperations {
@@ -269,7 +275,16 @@ export function validatePatchDoc(
   return validateInsertDoc(table, merged);
 }
 
-function encode(column: SchemaColumnSpec, value: unknown): unknown {
+function findVectorIndexForColumn(table: SchemaTableSpec, columnName: string): SchemaVectorIndexSpec | undefined {
+  const vis = table.vectorIndexes;
+  if (!vis || vis.length === 0) return undefined;
+  for (let i = 0; i < vis.length; i++) {
+    if (vis[i]!.vectorField === columnName) return vis[i]!;
+  }
+  return undefined;
+}
+
+function encode(column: SchemaColumnSpec, value: unknown, table?: SchemaTableSpec): unknown {
   if (value === undefined) {
     check(column.optional, "Missing required column.");
     return null;
@@ -279,8 +294,27 @@ function encode(column: SchemaColumnSpec, value: unknown): unknown {
     return null;
   }
   switch (column.sqlType) {
-    case "JSON":
+    case "JSON": {
+      if (table) {
+        const vi = findVectorIndexForColumn(table, column.name);
+        if (vi && Array.isArray(value) && value.length === vi.dimensions) {
+          let allFinite = true;
+          const f32 = new Float32Array(vi.dimensions);
+          for (let i = 0; i < vi.dimensions; i++) {
+            const n = value[i];
+            if (typeof n !== "number" || !Number.isFinite(n)) {
+              allFinite = false;
+              break;
+            }
+            f32[i] = n;
+          }
+          if (allFinite) {
+            return new Uint8Array(f32.buffer);
+          }
+        }
+      }
       return JSON.stringify(value);
+    }
     case "TEXT":
       check(typeof value === "string", "Expected text.");
       return value;
@@ -296,6 +330,23 @@ function encode(column: SchemaColumnSpec, value: unknown): unknown {
   }
 }
 
+function decodeColumnValue(c: SchemaColumnSpec, value: unknown): unknown {
+  if (value == null) return null;
+  if (c.sqlType === "JSON") {
+    if (value instanceof Uint8Array || value instanceof ArrayBuffer) {
+      return decodeVectorBlob(value);
+    }
+    if (typeof value === "string") {
+      return JSON.parse(value);
+    }
+    return value;
+  }
+  if (c.sqlType === "BOOLEAN") {
+    return Boolean(value);
+  }
+  return value;
+}
+
 function decode(table: SchemaTableSpec, row: RecordValue): RecordValue {
   const result = Object.create(null) as RecordValue;
   result._id = row._id;
@@ -304,16 +355,45 @@ function decode(table: SchemaTableSpec, row: RecordValue): RecordValue {
     const c = table.columns[i]!;
     const value = row[c.name];
     if (value == null && c.optional && !c.nullable) continue;
-    result[c.name] =
-      value == null
-        ? null
-        : c.sqlType === "JSON"
-          ? JSON.parse(String(value))
-          : c.sqlType === "BOOLEAN"
-            ? Boolean(value)
-            : value;
+    result[c.name] = decodeColumnValue(c, value);
   }
   return result;
+}
+
+function decodeProjected(row: RecordValue, selectedCols: readonly SchemaColumnSpec[]): RecordValue {
+  const result = Object.create(null) as RecordValue;
+  for (let i = 0; i < selectedCols.length; i++) {
+    const c = selectedCols[i]!;
+    if (c.name === "_id" || c.name === "_creationTime") {
+      result[c.name] = row[c.name];
+      continue;
+    }
+    const value = row[c.name];
+    if (value == null && c.optional && !c.nullable) continue;
+    result[c.name] = decodeColumnValue(c, value);
+  }
+  return result;
+}
+
+function extractPointReadId(req: RecordValue): string | undefined {
+  if (req.op !== "read") return undefined;
+  const range = Array.isArray(req.range) ? req.range : [];
+  const where = record(req.where) ? req.where : {};
+  const whereKeys = Object.keys(where);
+  if (range.length === 0 && whereKeys.length === 1 && whereKeys[0] === "_id" && typeof where._id === "string") {
+    return where._id;
+  }
+  if (
+    whereKeys.length === 0 &&
+    range.length === 1 &&
+    record(range[0]) &&
+    range[0].op === "eq" &&
+    range[0].field === "_id" &&
+    typeof range[0].value === "string"
+  ) {
+    return range[0].value;
+  }
+  return undefined;
 }
 
 export function decodeTableRow(table: SchemaTableSpec, row: RecordValue): RecordValue {
@@ -490,7 +570,8 @@ export class FunctionDatabase {
     let response: string;
     if (cached === undefined) {
       if (read) {
-        const { result, dep } = this.preview(() => this.select(table, req));
+        const pointId = extractPointReadId(req);
+        const { result, dep } = this.preview(table.name, () => this.select(table, req), pointId);
         this.dependencies.push(dep);
         response = JSON.stringify(result);
         cache?.put(payload, response, dep);
@@ -524,7 +605,8 @@ export class FunctionDatabase {
       req.op === "aggregate" ||
       req.op === "page";
     if (read) {
-      const { result, dep } = this.preview(() => this.select(table, req));
+      const pointId = extractPointReadId(req);
+      const { result, dep } = this.preview(table.name, () => this.select(table, req), pointId);
       this.dependencies.push(dep);
       return result;
     }
@@ -533,16 +615,22 @@ export class FunctionDatabase {
 
   // Read-your-writes without holding a SQLite transaction across isolate awaits.
   // The temporary replay is always rolled back before returning control to the guest.
-  private preview<T>(read: () => T): T {
+  private preview<T>(tableName: string, read: () => T, pointId?: string): T {
     if (!this.writes.length) return read();
-    this.sqlStatements += this.writes.length;
-    this.remainingReplay -= this.writes.length;
+    const relevant = this.writes.filter((w) => w.table.name === tableName);
+    if (relevant.length === 0) return read();
+    if (pointId !== undefined && !relevant.some((w) => w.id === pointId)) return read();
+    this.sqlStatements += relevant.length;
+    this.remainingReplay -= relevant.length;
     check(this.remainingReplay >= 0, "Transaction replay limit exceeded.");
     const rollback = new Error("rollback");
     let value: T;
     try {
       this.sql.transactionSync!(() => {
-        for (const write of this.writes) this.sql.exec(write.sql, ...write.params);
+        for (let i = 0; i < relevant.length; i++) {
+          const write = relevant[i]!;
+          this.sql.exec(write.sql, ...write.params);
+        }
         value = read();
         throw rollback;
       });
@@ -580,6 +668,7 @@ export class FunctionDatabase {
     );
     const predicates = [...range, ...Object.entries(where).map(([field, value]) => ({ field, value, op: "eq" }))];
     const depClauses: IndexRangeOp[] = [];
+    const eqEncoded = new Map<string, unknown>();
     let pointId: string | undefined;
     for (const clause of predicates) {
       const c = column(table, clause.field);
@@ -590,8 +679,12 @@ export class FunctionDatabase {
         conditions.push(`"${c.name}" IS NULL`);
         depClauses.push({ op: "eq", field: c.name, value: null });
       } else {
+        const encoded = encode(c, clause.value);
         conditions.push(`"${c.name}" ${op} ?`);
-        params.push(encode(c, clause.value));
+        params.push(encoded);
+        if (op === "=") {
+          eqEncoded.set(c.name, encoded);
+        }
         depClauses.push({ op: clause.op as IndexRangeOp["op"], field: c.name, value: clause.value });
         if (predicates.length === 1 && c.name === "_id" && clause.op === "eq" && typeof clause.value === "string") {
           pointId = clause.value;
@@ -640,12 +733,48 @@ export class FunctionDatabase {
         const raw = cursor.values;
         check(Array.isArray(raw) && raw.length === fields.length, "Invalid cursor values.");
         const values = fields.map((field, i) => encode(field, raw[i]));
-        const keys = "(" + names.map((name) => `"${name}"`).join(",") + ")";
-        const slots = "(" + fields.map(() => "?").join(",") + ")";
-        const compare = `${keys} ${desc ? "<" : ">"} ${slots}`;
-        conditions.push(tieBreak ? `(${compare} OR (${keys} = ${slots} AND "_id" > ?))` : compare);
-        params.push(...values);
-        if (tieBreak) params.push(...values, cursor.id);
+        let prefixLen = 0;
+        while (prefixLen < names.length) {
+          const colName = names[prefixLen]!;
+          if (!eqEncoded.has(colName) || eqEncoded.get(colName) !== values[prefixLen]) break;
+          prefixLen++;
+        }
+        const remNames = names.slice(prefixLen);
+        const remValues = values.slice(prefixLen);
+        if (remNames.length === 0) {
+          if (tieBreak) {
+            conditions.push('"_id" > ?');
+            params.push(cursor.id);
+          } else {
+            conditions.push("1 = 0");
+          }
+        } else if (!tieBreak) {
+          if (remNames.length === 1) {
+            conditions.push(`"${remNames[0]!}" ${desc ? "<" : ">"} ?`);
+            params.push(remValues[0]);
+          } else {
+            const keys = "(" + remNames.map((name) => `"${name}"`).join(",") + ")";
+            const slots = "(" + remNames.map(() => "?").join(",") + ")";
+            conditions.push(`${keys} ${desc ? "<" : ">"} ${slots}`);
+            params.push(...remValues);
+          }
+        } else if (!desc) {
+          // ASC + ASC _id tie-break collapses into a single row-value seek with no OR.
+          const allKeys = "(" + [...remNames, "_id"].map((name) => `"${name}"`).join(",") + ")";
+          const allSlots = "(" + [...remNames, "_id"].map(() => "?").join(",") + ")";
+          conditions.push(`${allKeys} > ${allSlots}`);
+          params.push(...remValues, cursor.id);
+        } else if (remNames.length === 1) {
+          // DESC + ASC _id tie-break: top-level <= bound enables index seek instead of MULTI-INDEX OR.
+          const k = `"${remNames[0]!}"`;
+          conditions.push(`(${k} <= ? AND (${k} < ? OR (${k} = ? AND "_id" > ?)))`);
+          params.push(remValues[0], remValues[0], remValues[0], cursor.id);
+        } else {
+          const keys = "(" + remNames.map((name) => `"${name}"`).join(",") + ")";
+          const slots = "(" + remNames.map(() => "?").join(",") + ")";
+          conditions.push(`(${keys} <= ${slots} AND (${keys} < ${slots} OR (${keys} = ${slots} AND "_id" > ?)))`);
+          params.push(...remValues, ...remValues, ...remValues, cursor.id);
+        }
       }
     }
     const from = `FROM "${table.name}"${conditions.length ? " WHERE " + conditions.join(" AND ") : ""}`;
@@ -704,11 +833,27 @@ export class FunctionDatabase {
       }
       return { result, dep };
     }
-    const rows = this.read(`SELECT * ${from} ORDER BY ${order.join(",")} LIMIT ?`, [
+    let selectedCols: SchemaColumnSpec[] | undefined;
+    if (!page && req.columns !== undefined) {
+      check(Array.isArray(req.columns) && req.columns.length > 0 && req.columns.length <= table.columns.length + 2, "Invalid projection columns.");
+      const seen = new Set<string>();
+      selectedCols = [];
+      for (let i = 0; i < req.columns.length; i++) {
+        const col = column(table, req.columns[i]);
+        if (!seen.has(col.name)) {
+          seen.add(col.name);
+          selectedCols.push(col);
+        }
+      }
+    }
+    const selectList = selectedCols ? selectedCols.map((c) => `"${c.name}"`).join(", ") : "*";
+    const rows = this.read(`SELECT ${selectList} ${from} ORDER BY ${order.join(",")} LIMIT ?`, [
       ...params,
       page || req.limit === undefined ? limit + 1 : limit,
     ]);
-    const items = rows.slice(0, limit).map((row) => decode(table, row));
+    const items = rows
+      .slice(0, limit)
+      .map((row) => (selectedCols ? decodeProjected(row, selectedCols) : decode(table, row)));
     if (!page) {
       check(rows.length <= limit, "Too many results. Use paginate().");
       return { result: items, dep };
@@ -736,9 +881,54 @@ export class FunctionDatabase {
     if (req.op === "delete") {
       this.reads.add(table.name);
       this.dependencies.push({ kind: "point", table: table.name, id });
-      if (!this.preview(() => this.findUniqueForMutation(table, id))) return false;
+      if (!this.preview(table.name, () => this.findUniqueForMutation(table, id), id)) return false;
       this.writes.push({ table, id, kind: "delete", sql: `DELETE FROM "${table.name}" WHERE "_id" = ?`, params: [id] });
       return true;
+    }
+    if (req.op === "patch") {
+      check(record(req.patch), "Invalid patch operation.");
+      const patchKeys = Object.keys(req.patch);
+      for (let i = 0; i < patchKeys.length; i++) {
+        check(table.columns.some((c) => c.name === patchKeys[i]), `Unknown column "${patchKeys[i]}".`);
+      }
+      let doc: RecordValue;
+      if (record(req.value)) {
+        doc = validateInsertDoc(table, req.value);
+      } else {
+        const existing = this.preview(table.name, () => this.findUniqueForMutation(table, id), id);
+        check(existing, "Document not found.");
+        doc = validatePatchDoc(table, existing, req.patch);
+      }
+      if (isClusteredWithoutIdIndex(table)) {
+        const existing = this.preview(table.name, () => this.findUniqueForMutation(table, id), id);
+        check(existing, "Document not found.");
+      }
+      if (patchKeys.length === 0) return null;
+      const afterDoc = Object.create(null) as RecordValue;
+      afterDoc._id = id;
+      const colMap = new Map<string, SchemaColumnSpec>();
+      for (let i = 0; i < table.columns.length; i++) {
+        const c = table.columns[i]!;
+        colMap.set(c.name, c);
+        const raw = Object.hasOwn(doc, c.name) ? doc[c.name] : undefined;
+        if (raw == null) {
+          if (c.nullable || !c.optional) afterDoc[c.name] = null;
+        } else {
+          afterDoc[c.name] = raw;
+        }
+      }
+      const setColumns: string[] = [];
+      const setValues: unknown[] = [];
+      for (let i = 0; i < patchKeys.length; i++) {
+        const k = patchKeys[i]!;
+        const c = colMap.get(k)!;
+        setColumns.push(`"${c.name}"`);
+        const raw = Object.hasOwn(doc, c.name) ? doc[c.name] : undefined;
+        setValues.push(encode(c, raw, table));
+      }
+      const sql = `UPDATE "${table.name}" SET ${setColumns.map((c) => c + " = ?").join(",")} WHERE "_id" = ?`;
+      this.writes.push({ table, id, sql, params: [...setValues, id], kind: "update", afterDoc });
+      return null;
     }
     const doc = validateInsertDoc(table, req.value);
     const columns: string[] = [];
@@ -749,7 +939,7 @@ export class FunctionDatabase {
       const c = table.columns[i]!;
       columns.push(`"${c.name}"`);
       const raw = Object.hasOwn(doc, c.name) ? doc[c.name] : undefined;
-      values.push(encode(c, raw));
+      values.push(encode(c, raw, table));
       if (raw == null) {
         if (c.nullable || !c.optional) afterDoc[c.name] = null;
       } else {
@@ -759,7 +949,9 @@ export class FunctionDatabase {
     if (req.op === "insert") {
       if (hasExplicitId && isClusteredWithoutIdIndex(table)) {
         const dup = this.preview(
+          table.name,
           () => this.read(`SELECT 1 AS exists_flag FROM "${table.name}" WHERE "_id" = ? LIMIT 1`, [id]).length > 0,
+          id,
         );
         if (dup) {
           throw new LiveError("conflict", `Duplicate _id ${JSON.stringify(id)} in clustered table "${table.name}".`);
@@ -775,7 +967,7 @@ export class FunctionDatabase {
     }
     check(req.op === "replace" && columns.length, "Invalid write operation.");
     if (isClusteredWithoutIdIndex(table)) {
-      const existing = this.preview(() => this.findUniqueForMutation(table, id));
+      const existing = this.preview(table.name, () => this.findUniqueForMutation(table, id), id);
       check(existing, "Document not found.");
     }
     const sql = `UPDATE "${table.name}" SET ${columns.map((c) => c + " = ?").join(",")} WHERE "_id" = ?`;

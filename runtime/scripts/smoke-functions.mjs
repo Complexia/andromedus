@@ -293,7 +293,7 @@ try {
     .digest("base64url");
   const signed = { ...pub, Authorization: "Bearer " + header + "." + payload + "." + signature };
   assert.equal((await request("query", { path: "other:identity", user: { id: "spoofed" } }, signed)).value, "verified");
-  await request("query", { path: "other:identity", user: { id: "spoofed" } }, pub, 400);
+  await request("query", { path: "other:identity", user: { id: "spoofed" } }, pub, 401);
   const options = { url: api, project: slug, fetch: io.fetch };
   const server = createLiveServer({ ...options, secretKey: key });
   assert.equal(await server.fn.query("other:secret"), secret);

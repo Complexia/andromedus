@@ -780,6 +780,17 @@ function isPromiseLike<T = unknown>(value: unknown): value is PromiseLike<T> {
   );
 }
 
+const compiledValidatorShapes = new WeakMap<ValidatorShape, Validator<Record<string, unknown>>>();
+
+function compileValidatorShape(shape: ValidatorShape): Validator<Record<string, unknown>> {
+  let cached = compiledValidatorShapes.get(shape);
+  if (!cached) {
+    cached = v.object(shape);
+    compiledValidatorShapes.set(shape, cached);
+  }
+  return cached;
+}
+
 export async function validateArgs<V extends ArgsValidator>(
   validator: V,
   rawInput: unknown,
@@ -827,7 +838,7 @@ export async function validateArgs(
 
   if (isValidatorShape(validator)) {
     const input = rawInput === undefined ? {} : rawInput;
-    const objValidator = v.object(validator);
+    const objValidator = compileValidatorShape(validator);
     const res = objValidator.safeParse(input);
     if (!res.ok) {
       throw new AndromedusError("invalid", formatIssueSummary(res.issues, "Invalid arguments"), {
@@ -893,7 +904,7 @@ export function validateArgsSync(
 
   if (isValidatorShape(validator)) {
     const input = rawInput === undefined ? {} : rawInput;
-    const objValidator = v.object(validator);
+    const objValidator = compileValidatorShape(validator);
     const res = objValidator.safeParse(input);
     if (!res.ok) {
       throw new AndromedusError("invalid", formatIssueSummary(res.issues, "Invalid arguments"), {

@@ -98,7 +98,7 @@ export {
 const DEFAULT_EDGE_URL = "https://api.andromedus.dev";
 const DEFAULT_CONTROL_URL = "https://andromedus.dev";
 const CONSOLE_URL = "https://andromedus.dev";
-const CLI_VERSION = "0.9.1";
+const CLI_VERSION = "0.10.5";
 suppressNodeSqliteExperimentalWarning();
 
 const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
@@ -1108,6 +1108,7 @@ function printHelp(stdout: (line: string) => void): void {
       "  cdc status [--shard <key>]                             Inspect CDC cursors & fine-grained reactivity stats",
       "",
       "Postgres hosted anywhere (your database or an Andromedus-managed one):",
+      "  postgres scaffold --table <table> --tenant-column <col> [--prefix team] [--suffix notes] [--schema public] [--dir <new-dir>]",
       "  postgres setup [--tables <t1,t2>] [--schema <pgSchema>] [--id-column <col>] [--out <file>] [--apply] [--env DATABASE_URL]",
       "                                                         Print or apply idempotent outbox SQL (safe to rerun)",
       "  postgres relay [--routes <file>] [--interval <ms>] [--batch-size <n>] [--no-ingest] [--env DATABASE_URL]",

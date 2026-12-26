@@ -245,9 +245,11 @@ function storageContext(storage: Database, kind: FunctionKind) {
             ? new TextEncoder().encode(data)
             : new Uint8Array(data);
       if (bytes.length > 256 * 1024) throw new Error("Use signed uploads above 256 KiB.");
-      let binary = "";
-      for (const byte of bytes) binary += String.fromCharCode(byte);
-      return call("store", { contentType: type, ...options, encoded: btoa(binary) });
+      const chunks: string[] = [];
+      for (let i = 0; i < bytes.length; i += 0x8000) {
+        chunks.push(String.fromCharCode(...bytes.subarray(i, i + 0x8000)));
+      }
+      return call("store", { contentType: type, ...options, encoded: btoa(chunks.join("")) });
     },
     async get(id: string) {
       const result = await call("get", { id });

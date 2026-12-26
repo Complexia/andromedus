@@ -392,7 +392,7 @@ describe("Tier limit enforcement", () => {
 
 describe("Jobs, Queues + DLQ, HMAC webhook delivery, and Workflows", () => {
   test("dispatches scheduled jobs via HMAC-SHA256 signed webhooks with retry backoff", async () => {
-    const signingSecret = "whsec_jobs_123";
+    const signingSecret = crypto.randomUUID();
     const calls: Array<{
       url: string;
       sig: string | null;
@@ -1549,6 +1549,35 @@ describe("Abuse protection, quotas, SSRF blocking, and expiry self-destruct", ()
     expect(peersAfterExp).toHaveLength(1);
     expect(peersAfterExp[0]?.userId).toBeUndefined();
     expect(peersAfterExp[0]?.name).toBeUndefined();
+  });
+
+  test("workflowDispatchExternal drops headers that claim a client identity and keeps the rest", async () => {
+    let sent = new Headers();
+    const h = createHarness({
+      fetchImpl: (async (_url: string, init?: RequestInit) => {
+        sent = new Headers(init?.headers);
+        return new Response("ok");
+      }) as unknown as typeof fetch,
+    });
+    const identity = [
+      "X-Real-IP", "x-client-ip", "True-Client-IP", "Forwarded", "X-Forwarded-For", "x-forwarded-host",
+      "x-forwarded-proto", "CF-Connecting-IP", "cf-connecting-ipv6", "cf-pseudo-ipv4", "cf-ipcountry",
+      "x-amd-client-ip", "x-amd-proof", "x-durango-origin-secret",
+    ];
+    const ordinary = {
+      authorization: "Bearer customer", "x-api-key": "k", "x-request-id": "r",
+      "CF-Access-Client-Id": "id", "CF-Access-Client-Secret": "secret",
+    };
+    await h.core.workflowCreate({ id: "wf-headers", name: "ext" });
+    await h.core.workflowDispatchExternal({
+      id: "wf-headers",
+      stepName: "run",
+      url: "https://compute.example.com/run",
+      headers: { ...Object.fromEntries(identity.map((name) => [name, "203.0.113.7"])), ...ordinary },
+    });
+    expect(identity.filter((name) => sent.has(name))).toEqual([]);
+    for (const [name, value] of Object.entries(ordinary)) expect(sent.get(name)).toBe(value);
+    expect(sent.get("x-andromedus-signature")).toBeTruthy();
   });
 
   test("Wave 5: meters workflowDispatchExternal, enforces 200-step cap & waiting_step_name check, hardens SQLite multipart & cron caps", async () => {
@@ -3226,5 +3255,180 @@ describe("Unmetered tenants, scoped topic claims, and ephemeral/batch publish", 
         Array.from({ length: 101 }, (_, i) => ({ topic: "stream:run1", event: "e", payload: i, ephemeral: true })),
       ),
     ).toThrow(/at most 100/);
+  });
+
+  test("Pillar 1: lazily-hydrated inverted topicSockets & topicPresence indexes survive hibernation, avoid sockets.list() scans, and stay consistent across all mutations", async () => {
+    const sql = createSqliteBackend();
+    const signingSecret = "idx-secret";
+    let now = 1_750_000_000_000;
+    const pool: MockSocket[] = [];
+    let listCalls = 0;
+
+    // Pre-populate sockets BEFORE constructing core (simulates DO hibernation wake where onConnect is NOT called)
+    const wsWake = new MockSocket({
+      connId: "wake-1",
+      projectId: "proj_idx",
+      projectSlug: "proj-idx",
+      hub: "global",
+      user: { id: "u1" },
+      expiresAt: now + 60_000,
+      topics: ["room:lobby", "user:u1"],
+      presence: { "room:lobby": { data: { status: "online" }, updatedAt: now } },
+      connectedAt: now,
+    });
+    const wsConsole = new MockSocket({
+      connId: "obs-1",
+      projectId: "proj_idx",
+      projectSlug: "proj-idx",
+      hub: "global",
+      user: { id: "admin" },
+      expiresAt: now + 60_000,
+      topics: ["room:lobby", "__internal:obs:ops"],
+      presence: {},
+      consoleObserver: true,
+    });
+    pool.push(wsWake, wsConsole);
+
+    const core = new StandaloneLiveHubCore({
+      sql,
+      sockets: {
+        list: () => {
+          listCalls += 1;
+          return pool.filter((s) => !s.closed);
+        },
+      },
+      alarm: { set: async () => {}, delete: async () => {} },
+      now: () => now,
+      context: {
+        projectId: "proj_idx",
+        projectSlug: "proj-idx",
+        hub: "global",
+        limits: resolveProjectLimits("pro"),
+        authConfig: { mode: "hs256", allowAnonymous: true },
+        signingSecret,
+      },
+    });
+    core.initSchema();
+
+    // 1. Lazy hydration on first read: 1 sockets.list() call hydrates both maps and skips consoleObserver
+    expect(listCalls).toBe(0);
+    expect(core.peersForTopic("room:lobby")).toHaveLength(1);
+    expect(listCalls).toBe(1);
+
+    // Subsequent broadcasts & presence lookups use O(subscribers) maps with ZERO sockets.list() scans!
+    const pub1 = core.publish("room:lobby", "hi", { ok: true }, { ephemeral: true });
+    expect(pub1.delivered).toBe(1);
+    expect(wsWake.messages().some((m) => m.type === "event" && m.topic === "room:lobby")).toBe(true);
+    expect(wsConsole.messages()).toHaveLength(0);
+    expect(listCalls).toBe(1);
+
+    // 2. New socket subscribes & updates presence incrementally; subsequent broadcasts & presence lookups make ZERO sockets.list() calls!
+    const ws2 = new MockSocket(core.createAttachment({ id: "u2" }, now + 10_000));
+    pool.push(ws2);
+    core.onConnect(ws2);
+    await core.onMessage(ws2, JSON.stringify({ type: "subscribe", topic: "room:lobby" }));
+    await core.onMessage(ws2, JSON.stringify({ type: "presence", topic: "room:lobby", data: { status: "active" } }));
+    const listAfterSetup = listCalls;
+    expect(core.peersForTopic("room:lobby")).toHaveLength(2);
+    expect(core.publish("room:lobby", "ping", { n: 2 }, { ephemeral: true }).delivered).toBe(2);
+    expect(listCalls).toBe(listAfterSetup);
+
+    // 3. Expiry eviction inside broadcastToTopic removes expired socket from topic & presence indexes safely
+    await core.onMessage(ws2, JSON.stringify({ type: "subscribe", topic: "user:u2" }));
+    await core.onMessage(ws2, JSON.stringify({ type: "presence", topic: "user:u2", data: { typing: true } }));
+    now += 20_000; // ws2 expired, wsWake still valid
+    ws2.clear();
+    expect(core.publish("user:u2", "secret", { x: 1 }, { ephemeral: true }).delivered).toBe(0);
+    expect(ws2.messages().some((m) => m.type === "unsubscribed" && m.topic === "user:u2")).toBe(true);
+    expect(core.peersForTopic("user:u2")).toHaveLength(0);
+
+    // 4. onDisconnect WITHOUT presence still unindexes all att.topics and clears att.topics
+    const wsNoPresence = new MockSocket(core.createAttachment({ id: "u3" }, now + 60_000));
+    pool.push(wsNoPresence);
+    core.onConnect(wsNoPresence);
+    await core.onMessage(wsNoPresence, JSON.stringify({ type: "subscribe", topic: "room:quiet" }));
+    expect(core.publish("room:quiet", "m1", {}, { ephemeral: true }).delivered).toBe(1);
+    core.onDisconnect(wsNoPresence);
+    expect(wsNoPresence.getAttachment()!.topics).toEqual([]);
+    expect(wsNoPresence.getAttachment()!.presence).toEqual({});
+    expect(core.publish("room:quiet", "m2", {}, { ephemeral: true }).delivered).toBe(0);
+
+    // 5. In-band auth revocation removes revoked topics & presence from indexes
+    const tokU3 = await signHs256Jwt({ sub: "u3", iat: Math.floor(now / 1000), exp: Math.floor(now / 1000) + 120 }, signingSecret);
+    await core.onMessage(wsWake, JSON.stringify({ type: "auth", token: tokU3 }));
+    expect(core.publish("user:u1", "private", {}, { ephemeral: true }).delivered).toBe(0);
+
+    // 6. getStats() STILL reads from sockets.list()
+    const listBeforeStats = listCalls;
+    const stats = core.getStats();
+    expect(listCalls).toBe(listBeforeStats + 1);
+    expect(stats.connections).toBeGreaterThanOrEqual(2);
+
+    // 7. disconnectAllSockets clears indexes; purgeAllData resets indexes
+    core.disconnectAllSockets("maintenance");
+    expect(core.publish("room:lobby", "after-dc", {}, { ephemeral: true }).delivered).toBe(0);
+    await core.purgeAllData();
+    expect(core.peersForTopic("room:lobby")).toEqual([]);
+  });
+
+  test("Pillar 4: dbVectorSearch scores binary Float32 BLOB + legacy JSON vectors via bounded top-K heap, decodes hit.doc, and export/snapshot serialize BLOBs as JSON", () => {
+    const sql = createSqliteBackend();
+    const h = createHarness({ sql });
+    h.core.applySchema({
+      version: 1,
+      tables: [
+        {
+          name: "docs",
+          columns: [
+            { name: "title", sqlType: "TEXT", optional: false, nullable: false },
+            { name: "vec", sqlType: "JSON", optional: false, nullable: false },
+          ],
+          indexes: [],
+          vectorIndexes: [{ name: "by_vec", vectorField: "vec", dimensions: 3 }],
+        },
+      ],
+    });
+
+    // Mix binary Float32 BLOBs (including an unaligned Uint8Array slice!) and legacy JSON text rows
+    const encodeBlob = (arr: number[]) => new Uint8Array(new Float32Array(arr).buffer);
+    const rawBuf = new ArrayBuffer(16);
+    new Uint8Array(rawBuf, 1, 12).set(encodeBlob([0.5, 0.5, 0]));
+    const unalignedSlice = new Uint8Array(rawBuf, 1, 12);
+
+    sql.exec('INSERT INTO "docs" VALUES (?, ?, ?, ?)', "d_blob_best", 1, "Blob Best", encodeBlob([1, 0, 0]));
+    sql.exec('INSERT INTO "docs" VALUES (?, ?, ?, ?)', "d_json_tie_b", 2, "Json Tie B", JSON.stringify([0.5, 0.5, 0]));
+    sql.exec('INSERT INTO "docs" VALUES (?, ?, ?, ?)', "d_blob_tie_a", 3, "Blob Tie A", unalignedSlice);
+    sql.exec('INSERT INTO "docs" VALUES (?, ?, ?, ?)', "d_blob_worst", 4, "Blob Worst", encodeBlob([0, 0, 1]));
+
+    // Top-3 bounded search with deterministic tie-breaking (_id ASC on equal score)
+    const search = h.core.dbVectorSearch({
+      table: "docs",
+      indexName: "by_vec",
+      vector: [1, 0, 0],
+      limit: 3,
+      metric: "cosine",
+    });
+    expect(search.hits.map((hit) => hit._id)).toEqual(["d_blob_best", "d_blob_tie_a", "d_json_tie_b"]);
+    expect(search.hits[0]!._score).toBeCloseTo(1, 5);
+    // Returned hit.doc has decoded number[] for BLOB vector columns (not Uint8Array / {})
+    expect(search.hits[0]!.doc.vec).toEqual([1, 0, 0]);
+    expect(search.hits[1]!.doc.vec).toEqual([0.5, 0.5, 0]);
+
+    // exportApplication() serializes BLOB vectors as valid JSON strings (not {})
+    const exported = h.core.exportApplication();
+    const exportedBest = exported.tables.docs!.find((r) => r._id === "d_blob_best")!;
+    expect(exportedBest.vec).toBe("[1,0,0]");
+
+    // createSnapshot() + restoreSnapshot() preserves BLOB vectors as valid JSON and restores cleanly
+    const snap = h.core.createSnapshot("vec-snap");
+    sql.exec('DELETE FROM "docs"');
+    h.core.restoreSnapshot(snap.id);
+    const afterRestore = h.core.dbVectorSearch({
+      table: "docs",
+      indexName: "by_vec",
+      vector: [1, 0, 0],
+      limit: 2,
+    });
+    expect(afterRestore.hits.map((hit) => hit._id)).toEqual(["d_blob_best", "d_blob_tie_a"]);
   });
 });

@@ -13,7 +13,8 @@ Standalone multi-tenant Cloudflare Worker + Hibernatable SQLite Durable Object (
 
 Supports both path routing (`/v1/projects/:slug/...`) and subdomain routing (`<slug>.api.andromedus.dev/...` when `LIVE_DOMAIN` is configured):
 
-- `GET  /healthz`
+- `GET  /healthz` (the Worker is running)
+- `GET  /readyz` (the Worker can also look up projects at the control plane; 503 when it cannot, answers shared for 10 seconds per isolate)
 - `POST /v1/internal/cache/invalidate` (requires `DURANGO_LIVE_CONTROL_SECRET`)
 - `GET  /v1/projects/:slug/ws` (WebSocket upgrade; accepts publishable key & JWT via query params, `Authorization: Bearer`, or `Sec-WebSocket-Protocol`: `durango-live.v1`, `durango-live.pk.<key>`, `durango-live.auth.<jwt>`)
 - Server HTTP API (requires `server` or `admin` API key via `Authorization: Bearer <key>`):
@@ -152,3 +153,53 @@ The account object sends threshold notices and separately authorized top-up jobs
 Delayed settlements keep their original receipt after a reservation expires. Function releases count once per project, release ID and UTC execution day across hubs. Free accounts check local capacity before borrowing from the daily pool and reuse allocation IDs on retries. Hubs with sockets reconcile open connections every 15 minutes, or sooner after a failed close report. A retried project purge can carry the original deletion timestamp to correct storage charges.
 
 To refresh shadow storage estimates, inventory existing hubs through the control plane. Send an authenticated `POST /v1/internal/projects/<slug>/obs/refresh-shadow` with `{"hub":"global"}` or the known shard name for each retained hub. Avoid probing unused shards because opening them allocates storage. Send `{"hosting":true}` separately for projects with hosted releases. The hosting writer lists retained blobs without changing the release. Both operations report absolute byte counts with no request units. Repeat on a busy hub after a 409. Only owned projects in shadow mode are eligible. This establishes storage from observation time and does not reconstruct earlier byte-time.
+
+## Managed scoped realtime
+
+The standard Worker serves `/scoped/v1/projects/:slug/{tokens,scope,ws,publish,publish/batch,invalidate}`.
+See the [SDK guide](../sdk/README.md#managed-realtime-with-immediate-revocation).
+The additive v4 binding uses a separate SQLite namespace for grants and replay.
+Keep the original LIVE_HUB binding. See [self-hosting](../docs/self-hosting.md) for static projects.
+
+Test with Node 22 from a directory containing the published SDK by running
+`node /path/to/runtime/scripts/smoke-managed-scopes.mjs`. It bundles the real
+Worker with Miniflare and uses a local control-plane fixture.
+
+## Dedicated scoped realtime Worker
+
+For a single application using an external API and Postgres, use a separate Worker
+entrypoint with its own SQLite Durable Object namespace.
+
+```ts
+import { createScopedRealtimeWorker, ScopedRealtimeHub } from "./src/scoped-realtime";
+export { ScopedRealtimeHub };
+export default createScopedRealtimeWorker({ project: "trial", tenantPrefix: "team", shards: 3 });
+```
+
+Bind LIVE_HUB to ScopedRealtimeHub, set LIVE_DISABLE_HOSTED_FUNCTIONS and
+LIVE_DISABLE_ANONYMOUS_PREVIEWS to "true", and configure a single static project
+in DURANGO_LIVE_STATIC_PROJECTS_JSON with its API key hash, allowed origins,
+JWT verifier and scoped topic prefixes. Use a dedicated issuer or signing key.
+The project option is the slug. Storage uses its immutable project ID.
+See scripts/smoke-scoped.mjs for a local-only configuration.
+
+Only WebSockets, publishing, invalidations, health and server-authorized /scope
+are exposed. The hub requires a registered JWT ID and exact signed topics.
+The first signed tenant root (e.g. team:blue) determines placement, falling
+back to user:<subject>. Grant a single tenant root per connection and keep
+tenant-specific subscriptions under that root. Shared resources use separate
+topic prefixes broadcast across shards. Clients cannot choose shards.
+Start with one shard. Changes to shard count or prefix require draining sockets,
+fresh grants and a full application refresh because replay positions are per hub.
+Keep this namespace separate from ordinary Workers.
+
+With Node 22 and pg installed in the working directory, build the sibling SDK,
+then run `TEST_PG_URL=postgres://...@127.0.0.1:port/db node scripts/smoke-scoped.mjs`
+against a disposable database. The trial creates and removes a temporary schema.
+
+On a sharded scoped Worker, the server-key HTTP endpoint `POST /invalidate`
+accepts `includeHubSequences: true` to include `hubSequences[hub][topic]` for
+each destination. Compare a WebSocket event with the receipt for its hello hub.
+The default aggregate `seqs[topic]` acknowledges delivery to the Worker and is
+the maximum across destination hubs. Only use the receiving socket's own cursor
+to resume replay. A single global hub already returns its exact `seqs`.

@@ -559,7 +559,7 @@ function makeTableDefinition<
 
 export function defineTable<Fields extends ValidatorShape>(
   fields: Fields,
-): TableDefinition<Fields, Record<string, never>> {
+): TableDefinition<Fields, {}> {
   if (typeof fields !== "object" || fields === null || Array.isArray(fields)) {
     throw new AndromedusError("invalid", "defineTable() requires a fields object.");
   }
@@ -577,7 +577,7 @@ export function defineTable<Fields extends ValidatorShape>(
 
   const frozenFields = Object.freeze(clonedFields) as Fields;
   const validator = v.object(frozenFields);
-  return makeTableDefinition<Fields, Record<string, never>>(
+  return makeTableDefinition<Fields, {}>(
     frozenFields,
     validator,
     [],

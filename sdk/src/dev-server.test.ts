@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { connect as netConnect, type AddressInfo } from "node:net";
@@ -2424,7 +2424,7 @@ export const list = query({
           `Host: 127.0.0.1:${dev.port}`,
           "Upgrade: websocket",
           "Connection: Upgrade",
-          "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==",
+          "Sec-WebSocket-Key: " + randomBytes(16).toString("base64"),
           "Sec-WebSocket-Version: 13",
           "",
           "",
@@ -2438,7 +2438,7 @@ export const list = query({
           `Host: 127.0.0.1:${dev.port}`,
           "Upgrade: websocket",
           "Connection: Upgrade",
-          "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==",
+          "Sec-WebSocket-Key: " + randomBytes(16).toString("base64"),
           "Sec-WebSocket-Version: 13",
           "",
           "",
@@ -2487,7 +2487,7 @@ export const list = query({
           "Origin: https://evil.example.com",
           "Upgrade: websocket",
           "Connection: Upgrade",
-          "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==",
+          "Sec-WebSocket-Key: " + randomBytes(16).toString("base64"),
           "Sec-WebSocket-Version: 13",
           "",
           "",
@@ -2502,7 +2502,7 @@ export const list = query({
           `Host: 127.0.0.1:${dev.port}`,
           "Upgrade: websocket",
           "Connection: Upgrade",
-          "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==",
+          "Sec-WebSocket-Key: " + randomBytes(16).toString("base64"),
           "Sec-WebSocket-Version: 13",
           "",
           "",
@@ -2518,7 +2518,7 @@ export const list = query({
           "Origin: http://localhost:3000",
           "Upgrade: websocket",
           "Connection: Upgrade",
-          "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==",
+          "Sec-WebSocket-Key: " + randomBytes(16).toString("base64"),
           "Sec-WebSocket-Version: 13",
           "",
           "",
@@ -2532,7 +2532,7 @@ export const list = query({
           `Host: 127.0.0.1:${dev.port}`,
           "Upgrade: websocket",
           "Connection: Upgrade",
-          "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==",
+          "Sec-WebSocket-Key: " + randomBytes(16).toString("base64"),
           "Sec-WebSocket-Version: 13",
           `Sec-WebSocket-Protocol: ${WS_SUBPROTOCOL_V1}, andromedus.pk.${dev.credentials.publishableKey}`,
           "",
@@ -2547,7 +2547,7 @@ export const list = query({
           `Host: 127.0.0.1:${dev.port}`,
           "Upgrade: websocket",
           "Connection: Upgrade",
-          "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==",
+          "Sec-WebSocket-Key: " + randomBytes(16).toString("base64"),
           "Sec-WebSocket-Version: 13",
           `Sec-WebSocket-Protocol: ${WS_SUBPROTOCOL_V1}, ${WS_SUBPROTOCOL_PK_PREFIX}${dev.credentials.publishableKey}`,
           "",

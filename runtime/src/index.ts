@@ -1,11 +1,65 @@
-import { WorkerEntrypoint } from "cloudflare:workers";
+import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
+import {
+  LiveUsage as LiveUsageImpl,
+  type MeterRequest,
+  type SliceRequestInput,
+  type UsageRpcEnvelope,
+} from "./account-usage";
 import { hostedAuth } from "./app-auth";
-import { serveHosted } from "./hosting";
+import {
+  LiveHosting as LiveHostingImpl,
+  serveHosted,
+  type HostingChargeOwner,
+  type HostingChargeResult,
+} from "./hosting";
 import { handleWorkerFetch } from "./router";
 import type { LiveEnv } from "./types";
 
-export { LiveUsage } from "./account-usage";
-export { LiveHosting } from "./hosting";
+export class LiveUsage extends DurableObject<LiveEnv> {
+  private readonly impl: LiveUsageImpl;
+
+  constructor(ctx: DurableObjectState, env: LiveEnv) {
+    super(ctx, env);
+    this.impl = new LiveUsageImpl(ctx, env);
+  }
+
+  override fetch(request: Request): Promise<Response> {
+    return this.impl.fetch(request);
+  }
+
+  override alarm(): Promise<void> {
+    return this.impl.alarm();
+  }
+
+  meterRpc(input: MeterRequest): Promise<UsageRpcEnvelope> {
+    return this.impl.meterRpc(input);
+  }
+
+  sliceRpc(input: SliceRequestInput): Promise<UsageRpcEnvelope> {
+    return this.impl.sliceRpc(input);
+  }
+}
+
+export class LiveHosting extends DurableObject<LiveEnv> {
+  private readonly impl: LiveHostingImpl;
+
+  constructor(ctx: DurableObjectState, env: LiveEnv) {
+    super(ctx, env);
+    this.impl = new LiveHostingImpl(ctx, env);
+  }
+
+  override fetch(request: Request): Promise<Response> {
+    return this.impl.fetch(request);
+  }
+
+  override alarm(): Promise<void> {
+    return this.impl.alarm();
+  }
+
+  chargeReadRpc(owner: HostingChargeOwner, bytes: number): Promise<HostingChargeResult> {
+    return this.impl.chargeReadRpc(owner, bytes);
+  }
+}
 
 export class HostingService extends WorkerEntrypoint<LiveEnv> {
   authenticate(request: Request): Promise<Response> {
@@ -17,6 +71,7 @@ export class HostingService extends WorkerEntrypoint<LiveEnv> {
   }
 }
 
+export { ScopedRealtimeHub } from "./scoped-realtime";
 export { DurangoLiveHub } from "./hub-do";
 export { handleWorkerFetch, parseProjectRoute, type ParsedProjectRoute, type WorkerDeps } from "./router";
 
