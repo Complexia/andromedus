@@ -2,7 +2,7 @@ import { afterEach, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { previewFingerprint, runCli } from "./cli";
+import { previewFingerprint, previewTreeChanged, runCli } from "./cli";
 import { collectAssets } from "./hosting";
 
 const dirs: string[] = [];
@@ -337,4 +337,18 @@ test("preview backend cache tracks external inputs, new modules and env but igno
     states.push(key());
   }
   expect(new Set(states).size).toBe(states.length);
+});
+
+test("preview distinguishes atomic saves from changes to module resolution", () => {
+  const {cwd} = fixture();
+  const file = join(cwd, "frontend.ts");
+  writeFileSync(file, "before");
+  const changed = previewTreeChanged(cwd);
+  writeFileSync(file, "after");
+  expect(changed("frontend.ts")).toBe(false);
+  const helper = join(cwd, "shared.ts");
+  writeFileSync(helper, "new");
+  expect(changed("shared.ts")).toBe(true);
+  rmSync(helper);
+  expect(changed("shared.ts")).toBe(true);
 });

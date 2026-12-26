@@ -2646,6 +2646,32 @@ async function deployApp(flags: Flags, io: CliIo, asJson: boolean, anonymous: bo
   return 0;
 }
 
+const ignorePreviewPath = (part: string) =>
+  part.startsWith(".") || ["node_modules", "_generated", "dist", "build"].includes(part);
+
+// macOS reports ordinary saves as "rename", including atomic replacements.
+// A changed directory entry can affect resolution of extensionless imports.
+// Track membership independently of the content hashes used for bundle inputs.
+export function previewTreeChanged(cwd: string) {
+  const known = new Set<string>();
+  function scan(dir: string) {
+    for (const entry of readdirSync(dir, {withFileTypes:true})) {
+      if (ignorePreviewPath(entry.name)) continue;
+      const path = join(dir, entry.name);
+      known.add(path);
+      if (entry.isDirectory()) scan(path);
+    }
+  }
+  scan(cwd);
+  return (file: string) => {
+    const path = resolve(cwd, file);
+    if (!existsSync(path)) return known.delete(path);
+    if (known.has(path)) return false;
+    known.add(path);
+    return true;
+  };
+}
+
 async function watchPreview(flags: Flags, io: CliIo, asJson: boolean) {
   if (flags.once) return deployApp(flags, io, asJson, true);
   const cache: PreviewBuild = { inputs: new Set() };
@@ -2667,11 +2693,11 @@ async function watchPreview(flags: Flags, io: CliIo, asJson: boolean) {
       }
     })().finally(() => { task = undefined; });
   };
+  const treeChanged = previewTreeChanged(io.cwd);
   const watcher = watch(io.cwd, { recursive: true }, (event, file) => {
-    if (!file || file.split(/[\\/]/).some(part => part.startsWith(".") || ["node_modules","_generated","dist","build"].includes(part))) return;
+    if (file && file.split(/[\\/]/).some(ignorePreviewPath)) return;
     generation++;
-    // A new file can change module resolution even if existing inputs did not change.
-    if (event === "rename") cache.version = undefined;
+    if (!file || (event === "rename" && treeChanged(file))) cache.version = undefined;
     clearTimeout(timer);
     timer = setTimeout(refresh, 450);
   });
