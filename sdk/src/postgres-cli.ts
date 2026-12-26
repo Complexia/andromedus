@@ -95,6 +95,8 @@ function toPgArrayLiteral(values: readonly unknown[]): string {
   return "{" + values.map((v) => (typeof v === "number" || typeof v === "bigint" ? String(v) : JSON.stringify(String(v)))).join(",") + "}";
 }
 
+class MissingPostgresDriver extends Error {}
+
 export async function openPostgres(url: string, cwd: string): Promise<PostgresCliSession> {
   let pg: { Client: new (config: Record<string, unknown>) => any } | undefined;
   try {
@@ -111,7 +113,7 @@ export async function openPostgres(url: string, cwd: string): Promise<PostgresCl
     client.on("end", () => {
       if (!ending) lost(new Error("Postgres connection ended."));
     });
-    await client.connect();
+    try { await client.connect(); } catch (err) { await client.end().catch(() => {}); throw err; }
     return {
       driver: "pg",
       dedicated: true,
@@ -132,13 +134,23 @@ export async function openPostgres(url: string, cwd: string): Promise<PostgresCl
     };
   }
   if (typeof Bun !== "undefined" && Bun.SQL) {
-    const db = new Bun.SQL(url, { max: 1, connectionTimeout: 10 });
-    const reserved = typeof (db as any).reserve === "function" ? await (db as any).reserve() : null;
+    let disconnected = false;
+    let lost!: (err: Error) => void;
+    const closed = new Promise<Error>(resolve => { lost = resolve; });
+    const db = new Bun.SQL(url, { max: 1, connectionTimeout: 10,
+      onclose: () => { disconnected = true; lost(new Error("Postgres connection ended.")); },
+    });
+    const reserved = typeof (db as any).reserve === "function"
+      ? await (db as any).reserve().catch(async (err: unknown) => {
+          await db.close({ timeout: 1 });
+          throw err;
+        })
+      : null;
     const conn = reserved ?? db;
     return {
       driver: "bun",
       dedicated: reserved !== null,
-      closed: new Promise<Error>(() => {}),
+      closed,
       async query(sql, params) {
         const bound = (params ?? []).map((p) => (Array.isArray(p) ? toPgArrayLiteral(p) : p));
         const rows = await conn.unsafe(sql, bound);
@@ -146,15 +158,18 @@ export async function openPostgres(url: string, cwd: string): Promise<PostgresCl
       },
       async close() {
         try {
-          reserved?.release?.();
+          if (!disconnected) await reserved?.release?.();
         } catch {
           // Closing the pool below releases it too.
         }
-        await db.close({ timeout: 1 });
+        // Bun may never settle close() for an already lost reservation.
+        const closing = db.close({ timeout: 1 });
+        if (disconnected) void closing.catch(() => {});
+        else await closing;
       },
     };
   }
-  throw new Error("No Postgres driver found. Install pg in this project (npm i pg) or run with Bun.");
+  throw new MissingPostgresDriver("No Postgres driver found. Install pg in this project (npm i pg) or run with Bun.");
 }
 
 function setupStatements(flags: Flags): { schema: string; tables: string[]; statements: string[] } {
@@ -264,60 +279,72 @@ async function runRelay(flags: Flags, io: CliIo, deps: PostgresCliDeps): Promise
   const live = deps.server();
 
   const open = deps.open ?? openPostgres;
-  let session: PostgresCliSession;
-  try {
-    session = await open(url, io.cwd);
-  } catch (error) {
-    throw new Error("Could not connect to Postgres: " + redact(error, url));
-  }
+  const interval = flags.interval === undefined ? undefined : positiveInt(flags, "interval", 1000);
+  // One signal handler for the lifetime of the command, including backoff.
+  let stopped = false;
+  let wake: (() => void) | undefined;
+  const shutdown = deps.waitForShutdown?.(io.signal);
+  void shutdown?.then(() => { stopped = true; wake?.(); });
+  let failures = 0;
+  while (!stopped) {
+    let session: PostgresCliSession | undefined;
+    let stop: (() => void) | undefined;
+    const started = Date.now();
+    try {
+      session = await open(url, io.cwd);
+      if (stopped) break;
+      const listening = Boolean(session.listen);
+      const pollIntervalMs = interval ?? (listening ? 10_000 : 1_000);
+      const pg = createPostgresLive({
+        live,
+        db: session,
+        routes: routes.routes,
+        ...(routes.event ? { event: routes.event } : {}),
+        ...(routes.includeBefore !== undefined ? { includeBefore: routes.includeBefore } : {}),
+        ingest: flags["no-ingest"] !== true,
+      });
+      const relay = pg.relay({
+        schema,
+        batchSize,
+        pollIntervalMs,
+        useTransaction: session.dedicated,
+        prunePublishedAfterMs: pruneAfter,
+        pruneEveryMs: PRUNE_EVERY_MS,
+        onBatch: (batch) => {
+          if (batch.processed > 0) io.stdout(`Delivered ${batch.processed} change(s) through seq ${batch.lastSeq}.`);
+        },
+        onError: (error) => io.stderr("Relay error (will retry): " + redact(error, url)),
+      });
 
-  const listening = Boolean(session.listen);
-  const pollIntervalMs = positiveInt(flags, "interval", listening ? 10_000 : 1_000);
-  const pg = createPostgresLive({
-    live,
-    db: session,
-    routes: routes.routes,
-    ...(routes.event ? { event: routes.event } : {}),
-    ...(routes.includeBefore !== undefined ? { includeBefore: routes.includeBefore } : {}),
-    ingest: flags["no-ingest"] !== true,
-  });
-  const relay = pg.relay({
-    schema,
-    batchSize,
-    pollIntervalMs,
-    useTransaction: session.dedicated,
-    prunePublishedAfterMs: pruneAfter,
-    pruneEveryMs: PRUNE_EVERY_MS,
-    onBatch: (batch) => {
-      if (batch.processed > 0) io.stdout(`Delivered ${batch.processed} change(s) through seq ${batch.lastSeq}.`);
-    },
-    onError: (error) => io.stderr("Relay error (will retry): " + redact(error, url)),
-  });
-
-  try {
-    if (session.listen) await session.listen(NOTIFY_CHANNEL, () => relay.notify());
-  } catch (error) {
-    await session.close();
-    throw new Error("Could not LISTEN for changes: " + redact(error, url));
+      let active = true;
+      stop = () => { active = false; relay.stop(); };
+      await session.listen?.(NOTIFY_CHANNEL, () => { if (active) relay.notify(); });
+      if (stopped) break;
+      relay.start();
+      io.stdout(`Relaying ${schema} outbox changes with ${session.driver} (${listening ? "LISTEN + " : ""}poll every ${pollIntervalMs} ms). Press Ctrl+C to stop.`);
+      const error = await Promise.race([session.closed, new Promise<void>(resolve => { wake = resolve; })]);
+      if (error) throw error;
+    } catch (error) {
+      if (stopped) break;
+      if (error instanceof MissingPostgresDriver) throw error;
+      io.stderr("Postgres connection lost: " + redact(error, url));
+    } finally {
+      wake = undefined;
+      stop?.();
+      await session?.close().catch(err => io.stderr(redact(err, url)));
+    }
+    if (stopped) break;
+    if (Date.now() - started >= 60_000) failures = 0;
+    const delay = Math.min(30_000, 250 * 2 ** Math.min(failures++, 7));
+    io.stderr(`Reconnecting in ${delay} ms. Pending changes stay in the outbox.`);
+    await new Promise<void>(resolve => {
+      const timer = setTimeout(resolve, delay);
+      wake = () => { clearTimeout(timer); resolve(); };
+    });
+    wake = undefined;
   }
-  relay.start();
-  io.stdout(
-    `Relaying ${schema} outbox changes with ${session.driver} (${listening ? "LISTEN + " : ""}poll every ${pollIntervalMs} ms). Press Ctrl+C to stop.`,
-  );
-
-  const waitForShutdown = deps.waitForShutdown ?? (async () => new Promise<void>(() => {}));
-  const outcome = await Promise.race([
-    waitForShutdown(io.signal).then(() => "stopped" as const),
-    session.closed.then((error) => error),
-  ]);
-  relay.stop();
-  await session.close();
-  if (outcome === "stopped") {
-    io.stdout("Relay stopped. Undelivered changes stay in the outbox for the next run.");
-    return 0;
-  }
-  io.stderr("Postgres connection lost: " + redact(outcome, url) + ". Restart the relay; pending changes stay in the outbox.");
-  return 1;
+  io.stdout("Relay stopped. Undelivered changes stay in the outbox for the next run.");
+  return 0;
 }
 
 export async function runPostgresCommand(

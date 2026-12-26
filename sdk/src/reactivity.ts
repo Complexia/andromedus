@@ -590,6 +590,9 @@ function coalesceTransitions(
 
 export class ReactivityEngine {
   private readonly subscriptions = new Map<string, ActiveSubscription>();
+  private nextExpiry = Infinity;
+  private readonly byEquality = new Map<string, Map<string, Map<unknown, Set<string>>>>();
+  private readonly broad = new Map<string, Set<string>>();
   private readonly tableIndex = new Map<string, Set<string>>();
   private readonly defaultTtlMs: number;
   private readonly nowFn: () => number;
@@ -647,6 +650,7 @@ export class ReactivityEngine {
       ttlMs: input.ttlMs ?? existing?.ttlMs ?? this.defaultTtlMs,
     };
 
+    this.nextExpiry = Math.min(this.nextExpiry, now + active.ttlMs);
     this.subscriptions.set(subscriptionId, active);
     this.addToTableIndex(subscriptionId, tables);
 
@@ -678,10 +682,14 @@ export class ReactivityEngine {
    */
   pruneExpired(now?: number): number {
     const current = now ?? this.nowFn();
+    if (current < this.nextExpiry) return 0;
+    this.nextExpiry = Infinity;
     const expiredIds: string[] = [];
     for (const [id, sub] of this.subscriptions) {
       if (current - sub.lastSeenAt >= sub.ttlMs) {
         expiredIds.push(id);
+      } else {
+        this.nextExpiry = Math.min(this.nextExpiry, sub.lastSeenAt + sub.ttlMs);
       }
     }
     for (const id of expiredIds) {
@@ -744,14 +752,21 @@ export class ReactivityEngine {
     const touchedTables = Array.from(changesByTable.keys()).sort();
     const legacyTableTopics = touchedTables.map((t) => `${TABLE_TOPIC_PREFIX}${t}`);
 
-    // Collect candidate subscriptions in O(touched tables * subscribers on those tables)
+    // Each dependency is an alternative. Include both sides of moves between buckets.
     const candidateIds = new Set<string>();
     for (const table of touchedTables) {
-      const subIds = this.tableIndex.get(table);
-      if (!subIds) continue;
-      for (const id of subIds) {
-        candidateIds.add(id);
+      for (const id of this.broad.get(table) ?? []) candidateIds.add(id);
+      for (const [field, values] of this.byEquality.get(table) ?? []) {
+        for (const change of changesByTable.get(table)!) {
+          for (const row of [change.before, change.after]) {
+            if (!row) continue;
+            for (const id of values.get(getFieldPath(row, field)) ?? []) candidateIds.add(id);
+          }
+        }
       }
+    }
+    if (touchedTables.length === 1) {
+      this.totalSkippedNonMatching += (this.tableIndex.get(touchedTables[0]!)?.size ?? 0) - candidateIds.size;
     }
 
     const deltas: ReactiveDeltaDispatch[] = [];
@@ -954,9 +969,44 @@ export class ReactivityEngine {
   clear(): void {
     this.subscriptions.clear();
     this.tableIndex.clear();
+    this.broad.clear();
+    this.byEquality.clear();
+    this.nextExpiry = Infinity;
+  }
+
+  // One necessary primitive equality per dependency suffices. Full predicates
+  // still run on the shortlist, including filters, ranges and structured values.
+  private indexDependencies(id: string, add: boolean) {
+    for (const dep of this.subscriptions.get(id)!.readSet) {
+      const clause = dep.kind === "scan" ? dep.clauses?.find(c => c.op === "eq") : undefined;
+      const pair = dep.kind === "point" ? [ "_id", dep.id ] as const
+        : clause ? [clause.field, clause.value] as const
+        : dep.kind === "scan" && dep.where ? Object.entries(dep.where)[0] : undefined;
+      if (dep.kind === "raw" || !pair || (pair[1] !== null && typeof pair[1] === "object")) {
+        for (const table of dep.kind === "raw" ? dep.tables : [dep.table]) {
+          const ids = this.broad.get(table) ?? new Set<string>();
+          if (add) this.broad.set(table, ids.add(id));
+          else if (ids.delete(id) && !ids.size) this.broad.delete(table);
+        }
+        continue;
+      }
+      const [field, value] = pair;
+      const fields = this.byEquality.get(dep.table) ?? new Map<string, Map<unknown, Set<string>>>();
+      const values = fields.get(field) ?? new Map<unknown, Set<string>>();
+      const ids = values.get(value) ?? new Set<string>();
+      if (add) {
+        this.byEquality.set(dep.table, fields.set(field, values.set(value, ids.add(id))));
+      } else {
+        ids.delete(id);
+        if (!ids.size) values.delete(value);
+        if (!values.size) fields.delete(field);
+        if (!fields.size) this.byEquality.delete(dep.table);
+      }
+    }
   }
 
   private addToTableIndex(subscriptionId: string, tables: readonly string[]): void {
+    this.indexDependencies(subscriptionId, true);
     for (const table of tables) {
       let set = this.tableIndex.get(table);
       if (!set) {
@@ -968,6 +1018,7 @@ export class ReactivityEngine {
   }
 
   private removeFromTableIndex(subscriptionId: string, tables: readonly string[]): void {
+    this.indexDependencies(subscriptionId, false);
     for (const table of tables) {
       const set = this.tableIndex.get(table);
       if (!set) continue;
@@ -1144,6 +1195,38 @@ function patchRowArray(
   order?: QueryOrder,
   limit?: number,
 ): { handled: true; next: Record<string, unknown>[] } | { handled: false } {
+  // Keep the sorted, unchanged subsequence and insert just the changed rows.
+  // Large patches and noncanonical caches still use the full sort below.
+  if (ops.length <= 8 && previousItems.length > 16) {
+    const updates = new Map(ops.map(op => [op.id, op.op === "remove" ? null : op.row]));
+    const next: Record<string, unknown>[] = [];
+    const seen = new Set<string>();
+    let sorted = true;
+    for (const item of previousItems) {
+      if (!isRecordWithId(item)) return { handled: false };
+      if (updates.has(item._id)) continue;
+      if (seen.has(item._id) || (next.length && compareRowsByOrder(next[next.length - 1]!, item, order) > 0)) {
+        sorted = false;
+        break;
+      }
+      seen.add(item._id);
+      next.push(item);
+    }
+    if (sorted) {
+      for (const row of updates.values()) {
+        if (!row) continue;
+        let lo = 0, hi = next.length;
+        while (lo < hi) {
+          const mid = (lo + hi) >>> 1;
+          if (compareRowsByOrder(next[mid]!, row, order) <= 0) lo = mid + 1;
+          else hi = mid;
+        }
+        next.splice(lo, 0, row);
+      }
+      if (limit !== undefined && limit >= 0 && next.length > limit) next.length = limit;
+      return { handled: true, next };
+    }
+  }
   const byId = new Map<string, Record<string, unknown>>();
   for (const item of previousItems) {
     if (!isRecordWithId(item)) {

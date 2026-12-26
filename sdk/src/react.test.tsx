@@ -1716,7 +1716,7 @@ test("removing an owned provider cancels queued work before reconnection", async
   }
 });
 
-test("persisted hosted mutations resume by subject, reuse receipts and surface conflicts and expiry", async () => {
+for (const asyncStorage of [false, true]) test("persisted hosted mutations resume by subject, reuse receipts and surface conflicts and expiry, async=" + asyncStorage, async () => {
   const container = setupDom();
   const storage = window.localStorage;
   const ref = makeFunctionReference<"mutation", { index: number }, number>("notes:save");
@@ -1724,8 +1724,14 @@ test("persisted hosted mutations resume by subject, reuse receipts and surface c
   const requests: Array<{ idempotencyKey: string; expectedSubject: string; args: { index: number } }> = [];
   const failures: string[] = [];
   let mutate!: LiveMutationHandle<{ index: number }, number>;
+  const adapter = asyncStorage ? {
+    getItem: async (k:string) => storage.getItem(k),
+    getAllKeys: async () => Object.keys(storage),
+    setItem: async (k:string, v:string) => storage.setItem(k,v),
+    removeItem: async (k:string) => storage.removeItem(k),
+  } : storage;
   function Editor({ userId }: { userId: string }) {
-    mutate = useLiveMutation(ref, { offline: { storage, userId, scope: "tenant", onReplayError: e => failures.push(e.code) } });
+    mutate = useLiveMutation(ref, { offline: { storage: adapter, userId, scope: "tenant", onReplayError: e => failures.push(e.code) } });
     return null;
   }
   const render = async (sub: string, userId = sub) => {
@@ -2295,4 +2301,46 @@ test("useLiveQuery does not re-render on connection status changes unless liveSt
   expect(observed.status).toBe("reconnecting");
   expect(unreadRenders).toBe(baselineUnread);
   expect(container.querySelector("[data-unread]")?.getAttribute("data-unread")).toBe("2");
+});
+
+test("typed watchers share one subscription and a late async read cannot overwrite fresh data", async () => {
+  const container = setupDom();
+  const ref = makeFunctionReference<"query", {}, string>("drafts:latest");
+  let release!: () => void;
+  const ready = new Promise<void>(resolve => { release = resolve; });
+  const storage = {
+    async getItem() { await ready; return JSON.stringify({savedAt:Date.now(),value:"old"}); },
+    async getAllKeys(){return [];}, async removeItem(){}, async setItem(){},
+  };
+  const client = new AndromedusClient({ url:"https://api.andromedus.dev", project:"demo",
+    WebSocket: MockReactWebSocket, pingIntervalMs:0, idleCloseMs:0, transport:"ws" });
+  function View() {
+    const q = useLiveQuery(ref, {}, { client, persist:{storage,scope:"a"} });
+    return <span>{q.data}</span>;
+  }
+  activeRoot = createRoot(container);
+  const qc = new QueryClient();
+  const render = async (both:boolean) => act(async () => {
+    activeRoot!.render(<QueryClientProvider client={qc}><View/>{both && <View/>}</QueryClientProvider>);
+  });
+  try {
+    await render(true);
+    await act(flushUpdates);
+    const ws = MockReactWebSocket.instances[0]!;
+    await act(async () => { ws.simulateOpen(); await flushUpdates(); });
+    expect(ws.sentJson()).toHaveLength(1);
+    const {subId} = ws.sentJson()[0] as {subId:string};
+    await act(async () => {
+      ws.simulateServerMessage({type:"query_data",subId,version:1,value:"fresh"});
+      release(); await flushUpdates();
+    });
+    expect(container.textContent).toBe("freshfresh");
+    await render(false);
+    expect(ws.sentJson()).toHaveLength(1);
+    await act(async () => { activeRoot?.unmount(); activeRoot=null; });
+    expect(ws.sentJson().at(-1)).toEqual({type:"query_unsubscribe",subId});
+  } finally {
+    await act(async () => { activeRoot?.unmount(); activeRoot=null; });
+    client.dispose(); qc.clear();
+  }
 });

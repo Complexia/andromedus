@@ -342,7 +342,9 @@ DATABASE_URL=$DATABASE_URL_UNPOOLED andromedus postgres relay --routes ./routes.
 
 The routes file exports `{ routes }` (or the routes object itself). Under Node use
 `.mjs` or `.js`; Bun also loads `.ts`. Undelivered changes stay in the outbox
-across restarts. Published outbox rows are pruned after a day (`--prune-after <ms>`).
+across restarts. The relay reconnects on connection loss with exponential backoff
+from 250 ms to 30 seconds. It restores LISTEN with pg and polls with Bun SQL.
+Published outbox rows are pruned after a day (`--prune-after <ms>`).
 A connected relay keeps a serverless database awake.
 
 **Serverless (Vercel and similar).** Push right after `COMMIT`. This is best effort:
@@ -870,7 +872,24 @@ Key the whole component by project when switching apps. The button reports
 `signInWithDurango(project, signal)` from a click handler and clear the
 session when its millisecond `expiresAt` deadline passes. Keep credentials in memory.
 
+## Faster local development
+
+The watched CLI reuses up to 128 small transpiled modules. It still resolves
+imports afresh on every edit. After 50 reloads the CLI restarts its child
+on the same port to release the ESM cache. Disk state is retained and sockets
+reconnect. In-memory and embedded servers manage their own lifetime.
+During `dev --share`, frontend edits can reuse the last deployed backend if
+the remote version, function tree, bundle inputs and configuration still match.
+Restart the watcher after changing dependencies or environment files.
+
 ## Realtime queries and offline use
+
+Pass `{ watch: true }` to a typed `useLiveQuery` to share a server-pushed
+subscription. This is the default for `transport: "ws"`. Identical calls to
+`client.watchQuery` share one subscription per session until the last listener
+leaves. The hook falls back to request and topic updates if the server rejects
+the subscription or a snapshot does not arrive within ten seconds.
+
 
 Typed React queries isolate in-memory data by client and credential. Manual
 `queryKey` users must include tenant, account and route in their own keys.
@@ -887,17 +906,24 @@ const notes = useLiveQuery(api.notes.list, { folder }, {
 const save = useLiveMutation(api.notes.save, { offline: "queue" });
 ```
 
-Both options are opt-in. Use persistence only for non-sensitive JSON data in
-a browser. Storage contains arguments and results in clear text. Supply a
+For IndexedDB, import `createIndexedDBStorage` from `andromedus/react` and
+pass `const storage = createIndexedDBStorage()` (created once outside render)
+to either persistence option. On React Native pass AsyncStorage directly
+and connect TanStack's online manager to your network status provider.
+A cached query can render while the network revalidates. Late storage reads
+never replace a fresh response.
+
+Both options are opt-in. Use persistence only for non-sensitive JSON data. Storage contains arguments and results in clear text. Supply a
 separate scope for each identity and tenant and clear stored data when needed.
 The default expiry is 24 hours. TanStack's online manager controls offline
 restoration and dispatch. A client can queue up to 100 mutations in memory,
 in order. A credential change rejects unsent writes. Reloading discards the
 queue. An ambiguous network failure is returned to the caller for reconciliation.
 
-### Persist hosted mutations across reloads
+### Persist mutations across reloads
 
-For a signed-in user on the hosted API, replace `offline: "queue"` with
+Use the hosted API or a compatible HTTPS or loopback server that enforces
+`expectedSubject` and 24-hour idempotency receipts. For a signed-in user, replace `offline: "queue"` with
 the following option. Pass the authenticated JWT subject as `userId` and
 use a separate `scope` for each tenant.
 
@@ -920,7 +946,8 @@ dispatch. Use it only for data suitable for device storage. Keep this hook
 mounted after sign-in so it can recover its pending writes on mount and when
 TanStack reports connectivity. The SDK and server check the account before
 delivery. Signing out stops dispatch but keeps pending records for the same
-account. The default lifetime is 12 hours, with a maximum of 23 hours.
+account. The queue runs in order per user and scope. Transient errors get two
+retries with increasing delays and the same receipt key. The default lifetime is 12 hours, with a maximum of 23 hours.
 Expired writes are removed during recovery. Each function and scope can
 hold up to 100 records. Recovery orders them by save time within that function.
 

@@ -4,7 +4,7 @@ import {
   type FunctionReference,
   type FunctionReturnType,
 } from "./functions.js";
-import { compareSqlValues, type QueryReactivitySpec } from "./reactivity.js";
+import { canonicalizeArgsKey, compareSqlValues, type QueryReactivitySpec } from "./reactivity.js";
 import {
   AndromedusError,
   WS_SUBPROTOCOL_AUTH_PREFIX,
@@ -959,6 +959,11 @@ export class AndromedusClient {
       rows?: QuerySubRowEntry[];
     }
   >();
+  private readonly watches = new Map<string, {
+    listeners: Set<{ update: (value: any) => void; error?: (e: AndromedusError) => void }>;
+    snapshot?: { value: unknown };
+    close: () => void;
+  }>();
   private nextQuerySubId = 0;
   private readonly statusListeners = new Set<StatusListener>();
   private readonly authListeners = new Set<AuthListener>();
@@ -1201,6 +1206,7 @@ export class AndromedusClient {
     this.authListeners.clear();
     this.errorListeners.clear();
     this.querySubs.clear();
+    this.watches.clear();
     this.localPresence.clear();
   }
 
@@ -1478,17 +1484,50 @@ export class AndromedusClient {
     onError?: (error: AndromedusError) => void,
   ): () => void {
     const path = getFunctionPath(ref);
-    const subId = `q${++this.nextQuerySubId}`;
-    const safeArgs =
-      args && typeof args === "object" && !Array.isArray(args)
-        ? (args as Record<string, unknown>)
-        : {};
-    this.querySubs.set(subId, {
-      path,
-      args: safeArgs,
-      onUpdate: onUpdate as (value: unknown) => void,
-      onError,
+    // Snapshot JSON arguments once so mutations by the caller cannot change a
+    // shared subscription when the socket reconnects.
+    const safeArgs = JSON.parse(JSON.stringify(args && typeof args === "object" && !Array.isArray(args) ? args : {}));
+    const key = canonicalizeArgsKey([this.cacheScope, path, safeArgs]);
+    const listener = { update: onUpdate, error: onError };
+    let watch = this.watches.get(key);
+    if (!watch) {
+      const group: NonNullable<ReturnType<typeof this.watches.get>> = {
+        listeners: new Set(), close: () => {},
+      };
+      this.watches.set(key, group);
+      group.close = this.openWatch(path, safeArgs, (value) => {
+        group.snapshot = { value };
+        for (const item of [...group.listeners]) item.update(value);
+      }, (error) => {
+        group.snapshot = undefined;
+        let unhandled = false;
+        for (const item of [...group.listeners]) {
+          if (item.error) item.error(error);
+          else unhandled = true;
+        }
+        if (unhandled) this.emitError(error);
+      });
+      watch = group;
+    }
+    watch.listeners.add(listener);
+    const snapshot = watch.snapshot;
+    if (snapshot) queueMicrotask(() => {
+      if (this.watches.get(key) === watch && watch.snapshot === snapshot && watch.listeners.has(listener)) {
+        listener.update(snapshot.value as FunctionReturnType<Ref>);
+      }
     });
+    return () => {
+      if (!watch.listeners.delete(listener) || watch.listeners.size) return;
+      if (this.watches.get(key) !== watch) return;
+      this.watches.delete(key);
+      watch.close();
+    };
+  }
+
+  private openWatch(path: string, safeArgs: Record<string, unknown>,
+    onUpdate: (value: unknown) => void, onError: (error: AndromedusError) => void) {
+    const subId = `q${++this.nextQuerySubId}`;
+    this.querySubs.set(subId, { path, args: safeArgs, onUpdate, onError });
     this.ensureConnected();
     if (this.ws?.readyState === WS_OPEN && !this.awaitingInitialMessageAuth && !this.awaitingHello) {
       this.sendMessage({ type: "query_subscribe", subId, path, args: safeArgs });

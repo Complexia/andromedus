@@ -5,6 +5,7 @@ export { createAppAuth, type AppAuthClient, type AppAuthMode, type AppAuthOption
 import { signInWithDurango, type DurangoSession } from "./app-auth.js";
 export type { DurangoSession } from "./app-auth.js";
 import { enqueueMutation, recoverMutations, queryPersistence, type QueryPersistence, type MutationPersistence } from "./react-offline.js";
+export { createIndexedDBStorage, type AsyncOfflineStorage } from "./offline-storage.js";
 export type { QueryPersistence, MutationPersistence } from "./react-offline.js";
 import {
   QueryClientContext,
@@ -603,6 +604,8 @@ export interface UseTypedLiveQueryOptions<TData = unknown, TSelected = TData>
     LiveHookOptions {
   /** Persist only the last successful JSON result. Use a unique scope per user and tenant. */
   persist?: QueryPersistence;
+  /** Share a server-pushed query. Defaults on for explicitly selected WS transport. */
+  watch?: boolean;
   /** Additional custom topics to subscribe to alongside auto-tracked tables and `__fn:reload`. */
   topics?: readonly string[];
 }
@@ -658,9 +661,10 @@ export function useLiveQuery(
   const fnArgs = isFnMode && !isSkipped ? (secondArg ?? {}) : undefined;
   const serializedArgs = isFnMode ? (isSkipped ? "__skip__" : stableSerialize(fnArgs)) : "";
 
+  const persistence = fnOptions?.persist;
   const fnQueryKey = useMemo<QueryKey>(
-    () => ["andromedus:fn", scope, fnPath, serializedArgs],
-    [scope, fnPath, serializedArgs],
+    () => ["andromedus:fn", scope, fnPath, serializedArgs, ...(persistence ? [persistence.scope] : [])],
+    [scope, fnPath, serializedArgs, persistence?.scope],
   );
 
   const subscription = useMemo(() => isFnMode ? globalThis.crypto?.randomUUID?.() : undefined, [isFnMode, fnQueryKey]);
@@ -679,6 +683,42 @@ export function useLiveQuery(
   const queryClientRef = useRef(queryClient);
   queryClientRef.current = queryClient;
 
+  const cache = useMemo(() => enabled ? queryPersistence(client, persistence, fnPath, serializedArgs) : undefined,
+    [enabled, client, persistence?.scope, persistence?.storage, persistence?.maxAgeMs, fnPath, serializedArgs, scope]);
+  useEffect(() => {
+    if (!cache || queryClient.getQueryData(fnQueryKey) !== undefined) return;
+    let current = true;
+    void cache.load().then(value => {
+      const state = queryClient.getQueryState(fnQueryKey);
+      if (current && scope === client.getCacheScope() && value !== undefined &&
+          state && state.data === undefined && !state.error) {
+        queryClient.setQueryData(fnQueryKey, value, { updatedAt: 1 });
+      }
+    });
+    return () => { current = false; };
+  }, [cache, queryClient, fnQueryKey, scope, client]);
+
+  const [fallback, setFallback] = useState<QueryKey>();
+  const watching = isFnMode && enabled && (fnOptions?.watch ?? client.transport === "ws") && fallback !== fnQueryKey;
+  useEffect(() => {
+    if (!watching || !isFunctionReference(firstArg)) return;
+    // Older servers may not implement query_subscribe. Retain the normal
+    // request + topics path on an error or if no snapshot arrives.
+    const timer = setTimeout(() => setFallback(fnQueryKey), 10_000);
+    const close = client.watchQuery(firstArg, fnArgs as any, value => {
+      clearTimeout(timer);
+      if (client.getCacheScope() !== scope) return;
+      queryClient.setQueryData(fnQueryKey, value);
+      void cache?.save(value);
+    }, error => {
+      clearTimeout(timer);
+      if (client.getCacheScope() !== scope) return;
+      if (error.status === 401 || error.status === 403) void cache?.clear();
+      setFallback(fnQueryKey);
+    });
+    return () => { clearTimeout(timer); close(); };
+  }, [watching, client, scope, fnQueryKey, queryClient, cache]);
+
   let resolvedQueryOptions: UseQueryOptions<any, any, any, QueryKey>;
   if (isFnMode) {
     const {
@@ -686,17 +726,16 @@ export function useLiveQuery(
       shardKey: _shardKey,
       client: _client,
       topics: _topics,
-      persist,
+      persist: _persist,
+      watch: _watch,
       enabled: _enabled,
       ...restFnQueryOptions
     } = fnOptions ?? {};
 
-    const cache = enabled ? queryPersistence(client, persist, fnPath, serializedArgs) : undefined;
     resolvedQueryOptions = {
-      ...(cache ? { initialData: () => onlineManager.isOnline() ? undefined : cache.load(), initialDataUpdatedAt: 0 } : {}),
       ...restFnQueryOptions,
       queryKey: fnQueryKey,
-      enabled,
+      enabled: enabled && !watching,
       queryFn: async ({ signal }) => {
         if (client.getCacheScope() !== scope) throw new AndromedusError("unauthorized", "Session changed.");
         const res = await client.queryWithMeta(firstArg, fnArgs as any, { signal, subscription }).catch(error => {
@@ -739,6 +778,7 @@ export function useLiveQuery(
 
   const topicKey = useMemo<string>(() => {
     if (isFnMode) {
+      if (watching) return extraTopicsKey;
       const topics = new Set<string>(["__fn:reload"]);
       if (reactivityTopic) {
         topics.add(reactivityTopic);
@@ -756,7 +796,7 @@ export function useLiveQuery(
     }
     if (!legacyTopic) return "";
     return typeof legacyTopic === "string" ? legacyTopic : legacyTopic.join("\0");
-  }, [isFnMode, reactivityTopic, tableTopicPrefix, trackedTablesKey, extraTopicsKey, legacyTopic]);
+  }, [isFnMode, watching, reactivityTopic, tableTopicPrefix, trackedTablesKey, extraTopicsKey, legacyTopic]);
 
   const activeSubsRef = useRef<{
     client: DurangoLiveClient | null;

@@ -2,7 +2,7 @@ import { afterEach, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { runCli } from "./cli";
+import { previewFingerprint, runCli } from "./cli";
 import { collectAssets } from "./hosting";
 
 const dirs: string[] = [];
@@ -320,4 +320,21 @@ test("dev rejects secrets from production, default and preview function stores b
   writeFileSync(join(dist, "app.js"), "console.log('clean')");
   expect(await deploy()).toBe(0);
   expect(calls.some(url => url.endsWith("/hosting/publish"))).toBe(true);
+});
+
+test("preview backend cache tracks external inputs, new modules and env but ignores frontend edits", () => {
+  const { cwd, dist } = fixture();
+  const dir = join(cwd, "andromedus");
+  mkdirSync(dir);
+  const helper = join(cwd, "common.ts"), env = join(cwd, "env.json");
+  const key = () => previewFingerprint(cwd, dir, env, new Set([helper]));
+  const first = key();
+  writeFileSync(join(dist, "index.html"), "New");
+  expect(key()).toBe(first);
+  const states = [first];
+  for (const file of [helper, join(dir, "new.ts"), env, helper]) {
+    writeFileSync(file, String(states.length));
+    states.push(key());
+  }
+  expect(new Set(states).size).toBe(states.length);
 });

@@ -429,6 +429,26 @@ function getOptionalTypeScript(): TypeScriptLike | null {
   return null;
 }
 
+// Cache only transformed source. Imports still resolve against this revision,
+// so edits to a helper cannot leave an old module graph in use.
+const transforms = new Map<string, ReturnType<typeof transpileSourceFile>>();
+function transformCached(raw: string, file: string) {
+  if (raw.length > 131072) return transpileSourceFile(raw, file);
+  const key = createHash("sha256").update(file).update("\0").update(raw).digest("hex");
+  const prior = transforms.get(key);
+  if (prior) {
+    transforms.delete(key);
+    transforms.set(key, prior);
+    return prior;
+  }
+  const result = transpileSourceFile(raw, file);
+  if (result.code.length <= 131072) {
+    if (transforms.size >= 128) transforms.delete(transforms.keys().next().value!);
+    transforms.set(key, result);
+  }
+  return result;
+}
+
 function transpileSourceFile(
   code: string,
   relPosix: string,
@@ -476,7 +496,7 @@ function stripExt(relPosix: string): string {
   return relPosix;
 }
 
-function collectAllStageFiles(functionsDir: string): string[] {
+export function collectAllStageFiles(functionsDir: string): string[] {
   const root = resolve(functionsDir);
   if (!existsSync(root)) return [];
   const files: string[] = [];
@@ -697,7 +717,7 @@ export async function stageAndLoadFunctions(options: {
     const srcPath = join(functionsDir, ...relPosix.split("/"));
     try {
       const raw = readFileSync(srcPath, "utf8");
-      const { code, outExt } = transpileSourceFile(raw, relPosix);
+      const { code, outExt } = transformCached(raw, relPosix);
       const base = stripExt(relPosix);
       const stagedRel = `${base}${outExt}`;
       transpiledEntries.push({ relPosix, stagedRel, code });

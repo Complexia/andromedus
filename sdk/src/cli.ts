@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { buildFrontend, callEdge, projectFetch, stageAssets, type AppTarget, type Release } from "./hosting.js";
 import { createApp, type StarterAuth } from "./starter.js";
+import { fork } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import {
   watch,
@@ -22,6 +23,7 @@ import {
   scaffoldBackendProject,
 } from "./codegen.js";
 import {
+  collectAllStageFiles,
   stageAndLoadFunctions,
   type BackendCronManifestEntry,
   type BackendFunctionManifestEntry,
@@ -98,7 +100,7 @@ export {
 const DEFAULT_EDGE_URL = "https://api.andromedus.dev";
 const DEFAULT_CONTROL_URL = "https://andromedus.dev";
 const CONSOLE_URL = "https://andromedus.dev";
-const CLI_VERSION = "0.10.6";
+const CLI_VERSION = "0.10.7";
 suppressNodeSqliteExperimentalWarning();
 
 const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
@@ -1195,7 +1197,7 @@ async function waitForShutdown(signal?: AbortSignal): Promise<void> {
 // ---------------------------------------------------------------------------
 
 async function runLocalDevCommand(flags: Record<string, string | boolean>, io: CliIo, asJson: boolean): Promise<number> {
-  const portRaw = flagString(flags, "port");
+  const portRaw = restartPort ?? flagString(flags, "port");
   let port: number | undefined;
   if (portRaw !== undefined) {
     port = Number(portRaw);
@@ -1209,7 +1211,7 @@ async function runLocalDevCommand(flags: Record<string, string | boolean>, io: C
   const explicitDbPath = flagString(flags, "db");
   const envFile = flagString(flags, "env-file");
   const noEnv = flags["no-env"] === true;
-  const reset = flags.reset === true;
+  const reset = flags.reset === true && !restartPort;
   const strictPort = flags["strict-port"] === true;
   const once = flags.once === true;
   const noWatch = flags["no-watch"] === true;
@@ -1244,6 +1246,7 @@ async function runLocalDevCommand(flags: Record<string, string | boolean>, io: C
   const watchFunctions = !once && !noWatch;
 
   const onFunctionsReload = (info: BackendReloadInfo) => {
+    countBuild();
     if (asJson) return;
     const filesLabel = info.changedFiles.length > 0 ? info.changedFiles.join(", ") : "functions";
     const summary = `${info.manifest.queries.length}q/${info.manifest.mutations.length}m/${info.manifest.actions.length}a`;
@@ -1272,6 +1275,7 @@ async function runLocalDevCommand(flags: Record<string, string | boolean>, io: C
   });
 
   try {
+    if (recycle) restartPort = String(devServer.port);
     const manifest = devServer.backend ? devServer.backend.getManifest() : null;
     const loadErrors = manifest?.errors ?? [];
     const hasErrors = loadErrors.length > 0;
@@ -2521,7 +2525,29 @@ async function provisionPreview(branch: string, name: string, flags: Flags, io: 
   }
 }
 
-async function deployApp(flags: Flags, io: CliIo, asJson: boolean, anonymous: boolean) {
+interface PreviewBuild {
+  inputs: Set<string>;
+  fingerprint?: string;
+  version?: string;
+}
+
+// Include helpers imported from outside the functions tree, configuration and
+// environment. Cache only a digest, never a copy of secret values.
+export function previewFingerprint(cwd: string, dir: string, env: string, inputs: Set<string>) {
+  const files = new Set([
+    ...collectAllStageFiles(dir).map(file => resolve(dir, file)), ...inputs, env,
+    ...["andromedus.json", "tsconfig.json", "package.json", "bun.lock", "package-lock.json", "pnpm-lock.yaml", "yarn.lock"]
+      .map(file => resolve(cwd, file)),
+  ]);
+  const hash = createHash("sha256");
+  for (const file of [...files].sort()) {
+    hash.update(JSON.stringify(file));
+    hash.update(existsSync(file) ? createHash("sha256").update(readFileSync(file)).digest("hex") : "-");
+  }
+  return hash.digest("hex");
+}
+
+async function deployApp(flags: Flags, io: CliIo, asJson: boolean, anonymous: boolean, cache?: PreviewBuild) {
   const cfg = resolveRuntimeConfig(flags, io);
   const branch = anonymous ? flagString(flags, "branch") ?? defaultBranch(io) : flagString(flags, "preview");
   const input = flagString(flags, "out");
@@ -2553,8 +2579,11 @@ async function deployApp(flags: Flags, io: CliIo, asJson: boolean, anonymous: bo
   const initial = await callEdge<Release>(fetchFn, server.baseUrl, target.secretKey, "/hosting/reserve", {});
   if (!asJson) io.stderr("Preparing " + initial.url);
   const fnDir = resolveFunctionsDir(io.cwd, cfg.functionsDir);
-  if (fnDir) runCodegen(fnDir);
   const expectedDeployment = fnDir ? (await server.manifest.get()).version : undefined;
+  const fingerprint = (inputs: Set<string>) => previewFingerprint(io.cwd, fnDir!, envStorePath(io.cwd, branch).path, inputs);
+  const reuse = fnDir && cache?.version && expectedDeployment === cache.version &&
+    cache.fingerprint === fingerprint(cache.inputs);
+  if (fnDir && !reuse) runCodegen(fnDir);
   const credentials = Object.entries(io.env).filter(([key]) =>
     /^ANDROMEDUS_(?:(?:DEV|PROD)_)?(?:SECRET_KEY|JWT_SECRET|CLAIMED_KEY|PUBLISHABLE_KEY)$/.test(key),
   );
@@ -2576,12 +2605,18 @@ async function deployApp(flags: Flags, io: CliIo, asJson: boolean, anonymous: bo
     }
   }
   const publish = await stageAssets(fetchFn, server.baseUrl, target.secretKey, assets, !flags["no-spa"], initial.release);
-  let backendVersion: string | undefined;
-  if (fnDir) {
+  let backendVersion = reuse ? cache?.version : undefined;
+  if (fnDir && !reuse) {
     const options: Flags = { ...flags, ...(branch && {preview:branch}) };
     delete options["control-url"];
-    const code = await runDeployCommand(options, {...io, stdout: io.stderr}, false, expectedDeployment, version => { backendVersion = version; });
+    const inputs = cache ? new Set<string>() : undefined;
+    const code = await runDeployCommand(options, {...io, stdout: io.stderr}, false, expectedDeployment, version => { backendVersion = version; }, inputs);
     if (code) throw new Error("Backend deployment failed. Frontend unchanged.");
+    if (cache && inputs?.size) {
+      cache.inputs = inputs;
+      cache.version = backendVersion;
+      cache.fingerprint = fingerprint(inputs);
+    }
   }
   if (fresh && flags.from) {
     const source = previewTarget(requirePreview(io.cwd, String(flags.from), flags));
@@ -2613,6 +2648,8 @@ async function deployApp(flags: Flags, io: CliIo, asJson: boolean, anonymous: bo
 
 async function watchPreview(flags: Flags, io: CliIo, asJson: boolean) {
   if (flags.once) return deployApp(flags, io, asJson, true);
+  const cache: PreviewBuild = { inputs: new Set() };
+  let generation = 0;
   let pending = false;
   let task: Promise<void> | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -2622,13 +2659,19 @@ async function watchPreview(flags: Flags, io: CliIo, asJson: boolean) {
     task = (async () => {
       while (pending) {
         pending = false;
-        try { await deployApp(flags, io, asJson, true); }
-        catch (e) { io.stderr("Preview build failed. " + String(e)); }
+        const started = generation;
+        try { await deployApp(flags, io, asJson, true, cache); }
+        catch (e) { cache.version = undefined; io.stderr("Preview build failed. " + String(e)); }
+        if (started !== generation) cache.version = undefined;
+        countBuild();
       }
     })().finally(() => { task = undefined; });
   };
-  const watcher = watch(io.cwd, { recursive: true }, (_, file) => {
+  const watcher = watch(io.cwd, { recursive: true }, (event, file) => {
     if (!file || file.split(/[\\/]/).some(part => part.startsWith(".") || ["node_modules","_generated","dist","build"].includes(part))) return;
+    generation++;
+    // A new file can change module resolution even if existing inputs did not change.
+    if (event === "rename") cache.version = undefined;
     clearTimeout(timer);
     timer = setTimeout(refresh, 450);
   });
@@ -2827,7 +2870,7 @@ async function isLocalDevServer(targetUrl: string, fetchFn: FetchLike): Promise<
   }
 }
 
-async function runDeployCommand(flags: Record<string, string | boolean>, io: CliIo, asJson: boolean, expectedDeployment?: string | null, onBackend?: (version:string)=>void): Promise<number> {
+async function runDeployCommand(flags: Record<string, string | boolean>, io: CliIo, asJson: boolean, expectedDeployment?: string | null, onBackend?: (version:string)=>void, inputs?: Set<string>): Promise<number> {
   const cfg = resolveRuntimeConfig(flags, io);
   const dryRun = flags["dry-run"] === true;
   const previewBranch = flagString(flags, "preview");
@@ -2937,7 +2980,7 @@ async function runDeployCommand(flags: Record<string, string | boolean>, io: Cli
   // Local-only `andromedus dev` loads functions from disk. Self-hosted / local workerd edge workers
   // and hosted projects must receive an executable function bundle.
   const localDev = !preview && (await isLocalDevServer(targetUrl, scopedFetch));
-  const bundle = localDev ? undefined : await (await import("./bundle.js")).bundleFunctions(fnDir, local.manifest);
+  const bundle = localDev ? undefined : await (await import("./bundle.js")).bundleFunctions(fnDir, local.manifest, inputs);
   const expectedVersion = parseExpectedVersionFlag(flags);
   const allowBreaking = flags["allow-breaking"] === true;
   const applyOpts: ApplySchemaOptions | undefined =
@@ -3953,8 +3996,67 @@ function isDirectCliExecution(): boolean {
   }
 }
 
+// ESM loaders retain every imported URL for the life of the process. Bound
+// that lifetime for the CLI only. Embedded servers keep their own lifecycle.
+let recycle: AbortController | undefined;
+let restartPort: string | undefined;
+let builds = 0;
+function countBuild() {
+  if (++builds >= 50) recycle?.abort();
+}
+
+async function runDevSupervisor(argv: string[]) {
+  let stopping = false;
+  let child: ReturnType<typeof fork> | undefined;
+  const shutdown = () => { stopping = true; child?.kill("SIGTERM"); };
+  process.on("SIGINT", shutdown);
+  process.on("SIGTERM", shutdown);
+  try {
+    let port = "";
+    while (!stopping) {
+      const worker = child = fork(fileURLToPath(import.meta.url), argv, {
+        env: { ...process.env, ANDROMEDUS_DEV_CHILD: "1", ANDROMEDUS_RESTART_PORT: port },
+        stdio: ["inherit", "inherit", "inherit", "ipc"],
+      });
+      let restart = false;
+      worker.on("message", message => {
+        if (typeof message !== "string" || !message.startsWith("recycle:")) return;
+        port = message.slice("recycle:".length);
+        restart = true;
+      });
+      const code = await new Promise<number | null>((resolve, reject) => {
+        worker.once("error", reject);
+        worker.once("exit", resolve);
+      });
+      child = undefined;
+      if (!restart || code !== 0) return stopping ? 0 : code ?? 1;
+    }
+    return 0;
+  } finally {
+    process.off("SIGINT", shutdown);
+    process.off("SIGTERM", shutdown);
+  }
+}
+
+async function main(argv: string[]) {
+  const { positionals, flags } = parseArgs(argv);
+  if (positionals[0] !== "dev" || flags.once || flags.cloud || flags["no-watch"] || flags.db === ":memory:") {
+    return runCli(argv);
+  }
+  if (!process.send || process.env.ANDROMEDUS_DEV_CHILD !== "1") return runDevSupervisor(argv);
+  restartPort = process.env.ANDROMEDUS_RESTART_PORT || undefined;
+  delete process.env.ANDROMEDUS_DEV_CHILD;
+  delete process.env.ANDROMEDUS_RESTART_PORT;
+  recycle = new AbortController();
+  const disconnected = () => recycle?.abort();
+  process.once("disconnect", disconnected);
+  const code = await runCli(argv, {signal: recycle.signal});
+  process.off("disconnect", disconnected);
+  if (code === 0 && recycle.signal.aborted && process.connected) process.send("recycle:" + (restartPort ?? ""));
+  process.disconnect?.();
+  return code;
+}
+
 if (isDirectCliExecution()) {
-  runCli(process.argv.slice(2)).then((code) => {
-    process.exitCode = code;
-  });
+  main(process.argv.slice(2)).then(code => { process.exitCode = code; });
 }

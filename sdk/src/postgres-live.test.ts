@@ -328,13 +328,24 @@ describe("andromedus postgres CLI", () => {
     }
   });
 
-  test("relay exits non-zero when the connection drops", async () => {
+  test("relay reconnects, restores LISTEN, and stops without reopening", async () => {
     const { live } = fakeLive();
     const { io, err } = cliIo("/tmp", { DATABASE_URL: "postgres://localhost/app" });
-    const session = fakeSession([]);
-    session.closed = Promise.resolve(new Error("terminated"));
-    const code = await runPostgresCommand("relay", {}, io, false, { open: async () => session, server: () => live });
-    expect(code).toBe(1);
+    const log: string[] = [];
+    let opens = 0;
+    let shutdown!: () => void;
+    const code = await runPostgresCommand("relay", {}, io, false, {
+      waitForShutdown: () => new Promise(resolve => { shutdown = resolve; }),
+      open: async () => {
+        const session = fakeSession(log, { listen: true });
+        if (++opens === 1) session.closed = Promise.resolve(new Error("terminated"));
+        else setTimeout(shutdown, 30);
+        return session;
+      }, server: () => live,
+    });
+    expect(code).toBe(0);
+    expect(log.filter(x => x.startsWith("LISTEN"))).toHaveLength(2);
+    expect(log.filter(x => x === "CLOSE")).toHaveLength(2);
     expect(err.join("\n")).toContain("connection lost");
   });
 });

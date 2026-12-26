@@ -2699,7 +2699,7 @@ export function isModuleDeterministic(
 }
 
 /** Build the hosted entrypoint in the user's project. No env values or source maps are embedded. */
-export async function bundleFunctions(functionsDir: string, manifest: BackendManifest): Promise<string> {
+export async function bundleFunctions(functionsDir: string, manifest: BackendManifest, inputs?: Set<string>): Promise<string> {
   const { build } = await loadEsbuild();
   const { modules, schemaFile, httpFile } = discoverFunctionFiles(functionsDir);
   const entries = [
@@ -2749,6 +2749,7 @@ export async function bundleFunctions(functionsDir: string, manifest: BackendMan
     "}",
   ].join("\n");
   const result = await build({
+    metafile: Boolean(inputs),
     stdin: { contents: source, resolveDir: resolve(functionsDir), sourcefile: "functions.js" },
     bundle: true,
     write: false,
@@ -2766,6 +2767,11 @@ export async function bundleFunctions(functionsDir: string, manifest: BackendMan
     legalComments: "none",
     minify: true,
   });
+  if (inputs && result.metafile) {
+    for (const file of Object.keys(result.metafile.inputs)) {
+      if (file !== "functions.js" && !file.startsWith("<")) inputs.add(resolve(file));
+    }
+  }
   const output = result.outputFiles[0];
   if (!output || output.contents.byteLength > 768 * 1024) throw new Error("Hosted function bundle exceeds 768 KiB.");
   return output.text;

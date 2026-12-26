@@ -1130,3 +1130,31 @@ describe("reactivity: Phase 4 multi-page cursor pagination patcher", () => {
     expect(flat[1]!.body).toBe("Two");
   });
 });
+
+test("equality lookup skips unrelated rooms and covers moves, mixed dependencies and disposal", () => {
+  const engine = new ReactivityEngine();
+  const add = (key: string, ...readSet: ReadDependency[]) =>
+    engine.register({ fnPath: "messages:list", argsKey: key, mode: "invalidate", readSet });
+  for (let i = 0; i < 1000; i++) {
+    add(String(i), { kind: "scan", table: "messages", where: { "info.room": i }, resultShape: "list" });
+  }
+  const mixed = add("mixed", {kind:"point", table:"messages", id:"other"}, {kind:"raw", tables:["messages"]});
+  let reads = 0;
+  const change: RowChange = {table:"messages", op:"update", id:"m", ts:1,
+    before:{info:{room:0}}, after:{get info(){ reads++; return {room:1}; }}};
+  expect(engine.matchChanges([change]).matchedSubscriptionIds).toHaveLength(3);
+  expect(reads).toBeLessThan(10);
+  engine.unregister(mixed.subscriptionId);
+  expect(engine.matchChanges([change]).matchedSubscriptionIds).toHaveLength(2);
+});
+
+test("small patches reposition changed rows in long sorted lists without mutating the snapshot", () => {
+  const rows = Array.from({length:100}, (_,i) => ({_id:String(i), _creationTime:i}));
+  const moved = {_id:"99", _creationTime:3.5};
+  const result = applyRowDiffToCache(rows, {
+    mode:"row_list", table:"tasks", commitSeq:2,
+    ops:[{op:"upsert",id:"99",row:moved},{op:"remove",id:"3"}],
+  }, {mode:"row_list",order:{field:"_creationTime",direction:"asc"},limit:5});
+  expect(result).toEqual({handled:true,next:[rows[0],rows[1],rows[2],moved,rows[4]]});
+  expect(rows[99]!._creationTime).toBe(99);
+});
