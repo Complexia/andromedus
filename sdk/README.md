@@ -267,6 +267,11 @@ and driver (Drizzle, Prisma, `pg`, `postgres.js`, Bun SQL). Andromedus delivers
 committed changes to the clients allowed to see them. The Andromedus host never
 connects to your database, so a private database stays private.
 
+For optional admin access, `createPostgresBrowser` in `andromedus/postgres`
+serves an allowlisted schema and read-only records from your own application.
+The console can receive data you explicitly expose. The credentials stay in
+your backend. See the [Postgres browser guide](https://github.com/Complexia/andromedus/blob/main/docs/postgres-browser.md).
+
 ### 1. Choose a database
 
 - **Bring your own Postgres.** Self-hosted, Neon, Supabase, RDS, Cloud SQL, or a

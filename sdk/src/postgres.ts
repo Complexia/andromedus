@@ -2206,3 +2206,5 @@ export function createPostgresWalCdcProcessor(
 
 export * from "./postgres-invalidations.js";
 export * from "./invalidation-relay.js";
+
+export { createPostgresBrowser, BrowserRequestDenied, type BrowserTable, type BrowserAccess } from "./postgres-browser.js";
