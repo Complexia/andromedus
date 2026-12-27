@@ -657,7 +657,8 @@ export const hello = query({
 `,
       );
 
-      await waitFor(() => reloads.some(info => info.changedFiles.includes("greeter.ts")), 4_000);
+      // Recursive filesystem notifications can be batched for several seconds under load.
+      await waitFor(() => reloads.some(info => info.changedFiles.includes("greeter.ts")), 15_000);
       const r2 = await runtime.runQuery<string>("greeter:hello", { name: "World" });
       expect(r2.value).toBe("v2:World!");
       expect(mock.published.some((p) => p.topic === "__fn:reload" && p.event === "functions.reloaded")).toBe(true);
@@ -666,7 +667,7 @@ export const hello = query({
       storage.close();
       rmSync(cwd, { recursive: true, force: true });
     }
-  });
+  }, 20_000);
 });
 
 describe("DevStorage Phase 3 change log & CDC dedup (SQLite & JSON parity)", () => {

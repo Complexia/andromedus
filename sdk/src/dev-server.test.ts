@@ -827,7 +827,7 @@ export default http;
         persistCredentials: false,
         tickIntervalMs: 0,
         watchFunctions: true,
-        onFunctionsReload: (info) => reloads.push(info.manifest.version),
+        onFunctionsReload: (info) => reloads.push(...info.changedFiles),
       });
 
       const base = `${dev.url}/v1/projects/${dev.project}`;
@@ -1037,7 +1037,10 @@ export const create = mutation({
 `;
         writeFileSync(join(fnDir, "tasks.ts"), updatedTasks);
 
-        await waitFor(() => reloads.length >= 1 && reloadEvents.length >= 1, 5_000);
+        // Allow for batched filesystem events and wait for the edit, not a startup reload.
+        await waitFor(() => reloads.includes("tasks.ts") && reloadEvents.some(e =>
+          (e.payload as { changedFiles: string[] }).changedFiles.includes("tasks.ts")
+        ), 15_000);
         expect(reloadEvents[0]!.topic).toBe("__fn:reload");
         expect(reloadEvents[0]!.event).toBe("functions.reloaded");
 
@@ -1058,7 +1061,7 @@ export const create = mutation({
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
-  });
+  }, 20_000);
 
   test("Phase 3 E2E: fine-grained row.diff over WS, room isolation, /cdc/ingest dedup, /cdc/status, and /db/mutate changes", async () => {
     const dir = mkdtempSync(join(tmpdir(), "andromedus-dev-phase3-"));
