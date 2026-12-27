@@ -73,3 +73,39 @@ test("failures roll back the transaction and release the connection", async () =
   expect(f.calls.at(-1)?.[0]).toBe("ROLLBACK");
   expect(f.released()).toBe(true);
 });
+
+test("catalog discovery requires explicit opt-in, pages metadata and defaults to schema-only", async () => {
+  const f = fixture();
+  const discover = createPostgresBrowser({ ...f.options, tables: "all" });
+  expect(await discover({ action: "schema" })).toEqual({ tables: [], catalog: true });
+  await expect(f.browse({ action: "catalog" })).rejects.toThrow(BrowserRequestDenied);
+  await expect(discover(input)).rejects.toThrow(BrowserRequestDenied);
+  for (const schema of ["pg_catalog", "pg_temp_1", "information_schema"]) {
+    await expect(discover({ ...input, schema }, { rows: true })).rejects.toThrow(BrowserRequestDenied);
+  }
+  for (const page of [-1, 0.1, Number.MAX_SAFE_INTEGER]) {
+    await expect(discover({ action: "catalog", page })).rejects.toThrow(BrowserRequestDenied);
+  }
+  expect(f.calls).toHaveLength(0);
+  await discover({ action: "catalog", page: 1 });
+  expect(f.calls[3]?.[0]).toContain("has_column_privilege");
+  expect(f.calls[3]?.[1]).toEqual([1000]);
+  expect(f.audit).toEqual([{ action: "catalog", page: 1 }]);
+});
+
+test("catalog reads recheck the visible columns and enforce the projection bound on every page", async () => {
+  const f = fixture();
+  const discover = createPostgresBrowser({ ...f.options, tables: "all" });
+  for (const patch of [
+    { columns: ["other"] }, { columns: [] }, { columns: ["id", "id"] }, { sort: "other" },
+    { filter: "other" }, { columns: Array(25).fill("id") }, { page: Number.MAX_SAFE_INTEGER },
+  ]) {
+    await expect(discover({ ...input, ...patch }, { rows: true })).rejects.toThrow(BrowserRequestDenied);
+  }
+  await discover({ ...input, columns: ["name"], page: 600, search: "gadget" }, { rows: true });
+  const [sql, params] = f.calls.at(-2)!;
+  expect(sql).toContain('SELECT left(src."name"::text, 1025) AS col0 FROM "app"."products"');
+  expect(sql).toContain("LIMIT 21 OFFSET 12000");
+  expect(params).toEqual(["gadget"]);
+  expect(f.calls.at(-1)?.[0]).toBe("ROLLBACK");
+});
