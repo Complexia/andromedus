@@ -20,6 +20,10 @@ export interface ScopedRealtimeOptions {
   project: string;
   /** Exact signed topic root used for tenant placement, e.g. team:123. */
   tenantPrefix?: string;
+  /** Optional signed placement claim for dedicated presence connections.
+   * Co-locates participants without adding any topic permissions. Use with
+   * non-tenant topics whose server events fan out to all shards. */
+  presenceShardClaim?: string;
   /** Set to one for a single global hub. */
   shards?: number;
 }
@@ -41,7 +45,11 @@ export function allShardHubs(shards: number): string[] {
   return Array.from({ length: shards }, (_, idx) => `shard-${idx}`);
 }
 
-export function tenantRootForUser(user: LiveUser, prefix = "org"): string {
+export function tenantRootForUser(user: LiveUser, prefix = "org", presenceShardClaim?: string): string {
+  const placement = presenceShardClaim && user.claims?.[presenceShardClaim];
+  if (typeof placement === "string" && /^[a-zA-Z0-9_.-]{1,128}$/.test(placement)) {
+    return "presence:" + placement;
+  }
   const topics = Array.isArray(user.claims?.topics) ? user.claims.topics : [];
   const orgRoot = topics.find((t): t is string => typeof t === "string" && t.startsWith(prefix + ":") && /^[^:]+:[^:]+$/.test(t));
   if (orgRoot) return orgRoot;
@@ -271,7 +279,7 @@ async function handleShardedServerPost(
 }
 
 /** Realtime-only entrypoint. Bind LIVE_HUB to ScopedRealtimeHub. */
-export function createScopedRealtimeWorker({ project, tenantPrefix = "org", shards = 1 }: ScopedRealtimeOptions) {
+export function createScopedRealtimeWorker({ project, tenantPrefix = "org", presenceShardClaim, shards = 1 }: ScopedRealtimeOptions) {
   if (!/^[a-z0-9][a-z0-9-]{0,127}$/.test(project) ||
       !/^[a-zA-Z][a-zA-Z0-9_-]{0,63}$/.test(tenantPrefix) || tenantPrefix === "user") {
     throw new Error("Invalid project or tenant prefix");
@@ -345,7 +353,7 @@ export function createScopedRealtimeWorker({ project, tenantPrefix = "org", shar
                 },
                 { nowSec: Math.floor(Date.now() / 1000) },
               );
-              const shard = shardForTenantRoot(tenantRootForUser(verified.user, tenantPrefix), shards);
+              const shard = shardForTenantRoot(tenantRootForUser(verified.user, tenantPrefix, presenceShardClaim), shards);
               const shardedUrl = new URL(request.url);
               shardedUrl.searchParams.set("hub", shard);
               const shardedReq = new Request(shardedUrl.toString(), {
