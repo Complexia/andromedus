@@ -221,6 +221,13 @@ const FORBIDDEN_TOPIC_NAMES = new Set([
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
 
+export function isBackendRelease(request: Request, path: string): boolean {
+  const write = request.method === "POST" &&
+    (path === "/__live/fn/deploy" || path === "/__live/fn/rollback" || path === "/__live/fn/sync-deployment");
+  const read = request.method === "GET" && (path === "/__live/fn/export-deployment" || path === "/__live/fn/release");
+  return (read || write) && request.headers.get(INTERNAL_SECRET_AUTHED_HEADER) === "1";
+}
+
 export function isInternalBookkeepingSql(query: string): boolean {
   return /^\s*(?:SELECT\s+(?:(?!\bFROM\b)[\s\S])+\bFROM|INSERT\s+(?:OR\s+REPLACE\s+)?INTO|DELETE\s+FROM)\s+_live_(?:meta|exec_logs|function_hours|function_names|function_usage)\b/i.test(
     query,

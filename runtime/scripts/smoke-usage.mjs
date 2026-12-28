@@ -14,7 +14,43 @@ const projects = ["alpha", "beta", "gamma"].map(slug => ({
   apiKeys: [{ id: "owner", role: "server", keyHash: createHash("sha256").update(key).digest("hex") }],
 }));
 projects.push({ ...projects[0], id: "idle", slug: "idle", ownerId: "preview", usageMode: "shadow" });
-const source = await build({ entryPoints: ["src/index.ts"], bundle: true, write: false, format: "esm", external: ["cloudflare:workers"] });
+// Run real SQLite writes from concurrent operations on the same hub. Only
+// the two application writes should reach the ledger, even across awaits.
+const source = await build({
+  stdin: { resolveDir: process.cwd(), contents: `
+    export * from "./src/index";
+    export { default } from "./src/index";
+    import { DurangoLiveHub } from "./src/hub-do";
+    import { defaultRuntimeContext } from "./src/hub-core";
+    import { INTERNAL_CONTEXT_HEADER, INTERNAL_SECRET_AUTHED_HEADER } from "./src/types";
+    export class ReleaseProbe extends DurangoLiveHub {
+      async fetch() {
+        const context = { ...defaultRuntimeContext(), account: { owner: "overlap", tier: "pro", mode: "enforce", revision: 1 },
+          projectId: "overlap", hub: "global" };
+        this.execMeasured("CREATE TABLE probe (n INTEGER)");
+        const insert = () => this.execMeasured("INSERT INTO probe VALUES (1)");
+        await this.measured(context, {requests: 1}, 1, async () => {
+          insert();
+          const payload = { release: "r1", version: "v1", source: "code", vars: "{}",
+            manifest: { queries: [], mutations: [], actions: [] }, deploymentEpoch: 1 };
+          await this.syncDeploymentRpc(context, payload);
+          const active = await this.getDeploymentReleaseRpc(context);
+          const current = await this.exportDeploymentRpc(context);
+          if (active?.release !== "r1" || current?.version !== "v1") throw Error("Shard sync failed");
+          const response = await super.fetch(new Request("https://probe.test/__live/fn/sync-deployment", {
+            method: "POST", headers: { [INTERNAL_CONTEXT_HEADER]: JSON.stringify(context),
+              [INTERNAL_SECRET_AUTHED_HEADER]: "1", "content-type": "application/json" },
+            body: JSON.stringify({ ...payload, version: "v2", release: "r2", deploymentEpoch: 2 }),
+          }));
+          if (!response.ok || !(await response.json()).synced) throw Error("HTTP sync failed");
+          insert();
+        });
+        return Response.json(this.execMeasured("SELECT COUNT(*) AS n FROM probe")[0]);
+      }
+    }
+  ` },
+  bundle: true, write: false, format: "esm", external: ["cloudflare:workers"],
+});
 const notices = [];
 const mf = new Miniflare(convertV4MiniflareOptions({
   modules: true, script: source.outputFiles[0].text, compatibilityDate: "2026-08-01",
@@ -24,9 +60,10 @@ const mf = new Miniflare(convertV4MiniflareOptions({
     notices.push(await request.json());
     return new EdgeResponse("{}");
   },
-  bindings: { ANDROMEDUS_FREE_DAILY_CENTS: "105", DURANGO_CONTROL_PLANE_URL: "https://control.test", DURANGO_LIVE_STATIC_PROJECTS_JSON: JSON.stringify(projects), DURANGO_LIVE_CONTROL_SECRET: secret },
+  bindings: { ANDROMEDUS_FREE_DAILY_CENTS: "505", DURANGO_CONTROL_PLANE_URL: "https://control.test", DURANGO_LIVE_STATIC_PROJECTS_JSON: JSON.stringify(projects), DURANGO_LIVE_CONTROL_SECRET: secret },
   r2Buckets: ["STORAGE_BUCKET"],
   durableObjects: {
+    RELEASE_PROBE: { className: "ReleaseProbe", useSQLite: true },
     LIVE_HUB: { className: "DurangoLiveHub", useSQLite: true },
     LIVE_HOSTING: { className: "LiveHosting", useSQLite: true },
     LIVE_USAGE: { className: "LiveUsage", useSQLite: true },
@@ -43,6 +80,16 @@ async function post(path, body, token = secret, status = 200) {
 }
 const summary = () => post("internal/usage", { account, op: { kind: "summary" } });
 try {
+  const ns = await mf.getDurableObjectNamespace("RELEASE_PROBE");
+  const response = await ns.get(ns.idFromName("probe")).fetch("https://probe.test");
+  assert.deepEqual(await response.json(), { n: 2 });
+  const overlap = await post("internal/usage", {
+    account: { ...account, owner: "overlap", tier: "pro" }, op: { kind: "summary" },
+  });
+  assert.equal(overlap.units.requests, 1);
+  assert.equal(overlap.units.rowsWritten, 2);
+  assert.equal(overlap.units.rowsRead ?? 0, 0);
+  console.log("Overlapping release and application writes isolated");
   await post("internal/usage", { account, op: { kind: "summary" } }, key, 401);
   await Promise.all(["alpha", "beta"].map(slug =>
     post("projects/" + slug + "/publish", { topic: "tasks", event: "change", payload: 1 }, key)));
@@ -78,7 +125,7 @@ try {
   console.log("Concurrent reads settled", after.units.requests);
   assert.equal(after.fileBytes, 5);
   assert.equal(after.units.fileWrites, 1);
-  await post("internal/usage", { account, op: { kind: "admit", units: { requests: Math.floor(after.availableCents * 10000) } } });
+  await post("internal/usage", { account, op: { kind: "admit", units: { requests: Math.floor(after.availableCents * 20_000) } } });
   await post("projects/alpha/state/get", { key: "test" }, key, 429);
   await post("projects/beta/state/get", { key: "test" }, key, 429);
   await post("projects/gamma/state/get", { key: "test" }, key);
@@ -132,7 +179,7 @@ try {
   await call({ kind: "limit", cents: 500 });
   await call({ kind: "setup", token: "explicit" });
   await call({ kind: "enable", token: "explicit", method: "pm_test" });
-  await call({ kind: "admit", units: { requests: 800_000 } });
+  await call({ kind: "admit", units: { requests: 9_800_000 } });
   for (let i = 0; i < 50 && !notices.some(n => n.threshold === 0); i++)
     await new Promise(resolve => setTimeout(resolve, 100));
   const reload = notices.find(n => n.threshold === 0 && n.owner === "second");

@@ -19,7 +19,7 @@ export interface UsageAccount {
 // Active time is elapsed hub execution time, never socket or hibernation time.
 export const rates = {
   requests: 500, hubRequests: 250, messages: 15, rowsRead: 2, rowsWritten: 1800,
-  activeMs: 3, releases: 5_000_000, calls: 250, emails: 1_000_000,
+  activeMs: 3, releases: 0, calls: 250, emails: 1_000_000,
   fileWrites: 7500, fileReads: 600,
 };
 export type Counters = Partial<Record<keyof typeof rates, number>>;
@@ -50,7 +50,6 @@ export interface MeterRequest {
   source?: string;
 }
 const CENT = 10_000_000;
-export const includedReleaseDays = 100;
 const allowance = { free: 500, payg: 500, pro: 2500, scale: 9900 };
 const empty = () => ({ database: 0, files: 0, sockets: 0 });
 type State = ReturnType<typeof empty> & {
@@ -186,10 +185,10 @@ export function price(units: Counters) {
 }
 
 function record(s: State, units: Counters, prepaid: boolean, project?: Project) {
-  // Discount only newly settled, deduplicated days. Retain gross units for
-  // reporting and never reprice earlier settlements or debit a second project.
-  const covered = Math.min(units.releases ?? 0, Math.max(0, includedReleaseDays - (s.coveredDays ?? 0)));
-  const cost = price(units) - covered * rates.releases;
+  const cost = price(units);
+  // Keep free usage separate so mixed-rate periods retain the original
+  // number of paid days. This counter never determines the price.
+  const covered = units.releases ?? 0;
   if (covered) {
     s.coveredDays = (s.coveredDays ?? 0) + covered;
     if (project) project.coveredDays = (project.coveredDays ?? 0) + covered;
@@ -757,7 +756,7 @@ export function accountOperation(kv: SyncKvStorage, input: MeterRequest, now: nu
     usedCents: s.used / CENT, availableCents: available(s, prepaid) / CENT,
     includedUsedCents: s.includedUsed / CENT, spentCents: s.paid / CENT,
     balanceCents: s.balance / CENT, limitCents: s.cap / CENT, storageCents: s.storage / CENT,
-    coveredDays: s.coveredDays ?? 0, includedReleaseDays,
+    coveredDays: s.coveredDays ?? 0,
     fileStorageCents: s.fileStorage === undefined ? undefined : Math.min(s.storage, Math.round(s.fileStorage)) / CENT,
     units: s.units, databaseBytes: s.database, fileBytes: s.files, connections: s.sockets,
   };

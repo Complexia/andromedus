@@ -1052,17 +1052,41 @@ test("LiveUsage native DO RPC (meterRpc & sliceRpc) preserves LiveError status/c
   expect(fetchCalls).toBe(1);
 });
 
-test("release allowance spans projects and retries, bills only the excess and resets with the month", () => {
+test("releases remain free across projects, retries, upgrades and monthly rollover", () => {
   const { run, summary, account } = ledger("free", "prepaid");
   run({ kind: "report", units: {}, releases: Array.from({length: 99}, (_, i) => String(i)) });
   account.tier = "payg";
   account.revision++;
   const report = { kind: "report", units: {}, releases: ["a", "b"] } as const;
   for (const source of ["second:a", "second:b"]) run({ ...report, releases: [...report.releases] }, source);
-  expect(summary()).toMatchObject({ usedCents: 0.5, coveredDays: 100, units: { releases: 101 }, availableCents: 499.5 });
+  expect(summary()).toMatchObject({ usedCents: 0, coveredDays: 101, units: { releases: 101 }, availableCents: 500 });
   expect(run({ kind: "projects" }, "control")).toMatchObject({items: [
-    { coveredDays: 99, operationCents: 0 }, { coveredDays: 1, operationCents: 0.5 },
+    { coveredDays: 99, operationCents: 0 }, { coveredDays: 2, operationCents: 0 },
   ]});
   run({ kind: "report", units: {}, releases: ["a"] }, "second:a", start + 30 * day);
   expect(summary(start + 30 * day)).toMatchObject({ coveredDays: 1, usedCents: 0 });
+});
+
+test("release volume never consumes credits or prepaid balance, even alongside paid calls", () => {
+  for (const tier of ["free", "payg", "pro", "scale"] as const) {
+    const { run, summary } = ledger(tier, "prepaid");
+    const before = summary();
+    const { permit } = run({ kind: "admit", units: { releases: 1_000_000 } }) as AdmissionResult;
+    run({ kind: "report", permit, units: { releases: 1_000_000, calls: 40000 } });
+    expect(summary()).toMatchObject({
+      usedCents: 1, includedUsedCents: 1, availableCents: before.availableCents! - 1,
+      spentCents: 0, balanceCents: before.balanceCents,
+    });
+  }
+});
+
+test("release-only reports cannot draw prepaid funds after included credits run out", () => {
+  const { run, summary } = ledger("payg", "prepaid");
+  run({ kind: "credit", payment: "cs_test_releases", cents: 500 });
+  run({ kind: "limit", cents: 100 });
+  run({ kind: "report", units: { requests: 10e6 } });
+  const { permit } = run({ kind: "admit" }) as AdmissionResult;
+  expect(permit?.paid).toBe(true);
+  run({ kind: "report", permit, units: { releases: 1000 } });
+  expect(summary()).toMatchObject({ usedCents: 500, spentCents: 0, balanceCents: 500 });
 });

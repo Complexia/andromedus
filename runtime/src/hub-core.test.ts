@@ -12,6 +12,7 @@ import {
   decodeWsFrame,
   defaultTopicAllowed,
   estimateSqlRowBytes,
+  isBackendRelease,
   isInternalBookkeepingSql,
   isWriteWsFrame,
   MAX_DB_QUERY_RESULT_BYTES,
@@ -2920,6 +2921,20 @@ describe("Track 2 Hardening: WS frame decoding, WITHOUT ROWID snapshots, interna
     expect(nextDirtySeq).toBeGreaterThan(prevDirtySeq);
   });
 
+  test("only trusted backend release operations qualify for free deployment", () => {
+    const post = new Request("https://test.invalid", {
+      method: "POST", headers: { [INTERNAL_SECRET_AUTHED_HEADER]: "1" },
+    });
+    for (const kind of ["deploy", "rollback", "sync-deployment"]) {
+      const path = "/__live/fn/" + kind;
+      expect(isBackendRelease(post, path)).toBe(true);
+      expect(isBackendRelease(new Request(post.url, { method: "POST" }), path)).toBe(false);
+      expect(isBackendRelease(new Request(post.url, { headers: post.headers }), path)).toBe(false);
+    }
+    for (const kind of ["query", "mutation", "action", "deploy/extra"])
+      expect(isBackendRelease(post, "/__live/fn/" + kind)).toBe(false);
+  });
+
   test("isInternalBookkeepingSql excludes multiline internal execution-log queries without matching customer queries", () => {
     // Multiline SELECT from _live_exec_logs (GET /__live/fn/logs and getObsLogs)
     expect(
@@ -3083,7 +3098,7 @@ describe("Track 2 Hardening: WS frame decoding, WITHOUT ROWID snapshots, interna
     expect(settledReports).toBe(1);
     expect(batch.hasOpen()).toBe(true);
 
-    // A new release or UTC day rollover flushes immediately so the new release-day is billed promptly
+    // A new release or UTC day rollover flushes immediately to record the new release promptly
     await doOp(1, "rel_v2", 20438);
     expect(settledReports).toBe(2);
     await doOp(1, "rel_v2", 20439);

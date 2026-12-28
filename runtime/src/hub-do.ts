@@ -5,11 +5,12 @@ import { functionsDisabled, previewsDisabled } from "./hosted-budgets";
 import { ReadCheckpoint } from "./read-checkpoint";
 import { UsageBatch } from "./usage-batch";
 import { meter, type Counters, type MeterRequest, type Operation, type UsageAccount } from "./account-usage";
-import { DurableObject } from "cloudflare:workers";
+import { DurableObject, env as currentEnv, withEnv } from "cloudflare:workers";
 import { buildRuntimeContext, getProjectConfig } from "./config-store";
 import {
   decodeWsFrame,
   estimateSqlRowBytes,
+  isBackendRelease,
   isInternalBookkeepingSql,
   isWriteWsFrame,
   MAX_DB_QUERY_RESULT_BYTES,
@@ -30,6 +31,10 @@ import {
   type LiveEnv,
   type LiveUser,
 } from "./types";
+
+// withEnv scopes this private marker to the release's async call chain, even
+// when another request is awaiting I/O on the same Durable Object.
+const releaseScope = Symbol("backend release");
 
 const socketAttachmentCache = new WeakMap<WebSocket, StandaloneSocketAttachment>();
 const socketHandleCache = new WeakMap<WebSocket, LiveSocketHandle>();
@@ -84,6 +89,9 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
   private filesDirty = true;
   private reportedDatabase?: number;
   private active = 0;
+  private get billingActive() {
+    return this.active > 0 && !(currentEnv as { [releaseScope]?: boolean })[releaseScope];
+  }
   private activeSince = 0;
   private refreshedAt = 0;
   private calls = 0;
@@ -238,7 +246,7 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
   private measure(query: string, cursor: { rowsRead: number; rowsWritten: number }) {
     if (cursor.rowsWritten && /_live_storage_/.test(query)) this.filesDirty = true;
     // Service bookkeeping and console logging are not customer database writes.
-    if (!this.active || isInternalBookkeepingSql(query)) return;
+    if (!this.billingActive || isInternalBookkeepingSql(query)) return;
     this.reads += cursor.rowsRead;
     this.writes += cursor.rowsWritten;
   }
@@ -258,7 +266,7 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
     this.ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
     this.core = new StandaloneLiveHubCore({
       deferObservability: true,
-      onFile: op => { if (this.active) op === "read" ? this.fileReads++ : this.fileWrites++; },
+      onFile: op => { if (this.billingActive) op === "read" ? this.fileReads++ : this.fileWrites++; },
       reserveFile: async bytes => {
         const { account, projectId, hub, unmetered } = this.core.getRuntimeContext();
         if (!account || unmetered || account.mode === "shadow") return () => {};
@@ -267,7 +275,7 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
         return () => { this.settled.push(id); this.filesDirty = true; };
       },
       onIsolate: release => {
-        if (!this.active) return;
+        if (!this.billingActive) return;
         this.calls++;
         const day = Math.floor(Date.now() / 86_400_000);
         this.releases.set(day + ":" + release, { day, id: release });
@@ -441,28 +449,46 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
     }
   }
 
+  private releaseOperation<T>(run: () => T): T {
+    return withEnv({ ...this.env, [releaseScope]: true }, run) as T;
+  }
+
   async getDeploymentReleaseRpc(
     context: LiveHubRuntimeContext,
   ): Promise<{ release: string; deploymentEpoch: number } | null> {
-    this.core.applyRuntimeContextForRpc(context);
-    return this.core.getDeploymentRelease();
+    return this.releaseOperation(() => {
+      this.core.applyRuntimeContextForRpc(context);
+      return this.core.getDeploymentRelease();
+    });
   }
 
   async exportDeploymentRpc(context: LiveHubRuntimeContext): Promise<ExportedDeployment | null> {
-    this.core.applyRuntimeContextForRpc(context);
-    return this.core.exportDeployment();
+    return this.releaseOperation(() => {
+      this.core.applyRuntimeContextForRpc(context);
+      return this.core.exportDeployment();
+    });
   }
 
   async syncDeploymentRpc(
     context: LiveHubRuntimeContext,
     payload: ExportedDeployment,
   ): Promise<{ ok: true; synced: boolean; release: string; deploymentEpoch?: number; stale?: boolean }> {
-    this.core.applyRuntimeContextForRpc(context);
-    return this.core.syncDeployment(payload);
+    return this.releaseOperation(() => {
+      this.core.applyRuntimeContextForRpc(context);
+      return this.core.syncDeployment(payload);
+    });
   }
 
   override async fetch(request: Request): Promise<Response> {
     const path = new URL(request.url).pathname;
+    if (isBackendRelease(request, path)) {
+      // Scope the entire operation, including storage inventory at settlement.
+      return this.releaseOperation(() => this.fetchHub(request, path, true));
+    }
+    return this.fetchHub(request, path, false);
+  }
+
+  private async fetchHub(request: Request, path: string, release: boolean): Promise<Response> {
     const raw = request.headers.get(INTERNAL_CONTEXT_HEADER);
     if (!raw || request.headers.has("x-durango-live-console-read") || path === "/__live/disconnect")
       return this.execute(request);
@@ -481,16 +507,15 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
     const growth = freeing || request.method === "GET" || /\/(query|get|list|search|ws)$/.test(path)
       ? 0 : 1;
     try {
-      return await this.measured(context, {
-        requests: 1, hubRequests: 1,
-      }, growth, () => this.execute(request), freeing);
+      const units = release ? null : { requests: 1, hubRequests: 1 };
+      return await this.measured(context, units, growth, () => this.execute(request), freeing);
     } catch (err) {
       if (err instanceof LiveError) return Response.json({ error: err.code, message: err.message }, { status: err.status });
       throw err;
     }
   }
 
-  protected async measured<T>(context: LiveHubRuntimeContext, units: Counters, growth: number,
+  protected async measured<T>(context: LiveHubRuntimeContext, units: Counters | null, growth: number,
     run: () => Promise<T>, freeing = false): Promise<T> {
     const { account, projectId, hub, unmetered } = context;
     if (!account || unmetered) {
@@ -508,17 +533,23 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
     }
     const source = projectId + ":" + hub;
     const preview = account.mode === "shadow";
-    const batch = freeing ? undefined : await this.batch.begin(account, source, units, growth);
+    // Releases still require admission, storage capacity and a fresh size
+    // snapshot. They neither start a billable interval nor drain other calls.
+    const batch = freeing ? undefined : await this.batch.begin(account, source, units ?? {}, growth);
     // Cursor totals belong to the hub. Drain once across interleaved requests,
     // counting overlapping active time just once.
-    if (!this.active++) this.activeSince = Date.now();
+    if (units && !this.active++) this.activeSince = Date.now();
     try {
       return await run();
     } finally {
-      const now = Date.now();
-      const activeMs = Math.max(0, now - this.activeSince);
-      this.activeSince = now;
-      this.active--;
+      const measured: Counters = freeing ? { ...units } : {};
+      if (units) {
+        const now = Date.now();
+        const activeMs = Math.max(0, now - this.activeSince);
+        if (activeMs) measured.activeMs = activeMs;
+        this.activeSince = now;
+        this.active--;
+      }
       try {
         const databaseSize =
           growth === 0 && this.writes === 0 && !this.filesDirty && this.reportedDatabase !== undefined
@@ -529,20 +560,20 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
           ...(this.filesDirty && { files: this.core.meteredFileBytes() }),
         };
         this.filesDirty = false;
-        const releases = [...this.releases.values()];
-        this.releases.clear();
-        const measured: Counters = freeing ? { ...units } : {};
-        if (activeMs) measured.activeMs = activeMs;
-        if (this.reads) measured.rowsRead = this.reads;
-        if (this.writes) measured.rowsWritten = this.writes;
-        if (this.calls) measured.calls = this.calls;
-        if (this.fileReads) measured.fileReads = this.fileReads;
-        if (this.fileWrites) measured.fileWrites = this.fileWrites;
-        this.fileReads = this.fileWrites = 0;
-        this.calls = this.reads = this.writes = 0;
+        const releases = units ? [...this.releases.values()] : [];
+        if (units) {
+          this.releases.clear();
+          if (this.reads) measured.rowsRead = this.reads;
+          if (this.writes) measured.rowsWritten = this.writes;
+          if (this.calls) measured.calls = this.calls;
+          if (this.fileReads) measured.fileReads = this.fileReads;
+          if (this.fileWrites) measured.fileWrites = this.fileWrites;
+          this.fileReads = this.fileWrites = 0;
+          this.calls = this.reads = this.writes = 0;
+        }
         // An accounting outage after a committed mutation must never cause the
         // caller to replay it. The next admission fails closed on an outage.
-        const delta = { kind: "report" as const, units: measured, snapshot, releases, settled: this.settled.splice(0) };
+        const delta = { kind: "report" as const, units: measured, snapshot, releases, settled: units ? this.settled.splice(0) : [] };
         const report = batch ? this.batch.finish(batch, delta) : this.settle(account, source, delta);
         if (preview) {
           this.ctx.waitUntil(report);

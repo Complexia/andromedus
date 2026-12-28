@@ -805,7 +805,9 @@ export class HostedFunctions {
     if (!loader || !sql.transactionSync) throw new LiveError("unavailable", "Hosted execution is unavailable.");
     // Cache identity is platform-issued, tenant-specific and independent of
     // the display version. Even the same app version gets a new isolate on redeploy.
-    this.deps.onIsolate?.(release);
+    // A supplied bundle is being validated during deploy or rollback.
+    // It consumes a deploy quota, never a user function call.
+    if (source === undefined) this.deps.onIsolate?.(release);
     return loader
       .get(this.deps.projectId() + ":" + release, () => {
         const code =

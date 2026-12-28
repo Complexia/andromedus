@@ -856,7 +856,9 @@ describe("Predicate-tracked QueryResultCache & singleflight reads", () => {
     let isolateCharges = 0;
     const h = createChatHarness({ onIsolate: () => { isolateCharges++; } });
     await h.deploy("v1");
+    expect(isolateCharges).toBe(0);
     await h.mutate("chat.send", { room: "alpha", text: "hello", seq: 1 });
+    expect(isolateCharges).toBeGreaterThan(0);
     // Warm determinism bit with one read, then invalidate so next wave misses cache
     await h.query("chat.list", { room: "alpha", token: "good" });
     await h.mutate("chat.send", { room: "alpha", text: "hello2", seq: 2 });
