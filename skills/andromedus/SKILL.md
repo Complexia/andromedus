@@ -11,8 +11,8 @@ Inspect the repository and its AGENTS.md first. Use a trusted directory. Check
 for an existing andromedus.json, package scripts and backend before scaffolding.
 
 - New full-stack app with Bun and Node 22.13+ available? Run
-  `bunx andromedus create taskboard --start --json` in its parent. Pick an
-  unused lowercase name. The command installs dependencies and runs both
+  `bunx andromedus@latest create taskboard --start --json` in its parent. Pick an
+  unused lowercase name. Keep @latest so Bun skips older cached CLIs. The command installs dependencies and runs both
   servers in the foreground. Keep it alive. Read the first JSON line from stdout.
 - Existing installed starter? Run `bunx andromedus start --json` inside it.
   Use `--frontend-port 5174 --port 8788` if the default ports are busy.

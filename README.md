@@ -9,7 +9,7 @@ Andromedus is an MIT-licensed reactive TypeScript backend. Write typed queries a
 With Bun and Node 22.13+ installed, run this in a trusted parent directory.
 
 ```sh
-bunx andromedus create taskboard --start
+bunx andromedus@latest create taskboard --start
 ```
 
 Open the printed URL twice. Add a task in one tab, check it off in the other
@@ -24,7 +24,7 @@ Use synthetic data. Only run `bun run preview` to publish a public demo.
 
 Install the optional [skill](https://github.com/Complexia/andromedus/blob/main/skills/andromedus/SKILL.md)
 for your chosen client or enable the [MCP tools](https://github.com/Complexia/andromedus/blob/main/sdk/MCP.md) with
-`bunx andromedus mcp --allow-local` in a trusted folder.
+`bunx andromedus@0.11.0 mcp --allow-local` in a trusted folder.
 
 ```sh
 bunx skills add Complexia/andromedus --skill andromedus -a codex claude-code cursor
