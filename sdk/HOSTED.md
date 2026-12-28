@@ -272,3 +272,22 @@ The first trial uses local workerd, a test provider and a local queue receiver.
 The second installs starter dependencies, builds with Vite, simulates provisioning
 and claim and exercises preview, diagnostics, owner redeploy and paired rollback.
 Neither trial calls live billing, publishes packages or changes a live project.
+
+### Browse before creating a guest
+
+Use `createAppAuth({ project, publishableKey, mode: "lazy" })` and call
+`connect()` to restore an existing session. On the first action that needs
+identity, await `auth.signInAsGuest()` if no session exists and guests are
+enabled. Supply your trusted `runtimeUrl` for a self-hosted API.
+
+Group up to 16 public queries in one authenticated request. Each handler
+must enforce its own permissions using the authenticated context.
+
+```ts
+const { profile, library } = await auth.querySnapshot(
+  { profile: api.players.me, library: api.games.mine },
+  { profile: {}, library: { limit: 20 } },
+);
+```
+
+The snapshot rejects a missing session or a session change during the request.

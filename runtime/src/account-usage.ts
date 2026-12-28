@@ -1,7 +1,7 @@
 import { LiveError, type LiveEnv, type LiveErrorCode, type LiveTier } from "./types";
 // Account capacity is independent of legacy per-project limits.
 const capacity = {
-  free: [100, 0.5], payg: [500, 10], pro: [10_000, 100], scale: [50_000, 1024],
+  free: [100, 2], payg: [500, 10], pro: [10_000, 100], scale: [50_000, 1024],
 } as const;
 
 // The account is selected only by the trusted config resolver or control plane.
@@ -50,12 +50,13 @@ export interface MeterRequest {
   source?: string;
 }
 const CENT = 10_000_000;
-const allowance = { free: 200, payg: 200, pro: 2500, scale: 9900 };
+export const includedReleaseDays = 100;
+const allowance = { free: 500, payg: 500, pro: 2500, scale: 9900 };
 const empty = () => ({ database: 0, files: 0, sockets: 0 });
 type State = ReturnType<typeof empty> & {
   tier: LiveTier; revision: number; at: number; start: number; end: number;
   units: Counters; used: number; includedUsed: number; paid: number; balance: number;
-  cap: number; storage: number; fraction: number; storageCollected?: number;
+  cap: number; coveredDays?: number; fileStorage?: number; storage: number; fraction: number; storageCollected?: number;
   subscription?: boolean;
   cycle?: number; epoch?: number; liveSince?: number;
   alerted?: number;
@@ -76,12 +77,12 @@ type State = ReturnType<typeof empty> & {
 const day = 86_400_000;
 const packs = [500, 1000, 2500, 5000, 10000];
 type Project = ReturnType<typeof empty> & {
-  cycle: number; at: number; cost: number; storage: number; units: Counters; cap?: number;
+  cycle: number; at: number; cost: number; storage: number; units: Counters; coveredDays?: number; cap?: number;
 };
 function projectAt(saved: Project | undefined, s: State): Project {
-  const p = saved ?? { ...empty(), cycle: s.cycle!, at: s.at, cost: 0, storage: 0, units: {} };
+  const p = saved ?? { ...empty(), cycle: s.cycle!, at: s.at, cost: 0, coveredDays: 0, storage: 0, units: {} };
   if (p.cycle !== s.cycle)
-    Object.assign(p, { cycle: s.cycle, at: Math.max(s.start, Math.min(s.at, s.cycle!)), cost: 0, storage: 0, units: {} });
+    Object.assign(p, { cycle: s.cycle, at: Math.max(s.start, Math.min(s.at, s.cycle!)), cost: 0, coveredDays: 0, storage: 0, units: {} });
   p.storage += (p.database * 0.35 + p.files * 0.03) * Math.max(0, s.at - p.at) / (s.end - s.start);
   p.at = s.at;
   return p;
@@ -91,7 +92,7 @@ function projectAt(saved: Project | undefined, s: State): Project {
 // a live row, its contribution to the account must also appear in exports.
 function fromPreview(gauges: Project, s: State): Project {
   return { ...gauges, cycle: s.cycle!, at: Math.max(s.liveSince!, s.start),
-    cost: 0, storage: 0, units: {}, cap: undefined };
+    cost: 0, coveredDays: 0, storage: 0, units: {}, cap: undefined };
 }
 
 function month(now: number) {
@@ -122,6 +123,8 @@ function accrue(s: State, until: number, prepaid: boolean) {
   const nanos = s.fraction + (s.database * 0.35 + s.files * 0.03) * ((until - s.at) / (s.end - s.start));
   const amount = Math.floor(nanos);
   s.fraction = nanos - amount;
+  // Older ledgers only have combined storage. Keep that presentation until renewal.
+  if (s.fileStorage !== undefined) s.fileStorage += s.files * 0.03 * (until - s.at) / (s.end - s.start);
   s.storage += amount;
   s.storageCollected = (s.storageCollected ?? 0) + debit(s, amount, prepaid);
   s.at = until;
@@ -145,6 +148,7 @@ function reverseDeletedStorage(kv: SyncKvStorage, key: string, s: State, p: Proj
   const refund = Math.min(s.paid, release);
   p.storage = Math.max(0, p.storage - stale);
   s.storage -= stale;
+  if (s.fileStorage !== undefined) s.fileStorage = Math.max(0, s.fileStorage - stale * p.files * 0.03 / rate);
   s.used -= stale;
   s.paid -= refund;
   s.balance += refund;
@@ -182,7 +186,14 @@ export function price(units: Counters) {
 }
 
 function record(s: State, units: Counters, prepaid: boolean, project?: Project) {
-  const cost = price(units);
+  // Discount only newly settled, deduplicated days. Retain gross units for
+  // reporting and never reprice earlier settlements or debit a second project.
+  const covered = Math.min(units.releases ?? 0, Math.max(0, includedReleaseDays - (s.coveredDays ?? 0)));
+  const cost = price(units) - covered * rates.releases;
+  if (covered) {
+    s.coveredDays = (s.coveredDays ?? 0) + covered;
+    if (project) project.coveredDays = (project.coveredDays ?? 0) + covered;
+  }
   // Completions may cross a project ceiling. Absorb the excess rather than
   // debiting the shared balance or another project's reserved credits.
   const allowed = project?.cap === undefined ? cost : Math.min(cost, Math.max(0, project.cap - project.cost));
@@ -203,7 +214,7 @@ function period(account: UsageAccount, now: number) {
 }
 
 function reset(s: State, next: ReturnType<typeof period>) {
-  Object.assign(s, next, { windows: {}, held: 0, alerted: 0, automatic: undefined, authorized: undefined, attempted: 0 }, { units: {}, used: 0, storage: 0, storageCollected: 0, paid: 0, includedUsed: 0, fraction: 0 });
+  Object.assign(s, next, { windows: {}, held: 0, alerted: 0, automatic: undefined, authorized: undefined, attempted: 0 }, { units: {}, coveredDays: 0, fileStorage: 0, used: 0, storage: 0, storageCollected: 0, paid: 0, includedUsed: 0, fraction: 0 });
   s.at = s.start;
 }
 
@@ -376,7 +387,7 @@ export function accountOperation(kv: SyncKvStorage, input: MeterRequest, now: nu
   const preview = !saved && !shadow ? kv.get<State>("preview") : undefined;
   const s: State = saved ?? {
     holds: {}, ...empty(), ...period(account, now), tier: account.tier, revision: account.revision, at: now,
-    units: {}, used: 0, storage: 0, paid: 0, includedUsed: 0, balance: 0, cap: 0, fraction: 0,
+    units: {}, coveredDays: 0, fileStorage: 0, used: 0, storage: 0, paid: 0, includedUsed: 0, balance: 0, cap: 0, fraction: 0,
   };
   if (preview) {
     s.database = preview.database;
@@ -727,7 +738,7 @@ export function accountOperation(kv: SyncKvStorage, input: MeterRequest, now: nu
         return { ...entry, lateCents: (entry.lateCents ?? 0) + pendingLate };
       }
       const p = projectAt(value as Project, s);
-      return { id: name, units: p.units, operationCents: p.cost / CENT, storageCents: p.storage / CENT,
+      return { id: name, units: p.units, coveredDays: p.coveredDays ?? 0, operationCents: p.cost / CENT, storageCents: p.storage / CENT,
         connections: p.sockets, databaseBytes: p.database, fileBytes: p.files, deleted: !!kv.get("deleted:" + name),
         limitCents: p.cap === undefined ? null : p.cap / CENT };
     });
@@ -746,6 +757,8 @@ export function accountOperation(kv: SyncKvStorage, input: MeterRequest, now: nu
     usedCents: s.used / CENT, availableCents: available(s, prepaid) / CENT,
     includedUsedCents: s.includedUsed / CENT, spentCents: s.paid / CENT,
     balanceCents: s.balance / CENT, limitCents: s.cap / CENT, storageCents: s.storage / CENT,
+    coveredDays: s.coveredDays ?? 0, includedReleaseDays,
+    fileStorageCents: s.fileStorage === undefined ? undefined : Math.min(s.storage, Math.round(s.fileStorage)) / CENT,
     units: s.units, databaseBytes: s.database, fileBytes: s.files, connections: s.sockets,
   };
 }

@@ -222,7 +222,7 @@ const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
 
 export function isInternalBookkeepingSql(query: string): boolean {
-  return /^\s*(?:SELECT\s+(?:(?!\bFROM\b)[\s\S])+\bFROM|INSERT\s+(?:OR\s+REPLACE\s+)?INTO|DELETE\s+FROM)\s+_live_(?:meta|exec_logs|function_hours|function_names)\b/i.test(
+  return /^\s*(?:SELECT\s+(?:(?!\bFROM\b)[\s\S])+\bFROM|INSERT\s+(?:OR\s+REPLACE\s+)?INTO|DELETE\s+FROM)\s+_live_(?:meta|exec_logs|function_hours|function_names|function_usage)\b/i.test(
     query,
   );
 }
@@ -1941,6 +1941,7 @@ export class StandaloneLiveHubCore {
         "_live_exec_logs",
         "_live_function_hours",
         "_live_function_names",
+        "_live_function_usage",
         "_live_table_versions",
         "_live_meta",
       ];
@@ -2433,7 +2434,7 @@ export class StandaloneLiveHubCore {
         if (this.pendingExecLogs.length >= 64) {
           this.flushPendingExecLogs();
         }
-        this.analytics.record(ts, kind, durationMs, entry.ok, Boolean(userId), target);
+        this.analytics.record(ts, kind, durationMs, entry.ok, Boolean(userId), target, entry.detail);
         const notified = this.broadcastConsoleObs("__internal:obs:logs", "logs.updated", () => ({
           count: 1,
           latestTs: ts,
@@ -2484,7 +2485,7 @@ export class StandaloneLiveHubCore {
         `DELETE FROM _live_exec_logs WHERE id <= (SELECT MAX(id) FROM _live_exec_logs) - ?`,
         MAX_EXEC_LOG_ROWS,
       );
-      this.analytics.record(ts, kind, durationMs, entry.ok, Boolean(userId), target);
+      this.analytics.record(ts, kind, durationMs, entry.ok, Boolean(userId), target, entry.detail);
       this.broadcastConsoleObs("__internal:obs:logs", "logs.updated", () => ({
         count: 1,
         latestTs: ts,

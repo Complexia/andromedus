@@ -1984,6 +1984,26 @@ describe("project function analytics", () => {
     expect(sql.exec("SELECT ts FROM _live_function_hours")).toHaveLength(1);
   });
 
+  test("attributes trace rows by function without counting missing coverage or leaking inputs", () => {
+    const sql = createSqliteBackend();
+    const h = createHarness({ sql });
+    const entry = {kind:"query", target:"a:list", durationMs:2, ok:true};
+    h.core.recordExecLog(entry);
+    const detail = { rowsRead:7, rowsWritten:1, args:["private-argument"] };
+    h.core.recordExecLog({...entry, detail});
+    h.core.recordExecLog({...entry, detail});
+    h.core.recordExecLog({...entry, target:"b:list", detail});
+    const result = h.core.getObsAnalytics();
+    expect(result.functions[0]!.rows).toMatchObject([
+      {target:"a:list", calls:3, measured:2, rowsRead:14, rowsWritten:2},
+      {target:"b:list", measured:1, rowsRead:7, rowsWritten:1},
+    ]);
+    expect(JSON.stringify(result)).not.toContain("private-argument");
+    h.advance(hour * 168);
+    h.core.recordExecLog(entry);
+    expect(sql.exec("SELECT ts FROM _live_function_usage")).toHaveLength(0);
+  });
+
   test("limits distinct targets per hour and isolates analytics windows", () => {
     const sql = createSqliteBackend();
     const h = createHarness({ sql });

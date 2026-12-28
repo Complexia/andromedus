@@ -1,3 +1,4 @@
+import { makeFunctionReference } from "./functions.js";
 import { expect, setSystemTime, test } from "bun:test";
 import { createAppAuth, type AppAuthOptions, type AppSession } from "./managed-auth.js";
 
@@ -321,4 +322,25 @@ test("magic links require the requesting browser, clear the fragment before exch
     if (prior) Object.defineProperty(globalThis, "window", prior);
     else Reflect.deleteProperty(globalThis, "window");
   }
+});
+
+test("lazy guest-only auth waits for intent and batches public reads with the session", async () => {
+  const ref = makeFunctionReference<"query", {}, number>("tasks:count");
+  const paths: string[] = [];
+  const auth = createAppAuth({ ...app, mode: "lazy", fetch: async (url, init) => {
+    const path = String(url).split("/").pop()!;
+    paths.push(path);
+    if (path === "session") return json(null, guestOnly);
+    if (path === "guest") return json(grant("visitor"), guestOnly);
+    expect(new Headers(init?.headers).get("Authorization")).toBe("Bearer visitor");
+    const body = JSON.parse(String(init?.body));
+    expect(body.path).toBe("@snapshot");
+    expect(body.args.calls).toHaveLength(2);
+    return Response.json({value:{ a:1, b:2 }, tables:[], tableSeq:{}});
+  }});
+  await auth.restore(true);
+  await expect(auth.querySnapshot({a:ref}, {a:{}})).rejects.toThrow("session");
+  await auth.signInAsGuest();
+  expect(await auth.querySnapshot({a:ref,b:ref}, {a:{},b:{}})).toEqual({a:1,b:2});
+  expect(paths).toEqual(["session","guest","query"]);
 });

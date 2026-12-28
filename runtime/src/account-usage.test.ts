@@ -37,11 +37,11 @@ function ledger(tier: UsageAccount["tier"] = "free", mode: UsageAccount["mode"] 
 
 test("the free account budget spans shards, survives deletion and resets at UTC month boundaries", () => {
   const { run, summary } = ledger();
-  run({ kind: "report", units: { requests: 2_400_000 } });
+  run({ kind: "report", units: { requests: 8_400_000 } });
   run({ kind: "report", units: { requests: 1_600_000 } }, "second:shard-1");
   run({ kind: "purge", project: "first" }, "control");
   expect(() => run({ kind: "admit" }, "third:global")).toThrow("exhausted");
-  expect(summary(start + 30 * day).availableCents).toBe(200);
+  expect(summary(start + 30 * day).availableCents).toBe(500);
 });
 
 test("storage is time weighted and absolute snapshots do not double charge", () => {
@@ -59,7 +59,7 @@ test("storage is time weighted and absolute snapshots do not double charge", () 
 
 test("connections and storage are pooled and cleanup always releases capacity", () => {
   const { run } = ledger();
-  run({ kind: "report", units: {}, snapshot: { sockets: 100, database: 512 * 1024 ** 2 } });
+  run({ kind: "report", units: {}, snapshot: { sockets: 100, database: 2 * 1024 ** 3 } });
   expect(() => run({ kind: "admit", connect: true }, "second:global")).toThrow("connection");
   expect(() => run({ kind: "admit", growth: 1 }, "second:global")).toThrow("storage");
   run({ kind: "report", units: {}, snapshot: { sockets: 99, database: 0 } });
@@ -112,7 +112,7 @@ test("function release days count once per UTC day and release", () => {
 
 test("simultaneous cross-project file reservations compete for one pool and expire", () => {
   const { run } = ledger();
-  const hold = { kind: "reserve", id: "inflight", bytes: 300 * 1024 ** 2 } as const;
+  const hold = { kind: "reserve", id: "inflight", bytes: 1200 * 1024 ** 2 } as const;
   run(hold);
   expect(() => run(hold, "second:global")).toThrow("storage");
   run({ kind: "report", units: {}, settled: [hold.id] });
@@ -145,15 +145,15 @@ test("shared reservations expire without billing and settle exactly once", () =>
   const { run, summary } = ledger();
   const window = "abc";
   run({ kind: "admit", window, units: { requests: 1 } });
-  expect(summary().availableCents).toBeCloseTo(199.9);
+  expect(summary().availableCents).toBeCloseTo(499.9);
   expect(summary().usedCents).toBe(0);
   run({ kind: "admit", window, units: { requests: 1 } }, "other:global");
-  expect(summary().availableCents).toBeCloseTo(199.8);
+  expect(summary().availableCents).toBeCloseTo(499.8);
   const report = { kind: "report", window, sequence: 1, units: { requests: 200 } } as const;
   run(report);
   run(report);
-  expect(summary().availableCents).toBeCloseTo(199.89);
-  expect(summary(start + 185001).availableCents).toBeCloseTo(199.99);
+  expect(summary().availableCents).toBeCloseTo(499.89);
+  expect(summary(start + 185001).availableCents).toBeCloseTo(499.99);
   expect(summary(start + 185001).units?.requests).toBe(200);
 });
 
@@ -185,19 +185,19 @@ test("a hot hub aggregates 10,000 reads and keeps precise per-unit totals", asyn
 
 test("pay as you go shares Free credits, warns once, and needs fresh consent to reload", () => {
   const { account, run, summary, jobs } = ledger("free", "prepaid");
-  run({ kind: "report", units: { requests: 2_000_000 } });
+  run({ kind: "report", units: { requests: 5_000_000 } });
   account.tier = "payg";
   account.revision++;
   run({ kind: "limit", cents: 500 });
   run({ kind: "setup", token: "canceled" });
   run({ kind: "disable" });
   run({ kind: "enable", token: "canceled", method: "pm_token" });
-  run({ kind: "report", units: { requests: 1_200_000 } });
+  run({ kind: "report", units: { requests: 3_000_000 } });
   expect(summary().automatic).toBe(false);
   expect(jobs.map(j => j.threshold)).toEqual([50, 80]);
   run({ kind: "setup", token: "yes" });
   run({ kind: "enable", token: "yes", method: "pm_token" });
-  run({ kind: "report", units: { requests: 800_000 } });
+  run({ kind: "report", units: { requests: 2_000_000 } });
   expect(jobs.map(j => j.threshold)).toEqual([50, 80, 0, 100]);
   const auth = { kind: "authorize", id: jobs[2]!.id } as const;
   expect(run(auth)).toMatchObject({ method: "pm_token" });
@@ -244,7 +244,7 @@ test("exact admission remains available for sparse traffic and near exhaustion",
     return result as AdmissionResult;
   }, async () => { throw new Error("No batch expected"); }, () => { throw new Error("No idle timer expected"); });
   expect(await batch.begin(account, "first:global", { requests: 1 }, 1)).toMatchObject({ closed: true });
-  run({ kind: "report", units: { requests: 3_999_998 } });
+  run({ kind: "report", units: { requests: 9_999_998 } });
   expect(await batch.begin(account, "first:global", { requests: 1 }, 0)).toMatchObject({ closed: true });
   expect(summary().availableCents).toBe(0);
   await expect(batch.begin(account, "first:global", { requests: 1 }, 0)).rejects.toThrow("exhausted");
@@ -357,7 +357,7 @@ test("single-use read receipts survive lost acknowledgements without duplicate d
   const { run, summary } = ledger("payg", "prepaid");
   run({ kind: "limit", cents: 500 });
   run({ kind: "credit", cents: 500, payment: "cs_access" });
-  run({ kind: "report", units: { requests: 4e6 } });
+  run({ kind: "report", units: { requests: 10e6 } });
   const { permit } = run({ kind: "admit", window: "once", units: { requests: 1 } }) as AdmissionResult;
   const op = { kind: "report", window: "once", permit, direct: true, units: { requests: 1000 } } as const;
   run(op);
@@ -395,7 +395,7 @@ test("a delayed purge restores storage spend from deletion time, including acros
   const { run, summary } = ledger("payg", "prepaid");
   run({ kind: "credit", payment: "cs_deletion", cents: 500 });
   run({ kind: "limit", cents: 500 });
-  run({ kind: "report", snapshot: { database: 1e9 }, units: { requests: 4e6 } });
+  run({ kind: "report", snapshot: { database: 1e9 }, units: { requests: 10e6 } });
   const deletedAt = start + day * 15;
   expect(summary(start + day * 30).previous?.spentCents).toBe(35);
   const purge = { kind: "purge", project: "first", deletedAt } as const;
@@ -414,13 +414,13 @@ test("project release-days survive A-B-A and out-of-order delivery across hubs",
     run({ kind: "report", units: {}, releases: [{ id, day: at }] }, "first:" + hub, start + 2 * day);
   }
   expect(summary().units?.releases).toBe(3);
-  expect(summary().usedCents).toBeCloseTo(1.5);
+  expect(summary().usedCents).toBe(0);
 });
 
 test("an expired reservation releases the money but can still settle exactly once", () => {
   const { run, summary } = ledger();
   const { permit } = run({ kind: "admit", window: "tail", units: { requests: 1 } }) as AdmissionResult;
-  expect(summary(start + 190_000).availableCents).toBe(200);
+  expect(summary(start + 190_000).availableCents).toBe(500);
   const report = { kind: "report", window: "tail", direct: true, sequence: 10, permit, units: { requests: 500 } } as const;
   run(report, "first:global", start + 240_000);
   run(report, "first:global", start + 300_000);
@@ -439,7 +439,7 @@ test("late direct settlement goes into the closed statement without debiting the
 
 test("Free accounts check storage and sockets before allocating, and a lost slice response is replayable", () => {
   const { run, kv } = ledger();
-  run({ kind: "report", units: {}, snapshot: { sockets: 100, database: 512 * 1024 ** 2 } });
+  run({ kind: "report", units: {}, snapshot: { sockets: 100, database: 2 * 1024 ** 3 } });
   expect(() => run({ kind: "admit", growth: 1 }, "first:global", start, { daily: 2 })).toThrow("storage");
   expect(() => run({ kind: "admit", connect: true }, "first:global", start, { daily: 2 })).toThrow("connection");
   const request = { holder: "a", sequence: 1, day: Math.floor(start / day) };
@@ -479,7 +479,7 @@ test("skipped reloads free the attempt and processing payments poll the same int
   run({ kind: "limit", cents: 2000 });
   run({ kind: "setup", token: "explicit", cents: 500, maximum: 500 });
   run({ kind: "enable", token: "explicit", method: "pm_local" });
-  run({ kind: "admit", units: { requests: 3_200_000 } });
+  run({ kind: "admit", units: { requests: 8_000_000 } });
   const reloads = () => jobs.filter(job => !job.threshold);
   const first = reloads()[0]!;
   kv.put("job:" + first.id, { ...first, created: Date.now() });
@@ -693,7 +693,7 @@ test("period rollover prunes expired unsettled receipts, old release markers, st
 });
 
 test("downgrading or expiring from Pro/Scale to Free/PAYG resets includedUsed cleanly without double-billing storage", () => {
-  // 1. Mid-period Pro ($25) -> Free ($2) with $10 used and 1 GB DB storage.
+  // 1. Mid-period Pro ($25) -> Free ($5) with $10 used and 1 GB DB storage.
   const proToFree = ledger("pro", "prepaid");
   proToFree.account.periodStart = start;
   proToFree.account.periodEnd = start + 30 * day;
@@ -706,9 +706,9 @@ test("downgrading or expiring from Pro/Scale to Free/PAYG resets includedUsed cl
   proToFree.account.periodEnd = undefined;
   const afterFree = proToFree.summary(start + 15 * day);
   expect(afterFree.tier).toBe("free");
-  expect(afterFree.includedCents).toBe(200);
+  expect(afterFree.includedCents).toBe(500);
   expect(afterFree.includedUsedCents).toBe(0);
-  expect(afterFree.availableCents).toBe(200);
+  expect(afterFree.availableCents).toBe(500);
   expect(afterFree.storageCents).toBe(0);
   // Downgraded user is NOT locked out with 429 and gets fresh Free allowance.
   expect(() => proToFree.run({ kind: "admit", units: { requests: 1 } }, "first:global", start + 15 * day)).not.toThrow();
@@ -717,7 +717,7 @@ test("downgrading or expiring from Pro/Scale to Free/PAYG resets includedUsed cl
     items: [{ kind: "period", tier: "pro" }],
   });
 
-  // 2. Expired Scale ($99) subscription -> PAYG ($2) past periodEnd preserves balance and resets includedUsed.
+  // 2. Expired Scale ($99) subscription -> PAYG ($5) past periodEnd preserves balance and resets includedUsed.
   const scaleToPayg = ledger("scale", "prepaid");
   scaleToPayg.account.periodStart = start;
   scaleToPayg.account.periodEnd = start + 30 * day;
@@ -732,10 +732,10 @@ test("downgrading or expiring from Pro/Scale to Free/PAYG resets includedUsed cl
   scaleToPayg.account.periodEnd = undefined;
   const afterPayg = scaleToPayg.summary(start + 31 * day);
   expect(afterPayg.tier).toBe("payg");
-  expect(afterPayg.includedCents).toBe(200);
+  expect(afterPayg.includedCents).toBe(500);
   expect(afterPayg.includedUsedCents).toBe(0);
   expect(afterPayg.balanceCents).toBe(500);
-  expect(afterPayg.availableCents).toBe(700);
+  expect(afterPayg.availableCents).toBe(1000);
   expect(() => scaleToPayg.run({ kind: "admit", units: { requests: 1 } }, "first:global", start + 31 * day)).not.toThrow();
 
   // 3. Mid-period Scale ($99) -> Pro ($25) clamps includedUsed to Pro's $25 allowance (never > 100%).
@@ -752,7 +752,7 @@ test("downgrading or expiring from Pro/Scale to Free/PAYG resets includedUsed cl
   expect(afterPro.includedUsedCents).toBe(2500);
   expect(afterPro.availableCents).toBe(500);
 
-  // 4. Free <-> PAYG toggling still shares the $2 allowance (cannot farm credits).
+  // 4. Free <-> PAYG toggling still shares the $5 allowance (cannot farm credits).
   const freePayg = ledger("free", "prepaid");
   freePayg.run({ kind: "report", units: { requests: 2_000_000 } });
   freePayg.account.tier = "payg";
@@ -1050,4 +1050,19 @@ test("LiveUsage native DO RPC (meterRpc & sliceRpc) preserves LiveError status/c
   const fallbackSummary = await meter(envRef.current, account, { kind: "summary" }, "p1:global");
   expect(fallbackSummary).toBeDefined();
   expect(fetchCalls).toBe(1);
+});
+
+test("release allowance spans projects and retries, bills only the excess and resets with the month", () => {
+  const { run, summary, account } = ledger("free", "prepaid");
+  run({ kind: "report", units: {}, releases: Array.from({length: 99}, (_, i) => String(i)) });
+  account.tier = "payg";
+  account.revision++;
+  const report = { kind: "report", units: {}, releases: ["a", "b"] } as const;
+  for (const source of ["second:a", "second:b"]) run({ ...report, releases: [...report.releases] }, source);
+  expect(summary()).toMatchObject({ usedCents: 0.5, coveredDays: 100, units: { releases: 101 }, availableCents: 499.5 });
+  expect(run({ kind: "projects" }, "control")).toMatchObject({items: [
+    { coveredDays: 99, operationCents: 0 }, { coveredDays: 1, operationCents: 0.5 },
+  ]});
+  run({ kind: "report", units: {}, releases: ["a"] }, "second:a", start + 30 * day);
+  expect(summary(start + 30 * day)).toMatchObject({ coveredDays: 1, usedCents: 0 });
 });

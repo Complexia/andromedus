@@ -6,7 +6,7 @@ const HOURS = 7 * 24;
 const HOUR = 3_600_000;
 const NAMED_SINCE = "function_names_since";
 const MAX_NAMES = 128;
-type FunctionCount = { target: string; calls: number; failures: number; durationMs: number };
+type FunctionCount = { measured?: number; rowsRead?: number; rowsWritten?: number; target: string; calls: number; failures: number; durationMs: number };
 const SINCE = "function_analytics_since";
 
 type Hour = {
@@ -33,6 +33,11 @@ export function initFunctionAnalytics(sql: LiveSql, now: number) {
     ts INTEGER NOT NULL, target TEXT NOT NULL, calls INTEGER NOT NULL,
     failures INTEGER NOT NULL, durationMs INTEGER NOT NULL,
     PRIMARY KEY(ts, target)
+  )`);
+  // Keep the existing five-column INSERT compatible with older runtimes.
+  sql.exec(`CREATE TABLE IF NOT EXISTS _live_function_usage (
+    ts INTEGER NOT NULL, target TEXT NOT NULL, measured INTEGER NOT NULL,
+    rowsRead INTEGER NOT NULL, rowsWritten INTEGER NOT NULL, PRIMARY KEY(ts, target)
   )`);
   // The aggregate counters predate named totals. Don't imply complete
   // historical coverage by treating the retained log tail as all calls.
@@ -66,7 +71,7 @@ export class FunctionAnalytics {
 
   constructor(private readonly sql: LiveSql, private readonly deferred = false) {}
 
-  record(ts: number, kind: string, durationMs: number, ok: boolean, authenticated: boolean, target = "") {
+  record(ts: number, kind: string, durationMs: number, ok: boolean, authenticated: boolean, target = "", detail?: unknown) {
     if (kind !== "query" && kind !== "mutation" && kind !== "action") return;
     const hour = ts - ts % HOUR;
     if (hour !== this.knownHour) {
@@ -82,6 +87,12 @@ export class FunctionAnalytics {
     if (!names) this.named.set(hour, names = new Map());
     const item = names.get(target) ?? { target, calls: 0, failures: 0, durationMs: 0 };
     item.calls++;
+    const trace = detail as { rowsRead?: number; rowsWritten?: number } | undefined;
+    if (typeof trace?.rowsRead === "number" && typeof trace.rowsWritten === "number") {
+      item.measured = (item.measured ?? 0) + 1;
+      item.rowsRead = (item.rowsRead ?? 0) + trace.rowsRead;
+      item.rowsWritten = (item.rowsWritten ?? 0) + trace.rowsWritten;
+    }
     if (!ok) item.failures++;
     item.durationMs += durationMs;
     names.set(target, item);
@@ -128,9 +139,14 @@ export class FunctionAnalytics {
         ON CONFLICT(ts, target) DO UPDATE SET calls = calls + excluded.calls,
           failures = failures + excluded.failures, durationMs = durationMs + excluded.durationMs`,
         b.ts, item.target, item.calls, item.failures, item.durationMs);
+      if (item.measured) this.sql.exec(`INSERT INTO _live_function_usage VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(ts, target) DO UPDATE SET measured = measured + excluded.measured,
+          rowsRead = rowsRead + excluded.rowsRead, rowsWritten = rowsWritten + excluded.rowsWritten`,
+        b.ts, item.target, item.measured, item.rowsRead, item.rowsWritten);
     }
     this.named.delete(b.ts);
     if (b.ts !== this.lastPruneHour) {
+      this.sql.exec("DELETE FROM _live_function_usage WHERE ts < ?", startOfWindow(b.ts));
       this.sql.exec("DELETE FROM _live_function_names WHERE ts < ?", startOfWindow(b.ts));
       this.sql.exec("DELETE FROM _live_function_hours WHERE ts < ?", startOfWindow(b.ts));
       this.lastPruneHour = b.ts;
@@ -174,11 +190,13 @@ export class FunctionAnalytics {
     const functions = [6, 24, HOURS].map(hours => {
       const from = now - now % HOUR - (hours - 1) * HOUR;
       const rows = this.sql.exec<FunctionCount>(
-        `SELECT target, SUM(calls) AS calls, SUM(failures) AS failures, SUM(durationMs) AS durationMs
-         FROM _live_function_names WHERE ts BETWEEN ? AND ?
+        `SELECT target, SUM(calls) AS calls, SUM(failures) AS failures, SUM(durationMs) AS durationMs,
+                SUM(measured) AS measured, SUM(rowsRead) AS rowsRead, SUM(rowsWritten) AS rowsWritten
+         FROM _live_function_names LEFT JOIN _live_function_usage USING (ts, target) WHERE ts BETWEEN ? AND ?
          GROUP BY target ORDER BY calls DESC, target LIMIT 101`, from, now);
       return { hours, since: Math.max(from, Number(namedSince?.value ?? now)),
-        truncated: rows.length > 100, rows: rows.slice(0, 100) };
+        truncated: rows.length > 100, rows: rows.slice(0, 100).map(({measured, rowsRead, rowsWritten, ...row}) =>
+          measured ? { ...row, measured, rowsRead, rowsWritten } : row) };
     });
     return { since: Math.max(start, Number(coverage?.value ?? now)), buckets, functions };
   }

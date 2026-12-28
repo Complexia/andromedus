@@ -1,9 +1,10 @@
 import { authPopup, randomProof, digest, magicReturn, passkey, type SocialProvider } from "./auth-browser.js";
 export type { SocialProvider } from "./auth-browser.js";
-import type { ClientFetchLike } from "./client.js";
+import type { SnapshotRefs, SnapshotArgs } from "./functions.js";
+import { createLiveClient, type ClientFetchLike } from "./client.js";
 import { AndromedusError } from "./types.js";
 
-export type AppAuthMode = "guest" | "managed";
+export type AppAuthMode = "guest" | "managed" | "lazy";
 export type SignInMethod = SocialProvider | "guest" | "email" | "magic" | "password" | "passkey";
 export type SignInMethods = { guest: boolean; email: boolean; google: boolean } &
   Partial<Record<SignInMethod | "mfa", boolean>>;
@@ -25,7 +26,9 @@ export type AppSession = { token: string; expiresAt: number; user: AppUser };
 export interface AppAuthOptions {
   project: string;
   publishableKey: string;
-  /** Automatically start a guest session, or show the available sign-in methods. */
+  /** Trusted API origin for authenticated snapshots. Defaults to the managed runtime. */
+  runtimeUrl?: string;
+  /** Use lazy to defer guests even for guest-only projects. */
   mode?: AppAuthMode;
   /** Override the auth service for local development or self-hosting. */
   authOrigin?: string;
@@ -137,7 +140,7 @@ export function createAppAuth(options: AppAuthOptions) {
     const operation = async () => {
       try {
         let data = await request(action, body);
-        if (startGuest && !data.session && data.methods.guest &&
+        if (startGuest && options.mode !== "lazy" && !data.session && data.methods.guest &&
             (options.mode === "guest" || !hasAccountSignIn(data.methods))) {
           data = await request("guest");
         }
@@ -317,6 +320,12 @@ export function createAppAuth(options: AppAuthOptions) {
     });
   }
 
+  async function getToken() {
+    if (current.isLoading) await restore(true);
+    else if (current.session && Date.now() >= refreshAt) await restore();
+    return current.session?.token ?? null;
+  }
+
   return {
     connect,
     getSnapshot: () => current,
@@ -325,10 +334,31 @@ export function createAppAuth(options: AppAuthOptions) {
       return () => { listeners.delete(listener); };
     },
     restore,
-    async getToken() {
-      if (current.isLoading) await restore(true);
-      else if (current.session && Date.now() >= refreshAt) await restore();
-      return current.session?.token ?? null;
+    getToken,
+    /** One authenticated public query snapshot. Never fall back to anonymous access. */
+    async querySnapshot<R extends SnapshotRefs>(refs: R, args: SnapshotArgs<R>) {
+      if (!options.runtimeUrl && control.origin !== "https://andromedus.dev")
+        throw new Error("Set runtimeUrl for custom authentication.");
+      const runtime = new URL(options.runtimeUrl ?? "https://api.andromedus.dev");
+      if (runtime.protocol !== "https:" && !(runtime.protocol === "http:" &&
+          ["localhost", "127.0.0.1", "[::1]"].includes(runtime.hostname))) throw new Error("Use HTTPS for snapshots.");
+      const before = current.session?.user.id;
+      const token = await getToken();
+      const subject = current.session?.user.id;
+      if (!token || !subject || (before && before !== subject))
+        throw new AndromedusError("unauthorized", "A current session is required.");
+      const client = createLiveClient({
+        url: runtime.href,
+        project: options.project, publishableKey: options.publishableKey,
+        fetch: options.fetch, token, transport: "http",
+      });
+      try {
+        const value = await client.querySnapshot(refs, args);
+        if (current.session?.token !== token) throw new AndromedusError("unauthorized", "Session changed.");
+        return value;
+      } finally {
+        client.disconnect();
+      }
     },
     signInAsGuest: () => run("guest"),
     sendCode,
