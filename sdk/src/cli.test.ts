@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { loadDotEnvFiles, parseArgs, parseDotEnv, runCli, writeAndromedusEnvFile } from "./cli.js";
@@ -29,19 +29,60 @@ describe("andromedus CLI", () => {
     const cwd = mkdtempSync(join(tmpdir(), "andromedus-create-"));
     try {
       for (const mode of ["guest", "managed", "none"]) {
-        const { io } = createTestIo(cwd);
+        const { io, out } = createTestIo(cwd);
         const flags = mode === "guest" ? [] : ["--auth", mode];
         expect(await runCli(["create", mode, ...flags], io)).toBe(0);
         const read = (name: string) => readFileSync(join(cwd, mode, name), "utf8");
         expect(JSON.parse(read("andromedus.json"))).toEqual({ auth: mode, deployApp: true });
+        expect(out.join(" ")).toContain("bun run dev");
+        expect(out.join(" ")).not.toContain("bun run preview");
+        expect(JSON.parse(read("package.json")).scripts.dev).toBe("andromedus start");
+        expect(read("AGENTS.md")).toContain("hosted auth mode is " + mode);
         expect(read("app.jsx").includes("useUser")).toBe(mode !== "none");
         expect(read("app.jsx")).not.toContain("DurangoSignIn");
         if (mode !== "none") expect(read("app.jsx")).toContain(`auth={local ? undefined : "${mode}"}`);
         expect(read("andromedus/tasks.ts")).toContain("ctx.auth.getUser()");
       }
+      for (const args of [["--cloud"], ["--preview", "test"], ["--port", "-1"], ["--frontend-port", "65536"], ["--host","0.0.0.0"]]) {
+        expect(await runCli(["create", "unsafe", "--start", ...args], createTestIo(cwd).io)).toBe(1);
+        expect(existsSync(join(cwd,"unsafe"))).toBe(false);
+      }
       expect(await runCli(["create", "unknown", "--auth", "bad"], createTestIo(cwd).io)).toBe(1);
       expect(existsSync(join(cwd, "unknown"))).toBe(false);
     } finally { rmSync(cwd, { recursive: true, force: true }); }
+  });
+
+  test("start preserves standalone, cloud and edited credentials and permits local restarts", async () => {
+    const root = mkdtempSync(join(tmpdir(), "andromedus-start-"));
+    try {
+      expect(await runCli(["create", "board"], createTestIo(root).io)).toBe(0);
+      const cwd = join(root, "board");
+      mkdirSync(join(cwd, "node_modules/vite"), {recursive:true});
+      writeFileSync(join(cwd, "node_modules/vite/package.json"), "{}");
+      const file = join(cwd, ".env.local");
+      for (const env of [
+        "ANDROMEDUS_PROJECT=hosted\r\nANDROMEDUS_SECRET_KEY=private\r\n",
+        "  export ANDROMEDUS_URL = https://example.com\n",
+        " VITE_ANDROMEDUS_PROJECT = hosted\n",
+        "# andromedus:start\n# Temporary Andromedus Cloud sandbox\n# andromedus:end\n",
+      ]) {
+        writeFileSync(file, env);
+        const {io, err} = createTestIo(cwd);
+        expect(await runCli(["start", "--port", "0"], io)).toBe(1);
+        expect(err.join(" ")).toContain("Preserving existing");
+        expect(readFileSync(file, "utf8")).toBe(env);
+      }
+      writeFileSync(file, "OTHER=value\n");
+      const options = { cwd, mode: "local" as const, protectExisting: true, url: "http://127.0.0.1:8787",
+        project: "board", publishableKey:"pub", secretKey:"local", signingSecret:"test" };
+      writeAndromedusEnvFile(options);
+      writeAndromedusEnvFile({...options, url: "http://127.0.0.1:8788"});
+      const updated = readFileSync(file, "utf8");
+      expect(updated).toContain("OTHER=value");
+      expect(updated).toContain("127.0.0.1:8788");
+      expect(() => writeAndromedusEnvFile({...options, secretKey:"other"})).toThrow("Preserving existing");
+      expect(readFileSync(file, "utf8")).toBe(updated);
+    } finally { rmSync(root, { recursive: true, force: true }); }
   });
 
   test("parses positional arguments and boolean/value flags accurately", () => {
@@ -72,7 +113,7 @@ describe("andromedus CLI", () => {
       const h = createTestIo(dir);
       expect(await runCli(["--help"], h.io)).toBe(0);
       const helpText = h.out.join("\n");
-      expect(helpText).toContain("andromedus v0.10.9");
+      expect(helpText).toContain("andromedus v0.11.0");
       expect(helpText).toContain("dev --cloud");
       expect(helpText).toContain("claim [token]");
       expect(helpText).toContain("codegen [--dir <dir>] [--check]");
@@ -88,7 +129,7 @@ describe("andromedus CLI", () => {
 
       const v = createTestIo(dir);
       expect(await runCli(["-v"], v.io)).toBe(0);
-      expect(v.out).toEqual(["0.10.9"]);
+      expect(v.out).toEqual(["0.11.0"]);
 
       const c = createTestIo(dir);
       expect(await runCli(["console"], c.io)).toBe(0);

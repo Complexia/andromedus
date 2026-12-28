@@ -19,7 +19,7 @@ export function createApp(cwd: string, name: string, version: string, auth: Star
         name,
         private: true,
         type: "module",
-        scripts: { dev: "vite", build: "vite build", preview: "andromedus preview" },
+        scripts: { dev: "andromedus start", "dev:frontend": "vite", build: "vite build", preview: "andromedus preview" },
         dependencies: {
           andromedus: "^" + version,
           react: "^19.1.0",
@@ -33,6 +33,23 @@ export function createApp(cwd: string, name: string, version: string, auth: Star
     ) + "\n",
   );
   write("andromedus.json", JSON.stringify({ auth, deployApp: true }, null, 2) + "\n");
+  write("AGENTS.md", [
+    "# " + displayName,
+    "",
+    "Run bun install once, then bun run dev in this folder. Keep it running while testing.",
+    "For automation run bunx andromedus start --json. Open the reported frontend URL.",
+    "No account is needed locally. Ctrl+C stops the frontend and backend.",
+    "",
+    "Edit app.jsx, andromedus/schema.ts and andromedus/tasks.ts. The CLI regenerates",
+    "andromedus/_generated. Run bunx andromedus codegen --check and bun run build.",
+    "Verify an edit in two tabs and reload. This shared demo has no local sign-in.",
+    "The hosted auth mode is " + auth + ". Enforce ownership in functions before storing private data.",
+    "",
+    "Keep .env.local, .andromedus, server keys and claim links private.",
+    "bun run preview publishes a PUBLIC temporary app. Only publish when requested.",
+    "See https://andromedus.dev/docs/agents for local tools and ownership handoff.",
+    "",
+  ].join("\n"));
   write(".gitignore", "node_modules/\n.env*\n.andromedus/\ndist/\n");
   write(
     "vite.config.js",

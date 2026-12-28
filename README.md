@@ -4,7 +4,38 @@ Andromedus is an MIT-licensed reactive TypeScript backend. Write typed queries a
 
 [Documentation](https://andromedus.dev/docs) · [SDK and CLI](sdk/README.md) · [Self-hosting](docs/self-hosting.md) · [Architecture](docs/architecture.md) · [Managed service](https://andromedus.dev) · [npm](https://www.npmjs.com/package/andromedus)
 
-## Run locally
+## Start a local app without an account
+
+With Bun and Node 22.13+ installed, run this in a trusted parent directory.
+
+```sh
+bunx andromedus create taskboard --start
+```
+
+Open the printed URL twice. Add a task in one tab, check it off in the other
+and reload. Ctrl+C stops Vite and the backend. To restart, run
+`cd taskboard && bun run dev`. No login or cloud project is required.
+
+For [coding agents](https://andromedus.dev/docs/agents), append `--json` and
+keep the process running. Wait for `ready: true`, then use the returned
+`frontend` and `backend` URLs. Read the generated AGENTS.md. The project
+includes app.jsx, typed functions, a schema and a shared board.
+Use synthetic data. Only run `bun run preview` to publish a public demo.
+
+Install the optional [skill](https://github.com/Complexia/andromedus/blob/main/skills/andromedus/SKILL.md)
+for your chosen client or enable the [MCP tools](https://github.com/Complexia/andromedus/blob/main/sdk/MCP.md) with
+`bunx andromedus mcp --allow-local` in a trusted folder.
+
+```sh
+bunx skills add Complexia/andromedus --skill andromedus -a codex claude-code cursor
+```
+
+To verify a registry release from a clone of this repository, run
+`node scripts/test-onboarding.mjs --published latest`. The test creates
+a temporary app, checks writes and restarts through MCP, then cleans up.
+CI exercises the same flow with the packed SDK before publication.
+
+## Run just the backend
 
 In an empty project, start a SQLite backend with hot reload and generated types. No account is required.
 

@@ -4,6 +4,32 @@ Universal, zero-lock-in realtime edge backend SDK and CLI for **Andromedus** ([a
 
 Works across **browsers, Next.js, TanStack Start, Expo / React Native, Node.js, Bun, Deno, and Edge runtimes** with no external dependencies in the core client. The deployment CLI uses esbuild.
 
+## Start a local app without an account
+
+With Bun and Node 22.13+ installed, run this in a trusted parent directory.
+
+```sh
+bunx andromedus create taskboard --start
+```
+
+Open the printed URL twice. Add a task in one tab, check it off in the other
+and reload. Ctrl+C stops Vite and the backend. To restart, run
+`cd taskboard && bun run dev`. No login or cloud project is required.
+
+For [coding agents](https://andromedus.dev/docs/agents), append `--json` and
+keep the process running. Wait for `ready: true`, then use the returned
+`frontend` and `backend` URLs. Read the generated AGENTS.md. The project
+includes app.jsx, typed functions, a schema and a shared board.
+Use synthetic data. Only run `bun run preview` to publish a public demo.
+
+Install the optional [skill](https://github.com/Complexia/andromedus/blob/main/skills/andromedus/SKILL.md)
+for your chosen client or enable the [MCP tools](https://github.com/Complexia/andromedus/blob/main/sdk/MCP.md) with
+`bunx andromedus mcp --allow-local` in a trusted folder.
+
+```sh
+bunx skills add Complexia/andromedus --skill andromedus -a codex claude-code cursor
+```
+
 ## Share a working app
 
 Static previews support up to 512 files, 4 MiB each and 10 MiB total.

@@ -1,7 +1,8 @@
 {
   "name": "andromedus",
-  "version": "0.10.9",
-  "description": "Universal, zero-lock-in realtime edge SDK and CLI for Andromedus (powered by Durango): pub/sub, presence, hot SQLite state, queues, and durable workflows.",
+  "version": "0.11.0",
+  "description": "Reactive TypeScript backend with SQLite, React subscriptions, local full-stack starters, CLI and MCP tools for coding agents. No account needed locally.",
+  "mcpName": "io.github.Complexia/andromedus",
   "homepage": "https://andromedus.dev",
   "repository": {
     "type": "git",
@@ -19,6 +20,7 @@
   },
   "files": [
     "dist",
+    "examples/local-tasks.mjs",
     "examples/scoped-postgres.mjs",
     "examples/external-directory.mjs",
     "MCP.md",
@@ -100,6 +102,9 @@
     "andromedus",
     "durango",
     "durango-live",
+    "mcp",
+    "coding-agents",
+    "reactive-backend",
     "realtime",
     "websocket",
     "presence",

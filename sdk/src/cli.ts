@@ -100,7 +100,7 @@ export {
 const DEFAULT_EDGE_URL = "https://api.andromedus.dev";
 const DEFAULT_CONTROL_URL = "https://andromedus.dev";
 const CONSOLE_URL = "https://andromedus.dev";
-const CLI_VERSION = "0.10.9";
+const CLI_VERSION = "0.11.0";
 suppressNodeSqliteExperimentalWarning();
 
 const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
@@ -116,6 +116,8 @@ const BOOLEAN_FLAGS = new Set([
   "cloud",
   "app",
   "allow-build",
+  "allow-local",
+  "start",
   "share",
   "no-spa",
   "local-only",
@@ -1090,9 +1092,10 @@ function printHelp(stdout: (line: string) => void): void {
       "  env unset <KEY> [--preview <branch>]                   Remove a project or preview environment variable",
       "  export [--out <file>] [--preview <branch>]             Export tables, schema & KV snapshot as JSON",
       "  introspect | connect postgres [--env DATABASE_URL]    Generate typed validators and reviewable outbox SQL",
-      "  mcp [--allow-build]                                   Serve project tools over stdio",
+      "  mcp [--allow-local] [--allow-build]                   Serve project tools over stdio",
       "  trace <id> [--linked] [--preview <branch>]              Inspect a call and related jobs",
-      "  create <name> [--auth guest|managed|none]              Scaffold a Vite + React app (default: guest)",
+      "  create <name> [--start] [--auth guest|managed|none]    Scaffold a React app, optionally install and run locally",
+      "  start [--port <backend>] [--frontend-port <n>] [--json]  Run the installed starter locally without an account",
       "  preview [--branch <name>] [--name <app>] [--out <dir>] [--seed <mutation>] [--from <branch>] Publish an isolated app",
       "  dev --share [--branch <name>]                         Rebuild and refresh a hosted preview on file changes",
       "  preview status|rollback [branch]                      Inspect or roll back the frontend release",
@@ -1196,7 +1199,7 @@ async function waitForShutdown(signal?: AbortSignal): Promise<void> {
 // Command handlers
 // ---------------------------------------------------------------------------
 
-async function runLocalDevCommand(flags: Record<string, string | boolean>, io: CliIo, asJson: boolean): Promise<number> {
+async function runLocalDevCommand(flags: Record<string, string | boolean>, io: CliIo, asJson: boolean, app = false): Promise<number> {
   const portRaw = restartPort ?? flagString(flags, "port");
   let port: number | undefined;
   if (portRaw !== undefined) {
@@ -1280,6 +1283,9 @@ async function runLocalDevCommand(flags: Record<string, string | boolean>, io: C
     const loadErrors = manifest?.errors ?? [];
     const hasErrors = loadErrors.length > 0;
 
+    if (app && (!manifest || hasErrors)) {
+      throw new Error("Backend functions failed to load. Run andromedus dev --once for diagnostics.");
+    }
     let envResult: WriteAndromedusEnvFileResult | null = null;
     if (!noEnv && (!once || envFile !== undefined)) {
       envResult = writeAndromedusEnvFile({
@@ -1291,6 +1297,7 @@ async function runLocalDevCommand(flags: Record<string, string | boolean>, io: C
         secretKey: devServer.credentials.secretKey,
         signingSecret: devServer.credentials.signingSecret,
         mode: "local",
+        protectExisting: app,
       });
     }
 
@@ -1305,6 +1312,22 @@ async function runLocalDevCommand(flags: Record<string, string | boolean>, io: C
           },
           true,
         );
+
+    if (app) {
+      const { serveFrontend } = await import("./local-app.js");
+      const frontend = await serveFrontend(io.cwd, devServer,
+        flags["frontend-port"] === undefined ? undefined : Number(flags["frontend-port"]));
+      try {
+        const status = frontend.status;
+        io.stdout(asJson ? JSON.stringify(status) :
+          "Ready locally. No account required.\nOpen " + status.frontend +
+          "\nBackend " + status.backend + " (" + status.database + ")\nPress Ctrl+C to stop both servers.");
+        await waitForShutdown(io.signal);
+        return 0;
+      } finally {
+        await frontend.close();
+      }
+    }
 
     if (asJson) {
       io.stdout(
@@ -3546,6 +3569,28 @@ export async function runCli(argv: readonly string[], customIo?: Partial<CliIo>)
     for (const key of BOOLEAN_FLAGS) {
       if (typeof flags[key] === "string") throw new Error("--" + key + " takes no value.");
     }
+    if (flags.start && cmd !== "create") throw new Error("Use create <name> --start or start.");
+    if (cmd === "start" || cmd === "create") {
+      const app = cmd === "start" || flags.start === true;
+      if ((cmd === "start" && sub) || arg1) throw new Error("Unexpected starter argument.");
+      for (const key of Object.keys(flags)) {
+        if (key === "json" || (cmd === "create" && ["auth", "start"].includes(key))) continue;
+        if (!app || !["port", "frontend-port"].includes(key)) throw new Error("Unknown starter option --" + key);
+        const port = flagString(flags, key);
+        if (!port || !/^\d+$/.test(port) || Number(port) > 65535) throw new Error("Invalid --" + key);
+      }
+      const cwd = cmd === "create" ? createApp(io.cwd, sub ?? "", CLI_VERSION, starterAuth(flags.auth ?? "guest")) : io.cwd;
+      if (!app) {
+        io.stdout(asJson ? JSON.stringify({ok: true, dir: cwd}) :
+          "Created " + cwd + "\nRun locally: cd " + sub + " && bun install && bun run dev");
+        return 0;
+      }
+      const { installStarter, checkStarter } = await import("./local-app.js");
+      if (cmd === "create") await installStarter(cwd, io.signal);
+      checkStarter(cwd);
+      if (flags.port !== undefined) flags["strict-port"] = true;
+      return await runLocalDevCommand(flags, { ...io, cwd }, asJson, true);
+    }
     if (flags.environment !== undefined) {
       const name=flagString(flags,"environment");
       if (!["deploy","env","release","doctor","trace"].includes(cmd) || (name!=="dev" && name!=="prod") ||
@@ -3621,7 +3666,7 @@ export async function runCli(argv: readonly string[], customIo?: Partial<CliIo>)
       }
       Object.assign(flags, { url: edge, project:target.project, "secret-key":ownerKey, "publishable-key":target.publishableKey });
     }
-    if (cmd === "mcp") return (await import("./mcp.js")).runMcp(io, runCli, flags["allow-build"] === true);
+    if (cmd === "mcp") return (await import("./mcp.js")).runMcp(io, runCli, flags["allow-build"] === true, flags["allow-local"] === true);
     if (cmd === "doctor") return await diagnoseApp(flags, io);
     if (cmd === "release") {
       const server = requireServerClient(flags, io);
@@ -3676,12 +3721,6 @@ export async function runCli(argv: readonly string[], customIo?: Partial<CliIo>)
         server: () => requireServerClient(flags, io),
         waitForShutdown,
       });
-    }
-    if (cmd === "create") {
-      const auth = starterAuth(flags.auth ?? "guest");
-      const dir = createApp(io.cwd, sub ?? "", CLI_VERSION, auth);
-      io.stdout(asJson ? JSON.stringify({ok: true, dir}) : "Created " + dir + "\nRun: cd " + sub + " && bun install && bun run preview");
-      return 0;
     }
     if (cmd === "dev" && flags.share) {
       if (flags.from || flags.seed) throw new Error("Initialize with preview --from or --seed before watching.");

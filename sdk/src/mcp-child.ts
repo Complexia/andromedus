@@ -3,8 +3,16 @@
 import { writeSync } from "node:fs";
 import { runCli } from "./cli.js";
 
+const local = process.argv.includes("--start") || process.argv[2] === "start";
+const controller = new AbortController();
+if (local) {
+  process.stdin.once("end", () => controller.abort());
+  process.stdin.resume();
+}
 const code = await runCli(process.argv.slice(2), {
+  signal: controller.signal,
   stdout: value => { writeSync(3, value + "\n"); },
   stderr: () => {},
 });
+if (local) process.stdin.destroy();
 process.exitCode = code;

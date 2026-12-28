@@ -1,0 +1,147 @@
+// Node 22.13+ and Bun. Test a release candidate tarball or a real registry version.
+import assert from "node:assert/strict";
+import { execFileSync, spawn } from "node:child_process";
+import { once } from "node:events";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { createInterface } from "node:readline";
+
+const [, , mode, spec] = process.argv;
+const published = mode === "--published";
+if (
+  published
+    ? !/^(latest|\d+\.\d+\.\d+)$/.test(spec)
+    : mode !== "--packed" || !spec
+) {
+  throw Error("Expected --packed <tarball> or --published <version|latest>");
+}
+const root = mkdtempSync(join(tmpdir(), "andromedus-onboarding-"));
+const app = join(root, "taskboard");
+const cli = join(root, "node_modules/andromedus/dist/cli.js");
+const run = (cwd, ...args) =>
+  execFileSync(args[0], args.slice(1), {
+    cwd,
+    encoding: "utf8",
+    timeout: 120000,
+  });
+function install(cwd, manifest) {
+  manifest.dependencies.andromedus = published ? spec : "file:" + resolve(spec);
+  writeFileSync(join(cwd, "package.json"), JSON.stringify(manifest));
+  run(cwd, "bun", "install", "--ignore-scripts");
+}
+async function session(cwd, args, test) {
+  const child = spawn(process.execPath, [cli, ...args], {
+    cwd,
+    stdio: ["pipe", "pipe", "inherit"],
+  });
+  const closed = once(child, "close");
+  const timer = setTimeout(() => child.kill("SIGKILL"), 180000);
+  const lines = createInterface({ input: child.stdout })[
+    Symbol.asyncIterator
+  ]();
+  const read = async () => {
+    const { value } = await lines.next();
+    assert(value, "Missing CLI response");
+    assert(!/secretKey|publishableKey|claimToken|accessToken/i.test(value));
+    return JSON.parse(value);
+  };
+  try {
+    await test(read, (frame) =>
+      child.stdin.write(JSON.stringify({ jsonrpc: "2.0", ...frame }) + "\n"),
+    );
+  } finally {
+    if (args[0] === "mcp") child.stdin.end();
+    else child.kill("SIGTERM");
+    // Vite can handle SIGTERM directly and exit with 128 + 15.
+    try {
+      const [code] = await closed;
+      assert(code === 0 || (args[0] !== "mcp" && code === 143));
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+}
+const fn = (method, kind, args) =>
+  run(
+    app,
+    process.execPath,
+    cli,
+    "fn",
+    "run",
+    "tasks:" + method,
+    JSON.stringify({ roomId: "demo", ...args }),
+    "--kind",
+    kind,
+    "--json",
+  );
+async function verify({ ready, frontend, backend, database, accountRequired }) {
+  assert.equal(ready, true);
+  assert.equal(accountRequired, false);
+  assert.equal(database, "sqlite");
+  for (const url of [frontend, backend])
+    assert.match(url, /^http:\/\/127\.0\.0\.1:\d+$/);
+  assert((await fetch(backend + "/healthz")).ok);
+  assert.match(
+    await (await fetch(frontend + "/app.jsx")).text(),
+    /useLiveQuery/,
+  );
+  for (const file of [".env.local", ".andromedus/local.json"]) {
+    assert(!(await fetch(frontend + "/" + file)).ok);
+  }
+}
+try {
+  install(root, { private: true, dependencies: {} });
+  const args = ["create", "taskboard"];
+  if (published) args.push("--start");
+  else {
+    run(root, process.execPath, cli, ...args);
+    install(app, JSON.parse(readFileSync(join(app, "package.json"), "utf8")));
+    args.splice(0, 2, "start");
+  }
+  await session(
+    published ? root : app,
+    [...args, "--json", ...process.argv.slice(4)],
+    async (read) => {
+      const status = await read();
+      assert(status.ok);
+      await verify(status);
+      assert.match(readFileSync(join(app, "AGENTS.md"), "utf8"), /bun run dev/);
+      fn("create", "mutation", { title: "Onboarding" });
+      assert.match(fn("list", "query", {}), /Onboarding/);
+    },
+  );
+  let last;
+  await session(app, ["mcp", "--allow-local"], async (read, send) => {
+    send({
+      method: "initialize",
+      id: 1,
+      params: { protocolVersion: "2025-11-25" },
+    });
+    assert((await read()).result.capabilities.tools);
+    send({ method: "notifications/initialized" });
+    let id = 1;
+    async function tool(name) {
+      send({ id: ++id, method: "tools/call", params: { name, arguments: {} } });
+      const response = await read();
+      assert.equal(response.id, id);
+      assert(!response.result.isError, name);
+      return JSON.parse(response.result.content[0].text);
+    }
+    await verify(await tool("start_local"));
+    assert.match(fn("list", "query", {}), /Onboarding/);
+    assert((await tool("inspect_local")).ready);
+    assert(!(await tool("stop_local")).running);
+    assert(!(await tool("inspect_local")).running);
+    last = await tool("start_local");
+    await verify(last);
+  });
+  for (const url of [last.frontend, last.backend]) {
+    await assert.rejects(fetch(url, { signal: AbortSignal.timeout(2000) }));
+  }
+  console.log(
+    "Passed local startup, writes, persistence, MCP lifecycle and disconnect cleanup.",
+  );
+} finally {
+  rmSync(root, { recursive: true, force: true });
+}

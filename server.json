@@ -1,0 +1,16 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.Complexia/andromedus",
+  "title": "Andromedus",
+  "description": "Inspect Andromedus previews. Opt in to local React and SQLite app tools with --allow-local.",
+  "websiteUrl": "https://andromedus.dev/docs/agents",
+  "repository": { "url": "https://github.com/Complexia/andromedus", "source": "github", "subfolder": "sdk" },
+  "version": "0.11.0",
+  "packages": [{
+    "registryType": "npm",
+    "identifier": "andromedus",
+    "version": "0.11.0",
+    "transport": { "type": "stdio" },
+    "packageArguments": [{ "type": "positional", "value": "mcp" }]
+  }]
+}

@@ -2,7 +2,7 @@
 // Implements the exact `api.andromedus.dev` wire protocol using zero runtime dependencies.
 
 import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server as HttpServer, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { basename, dirname, isAbsolute, join, posix, resolve, sep } from "node:path";
@@ -213,6 +213,8 @@ export interface WriteAndromedusEnvFileOptions {
   secretKey: string;
   signingSecret: string;
   mode?: "local" | "cloud";
+  /** Only refresh a matching, CLI-generated local block. */
+  protectExisting?: boolean;
   claimUrl?: string;
 }
 
@@ -394,9 +396,27 @@ export function writeAndromedusEnvFile(options: WriteAndromedusEnvFileOptions): 
   const managedBlock = blockLines.join("\n");
 
   let nextContent: string;
+  if (options.protectExisting && lstatSync(targetPath, { throwIfNoEntry: false })?.isSymbolicLink()) {
+    throw new Error("Refusing to replace a linked environment file.");
+  }
   if (existsSync(targetPath)) {
     const existing = readFileSync(targetPath, "utf8").replace(/\r\n/g, "\n");
     const blockRe = new RegExp(`${ENV_BLOCK_START}[\\s\\S]*?${ENV_BLOCK_END}`, "m");
+    if (options.protectExisting) {
+      // Restarting on another port is safe. A different identity, a hosted
+      // block or user-managed keys must never be replaced by starter setup.
+      const block = existing.match(blockRe)?.[0];
+      const normalized = block?.replace(
+        /^(\w*ANDROMEDUS_URL=)http:\/\/127\.0\.0\.1:\d+$/gm,
+        (_, key) => key + options.url,
+      );
+      const outside = existing.replace(blockRe, "");
+      if ((block && normalized !== managedBlock) ||
+          outside.includes(ENV_BLOCK_START) || outside.includes(ENV_BLOCK_END) ||
+          /^\s*(?:export\s+)?(?:VITE_|NEXT_PUBLIC_|EXPO_PUBLIC_)?ANDROMEDUS_(?:URL|PROJECT|PUBLISHABLE_KEY|SECRET_KEY|JWT_SECRET)\s*=/m.test(outside)) {
+        throw new Error("Preserving existing Andromedus settings in .env.local. Use a separate local checkout.");
+      }
+    }
     if (blockRe.test(existing)) {
       nextContent = existing.replace(blockRe, managedBlock);
     } else {

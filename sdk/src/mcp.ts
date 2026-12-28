@@ -1,9 +1,10 @@
 // MCP 2025-11-25, JSON-RPC 2.0 over newline-delimited stdio.
-// This is a preview-only adapter. The agent supplies no command, credential,
+// Local execution and preview publishing are separately enabled. The agent supplies no command, credential,
 // filesystem path, connection URL, SQL, arbitrary function or build flags.
 import { spawn } from "node:child_process";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
+import { LocalSession } from "./mcp-local.js";
 import type { CliIo, runCli } from "./cli.js";
 
 type Json = Record<string, unknown>;
@@ -14,7 +15,11 @@ const BRANCH = /^[a-zA-Z0-9][a-zA-Z0-9._/-]{0,62}$/;
 const NAME = /^[a-z][a-z0-9-]{0,58}$/;
 const TRACE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,95}$/;
 
-const tools: { name: string; description: string; build: boolean; args: Record<string, RegExp> }[] = [
+const tools: { name: string; description: string; build: boolean; local?: boolean; args: Record<string, RegExp> }[] = [
+  { name: "create_local", description: "Create, install and run a local React and SQLite starter. One new project per session. No upload.", local: true, build: true, args: { name: NAME } },
+  { name: "start_local", description: "Start the installed Vite starter in the project or restart the app created here.", local: true, build: true, args: {} },
+  { name: "inspect_local", description: "Get this session’s local URLs, database engine and HTTP readiness.", local: true, build: false, args: {} },
+  { name: "stop_local", description: "Stop both local servers owned by this session. Preserve local data.", local: true, build: true, args: {} },
   { name: "diagnose_preview", description:"Inspect release health and recent failure trace IDs without reading app data.",build:false,args:{branch:BRANCH} },
   { name: "inspect_database", description: "Preview schema version and per-table counts only.", build: false, args: { branch: BRANCH } },
   { name: "get_errors", description: "Last 20 preview failures with timing and trace IDs. Excludes private payloads.", build: false, args: { branch: BRANCH } },
@@ -123,8 +128,8 @@ function isolatedBuild(argv: string[], cwd: string, signal: AbortSignal): Promis
   });
 }
 
-export function createMcpSession(allowBuild: boolean, invoke: (argv: string[], signal: AbortSignal) => Promise<Json>) {
-  const available = tools.filter(t => !t.build || allowBuild);
+export function createMcpSession(allowBuild: boolean, invoke: (argv: string[], signal: AbortSignal) => Promise<Json>, local?: LocalSession) {
+  const available = tools.filter(t => t.local ? !!local : !t.build || allowBuild);
   let initialized = false;
   let busy = false;
   const active = new Map<string | number, AbortController>();
@@ -170,7 +175,7 @@ export function createMcpSession(allowBuild: boolean, invoke: (argv: string[], s
     if (method !== "tools/call") return error(-32601, "Unknown method");
     const tool = available.find(t => t.name === params.name);
     if (!tool) return error(-32602, "Unknown or disabled tool");
-    const args = params.arguments;
+    const args = params.arguments === undefined ? {} : params.arguments;
     if (!object(args) || Object.keys(args).length !== Object.keys(tool.args).length ||
         !Object.entries(tool.args).every(([key, pattern]) => {
           const v = args[key];
@@ -181,12 +186,16 @@ export function createMcpSession(allowBuild: boolean, invoke: (argv: string[], s
     active.set(id, controller);
     if (tool.build) busy = true;
     try {
-      const payload = await call(tool.name, args as Record<string, string>, argv => invoke(argv, controller.signal));
+      const payload = tool.local && local
+        ? tool.name === "stop_local" ? await local.stop()
+          : tool.name === "inspect_local" ? await local.inspect()
+          : await local.start(controller.signal, args.name as string | undefined)
+        : await call(tool.name, args as Record<string, string>, argv => invoke(argv, controller.signal));
       if (!controller.signal.aborted) return result({ content: [{ type: "text", text: JSON.stringify(payload) }] });
     } catch {
       // Do not forward unstructured CLI logs, server errors, paths, or build output.
       if (!controller.signal.aborted) return result({ isError: true, content: [{ type: "text", text:
-        "Preview operation failed. Check the branch, preview expiry and project setup in the local CLI." }] });
+        tool.local ? "Local operation failed. Check the project and dependencies, or stop the running app before restarting." : "Preview operation failed. Check the branch, preview expiry and project setup in the local CLI." }] });
     } finally {
       active.delete(id);
       if (tool.build) busy = false;
@@ -194,7 +203,8 @@ export function createMcpSession(allowBuild: boolean, invoke: (argv: string[], s
   };
 }
 
-export async function runMcp(io: CliIo, cli: Run, allowBuild: boolean = false): Promise<number> {
+export async function runMcp(io: CliIo, cli: Run, allowBuild = false, allowLocal = false): Promise<number> {
+  const local = allowLocal ? new LocalSession(io.cwd) : undefined;
   const dispatch = createMcpSession(allowBuild, async (argv, signal) => {
     if (argv[0] === "preview" && argv[1] === "--branch") return isolatedBuild(argv, io.cwd, signal);
     let text = "";
@@ -207,16 +217,25 @@ export async function runMcp(io: CliIo, cli: Run, allowBuild: boolean = false): 
     });
     if (code !== 0) throw new Error();
     return JSON.parse(text);
-  });
+  }, local);
   const lines = createInterface({ input: process.stdin, crlfDelay: Infinity });
   const pending = new Set<Promise<void>>();
-  for await (const line of lines) {
-    const task = dispatch(line).then(reply => {
-      if (reply) io.stdout(JSON.stringify(reply));
-    });
-    pending.add(task);
-    void task.finally(() => pending.delete(task));
+  const shutdown = () => lines.close();
+  process.once("SIGINT", shutdown);
+  process.once("SIGTERM", shutdown);
+  try {
+    for await (const line of lines) {
+      const task = dispatch(line).then(reply => {
+        if (reply) io.stdout(JSON.stringify(reply));
+      });
+      pending.add(task);
+      void task.finally(() => pending.delete(task));
+    }
+  } finally {
+    process.off("SIGINT", shutdown);
+    process.off("SIGTERM", shutdown);
+    await local?.stop();
+    await Promise.all(pending);
   }
-  await Promise.all(pending);
   return 0;
 }

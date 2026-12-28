@@ -15,6 +15,32 @@ Cancellation is best effort. Check preview status before retrying an interrupted
 }
 ```
 
+## Local apps
+
+Use a trusted working directory. For Codex, set the following in config.toml
+and set the server working directory to your project or its parent.
+
+```toml
+[mcp_servers.andromedus]
+command = "bunx"
+args = ["andromedus", "mcp", "--allow-local"]
+```
+
+For Claude Code or Cursor use the JSON configuration above with command
+`bunx` and args `["andromedus", "mcp", "--allow-local"]`.
+The flag permits installing dependencies, executing project code including Vite
+plugins and writing local files. It grants no preview publishing tools.
+Leave it off in untrusted projects. No account is required.
+
+1. Call `create_local` with `{"name":"taskboard"}` to install and run a new
+   project in a fresh subdirectory. Alternatively call `start_local` with
+   `{}` inside an installed starter.
+2. Call `inspect_local` with `{}`. When ready, open the returned frontend URL.
+   The response also identifies the backend URL and database engine.
+3. Call `stop_local` with `{}` to close the servers. Data stays on disk.
+   Restart with `start_local`. Each session manages one project. Closing stdin
+   also stops the servers. For a new session, select the created directory.
+
 ## Read-only tools
 
 Each branch must have a matching active local cloud preview record. The server

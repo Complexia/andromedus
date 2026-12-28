@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { LocalSession } from "./mcp-local.js";
 import { createMcpSession } from "./mcp.js";
 
 const request = (method: string, params = {}, id = 1) => JSON.stringify({ jsonrpc: "2.0", id, method, params });
@@ -83,4 +84,25 @@ test("diagnose_preview limits output to health and trace identifiers", async () 
   const result = JSON.stringify(await send(tool("diagnose_preview", { branch: "mossbell" })));
   expect(result).toContain("tr-1");
   expect(result).not.toContain("sensitive");
+});
+
+test("local execution and hosted publishing are independent capabilities", async () => {
+  for (const allowBuild of [false, true]) {
+    const send = createMcpSession(allowBuild, async () => ({}));
+    await send(request("initialize"));
+    expect(JSON.stringify(await send(request("tools/list")))).not.toContain("start_local");
+    expect(await send(tool("start_local", {}))).toMatchObject({ error: { code: -32602 } });
+  }
+  const send = createMcpSession(false, async () => ({}), new LocalSession("."));
+  await send(request("initialize"));
+  const names = JSON.stringify(await send(request("tools/list")));
+  expect(names).toContain("create_local");
+  expect(names).not.toContain("create_preview");
+  for (const input of [tool("start_local", { cwd: "/" }), tool("create_local", { name: "../app" }),
+    tool("create_preview", { branch: "demo" }), tool("create_local", { name: "ok", args: "--share" })]) {
+    expect(await send(input)).toMatchObject({ error: { code: -32602 } });
+  }
+  expect(await send(tool("inspect_local", {}))).toMatchObject({ result: {
+    content: [{type: "text", text: JSON.stringify({running:false, ready:false})}],
+  } });
 });
