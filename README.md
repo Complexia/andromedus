@@ -2,7 +2,7 @@
 
 Andromedus is an MIT-licensed reactive TypeScript backend. Write typed queries and mutations, subscribe to changes from web or mobile, and run durable jobs. Use the built-in SQLite runtime or keep your existing Postgres database and publish changes after commit.
 
-[SDK and CLI](sdk/README.md) · [Self-hosting](docs/self-hosting.md) · [Architecture](docs/architecture.md) · [Managed service](https://andromedus.dev) · [npm](https://www.npmjs.com/package/andromedus)
+[Documentation](https://andromedus.dev/docs) · [SDK and CLI](sdk/README.md) · [Self-hosting](docs/self-hosting.md) · [Architecture](docs/architecture.md) · [Managed service](https://andromedus.dev) · [npm](https://www.npmjs.com/package/andromedus)
 
 ## Run locally
 
@@ -13,6 +13,12 @@ bun add andromedus
 bunx andromedus init --backend
 bunx andromedus dev
 ```
+
+To test the generated backend without leaving a server running, stop dev, copy
+[local-tasks.mjs](sdk/examples/local-tasks.mjs) to your project root and run
+`bun local-tasks.mjs`. It creates and toggles a task using an in-memory database
+and verifies the other room stays empty. See the [SQLite guide](https://andromedus.dev/guides/realtime-sqlite)
+and [local Worker benchmark](https://andromedus.dev/guides/benchmark).
 
 For an existing app, see [Postgres integration](sdk/README.md#use-andromedus-with-any-postgres-hosted-anywhere) and the [scoped realtime example](sdk/examples/scoped-postgres.mjs).
 
