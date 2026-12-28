@@ -106,3 +106,25 @@ test("local execution and hosted publishing are independent capabilities", async
     content: [{type: "text", text: JSON.stringify({running:false, ready:false})}],
   } });
 });
+
+test("local calls require separate consent, fixture identities and bounded arguments", async () => {
+  const local = new LocalSession(".");
+  const read = createMcpSession(false, async () => ({}), local);
+  const run = createMcpSession(false, async () => ({}), local, true);
+  for (const send of [read, run]) await send(request("initialize"));
+  const args = { path: "tasks:list", identity: "alice", input: {} };
+  const names = JSON.stringify(await read(request("tools/list")));
+  expect(names).toContain("get_schema");
+  for (const name of ["run_query", "run_mutation", "verify_application"]) {
+    expect(names).not.toContain(name);
+    expect(await read(tool(name, name === "verify_application" ? {} : args))).toMatchObject({ error: { code: -32602 } });
+    expect(JSON.stringify(await run(request("tools/list")))).toContain(name);
+  }
+  for (const invalid of [
+    { url: "https://example.org" }, { path: "../app:query" }, { identity: "owner" },
+    { identity: "alice", token: "forged" }, { input: [] }, { input: { text: "a".repeat(16385) } },
+  ]) {
+    expect(await run(tool("run_query", { ...args, ...invalid }))).toMatchObject({ error: { code: -32602 } });
+  }
+  expect(await run(tool("run_query", args))).toMatchObject({ result: { isError: true } });
+});

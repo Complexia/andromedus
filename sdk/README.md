@@ -19,8 +19,17 @@ and reload. Ctrl+C stops Vite and the backend. To restart, run
 For [coding agents](https://andromedus.dev/docs/agents), append `--json` and
 keep the process running. Wait for `ready: true`, then use the returned
 `frontend` and `backend` URLs. Read the generated AGENTS.md. The project
-includes app.jsx, typed functions, a schema and a shared board.
-Use synthetic data. Only run `bun run preview` to publish a public demo.
+includes app.jsx, typed functions and a schema. Check the CLI version. In 0.11 the
+board is shared. From 0.12, tasks are private per user by default. Simulated
+users need no sign-in. Anyone who can reach the local server can switch users,
+so keep it on loopback and use synthetic data.
+
+With 0.12+, try `bunx andromedus templates` for ten starters. Inside a generated
+project, run `bunx andromedus verify` for application tests and a frontend build.
+For existing projects, `bunx andromedus init --detect` reports the framework,
+database and auth setup. Inspect proposed files with `bunx andromedus add realtime --dry-run`.
+See the [agent workflow](https://github.com/Complexia/andromedus/blob/main/docs/agent-workflow.md)
+and [access guide](https://github.com/Complexia/andromedus/blob/main/docs/access.md).
 
 Install the optional [skill](https://github.com/Complexia/andromedus/blob/main/skills/andromedus/SKILL.md)
 for your chosen client or enable the [MCP tools](https://github.com/Complexia/andromedus/blob/main/sdk/MCP.md) with
@@ -36,7 +45,7 @@ Static previews support up to 512 files, 4 MiB each and 10 MiB total.
 For larger public media or server routes, [deploy a Worker with public media](#deploy-a-worker-with-public-media).
 
 ```sh
-bunx andromedus create taskboard
+bunx andromedus create taskboard --auth guest
 cd taskboard
 bun install
 bunx andromedus preview --branch demo
@@ -713,11 +722,12 @@ projects has two independent user IDs.
 
 | Command | Visitor experience |
 | --- | --- |
-| `bunx andromedus create taskboard` | Creates a guest session automatically. This is also `--auth guest`. |
-| `bunx andromedus create taskboard --auth managed` | Starts with guests on previews. Offers email codes and guests after claim and owner publication. |
+| `bunx andromedus create taskboard` | Private per user in 0.12+. Simulated users locally, account sign-in required when hosted. |
+| `bunx andromedus create taskboard --auth guest` | Shared demo with automatic guest sessions. |
+| `bunx andromedus create taskboard --auth managed` | Private by default in 0.12+. Claim and publish before testing account sign-in. |
 | `bunx andromedus create taskboard --auth none` | Public board with no managed session or account UI. |
 
-These options are available in CLI 0.7+. The starter stores the selection in `andromedus.json`.
+The --auth flag requires CLI 0.7+. Before 0.12, managed sign-in alone generates a shared board. The starter stores the selection in `andromedus.json`.
 The CLI applies it when provisioning a new project. Configure existing projects in **Authentication**.
 Changing the local file does not update a deployed app or its project settings.
 
@@ -834,7 +844,7 @@ function and `disconnect()` on teardown.
 
 ### Authorize requests in functions
 
-The starter board is intentionally shared. Anyone with access to the board can edit every task.
+The explicit public starter board is intentionally shared. Anyone with access to the board can edit every task.
 For private data, derive the owner from the server-verified identity in each function.
 
 ```ts

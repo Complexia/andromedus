@@ -1,10 +1,11 @@
 // MCP 2025-11-25, JSON-RPC 2.0 over newline-delimited stdio.
 // Local execution and preview publishing are separately enabled. The agent supplies no command, credential,
-// filesystem path, connection URL, SQL, arbitrary function or build flags.
+// filesystem path, connection URL, SQL, internal function or build flags.
 import { spawn } from "node:child_process";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { LocalSession } from "./mcp-local.js";
+import { inspectLocal } from "./mcp-inspect.js";
 import type { CliIo, runCli } from "./cli.js";
 
 type Json = Record<string, unknown>;
@@ -15,11 +16,24 @@ const BRANCH = /^[a-zA-Z0-9][a-zA-Z0-9._/-]{0,62}$/;
 const NAME = /^[a-z][a-z0-9-]{0,58}$/;
 const TRACE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,95}$/;
 
-const tools: { name: string; description: string; build: boolean; local?: boolean; args: Record<string, RegExp> }[] = [
+const RPC = { path: /^[A-Za-z0-9_][A-Za-z0-9_/-]{0,96}:[A-Za-z0-9_]{1,64}$/, identity: /^(alice|alex|admin|guest|bob|anonymous)$/ };
+
+const tools: { calls?: boolean; rpc?: boolean; name: string; description: string; build: boolean; local?: boolean; args: Record<string, RegExp> }[] = [
   { name: "create_local", description: "Create, install and run a local React and SQLite starter. One new project per session. No upload.", local: true, build: true, args: { name: NAME } },
   { name: "start_local", description: "Start the installed Vite starter in the project or restart the app created here.", local: true, build: true, args: {} },
   { name: "inspect_local", description: "Get this session’s local URLs, database engine and HTTP readiness.", local: true, build: false, args: {} },
   { name: "stop_local", description: "Stop both local servers owned by this session. Preserve local data.", local: true, build: true, args: {} },
+  { name: "inspect_project", description: "Detect frameworks, database, auth providers and SDK setup. Excludes scripts and paths.", local: true, build: false, args: {} },
+  { name: "get_schema", description: "Inspect the running local app’s schema, columns, indexes and row counts.", local: true, build: false, args: {} },
+  { name: "list_functions", description: "List local functions, visibility and argument names, workflows, queues and cron jobs.", local: true, build: false, args: {} },
+  { name: "inspect_permissions", description: "Review configured access and public entry points. Visibility alone does not verify handler permissions.", local: true, build: false, args: {} },
+  { name: "diagnose_local", description: "Check local module errors, dead letters and the last 100 executions.", local: true, build: false, args: {} },
+  { name: "get_local_errors", description: "Last 20 local failures with execution IDs, timings and troubleshooting hints.", local: true, build: false, args: {} },
+  { name: "explain_failure", description: "Look up a recent local failure by execution ID from get_local_errors.", local: true, build: false, args: { id: TRACE } },
+  { name: "inspect_usage", description: "Count local connections, topics, jobs, queues and workflows.", local: true, build: false, args: {} },
+  { name: "run_query", description: "Invoke a public local query with a fixture identity and synthetic input. Only returns result shape and array count.", local: true, build: true, calls: true, rpc: true, args: RPC },
+  { name: "run_mutation", description: "Invoke a public local mutation with a fixture identity and synthetic input. Changes local data and may trigger app side effects.", local: true, build: true, calls: true, rpc: true, args: RPC },
+  { name: "verify_application", description: "Run andromedus verify in the trusted project, including app tests and builds. Returns check statuses and finding codes.", local: true, build: true, calls: true, args: {} },
   { name: "diagnose_preview", description:"Inspect release health and recent failure trace IDs without reading app data.",build:false,args:{branch:BRANCH} },
   { name: "inspect_database", description: "Preview schema version and per-table counts only.", build: false, args: { branch: BRANCH } },
   { name: "get_errors", description: "Last 20 preview failures with timing and trace IDs. Excludes private payloads.", build: false, args: { branch: BRANCH } },
@@ -29,6 +43,12 @@ const tools: { name: string; description: string; build: boolean; local?: boolea
   { name: "create_preview", description: "Build the current trusted project and publish or update a public preview.", build: true, args: { branch: BRANCH } },
   { name: "fork_application", description: "Copy preview data into a new public preview of the current trusted project.", build: true, args: { source: BRANCH, destination: BRANCH } },
 ];
+
+function validInput(input: unknown) {
+  if (!object(input)) return false;
+  try { return Buffer.byteLength(JSON.stringify(input)) <= 16384; }
+  catch { return false; }
+}
 
 function count(n: unknown) {
   return typeof n === "number" && Number.isFinite(n) && n >= 0 ? n : undefined;
@@ -121,15 +141,15 @@ function isolatedBuild(argv: string[], cwd: string, signal: AbortSignal): Promis
     child.on("error", reject);
     child.on("close", code => {
       try {
-        if (code !== 0 || output.length > 65536) throw new Error();
+        if ((code !== 0 && !(argv[0] === "verify" && code === 1)) || output.length > 65536) throw new Error();
         resolve(JSON.parse(output));
       } catch { reject(new Error()); }
     });
   });
 }
 
-export function createMcpSession(allowBuild: boolean, invoke: (argv: string[], signal: AbortSignal) => Promise<Json>, local?: LocalSession) {
-  const available = tools.filter(t => t.local ? !!local : !t.build || allowBuild);
+export function createMcpSession(allowBuild: boolean, invoke: (argv: string[], signal: AbortSignal) => Promise<Json>, local?: LocalSession, allowLocalCalls = false) {
+  const available = tools.filter(t => t.local ? !!local && (!t.calls || allowLocalCalls) : !t.build || allowBuild);
   let initialized = false;
   let busy = false;
   const active = new Map<string | number, AbortController>();
@@ -167,8 +187,11 @@ export function createMcpSession(allowBuild: boolean, invoke: (argv: string[], s
       tools: available.map(t => ({
         name: t.name, description: t.description, annotations: { readOnlyHint: !t.build },
         inputSchema: {
-          type: "object", additionalProperties: false, required: Object.keys(t.args),
-          properties: Object.fromEntries(Object.entries(t.args).map(([key, re]) => [key, {type: "string", pattern: re.source}])),
+          type: "object", additionalProperties: false, required: [...Object.keys(t.args), ...(t.rpc ? ["input"] : [])],
+          properties: {
+            ...Object.fromEntries(Object.entries(t.args).map(([key, re]) => [key, {type: "string", pattern: re.source}])),
+            ...(t.rpc ? { input: { type: "object", description: "Synthetic arguments, at most 16 KiB. Never include secrets." } } : {}),
+          },
         },
       })),
     });
@@ -176,7 +199,8 @@ export function createMcpSession(allowBuild: boolean, invoke: (argv: string[], s
     const tool = available.find(t => t.name === params.name);
     if (!tool) return error(-32602, "Unknown or disabled tool");
     const args = params.arguments === undefined ? {} : params.arguments;
-    if (!object(args) || Object.keys(args).length !== Object.keys(tool.args).length ||
+    if (!object(args) || Object.keys(args).length !== Object.keys(tool.args).length + (tool.rpc ? 1 : 0) ||
+        (tool.rpc && !validInput(args.input)) ||
         !Object.entries(tool.args).every(([key, pattern]) => {
           const v = args[key];
           return typeof v === "string" && pattern.test(v) && !v.includes("..") && !v.includes("//") && !v.endsWith("/");
@@ -189,12 +213,14 @@ export function createMcpSession(allowBuild: boolean, invoke: (argv: string[], s
       const payload = tool.local && local
         ? tool.name === "stop_local" ? await local.stop()
           : tool.name === "inspect_local" ? await local.inspect()
-          : await local.start(controller.signal, args.name as string | undefined)
+          : tool.name === "start_local" || tool.name === "create_local" ? await local.start(controller.signal, args.name as string | undefined)
+          : await inspectLocal(tool.name, args, local, () => isolatedBuild(["verify"], local.directory, controller.signal))
         : await call(tool.name, args as Record<string, string>, argv => invoke(argv, controller.signal));
       if (!controller.signal.aborted) return result({ content: [{ type: "text", text: JSON.stringify(payload) }] });
     } catch {
       // Do not forward unstructured CLI logs, server errors, paths, or build output.
       if (!controller.signal.aborted) return result({ isError: true, content: [{ type: "text", text:
+        tool.rpc ? "Local call failed. Check list_functions, identity and get_local_errors before retrying." :
         tool.local ? "Local operation failed. Check the project and dependencies, or stop the running app before restarting." : "Preview operation failed. Check the branch, preview expiry and project setup in the local CLI." }] });
     } finally {
       active.delete(id);
@@ -203,7 +229,8 @@ export function createMcpSession(allowBuild: boolean, invoke: (argv: string[], s
   };
 }
 
-export async function runMcp(io: CliIo, cli: Run, allowBuild = false, allowLocal = false): Promise<number> {
+export async function runMcp(io: CliIo, cli: Run, allowBuild = false, allowLocal = false, allowLocalCalls = false): Promise<number> {
+  if (allowLocalCalls && !allowLocal) throw new Error("--allow-local-calls requires --allow-local.");
   const local = allowLocal ? new LocalSession(io.cwd) : undefined;
   const dispatch = createMcpSession(allowBuild, async (argv, signal) => {
     if (argv[0] === "preview" && argv[1] === "--branch") return isolatedBuild(argv, io.cwd, signal);
@@ -217,7 +244,7 @@ export async function runMcp(io: CliIo, cli: Run, allowBuild = false, allowLocal
     });
     if (code !== 0) throw new Error();
     return JSON.parse(text);
-  }, local);
+  }, local, allowLocalCalls);
   const lines = createInterface({ input: process.stdin, crlfDelay: Infinity });
   const pending = new Set<Promise<void>>();
   const shutdown = () => lines.close();

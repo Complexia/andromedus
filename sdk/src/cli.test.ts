@@ -25,15 +25,17 @@ function createTestIo(
 }
 
 describe("andromedus CLI", () => {
-  test("create starts with guests, supports managed sign-in, and offers a public opt-out", async () => {
+  test("create starts private, preserving explicit guest and public options", async () => {
     const cwd = mkdtempSync(join(tmpdir(), "andromedus-create-"));
     try {
-      for (const mode of ["guest", "managed", "none"]) {
+      for (const name of ["default", "guest", "managed", "none"]) {
+        const mode = name === "default" ? "managed" : name;
+        const access = mode === "managed" ? "private" : "public";
         const { io, out } = createTestIo(cwd);
-        const flags = mode === "guest" ? [] : ["--auth", mode];
-        expect(await runCli(["create", mode, ...flags], io)).toBe(0);
-        const read = (name: string) => readFileSync(join(cwd, mode, name), "utf8");
-        expect(JSON.parse(read("andromedus.json"))).toEqual({ auth: mode, deployApp: true });
+        const flags = name === "default" ? [] : ["--auth", mode];
+        expect(await runCli(["create", name, ...flags], io)).toBe(0);
+        const read = (file: string) => readFileSync(join(cwd, name, file), "utf8");
+        expect(JSON.parse(read("andromedus.json"))).toEqual({ auth: mode, access, deployApp: true });
         expect(out.join(" ")).toContain("bun run dev");
         expect(out.join(" ")).not.toContain("bun run preview");
         expect(JSON.parse(read("package.json")).scripts.dev).toBe("andromedus start");
@@ -41,13 +43,16 @@ describe("andromedus CLI", () => {
         expect(read("app.jsx").includes("useUser")).toBe(mode !== "none");
         expect(read("app.jsx")).not.toContain("DurangoSignIn");
         if (mode !== "none") expect(read("app.jsx")).toContain(`auth={local ? undefined : "${mode}"}`);
-        expect(read("andromedus/tasks.ts")).toContain("ctx.auth.getUser()");
+        expect(read("andromedus/tasks.ts")).toContain(access === "private" ? 'requireAccess(ctx, "private")' : "ctx.auth.getUser()");
+        expect(read("tests/tasks.test.mjs")).toContain("andromedus/test");
       }
       for (const args of [["--cloud"], ["--preview", "test"], ["--port", "-1"], ["--frontend-port", "65536"], ["--host","0.0.0.0"]]) {
         expect(await runCli(["create", "unsafe", "--start", ...args], createTestIo(cwd).io)).toBe(1);
         expect(existsSync(join(cwd,"unsafe"))).toBe(false);
       }
       expect(await runCli(["create", "unknown", "--auth", "bad"], createTestIo(cwd).io)).toBe(1);
+      expect(await runCli(["create", "unknown", "--access", "bad"], createTestIo(cwd).io)).toBe(1);
+      expect(await runCli(["create", "unknown", "--access", "private", "--auth", "guest"], createTestIo(cwd).io)).toBe(1);
       expect(existsSync(join(cwd, "unknown"))).toBe(false);
     } finally { rmSync(cwd, { recursive: true, force: true }); }
   });
@@ -113,7 +118,7 @@ describe("andromedus CLI", () => {
       const h = createTestIo(dir);
       expect(await runCli(["--help"], h.io)).toBe(0);
       const helpText = h.out.join("\n");
-      expect(helpText).toContain("andromedus v0.11.0");
+      expect(helpText).toContain("andromedus v0.12.0");
       expect(helpText).toContain("dev --cloud");
       expect(helpText).toContain("claim [token]");
       expect(helpText).toContain("codegen [--dir <dir>] [--check]");
@@ -129,7 +134,7 @@ describe("andromedus CLI", () => {
 
       const v = createTestIo(dir);
       expect(await runCli(["-v"], v.io)).toBe(0);
-      expect(v.out).toEqual(["0.11.0"]);
+      expect(v.out).toEqual(["0.12.0"]);
 
       const c = createTestIo(dir);
       expect(await runCli(["console"], c.io)).toBe(0);

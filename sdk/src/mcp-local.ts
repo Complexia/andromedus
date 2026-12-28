@@ -2,6 +2,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { lstatSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { connectLocal } from "./studio-data.js";
 import { healthy } from "./local-app.js";
 
 type Status = { frontend: string; backend: string; database: string };
@@ -19,6 +20,18 @@ export class LocalSession {
   private app?: Instance;
   private project?: string;
   constructor(private readonly root: string) {}
+
+  get directory() {
+    const cwd = this.project ? join(this.root, this.project) : this.root;
+    if (this.project && lstatSync(cwd).isSymbolicLink())
+      throw new Error("Unexpected project link");
+    return cwd;
+  }
+
+  connection() {
+    if (!this.app?.status) throw new Error("Start the local app first");
+    return connectLocal(this.directory, this.app.status.backend);
+  }
 
   async stop() {
     const app = this.app;
@@ -55,9 +68,7 @@ export class LocalSession {
         import.meta.url,
       ),
     );
-    const cwd = this.project ? join(this.root, this.project) : this.root;
-    if (this.project && lstatSync(cwd).isSymbolicLink())
-      throw new Error("Unexpected project link");
+    const cwd = this.directory;
     const args = name ? ["create", name, "--start"] : ["start"];
     // Backend modules and frontend plugins can write arbitrary logs. Only
     // accept the bounded readiness message from the dedicated control pipe.

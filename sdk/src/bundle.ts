@@ -2760,7 +2760,7 @@ export async function bundleFunctions(functionsDir: string, manifest: BackendMan
     alias: {
       andromedus: sdkFile("index"),
       ...Object.fromEntries(
-        ["functions", "server", "schema", "values", "reactivity"].map((file) => ["andromedus/" + file, sdkFile(file)]),
+        ["functions", "server", "schema", "values", "reactivity", "access"].map((file) => ["andromedus/" + file, sdkFile(file)]),
       ),
     },
     logLevel: "silent",

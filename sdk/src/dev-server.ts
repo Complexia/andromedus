@@ -196,7 +196,7 @@ export interface LocalDevServer {
   /** Startup function-loading cache status (`"memory"`, `"disk"`, or `"miss"`) when functions were loaded. */
   readonly startupCacheStatus?: DevStartupCacheStatus;
   /** Execute any due scheduled jobs and webhook-backed queue messages immediately. */
-  runDueWork(): Promise<{ jobsRan: number; queuesRan: number }>;
+  runDueWork(atMs?: number): Promise<{ jobsRan: number; queuesRan: number }>;
   /** Gracefully close all WebSockets, background timers, HTTP server, and local storage. */
   close(): Promise<void>;
 }
@@ -837,6 +837,7 @@ function verifyLocalHs256Jwt(
 
   const user: LiveUser = {
     id: payload.sub,
+    ...(typeof payload.isAnonymous === "boolean" ? { isAnonymous: payload.isAnonymous } : {}),
     email: typeof payload.email === "string" ? payload.email : null,
     name: typeof payload.name === "string" ? payload.name : null,
     image:
@@ -3449,20 +3450,23 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
     return null;
   };
 
-  const runDueWork = async (): Promise<{ jobsRan: number; queuesRan: number }> => {
+  const runDueWork = async (atMs?: number): Promise<{ jobsRan: number; queuesRan: number }> => {
+    // Tests may advance the scheduler independently of authentication or global time.
+    if (atMs !== undefined && !Number.isSafeInteger(atMs)) throw new Error("Expected an epoch timestamp in milliseconds.");
+    const workTime = () => atMs ?? Date.now();
     if (workInFlight) return { jobsRan: 0, queuesRan: 0 };
     workInFlight = true;
     let jobsRan = 0;
     let queuesRan = 0;
     try {
-      const now = Date.now();
+      const now = workTime();
       storage.jobResetStaleRunning(now - STALE_RUNNING_MS, now);
       const dueJobs = storage.jobListDue(now, 10);
       const hubsTouched = new Set<string>();
 
       for (const row of dueJobs) {
         const attempt = row.attempts + 1;
-        const startTs = Date.now();
+        const startTs = workTime();
         storage.jobUpdate(row.hub, row.id, { status: "running", attempts: attempt, updatedAt: startTs });
         jobsRan += 1;
         hubsTouched.add(row.hub);
@@ -3502,7 +3506,7 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
             await backend.runScheduledFunction(fnPayload.path, fnPayload.args ?? {});
           }
 
-          const finishTs = Date.now();
+          const finishTs = workTime();
           const current = storage.jobGet(row.hub, row.id);
           if (!current || current.status === "canceled") continue;
           const nextAt = nextRecurringTime(job, finishTs);
@@ -3522,7 +3526,7 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
             });
           }
         } catch (err) {
-          const finishTs = Date.now();
+          const finishTs = workTime();
           const message = err instanceof Error ? err.message : String(err);
           const current = storage.jobGet(row.hub, row.id);
           if (!current || current.status === "canceled") continue;
@@ -3560,8 +3564,8 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
       }
 
       // Process webhook-backed due queue messages
-      storage.queueReleaseExpiredLocks(Date.now());
-      const dueQueueMsgs = storage.queueListDueWithWebhook(Date.now(), 20);
+      storage.queueReleaseExpiredLocks(workTime());
+      const dueQueueMsgs = storage.queueListDueWithWebhook(workTime(), 20);
       const grouped = new Map<string, StoredQueueMessageRow[]>();
       for (const msg of dueQueueMsgs) {
         const key = `${msg.hub}\0${msg.queue}\0${msg.webhookUrl}`;
@@ -3573,7 +3577,7 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
       for (const batchRows of grouped.values()) {
         const first = batchRows[0]!;
         const webhookUrl = first.webhookUrl!;
-        const lockTs = Date.now();
+        const lockTs = workTime();
         const lockedUntil = lockTs + DEFAULT_QUEUE_VISIBILITY_TIMEOUT_MS;
         const claimed: Array<StoredQueueMessageRow & { nextAttempts: number }> = [];
 
@@ -3641,7 +3645,7 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
           thrownError = err instanceof Error ? err.message : String(err);
         }
 
-        const finishTs = Date.now();
+        const finishTs = workTime();
         for (const row of claimed) {
           const ind = decisions.get(row.id);
           const action = ind ? ind.action : batchDecision ? batchDecision.action : threw ? "retry" : "ack";
@@ -3672,7 +3676,7 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
         }
       }
       if (backend) {
-        jobsRan += await backend.runDueCrons(Date.now());
+        jobsRan += await backend.runDueCrons(workTime());
       }
     } finally {
       workInFlight = false;

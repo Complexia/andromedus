@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { buildFrontend, callEdge, projectFetch, stageAssets, type AppTarget, type Release } from "./hosting.js";
-import { createApp, type StarterAuth } from "./starter.js";
+import { createApp, starterAccess, type StarterAuth } from "./starter.js";
 import { fork } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import {
@@ -100,7 +100,7 @@ export {
 const DEFAULT_EDGE_URL = "https://api.andromedus.dev";
 const DEFAULT_CONTROL_URL = "https://andromedus.dev";
 const CONSOLE_URL = "https://andromedus.dev";
-const CLI_VERSION = "0.11.0";
+const CLI_VERSION = "0.12.0";
 suppressNodeSqliteExperimentalWarning();
 
 const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
@@ -117,6 +117,12 @@ const BOOLEAN_FLAGS = new Set([
   "app",
   "allow-build",
   "allow-local",
+  "allow-local-calls",
+  "local",
+  "fix",
+  "detect",
+  "last-failure",
+  "follow",
   "start",
   "share",
   "no-spa",
@@ -1060,6 +1066,15 @@ function printHelp(stdout: (line: string) => void): void {
       "  andromedus <command> [options]",
       "",
       "Zero-account quickstart:",
+      "  init --detect [--json]                               Inspect this package without writing files",
+      "  add auth|database|realtime|storage [--dry-run]         Generate one integration in an existing project",
+      "  inspect | explain <module:function> [--json]           Inspect the local backend in a trusted project",
+      "  doctor --local [--fix]                               Diagnose local modules and optionally regenerate types",
+      "  test | verify | production-check [--json]              Run tests or local release checks in a trusted project",
+      "  verify | production-check [--baseline <file>]          Compare with a previous schema snapshot",
+      "  handoff [--json]                                     Print restart, safety and ownership steps",
+      "  studio [--port <n>]                                  Open read-only Studio for a local server",
+      "  logs --follow | trace --last-failure                  Watch calls or inspect the last failed trace",
       "  init [--backend] [--dir <dir>] [--project <slug>]      Initialize andromedus.json (and starter backend)",
       "       [--url <url>] [--force]",
       "  dev [--port <n>] [--host <host>] [--project <slug>]    Start local dev server with functions & hot reload",
@@ -1092,9 +1107,12 @@ function printHelp(stdout: (line: string) => void): void {
       "  env unset <KEY> [--preview <branch>]                   Remove a project or preview environment variable",
       "  export [--out <file>] [--preview <branch>]             Export tables, schema & KV snapshot as JSON",
       "  introspect | connect postgres [--env DATABASE_URL]    Generate typed validators and reviewable outbox SQL",
-      "  mcp [--allow-local] [--allow-build]                   Serve project tools over stdio",
+      "  mcp [--allow-local [--allow-local-calls]] [--allow-build]                   Serve project tools over stdio",
       "  trace <id> [--linked] [--preview <branch>]              Inspect a call and related jobs",
-      "  create <name> [--start] [--auth guest|managed|none]    Scaffold a React app, optionally install and run locally",
+      "  create <name> [--start] [--template <name>]            Scaffold a React app, optionally install and run locally",
+      "    [--access private|organization|admin|public]          Private by default. Use public for a shared demo.",
+      "    [--auth guest|managed|none]                         Explicit guest/none selects public access by default.",
+      "  templates                                             List local examples and access defaults",
       "  start [--port <backend>] [--frontend-port <n>] [--json]  Run the installed starter locally without an account",
       "  preview [--branch <name>] [--name <app>] [--out <dir>] [--seed <mutation>] [--from <branch>] Publish an isolated app",
       "  dev --share [--branch <name>]                         Rebuild and refresh a hosted preview on file changes",
@@ -2221,13 +2239,41 @@ async function runLogsCommand(flags: Record<string, string | boolean>, io: CliIo
   const onlyErrors = flags.errors === true;
 
   const server = requireServerClient(flags, io);
-  let logs = await server.fn.logs({
+  const fetchLogs = () => server.fn.logs({
     ...(limit !== undefined ? { limit: onlyErrors ? Math.max(limit * 4, 200) : limit } : {}),
     ...(kind ? { kind } : {}),
     ...(path ? { path } : {}),
     ...(onlyErrors ? { status: "error" } : {}),
   });
 
+  let logs = await fetchLogs();
+  if (flags.follow) {
+    let seen = new Set<string>();
+    const stop = new AbortController();
+    const onStop = () => stop.abort();
+    io.signal?.addEventListener("abort", onStop, {once:true});
+    process.once("SIGINT", onStop);
+    process.once("SIGTERM", onStop);
+    try {
+      while (!stop.signal.aborted && !io.signal?.aborted) {
+        const current = new Set<string>();
+        const batch = onlyErrors ? logs.filter(isLogEntryError) : logs;
+        for (const entry of batch.slice(0,limit).sort((a,b)=>a.ts-b.ts)) {
+          const key = entry.id ?? JSON.stringify([entry.path,entry.ts,entry.kind,entry.status,entry.traceId]);
+          current.add(key);
+          if (!seen.has(key)) io.stdout(asJson ? JSON.stringify(entry) : entry.status+" "+entry.path+" "+(entry.traceId??""));
+        }
+        seen = current;
+        await new Promise(resolve=>setTimeout(resolve,1500));
+        if (!stop.signal.aborted) logs = await fetchLogs();
+      }
+    } finally {
+      io.signal?.removeEventListener("abort",onStop);
+      process.off("SIGINT",onStop);
+      process.off("SIGTERM",onStop);
+    }
+    return 0;
+  }
   if (onlyErrors) {
     logs = logs.filter(isLogEntryError);
     if (limit !== undefined) {
@@ -3570,16 +3616,60 @@ export async function runCli(argv: readonly string[], customIo?: Partial<CliIo>)
       if (typeof flags[key] === "string") throw new Error("--" + key + " takes no value.");
     }
     if (flags.start && cmd !== "create") throw new Error("Use create <name> --start or start.");
+    const only = (...keys: string[]) => {
+      for (const key of Object.keys(flags)) {
+        if (key !== "json" && !keys.includes(key)) throw new Error("Unexpected option --" + key);
+      }
+    };
+    if (cmd === "studio") {
+      if (sub) throw Error("Usage: andromedus studio [--port <n>] [--json]");
+      return await (await import("./studio.js")).runStudio(flags, io, waitForShutdown);
+    }
+    if (cmd === "handoff") {
+      only();
+      if (sub) throw Error("Usage: andromedus handoff [--json]");
+      return (await import("./project.js")).handoff(io, asJson);
+    }
+    if (cmd === "templates") {
+      if (sub) throw Error("Usage: andromedus templates [--json]");
+      only();
+      const { templates } = await import("./templates.js");
+      io.stdout(asJson ? JSON.stringify({ok:true, templates}) : templates.map(t=>t.id+" · "+t.title+" ("+t.access+")").join("\n"));
+      return 0;
+    }
+    if ((cmd === "init" && flags.detect) || cmd === "add") {
+      if (arg1 || (cmd==="init" ? !!sub : !sub)) throw Error("Use init --detect or add <feature>.");
+      only(cmd==="init" ? "detect" : "dry-run");
+      return (await import("./project.js")).integrate(io, sub, flags);
+    }
+    if (["inspect","test","verify","production-check","explain"].includes(cmd) || (cmd==="doctor" && flags.local)) {
+      if (arg1 || (cmd==="explain" ? !sub : !!sub)) throw Error("Only explain requires a module:function argument.");
+      if (cmd==="doctor") only("local","fix");
+      else if(cmd==="verify" || cmd==="production-check") only("baseline");
+      else only();
+      return await (await import("./verify.js")).verifyProject(cmd, sub, io, flags, loadLocalBackendSnapshot);
+    }
+    if (flags.fix) throw Error("Use doctor --local --fix to regenerate types.");
+    if (flags.local) throw Error("Use doctor --local.");
+    if (flags["allow-local-calls"] && (cmd!=="mcp" || !flags["allow-local"])) throw Error("Use mcp --allow-local --allow-local-calls.");
     if (cmd === "start" || cmd === "create") {
       const app = cmd === "start" || flags.start === true;
       if ((cmd === "start" && sub) || arg1) throw new Error("Unexpected starter argument.");
       for (const key of Object.keys(flags)) {
-        if (key === "json" || (cmd === "create" && ["auth", "start"].includes(key))) continue;
+        if (key === "json" || (cmd === "create" && ["auth", "start", "template", "access"].includes(key))) continue;
         if (!app || !["port", "frontend-port"].includes(key)) throw new Error("Unknown starter option --" + key);
         const port = flagString(flags, key);
         if (!port || !/^\d+$/.test(port) || Number(port) > 65535) throw new Error("Invalid --" + key);
       }
-      const cwd = cmd === "create" ? createApp(io.cwd, sub ?? "", CLI_VERSION, starterAuth(flags.auth ?? "guest")) : io.cwd;
+      let cwd = io.cwd;
+      if (cmd === "create") {
+        const { templateFor, addTemplate } = await import("./templates.js");
+        const template = templateFor(flags.template);
+        const access = starterAccess(flags.access);
+        if (template && access && access !== template.access) throw Error("This template requires --access " + template.access);
+        cwd = createApp(io.cwd, sub ?? "", CLI_VERSION, flags.auth === undefined ? undefined : starterAuth(flags.auth), access ?? template?.access, template);
+        if (template) addTemplate(cwd, template);
+      }
       if (!app) {
         io.stdout(asJson ? JSON.stringify({ok: true, dir: cwd}) :
           "Created " + cwd + "\nRun locally: cd " + sub + " && bun install && bun run dev");
@@ -3666,7 +3756,7 @@ export async function runCli(argv: readonly string[], customIo?: Partial<CliIo>)
       }
       Object.assign(flags, { url: edge, project:target.project, "secret-key":ownerKey, "publishable-key":target.publishableKey });
     }
-    if (cmd === "mcp") return (await import("./mcp.js")).runMcp(io, runCli, flags["allow-build"] === true, flags["allow-local"] === true);
+    if (cmd === "mcp") return (await import("./mcp.js")).runMcp(io, runCli, flags["allow-build"] === true, flags["allow-local"] === true, flags["allow-local-calls"] === true);
     if (cmd === "doctor") return await diagnoseApp(flags, io);
     if (cmd === "release") {
       const server = requireServerClient(flags, io);
@@ -3706,10 +3796,18 @@ export async function runCli(argv: readonly string[], customIo?: Partial<CliIo>)
       return 0;
     }
     if (cmd === "trace") {
-      if (!sub || !/^[\w-]{1,128}$/.test(sub)) throw new Error("Usage: andromedus trace <id>");
+      let id = sub;
+      if (flags["last-failure"]) {
+        if (sub) throw Error("Choose an ID or --last-failure.");
+        const failed = await requireServerClient(flags, io).fn.logs({ status:"error", limit:100 });
+        const traceId = failed.filter(isLogEntryError).sort((a,b)=>b.ts-a.ts).find(e=>e.traceId)?.traceId;
+        id = typeof traceId === "string" ? traceId : undefined;
+        if (!id) throw Error("No recent failure with a trace ID.");
+      }
+      if (!id || !/^[\w-]{1,128}$/.test(id)) throw new Error("Usage: andromedus trace <id>");
       const linked = flags.linked === true;
-      const sample = await requireServerClient(flags, io).fn.logs({ traceId: sub, linked });
-      const logs = linked ? sample : sample.filter(entry => entry.traceId === sub);
+      const sample = await requireServerClient(flags, io).fn.logs({ traceId: id, linked });
+      const logs = linked ? sample : sample.filter(entry => entry.traceId === id);
       io.stdout(JSON.stringify({ok:true, logs}, null, 2));
       return 0;
     }

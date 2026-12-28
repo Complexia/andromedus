@@ -1,6 +1,6 @@
 {
   "name": "andromedus",
-  "version": "0.11.0",
+  "version": "0.12.0",
   "description": "Reactive TypeScript backend with SQLite, React subscriptions, local full-stack starters, CLI and MCP tools for coding agents. No account needed locally.",
   "mcpName": "io.github.Complexia/andromedus",
   "homepage": "https://andromedus.dev",
@@ -60,6 +60,16 @@
       "types": "./dist/dev-server.d.ts",
       "import": "./dist/dev-server.js",
       "default": "./dist/dev-server.js"
+    },
+    "./access": {
+      "types": "./dist/access.d.ts",
+      "import": "./dist/access.js",
+      "default": "./dist/access.js"
+    },
+    "./test": {
+      "types": "./dist/test.d.ts",
+      "import": "./dist/test.js",
+      "default": "./dist/test.js"
     },
     "./schema": {
       "types": "./dist/schema.d.ts",

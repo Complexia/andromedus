@@ -122,15 +122,22 @@ const help: CSSProperties = { margin: 0, fontSize: 14, overflowWrap: "anywhere" 
 const socials = Object.keys(socialNames) as SocialProvider[];
 
 /** A provider-aware sign-in form. You can also compose your own UI with useUser(). */
-export function SignIn({ className, title = "Sign in" }: { className?: string; title?: string }) {
+export function SignIn({ className, title = "Sign in", allowGuest = true }: {
+  className?: string; title?: string; allowGuest?: boolean;
+}) {
   const auth = useUser();
   if (auth.isLoading) return <span role="status">Checking session…</span>;
+  if (!allowGuest && auth.methods && !auth.hasAccountSignIn && !auth.error && (!auth.user || auth.user.isAnonymous)) {
+    return <p role="status">This app requires an account. Its owner must enable account sign-in before you can continue.</p>;
+  }
   if (auth.user && (!auth.user.isAnonymous || !auth.hasAccountSignIn)) return null;
   // Never retain an email, code or pending step across account changes.
-  return <SignInForm key={auth.user?.id ?? "signed-out"} {...{ className, title, auth }} />;
+  return <SignInForm key={auth.user?.id ?? "signed-out"} {...{ className, title, auth, allowGuest }} />;
 }
 
-function SignInForm({ className, title, auth }: { className?: string; title: string; auth: ReturnType<typeof useUser> }) {
+function SignInForm({ className, title, auth, allowGuest }: {
+  className?: string; title: string; auth: ReturnType<typeof useUser>; allowGuest: boolean;
+}) {
   const { methods, user, branding } = auth;
   const [email, setEmail] = useState("");
   const [sent, setSent] = useState<MailPurpose | null>(null);
@@ -255,7 +262,7 @@ function SignInForm({ className, title, auth }: { className?: string; title: str
                 )}
               </form>
             )}
-            {mode === "login" && methods.guest && !user && (
+            {mode === "login" && allowGuest && methods.guest && !user && (
               <button type="button" style={secondary} disabled={!!busy} onClick={() => void run("guest", auth.signInAsGuest)}>Continue as guest</button>
             )}
             {!auth.hasAccountSignIn && !methods.guest && <span>Sign-in is unavailable on this origin.</span>}

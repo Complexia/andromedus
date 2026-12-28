@@ -19,8 +19,17 @@ and reload. Ctrl+C stops Vite and the backend. To restart, run
 For [coding agents](https://andromedus.dev/docs/agents), append `--json` and
 keep the process running. Wait for `ready: true`, then use the returned
 `frontend` and `backend` URLs. Read the generated AGENTS.md. The project
-includes app.jsx, typed functions, a schema and a shared board.
-Use synthetic data. Only run `bun run preview` to publish a public demo.
+includes app.jsx, typed functions and a schema. Check the CLI version. In 0.11 the
+board is shared. From 0.12, tasks are private per user by default. Simulated
+users need no sign-in. Anyone who can reach the local server can switch users,
+so keep it on loopback and use synthetic data.
+
+With 0.12+, try `bunx andromedus templates` for ten starters. Inside a generated
+project, run `bunx andromedus verify` for application tests and a frontend build.
+For existing projects, `bunx andromedus init --detect` reports the framework,
+database and auth setup. Inspect proposed files with `bunx andromedus add realtime --dry-run`.
+See the [agent workflow](https://github.com/Complexia/andromedus/blob/main/docs/agent-workflow.md)
+and [access guide](https://github.com/Complexia/andromedus/blob/main/docs/access.md).
 
 Install the optional [skill](https://github.com/Complexia/andromedus/blob/main/skills/andromedus/SKILL.md)
 for your chosen client or enable the [MCP tools](https://github.com/Complexia/andromedus/blob/main/sdk/MCP.md) with
@@ -70,7 +79,7 @@ For server rendering, unrestricted HTTP response formats or public video, follow
 [Durango Cloud Worker quickstart](./sdk/README.md#deploy-a-worker-with-public-media).
 
 ```sh
-bunx andromedus create taskboard
+bunx andromedus create taskboard --auth guest
 cd taskboard
 bun install
 bun run preview
@@ -80,7 +89,7 @@ Open the returned public link in two tabs and add a task. Both tabs update. The 
 hosted functions and data survive closing your laptop. Anonymous previews last 72 hours.
 Anyone with the link can edit this demo. Keep credentials and claim URLs private.
 
-The starter gives each browser a guest identity. Run `bunx andromedus create taskboard --auth managed`
+This public starter gives each browser a guest identity. Run `bunx andromedus create taskboard --auth managed`
 to offer email codes after claiming and publishing, or `--auth none` for a public board without
 guest tracking. In **Authentication**, choose the available social providers, email codes,
 passwords, magic links, passkeys and two-step verification. Managed Google sign-in needs no

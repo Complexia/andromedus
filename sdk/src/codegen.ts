@@ -2,6 +2,7 @@
 
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { isAbsolute, join, posix, resolve } from "node:path";
+import type { AccessMode } from "./access.js";
 
 export const DEFAULT_FUNCTIONS_DIR = "andromedus";
 
@@ -95,6 +96,8 @@ export interface CodegenResult {
 }
 
 export interface ScaffoldBackendProjectOptions {
+  /** Select a protected task partition. Explicit backend-only scaffolds default to the shared demo. */
+  access?: AccessMode;
   /** Relative or absolute functions directory (default `"andromedus"`). */
   dir?: string;
   /** Overwrite existing starter files if present (default `false`). */
@@ -448,28 +451,31 @@ export function runCodegen(functionsDir: string, opts?: CodegenOptions): Codegen
   };
 }
 
-const STARTER_SCHEMA_TS = `import { defineSchema, defineTable } from "andromedus/schema";
+function starterFiles(access: AccessMode): Array<[string, string]> {
+  const secure = access !== "public";
+  const check = `requireAccess(ctx, ${JSON.stringify(access)})`;
+  const schema = `import { defineSchema, defineTable } from "andromedus/schema";
 import { v } from "andromedus/values";
 
 export default defineSchema({
   tasks: defineTable({
     title: v.string(),
     done: v.boolean(),
-    createdBy: v.optional(v.string()),
+    createdBy: ${secure ? "v.string(),\n    scopeId: v.string()," : "v.optional(v.string()),"}
     roomId: v.string(),
-  }).index("by_room", ["roomId"]),
+  }).index("by_room", [${secure ? '"scopeId", ' : ""}"roomId"]),
 });
 `;
 
-const STARTER_TASKS_TS = `import { v } from "andromedus/values";
+  const tasks = `${secure ? 'import { requireAccess, requireRow } from "andromedus/access";\n' : ""}import { v } from "andromedus/values";
 import { mutation, query } from "./_generated/server";
 
 export const list = query({
   args: { roomId: v.string() },
   handler: async (ctx, { roomId }) => {
-    return ctx.db
+    ${secure ? "const { scopeId } = " + check + ";\n    " : ""}return ctx.db
       .query("tasks")
-      .withIndex("by_room", (q) => q.eq("roomId", roomId))
+      .withIndex("by_room", (q) => q.${secure ? 'eq("scopeId", scopeId).' : ""}eq("roomId", roomId))
       .order("desc", "_creationTime")
       .collect();
   },
@@ -478,12 +484,12 @@ export const list = query({
 export const create = mutation({
   args: { title: v.string(), roomId: v.string() },
   handler: async (ctx, { title, roomId }) => {
-    const user = ctx.auth.getUser();
+    ${secure ? "const { scopeId, userId } = " + check + ";" : "const user = ctx.auth.getUser();"}
     const id = await ctx.db.insert("tasks", {
       title,
       done: false,
       roomId,
-      ...(user ? { createdBy: user.id } : {}),
+      ${secure ? "scopeId,\n      createdBy: userId," : "...(user ? { createdBy: user.id } : {}),"}
     });
     return id;
   },
@@ -492,8 +498,10 @@ export const create = mutation({
 export const toggle = mutation({
   args: { id: v.id("tasks") },
   handler: async (ctx, { id }) => {
-    const task = await ctx.db.get("tasks", id);
-    if (!task) return null;
+    ${secure ? `const { scopeId } = ${check};
+    const task = requireRow(scopeId, await ctx.db.get("tasks", id));` :
+    `const task = await ctx.db.get("tasks", id);
+    if (!task) return null;`}
     const nextDone = !task.done;
     await ctx.db.patch("tasks", id, { done: nextDone });
     return { _id: id, done: nextDone };
@@ -503,10 +511,14 @@ export const toggle = mutation({
 export const remove = mutation({
   args: { id: v.id("tasks") },
   handler: async (ctx, { id }) => {
-    return ctx.db.delete("tasks", id);
+    ${secure ? `const { scopeId } = ${check};
+    requireRow(scopeId, await ctx.db.get("tasks", id));
+    ` : ""}return ctx.db.delete("tasks", id);
   },
 });
 `;
+  return [["schema.ts", schema], ["tasks.ts", tasks]];
+}
 
 /**
  * Scaffold a starter Andromedus backend project (`schema.ts`, `tasks.ts`, and `_generated/*`).
@@ -524,12 +536,7 @@ export function scaffoldBackendProject(
   const createdFiles: string[] = [];
   const skippedFiles: string[] = [];
 
-  const starterFiles: Array<[string, string]> = [
-    ["schema.ts", STARTER_SCHEMA_TS],
-    ["tasks.ts", STARTER_TASKS_TS],
-  ];
-
-  for (const [relPath, content] of starterFiles) {
+  for (const [relPath, content] of starterFiles(opts?.access ?? "public")) {
     const absPath = join(functionsDir, relPath);
     if (existsSync(absPath) && !force) {
       skippedFiles.push(relPath);

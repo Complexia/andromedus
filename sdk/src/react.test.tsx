@@ -1836,6 +1836,25 @@ test("managed sign-in is idle during SSR and restores the browser account only o
   expect(MockReactWebSocket.instances).toHaveLength(0);
 });
 
+test("protected sign-in hides guest access and explains guest-only previews", async () => {
+  const container = setupDom();
+  activeRoot = createRoot(container);
+  for (const email of [true, false]) {
+    const methods = { guest: true, email, google: false };
+    const fetch: ClientFetchLike = async () => Response.json({ methods, session: null });
+    await act(async () => {
+      activeRoot!.render(
+        <AndromedusProvider key={String(email)} url="https://edge.example" project="board"
+          publishableKey="public" auth="lazy" fetch={fetch}>
+          <SignIn allowGuest={false} />
+        </AndromedusProvider>,
+      );
+    });
+    expect(container.textContent).not.toContain("Continue as guest");
+    expect(container.textContent).toContain(email ? "Email me a code" : "This app requires an account");
+  }
+});
+
 test("managed auth rejects a second identity source", () => {
   expect(() => renderToStaticMarkup(
     <AndromedusProvider url="https://edge.example" project="board" publishableKey="public"

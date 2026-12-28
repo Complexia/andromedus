@@ -625,6 +625,8 @@ async function buildDefaultModuleAliases(
     const sdkExt = thisFile.endsWith(".ts") ? ".ts" : ".js";
 
     const schemaPath = join(sdkDir, `schema${sdkExt}`);
+    const accessPath = join(sdkDir, `access${sdkExt}`);
+    if (existsSync(accessPath)) aliases["andromedus/access"] = pathToFileURL(accessPath).href;
     const valuesPath = join(sdkDir, `values${sdkExt}`);
     const functionsPath = join(sdkDir, `functions${sdkExt}`);
     const serverPath = join(sdkDir, `server${sdkExt}`);

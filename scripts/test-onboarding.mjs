@@ -92,56 +92,99 @@ async function verify({ ready, frontend, backend, database, accountRequired }) {
 }
 try {
   install(root, { private: true, dependencies: {} });
-  const args = ["create", "taskboard"];
-  if (published) args.push("--start");
-  else {
-    run(root, process.execPath, cli, ...args);
-    install(app, JSON.parse(readFileSync(join(app, "package.json"), "utf8")));
-    args.splice(0, 2, "start");
-  }
-  await session(
-    published ? root : app,
-    [...args, "--json", ...process.argv.slice(4)],
-    async (read) => {
-      const status = await read();
-      assert(status.ok);
-      await verify(status);
-      assert.match(readFileSync(join(app, "AGENTS.md"), "utf8"), /bun run dev/);
-      fn("create", "mutation", { title: "Onboarding" });
-      assert.match(fn("list", "query", {}), /Onboarding/);
-    },
-  );
-  let last;
-  await session(app, ["mcp", "--allow-local"], async (read, send) => {
-    send({
-      method: "initialize",
-      id: 1,
-      params: { protocolVersion: "2025-11-25" },
-    });
-    assert((await read()).result.capabilities.tools);
-    send({ method: "notifications/initialized" });
-    let id = 1;
-    async function tool(name) {
-      send({ id: ++id, method: "tools/call", params: { name, arguments: {} } });
-      const response = await read();
-      assert.equal(response.id, id);
-      assert(!response.result.isError, name);
-      return JSON.parse(response.result.content[0].text);
+  if (!published && process.argv[4] === "--templates") {
+    const { templates } = JSON.parse(
+      run(root, process.execPath, cli, "templates", "--json"),
+    );
+    assert.equal(new Set(templates.map((template) => template.id)).size, 10);
+    for (const { id, access } of [
+      ...templates,
+      { id: "default", access: "private" },
+    ]) {
+      const cwd = join(root, id);
+      run(
+        root,
+        process.execPath,
+        cli,
+        "create",
+        id,
+        ...(id === "default" ? [] : ["--template", id]),
+      );
+      install(cwd, JSON.parse(readFileSync(join(cwd, "package.json"), "utf8")));
+      const report = JSON.parse(
+        run(cwd, process.execPath, cli, "production-check", "--json"),
+      );
+      assert.equal(report.project.access, access);
+      assert(
+        report.ok && report.functionBundleBytes > 0 && report.build.assets > 0,
+      );
+      assert.equal(report.testFiles.length, id === "default" ? 1 : 2);
+      console.log("Verified", id);
     }
-    await verify(await tool("start_local"));
-    assert.match(fn("list", "query", {}), /Onboarding/);
-    assert((await tool("inspect_local")).ready);
-    assert(!(await tool("stop_local")).running);
-    assert(!(await tool("inspect_local")).running);
-    last = await tool("start_local");
-    await verify(last);
-  });
-  for (const url of [last.frontend, last.backend]) {
-    await assert.rejects(fetch(url, { signal: AbortSignal.timeout(2000) }));
+  } else {
+    const args = ["create", "taskboard"];
+    const version = run(root, process.execPath, cli, "--version")
+      .trim()
+      .split(".")
+      .map(Number);
+    if (version[0] > 0 || version[1] >= 12) args.push("--access", "public");
+    if (published) args.push("--start");
+    else {
+      run(root, process.execPath, cli, ...args);
+      install(app, JSON.parse(readFileSync(join(app, "package.json"), "utf8")));
+      args.splice(0, args.length, "start");
+    }
+    await session(
+      published ? root : app,
+      [...args, "--json", ...process.argv.slice(4)],
+      async (read) => {
+        const status = await read();
+        assert(status.ok);
+        await verify(status);
+        assert.match(
+          readFileSync(join(app, "AGENTS.md"), "utf8"),
+          /bun run dev/,
+        );
+        fn("create", "mutation", { title: "Onboarding" });
+        assert.match(fn("list", "query", {}), /Onboarding/);
+      },
+    );
+    let last;
+    await session(app, ["mcp", "--allow-local"], async (read, send) => {
+      send({
+        method: "initialize",
+        id: 1,
+        params: { protocolVersion: "2025-11-25" },
+      });
+      assert((await read()).result.capabilities.tools);
+      send({ method: "notifications/initialized" });
+      let id = 1;
+      async function tool(name) {
+        send({
+          id: ++id,
+          method: "tools/call",
+          params: { name, arguments: {} },
+        });
+        const response = await read();
+        assert.equal(response.id, id);
+        assert(!response.result.isError, name);
+        return JSON.parse(response.result.content[0].text);
+      }
+      await verify(await tool("start_local"));
+      assert.match(fn("list", "query", {}), /Onboarding/);
+      assert((await tool("inspect_local")).ready);
+      assert(!(await tool("stop_local")).running);
+      assert(!(await tool("inspect_local")).running);
+      last = await tool("start_local");
+      await verify(last);
+    });
+    for (const url of [last.frontend, last.backend]) {
+      await assert.rejects(fetch(url, { signal: AbortSignal.timeout(2000) }));
+    }
+    console.log(
+      "Passed local startup, writes, persistence, MCP lifecycle and disconnect cleanup.",
+    );
   }
-  console.log(
-    "Passed local startup, writes, persistence, MCP lifecycle and disconnect cleanup.",
-  );
 } finally {
   rmSync(root, { recursive: true, force: true });
 }

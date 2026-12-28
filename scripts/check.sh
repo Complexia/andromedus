@@ -9,7 +9,8 @@ node runtime/scripts/smoke-functions.mjs
 consumer=$(mktemp -d)
 trap 'rm -rf -- "$consumer"' EXIT
 (cd sdk && bun pm pack --ignore-scripts --filename "$consumer/andromedus.tgz" --quiet)
-node scripts/test-onboarding.mjs --packed "$consumer/andromedus.tgz"
+node scripts/test-onboarding.mjs --packed "$consumer/andromedus.tgz" --templates
+node sdk/examples/agent-benchmark.mjs --packed "$consumer/andromedus.tgz" --trials 2
 cd "$consumer"
 echo '{"private":true,"dependencies":{"andromedus":"file:./andromedus.tgz","pg":"8.23.1"}}' >package.json
 bun install --ignore-scripts

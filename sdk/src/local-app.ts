@@ -1,8 +1,10 @@
 import { spawn } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
+import type { IncomingMessage, ServerResponse } from "node:http";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import type { LocalDevServer } from "./dev-server.js";
+import { fixtureToken } from "./local-identity.js";
 
 export async function installStarter(cwd: string, signal?: AbortSignal) {
   // Only bootstrap the scaffold. Never run package lifecycle scripts.
@@ -39,7 +41,42 @@ type ViteServer = {
   listen(): Promise<unknown>;
   close(): Promise<void>;
   httpServer: { address(): { port: number } | null };
+  middlewares: {
+    use(handler: (req: IncomingMessage, res: ServerResponse, next: () => void) => void): void;
+  };
 };
+
+// This plugin only runs in the loopback Vite development server. No signing
+// material enters browser code, a built frontend, or a deployed backend.
+function localIdentityPlugins(cwd: string, backend: LocalDevServer) {
+  const config = join(cwd, "andromedus.json");
+  if (!existsSync(config) || new URL(backend.url).hostname !== "127.0.0.1") return [];
+  const { access } = JSON.parse(readFileSync(config, "utf8"));
+  if (!["private", "organization", "admin"].includes(access)) return [];
+  const prefix = "/__andromedus/identity/";
+  return [{
+    name: "simulated-user-sessions",
+    configureServer(server: ViteServer) {
+      server.middlewares.use((req, res, next) => {
+        if (!req.url?.startsWith(prefix)) return next();
+        const port = server.httpServer.address()?.port;
+        const host = "127.0.0.1:" + port;
+        res.setHeader("Cache-Control", "no-store");
+        if (!port || req.method !== "POST" || req.headers.host !== host ||
+            req.headers.origin !== "http://" + host || req.headers["x-andromedus-fixture"] !== "1") {
+          res.writeHead(403).end();
+          return;
+        }
+        void fixtureToken(backend.credentials.signingSecret, req.url.slice(prefix.length)).then(
+          token => res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({
+            token, url: backend.url, project: backend.project, publishableKey: backend.credentials.publishableKey,
+          })),
+          () => res.writeHead(400).end(),
+        );
+      });
+    },
+  }];
+}
 
 export function checkStarter(cwd: string) {
   if (
@@ -63,6 +100,7 @@ export async function serveFrontend(
   const vite = await import(pathToFileURL(join(root, pkg.main)).href);
   const server: ViteServer = await vite.createServer({
     root: cwd,
+    plugins: localIdentityPlugins(cwd, backend),
     logLevel: "silent",
     clearScreen: false,
     define: {
