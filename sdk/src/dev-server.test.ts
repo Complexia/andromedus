@@ -1035,6 +1035,8 @@ export const create = mutation({
   handler: async (ctx, { title, roomId }) => ctx.db.insert("tasks", { title, done: false, roomId }),
 });
 `;
+        // Allow the OS watcher to attach before the single edit on busy runners.
+        await new Promise((resolve) => setTimeout(resolve, 120));
         writeFileSync(join(fnDir, "tasks.ts"), updatedTasks);
 
         // Allow for batched filesystem events and wait for the edit, not a startup reload.

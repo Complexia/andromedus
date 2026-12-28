@@ -133,7 +133,7 @@ export const banner = query({
         storageBackend: "sqlite",
         tickIntervalMs: 0,
         watchFunctions: true,
-        onFunctionsReload: (info) => reloads.push(info.manifest.version),
+        onFunctionsReload: (info) => reloads.push(...info.changedFiles),
       });
 
       const client = createAndromedusClient({
@@ -259,6 +259,8 @@ export const banner = query({
         expect(titles).toContain("Validated Task");
 
         // 6. Hot-reload `validated.ts` on disk -> triggers __fn:reload WS event and live-updates UI banner!
+        // Allow the OS watcher to attach before editing, as in dev-functions.test.ts.
+        await new Promise((resolve) => setTimeout(resolve, 120));
         writeFileSync(
           join(scaffold.functionsDir, "validated.ts"),
           `import { query } from "./_generated/server";
@@ -271,7 +273,10 @@ export const banner = query({
           "utf8",
         );
 
-        await waitFor(() => reloads.length >= 1 && reloadEvents.length >= 1, 5_000);
+        // Wait for the edit itself, even if startup also emitted a reload.
+        await waitFor(() => reloads.includes("validated.ts") && reloadEvents.some(event =>
+          (event.payload as { changedFiles: string[] }).changedFiles.includes("validated.ts")
+        ), 15_000);
         expect(reloadEvents[0]!.topic).toBe("__fn:reload");
         expect(reloadEvents[0]!.event).toBe("functions.reloaded");
 
@@ -293,5 +298,5 @@ export const banner = query({
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
-  });
+  }, 25_000);
 });
