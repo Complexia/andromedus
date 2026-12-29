@@ -1081,6 +1081,7 @@ function printHelp(stdout: (line: string) => void): void {
       "Zero-account quickstart:",
       "  init --detect [--json]                               Inspect this package without writing files",
       "  add auth|database|realtime|storage [--dry-run]         Generate one integration in an existing project",
+      "  inspect storage [--json]                              Plan a save migration from source without running the project",
       "  inspect | explain <module:function> [--json]           Inspect the local backend in a trusted project",
       "  doctor --local [--fix]                               Diagnose local modules and optionally regenerate types",
       "  test | verify | production-check [--json]              Run tests or local release checks in a trusted project",
@@ -3672,12 +3673,9 @@ export async function runCli(argv: readonly string[], customIo?: Partial<CliIo>)
     fetch: customIo?.fetch,
     signal: customIo?.signal,
   };
-  const io: CliIo = {
-    ...baseIo,
-    env: resolveEffectiveEnv(baseIo),
-  };
-
   const { positionals, flags } = parseArgs(argv);
+  const storage = positionals[0] === "inspect" && positionals[1] === "storage";
+  const io: CliIo = storage ? baseIo : { ...baseIo, env: resolveEffectiveEnv(baseIo) };
   const asJson = flags.json === true;
 
   if (flags.version === true) {
@@ -3704,6 +3702,14 @@ export async function runCli(argv: readonly string[], customIo?: Partial<CliIo>)
     if (flags.deep && (cmd !== "verify" || !(flags.production || flags.private)))
       throw Error("Use verify --production or --private with --deep.");
     if (flags["allow-diagnostics"] && cmd !== "mcp") throw Error("Use mcp --allow-diagnostics.");
+    if (storage) {
+      only();
+      if (positionals.length !== 2) throw Error("Usage: andromedus inspect storage [--json]");
+      const { inspectStorage, describeStorage } = await import("./inspect-storage.js");
+      const report = inspectStorage(io.cwd);
+      io.stdout(asJson ? JSON.stringify(report) : describeStorage(report));
+      return 0;
+    }
     if (cmd === "diagnostics") {
       only("production", "private");
       if (sub || !!flags.production === !!flags.private) throw Error("Choose diagnostics --production or --private.");

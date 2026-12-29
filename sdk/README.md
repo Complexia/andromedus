@@ -4,6 +4,20 @@ Universal, zero-lock-in realtime edge backend SDK and CLI for **Andromedus** ([a
 
 Works across **browsers, Next.js, TanStack Start, Expo / React Native, Node.js, Bun, Deno, and Edge runtimes** with no external dependencies in the core client. The deployment CLI uses esbuild.
 
+## Add persistence to an existing game
+
+Run `andromedus inspect storage --json` from a source checkout with this
+CLI build. Check help first on older installations. This command does not
+load project code. It scans up to 32 MiB of source (1 MiB per file), skips
+symlinks, hidden paths and common build outputs, and reports possible
+storage keys, source locations and merge logic. It cannot measure browser
+records. Treat filenames and keys as private. Confirm dynamic keys manually.
+
+See [game recipes](https://andromedus.dev/games),
+[HTTP and WebSocket contracts](https://github.com/Complexia/andromedus/blob/main/docs/protocol.md)
+and the [checkpoint example](https://github.com/Complexia/andromedus/tree/main/sdk/examples/checkpoints).
+The client examples work without a game SDK.
+
 ## Start a local app without an account
 
 With Bun and Node 22.13+ installed, run this in a trusted parent directory.

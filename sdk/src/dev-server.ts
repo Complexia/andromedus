@@ -10,7 +10,7 @@ import type { Duplex } from "node:stream";
 import { pathToFileURL } from "node:url";
 import { resolveFunctionsDir, runCodegen } from "./codegen.js";
 import { createDevDocs, type DocAdmission } from "./dev-docs.js";
-import { DOC_CLOSE, DOC_USER_SPACE, parseDocId } from "./doc-engine.js";
+import { DOC_CLOSE, DOC_MAX_MESSAGE_BYTES, DOC_USER_SPACE, parseDocId } from "./doc-engine.js";
 import {
   createBackendRuntime,
   normalizeFunctionError,
@@ -3723,7 +3723,7 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
     url: URL,
     getHdr: (name: string) => string | null,
     getAllHeaders: () => Headers,
-    readText: () => Promise<string>,
+    readText: (limit?: number) => Promise<string>,
     readBytes: () => Promise<Uint8Array>,
     res: HttpResponseSink,
   ): Promise<void> => {
@@ -4353,8 +4353,10 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
         return;
       }
 
-      const maxBodyBytes = Math.max(limits.maxPayloadBytes * 2, 1024 * 1024);
-      const body = parseJsonBodyText(await readText(), maxBodyBytes);
+      // A valid 1 MiB document also needs space for the change envelope.
+      const maxBodyBytes = route.subpath === "/docs/change"
+        ? DOC_MAX_MESSAGE_BYTES : Math.max(limits.maxPayloadBytes * 2, 1024 * 1024);
+      const body = parseJsonBodyText(await readText(maxBodyBytes), maxBodyBytes);
 
       // Phase 2 secret-key POST routes: manifest, schema/apply, db/query, db/mutate
       if (route.subpath === "/manifest") {
@@ -5994,7 +5996,7 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
         url,
         (name) => getHeader(req, name),
         buildNodeHeaders,
-        () => readNodeRequestText(req, maxBodyBytes),
+        (limit = maxBodyBytes) => readNodeRequestText(req, limit),
         () => readNodeRequestBytes(req, maxBinaryBodyBytes),
         sink,
       ).catch((err) => {

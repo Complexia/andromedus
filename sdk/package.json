@@ -21,6 +21,7 @@
   "files": [
     "dist",
     "examples/local-tasks.mjs",
+    "examples/checkpoints",
     "examples/scoped-postgres.mjs",
     "examples/external-directory.mjs",
     "MCP.md",
