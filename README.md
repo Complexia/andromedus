@@ -9,7 +9,7 @@ Andromedus is an MIT-licensed reactive TypeScript backend. Write typed queries a
 With Bun and Node 22.13+ installed, run this in a trusted parent directory.
 
 ```sh
-bunx andromedus@latest create taskboard --start
+bunx andromedus@0.14.0 create taskboard --start
 ```
 
 Open the printed URL twice. Add a task in one tab, check it off in the other
@@ -19,12 +19,12 @@ and reload. Ctrl+C stops Vite and the backend. To restart, run
 For [coding agents](https://andromedus.dev/docs/agents), append `--json` and
 keep the process running. Wait for `ready: true`, then use the returned
 `frontend` and `backend` URLs. Read the generated AGENTS.md. The project
-includes app.jsx, typed functions and a schema. Check the CLI version. In 0.11 the
-board is shared. From 0.12, tasks are private per user by default. Simulated
+includes app.jsx, typed functions and a schema. The starter makes tasks private per user.
+Older apps keep their existing access rules after an SDK upgrade. Simulated
 users need no sign-in. Anyone who can reach the local server can switch users,
 so keep it on loopback and use synthetic data.
 
-With 0.12+, try `bunx andromedus templates` for ten starters. Inside a generated
+Try `bunx andromedus templates` for ten starters. Inside a generated
 project, run `bunx andromedus verify` for application tests and a frontend build.
 For existing projects, `bunx andromedus init --detect` reports the framework,
 database and auth setup. Inspect proposed files with `bunx andromedus add realtime --dry-run`.
@@ -33,7 +33,7 @@ and [access guide](https://github.com/Complexia/andromedus/blob/main/docs/access
 
 Install the optional [skill](https://github.com/Complexia/andromedus/blob/main/skills/andromedus/SKILL.md)
 for your chosen client or enable the [MCP tools](https://github.com/Complexia/andromedus/blob/main/sdk/MCP.md) with
-`bunx andromedus@0.11.0 mcp --allow-local` in a trusted folder.
+`bunx andromedus@0.14.0 mcp --allow-local` in a trusted folder.
 
 ```sh
 bunx skills add Complexia/andromedus --skill andromedus -a codex claude-code cursor
@@ -43,6 +43,16 @@ To verify a registry release from a clone of this repository, run
 `node scripts/test-onboarding.mjs --published latest`. The test creates
 a temporary app, checks writes and restarts through MCP, then cleans up.
 CI exercises the same flow with the packed SDK before publication.
+
+## Launch a private app
+
+Use `bunx andromedus launch --plan --json` to review the private starter.
+Only publish with owner approval. The [launch guide](docs/launch.md)
+covers managed sign-in and deployment grants. See [production operations](https://andromedus.dev/docs/operations)
+for testing an isolated replica, diagnosing an error and recovering data.
+
+For a deployed example, see [how Metaloot saves game progress](https://andromedus.dev/guides/metaloot).
+It uses private checkpoints alongside revisioned saves.
 
 ## Run just the backend
 

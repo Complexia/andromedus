@@ -4488,3 +4488,25 @@ describe("Phase 1 primitives: unmetered static tenants, inline JWKS, scoped topi
     expect(tooMany.status).toBe(400);
   });
 });
+
+test("recovery routes require a current server key even for open projects", async () => {
+  const { config, pubKey, serverKey } = await makeProjectConfig({
+    allowedOrigins: ["*"],
+    authConfig: { mode:"open", jwksUrl:null, issuer:null, audience:null, allowAnonymous:true },
+  });
+  const deploy = "and_dp_" + "f".repeat(64);
+  config.deployKeys = [{id:"deployment",role:"deploy",keyHash:await sha256Hex(deploy),expiresAt:new Date(Date.now()+3600000).toISOString()}];
+  const env: LiveEnv = {
+    LIVE_HUB: createMockLiveHubNamespace().namespace,
+    LIVE_DOMAIN: "api.andromedus.dev",
+    DURANGO_LIVE_STATIC_PROJECTS_JSON: JSON.stringify([config]),
+  };
+  const call = (key:string) => handleWorkerFetch(new Request("https://api.andromedus.dev/v1/projects/acme/recovery", {
+    method:"POST",
+    headers:{ authorization:"Bearer " + key, "content-type":"application/json" },
+    body:JSON.stringify({action:"status"}),
+  }), env);
+  expect((await call(pubKey)).status).toBe(401);
+  expect((await call(deploy)).status).toBe(401);
+  expect(await (await call(serverKey)).json()).toMatchObject({project:"acme",schedule:null,history:[]});
+});

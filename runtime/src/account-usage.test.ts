@@ -1090,3 +1090,14 @@ test("release-only reports cannot draw prepaid funds after included credits run 
   run({ kind: "report", permit, units: { releases: 1000 } });
   expect(summary()).toMatchObject({ usedCents: 500, spentCents: 0, balanceCents: 500 });
 });
+
+test("single-project usage returns the exact project and its billing window", () => {
+  const { run } = ledger();
+  for (const source of ["demo:global", "demo-b:global"]) run({ kind: "report", units: { requests: 100 } }, source);
+  const result = run({ kind: "projects", project: "demo" }, "control", start + day);
+  expect(result).toMatchObject({ periodStart: start, asOf: start + day, periodEnd: start + 30 * day });
+  if (!("items" in result)) throw Error("missing items");
+  expect(result.items).toHaveLength(1);
+  expect(result.items[0]).toMatchObject({ id: "demo" });
+  expect(run({ kind: "projects", project: "absent" }, "control", start + day)).toMatchObject({ items: [] });
+});

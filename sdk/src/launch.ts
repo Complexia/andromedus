@@ -181,7 +181,9 @@ export async function runLaunch(
       if (!flags.private && !flags.production && !isBound(io, mode)) return show(await identity(io, vault));
     } else if (cmd === "costs" || cmd === "releases") only(...names);
     else if (["inspect", "doctor", "verify"].includes(cmd)) {
-      only(...names);
+      only(...names, ...(cmd === "verify" ? ["deep", "device"] : []));
+      check((flags.deep === undefined || flags.deep === true) && (flags.device === undefined || (flags.device === true && flags.deep === true)),
+        "INVALID_ARGUMENT", "Use verify --production|--private --deep [--device].");
       check(flags.private || flags.production, "INVALID_TARGET", "Choose --production or --private.");
     } else if (cmd === "rollback") {
       only(...names, "confirm");
@@ -315,6 +317,16 @@ export async function runLaunch(
     }
     try {
       const report = await verifyRemote(io, session, !["inspect", "releases"].includes(cmd), expected, active);
+      if (cmd === "verify" && flags.deep) {
+        const config = plan(io.cwd, "preview");
+        check(config.providers.includes("email"), "AUTH_CONFIG", "Managed email sign-in required.");
+        const { deepVerify } = await import("./launch-deep.js");
+        const deep = await deepVerify(io, session, report, device, async (preview) => {
+          await invoke(io, actions.preflight, { json: true, public: false }, "preflight");
+          return invoke(io, actions.deploy, target(preview), "deploy");
+        });
+        return show({ ...report, ok: report.ok && deep.ok, deep });
+      }
       return show({
         ...report,
         completion,

@@ -1,3 +1,4 @@
+import { diagnosticsReport } from "./diagnostics.js";
 import { ID, ORIGIN, SLUG, CONTROL } from "./launch-auth.js";
 
 type Result = Record<string, unknown>;
@@ -20,6 +21,7 @@ function tool(
 }
 
 export const productionTools = [
+  tool("diagnose_production", "Read the last 50 default-hub execution summaries and project cost forecast. No user data or raw messages.", ["diagnostics","--production"]),
   tool("plan_launch", "Inspect local access settings and whether owner approval is needed. No upload.", [
     "launch",
     "--plan",
@@ -70,11 +72,26 @@ export async function productionCall(
   const selected = productionTools.find((t) => t.name === name)!;
   const data = await run([...selected.argv, ...(args.release ? [args.release] : [])]);
   const out: Result = { ok: data.ok === true };
+  if (name === "diagnose_production" && !data.code) {
+    const report = diagnosticsReport(data);
+    return { ...report, ok: report.ok && data.ok === true };
+  }
   const select = (k: string, re: RegExp) => {
     const v = data[k];
     if (typeof v === "string" && re.test(v)) out[k] = v;
   };
   select("code", /^[A-Z_]{1,64}$/);
+  if (!out.ok) {
+    const advice = new Map([
+      ["PREFLIGHT_FAILED", "Run production-check locally, then inspect schema check and codegen --check."],
+      ["RELEASE_UNCONFIRMED", "Check list_releases and verify_deployment before retrying. Activation may have succeeded."],
+      ["VERIFICATION_FAILED", "Compare active releases. Inspect recent executions with diagnose_production."],
+      ["ACCESS_MISMATCH", "Compare approved providers and access to the manifest. Never weaken access to make a deploy pass."],
+      ["AUTH_REQUIRED", "Ask the owner to renew the project link."],
+      ["UNLINKED", "Link this checkout to the intended project with owner approval."],
+    ]);
+    out.next = advice.get(String(out.code)) ?? "Check the project link, active release and handoff before retrying.";
+  }
   select("status", /^(approved|pending)$/);
   select("project", SLUG);
   select("access", /^(public|private|organization|admin|custom)$/);

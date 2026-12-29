@@ -151,8 +151,8 @@ function isolatedBuild(argv: string[], cwd: string, signal: AbortSignal): Promis
   });
 }
 
-export function createMcpSession(allowBuild: boolean, invoke: (argv: string[], signal: AbortSignal) => Promise<Json>, local?: LocalSession, allowLocalCalls = false, allowProduction = false) {
-  const available = tools.filter(t => t.production ? allowProduction : t.local ? !!local && (!t.calls || allowLocalCalls) : !t.build || allowBuild);
+export function createMcpSession(allowBuild: boolean, invoke: (argv: string[], signal: AbortSignal) => Promise<Json>, local?: LocalSession, allowLocalCalls = false, allowProduction = false, allowDiagnostics = false) {
+  const available = tools.filter(t => t.production ? allowProduction || (allowDiagnostics && t.name === "diagnose_production") : t.local ? !!local && (!t.calls || allowLocalCalls) : !t.build || allowBuild);
   let initialized = false;
   let busy = false;
   const active = new Map<string | number, AbortController>();
@@ -238,11 +238,11 @@ export function createMcpSession(allowBuild: boolean, invoke: (argv: string[], s
   };
 }
 
-export async function runMcp(io: CliIo, cli: Run, allowBuild = false, allowLocal = false, allowLocalCalls = false, allowProduction = false): Promise<number> {
+export async function runMcp(io: CliIo, cli: Run, allowBuild = false, allowLocal = false, allowLocalCalls = false, allowProduction = false, allowDiagnostics = false): Promise<number> {
   if (allowLocalCalls && !allowLocal) throw new Error("--allow-local-calls requires --allow-local.");
   const local = allowLocal ? new LocalSession(io.cwd) : undefined;
   const dispatch = createMcpSession(allowBuild, async (argv, signal) => {
-    if (allowProduction && productionTools.some(t => t.argv.every((value, i) => argv[i] === value))) return isolatedBuild(argv, io.cwd, signal);
+    if ((allowProduction || (allowDiagnostics && argv[0] === "diagnostics")) && productionTools.some(t => t.argv.every((value, i) => argv[i] === value))) return isolatedBuild(argv, io.cwd, signal);
     if (argv[0] === "preview" && argv[1] === "--branch") return isolatedBuild(argv, io.cwd, signal);
     let text = "";
     const code = await cli([...argv, "--json"], {
@@ -254,7 +254,7 @@ export async function runMcp(io: CliIo, cli: Run, allowBuild = false, allowLocal
     });
     if (code !== 0) throw new Error();
     return JSON.parse(text);
-  }, local, allowLocalCalls, allowProduction);
+  }, local, allowLocalCalls, allowProduction, allowDiagnostics);
   const lines = createInterface({ input: process.stdin, crlfDelay: Infinity });
   const pending = new Set<Promise<void>>();
   const shutdown = () => lines.close();

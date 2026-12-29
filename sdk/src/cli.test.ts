@@ -118,7 +118,11 @@ describe("andromedus CLI", () => {
       const h = createTestIo(dir);
       expect(await runCli(["--help"], h.io)).toBe(0);
       const helpText = h.out.join("\n");
-      expect(helpText).toContain("andromedus v0.13.0");
+      const { version } = JSON.parse(readFileSync(join(import.meta.dirname, "../package.json"), "utf8"));
+      const server = JSON.parse(readFileSync(join(import.meta.dirname, "../../server.json"), "utf8"));
+      expect(server.version).toBe(version);
+      expect(server.packages[0]).toMatchObject({ registryType: "npm", identifier: "andromedus", version });
+      expect(helpText).toContain("andromedus v" + version);
       expect(helpText).toContain("dev --cloud");
       expect(helpText).toContain("claim [token]");
       expect(helpText).toContain("codegen [--dir <dir>] [--check]");
@@ -134,7 +138,7 @@ describe("andromedus CLI", () => {
 
       const v = createTestIo(dir);
       expect(await runCli(["-v"], v.io)).toBe(0);
-      expect(v.out).toEqual(["0.13.0"]);
+      expect(v.out).toEqual([version]);
 
       const c = createTestIo(dir);
       expect(await runCli(["console"], c.io)).toBe(0);

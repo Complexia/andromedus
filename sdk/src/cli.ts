@@ -101,7 +101,7 @@ export {
 const DEFAULT_EDGE_URL = "https://api.andromedus.dev";
 const DEFAULT_CONTROL_URL = "https://andromedus.dev";
 const CONSOLE_URL = "https://andromedus.dev";
-const CLI_VERSION = "0.13.0";
+const CLI_VERSION = "0.14.0";
 suppressNodeSqliteExperimentalWarning();
 
 const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
@@ -118,6 +118,8 @@ const BOOLEAN_FLAGS = new Set([
   "app",
   "allow-build",
   "allow-production",
+  "allow-diagnostics",
+  "deep",
   "production",
   "private",
   "plan",
@@ -1118,7 +1120,7 @@ function printHelp(stdout: (line: string) => void): void {
       "  env unset <KEY> [--preview <branch>]                   Remove a project or preview environment variable",
       "  export [--out <file>] [--preview <branch>]             Export tables, schema & KV snapshot as JSON",
       "  introspect | connect postgres [--env DATABASE_URL]    Generate typed validators and reviewable outbox SQL",
-      "  mcp [--allow-local [--allow-local-calls]] [--allow-build] [--allow-production]   Serve project tools over stdio",
+      "  mcp [--allow-local [--allow-local-calls]] [--allow-build] [--allow-diagnostics] [--allow-production]   Serve project tools over stdio",
       "",
       "Managed hosting (trusted apps only)",
       "  launch --plan | launch [--device] [--auth google] [--name <app>]  Check config or request approval and deploy",
@@ -1128,8 +1130,14 @@ function printHelp(stdout: (line: string) => void): void {
       "  preview --private [--ttl-hours 1..168] [--device]      Publish an isolated private preview",
       "  deploy [--production|--private]                        Deploy with a linked grant or ANDROMEDUS_DEPLOY_TOKEN",
       "  inspect | verify | doctor --production|--private        Inspect or verify a hosted application",
+      "  diagnostics --production|--private                     Recent execution summaries, forecast and budget warnings",
+      "  verify --production|--private --deep [--device]        Test an isolated replica with owner approval",
+      "  recovery status|checkpoint|disable|schedule [--hours <n>] [--hub <hub>] [--confirm <project>]   Manage checkpoints",
+      "  recovery plan|branch (--at <ISO> | --point <seq>) [--name <name>] [--confirm <project>] [--hub <hub>]   Plan or restore locally",
+      "  recovery archive --point <seq> --name <name> --confirm <project> [--hub <hub>]   Write encrypted local archive",
+      "  recovery restore --archive <file> --name <name> --confirm <project>   Restore archive to a new local database",
       "  costs | releases | rollback --confirm <backend-release> [--private]   Inspect limits or revert a paired release",
-      "  migrate --from <export> --tables <names>                Plan an offline, owner-reviewed data import",
+      "  migrate --from <export> --tables <names> [--dry-run]    Plan an offline, owner-reviewed data import",
       "  trace <id> [--linked] [--preview <branch>]              Inspect a call and related jobs",
       "  create <name> [--start] [--template <name>]            Scaffold a React app, optionally install and run locally",
       "    [--access private|organization|admin|public]          Private by default. Use public for a shared demo.",
@@ -2003,6 +2011,20 @@ async function runFnCommand(
   throw new Error("Unknown fn subcommand. Use: list or run.");
 }
 
+async function schemaBaseline(cfg: ReturnType<typeof resolveRuntimeConfig>, io: CliIo) {
+  if (!cfg.secretKey) return { previousSnapshot: null, source: "empty", version: null };
+  if (!cfg.project) throw Error("Set the target project for the configured schema key.");
+  const server = createLiveServer({ url: cfg.url, project: cfg.project, secretKey: cfg.secretKey, fetch: io.fetch });
+  const current = await server.schema.get().catch(() => {
+    throw Error("Cannot read the remote schema. Check the endpoint, project and server key before planning a migration.");
+  });
+  const previousSnapshot = normalizeSchemaSnapshot(current.snapshot);
+  if (!Number.isSafeInteger(current.version) || current.version < 0 ||
+      (!previousSnapshot && (current.version !== 0 || current.snapshot !== null || current.tables?.length)))
+    throw Error("Incomplete remote schema. Refusing to plan against an empty database.");
+  return { previousSnapshot, source: "remote", version: current.version };
+}
+
 async function runSchemaCommand(
   sub: string | undefined,
   flags: Record<string, string | boolean>,
@@ -2027,28 +2049,12 @@ async function runSchemaCommand(
       throw new Error(`No schema.ts found in ${local.functionsDir}.`);
     }
 
-    let previousSnapshot: SchemaSnapshot | null = null;
-    let source: "remote" | "empty" = "empty";
-    if (cfg.project && cfg.secretKey) {
-      try {
-        const server = createLiveServer({
-          url: cfg.url,
-          project: cfg.project,
-          secretKey: cfg.secretKey,
-          fetch: io.fetch,
-        });
-        const current = await server.schema.get();
-        previousSnapshot = normalizeSchemaSnapshot(current.snapshot);
-        if (previousSnapshot) source = "remote";
-      } catch {
-        previousSnapshot = null;
-      }
-    }
+    const { previousSnapshot, source, version } = await schemaBaseline(cfg, io);
 
     const diff = diffSchemas(previousSnapshot, local.loaded.schema.toSnapshot(), dialect);
 
     if (asJson) {
-      io.stdout(JSON.stringify({ ok: true, dialect, source, ...diff }, null, 2));
+      io.stdout(JSON.stringify({ ok: true, dialect, source, version, ...diff }, null, 2));
       return 0;
     }
 
@@ -2163,29 +2169,13 @@ async function runSchemaCommand(
       throw new Error(`No schema.ts found in ${local.functionsDir}.`);
     }
 
-    let previousSnapshot: SchemaSnapshot | null = null;
-    let source: "remote" | "empty" = "empty";
-    if (cfg.project && cfg.secretKey) {
-      try {
-        const server = createLiveServer({
-          url: cfg.url,
-          project: cfg.project,
-          secretKey: cfg.secretKey,
-          fetch: io.fetch,
-        });
-        const current = await server.schema.get();
-        previousSnapshot = normalizeSchemaSnapshot(current.snapshot);
-        if (previousSnapshot) source = "remote";
-      } catch {
-        previousSnapshot = null;
-      }
-    }
+    const { previousSnapshot, source, version } = await schemaBaseline(cfg, io);
 
     const report = validateSchemaCompatibility(previousSnapshot, local.loaded.schema.toSnapshot());
     const ok = report.level !== "breaking";
 
     if (asJson) {
-      io.stdout(JSON.stringify({ ok, source, ...report }, null, 2));
+      io.stdout(JSON.stringify({ ok, source, version, ...report }, null, 2));
       return ok ? 0 : 1;
     }
 
@@ -3711,6 +3701,29 @@ export async function runCli(argv: readonly string[], customIo?: Partial<CliIo>)
         if (key !== "json" && !keys.includes(key)) throw new Error("Unexpected option --" + key);
       }
     };
+    if (flags.deep && (cmd !== "verify" || !(flags.production || flags.private)))
+      throw Error("Use verify --production or --private with --deep.");
+    if (flags["allow-diagnostics"] && cmd !== "mcp") throw Error("Use mcp --allow-diagnostics.");
+    if (cmd === "diagnostics") {
+      only("production", "private");
+      if (sub || !!flags.production === !!flags.private) throw Error("Choose diagnostics --production or --private.");
+      return await (await import("./diagnostics.js")).diagnostics(baseIo, flags.private ? "preview" : "production");
+    }
+    if (cmd === "recovery") {
+      const options = new Map([
+        ["status", ["hub"]], ["checkpoint", ["hub","confirm"]], ["disable", ["hub","confirm"]],
+        ["schedule", ["hours","hub","confirm"]], ["plan", ["at","point","hub"]],
+        ["branch", ["at","point","name","hub","confirm"]], ["archive", ["point","name","confirm","hub"]],
+        ["restore", ["archive","name","confirm"]],
+      ]);
+      const keys = sub && options.get(sub);
+      if (!keys || arg1 !== undefined) throw Error("Choose one recovery subcommand.");
+      only(...keys);
+      if (flags.hub !== undefined && (typeof flags.hub !== "string" || !/^[a-zA-Z0-9_-]{1,128}$/.test(flags.hub)))
+        throw Error("Choose a valid hub.");
+      const server = sub === "restore" ? undefined : requireServerClient(flags, io);
+      return await (await import("./recovery.js")).runRecovery(sub, flags, baseIo, server, asJson);
+    }
     if (cmd === "migrate") return await (await import("./migrate.js")).runMigration([...argv.slice(1)], baseIo);
     if (flags["allow-production"] && cmd !== "mcp") throw Error("Use mcp --allow-production.");
     if (["launch","login","logout","whoami","link","deploy","releases","costs","rollback"].includes(cmd) ||
@@ -3859,7 +3872,7 @@ export async function runCli(argv: readonly string[], customIo?: Partial<CliIo>)
       }
       Object.assign(flags, { url: edge, project:target.project, "secret-key":ownerKey, "publishable-key":target.publishableKey });
     }
-    if (cmd === "mcp") return (await import("./mcp.js")).runMcp(io, runCli, flags["allow-build"] === true, flags["allow-local"] === true, flags["allow-local-calls"] === true, flags["allow-production"] === true);
+    if (cmd === "mcp") return (await import("./mcp.js")).runMcp(io, runCli, flags["allow-build"] === true, flags["allow-local"] === true, flags["allow-local-calls"] === true, flags["allow-production"] === true, flags["allow-diagnostics"] === true);
     if (cmd === "doctor") return await diagnoseApp(flags, io);
     if (cmd === "release") return await releaseCommand(sub, flags, io);
     if (cmd === "trace") {

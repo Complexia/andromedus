@@ -23,11 +23,11 @@ and set the server working directory to your project or its parent.
 ```toml
 [mcp_servers.andromedus]
 command = "bunx"
-args = ["andromedus@0.13.0", "mcp", "--allow-local"]
+args = ["andromedus@0.14.0", "mcp", "--allow-local"]
 ```
 
 For Claude Code or Cursor use the JSON configuration above with command
-`bunx` and args `["andromedus@0.13.0", "mcp", "--allow-local"]`.
+`bunx` and args `["andromedus@0.14.0", "mcp", "--allow-local"]`.
 The flag permits installing dependencies, executing project code including Vite
 plugins and writing local files. It grants no preview publishing tools.
 Leave it off in untrusted projects. No account is required.
@@ -120,12 +120,26 @@ Treat published files and preview data as public. Do not include sensitive data.
 After scaffolding, install dependencies in the new directory and start the server there
 to work on that project. The server never switches directories automatically.
 
+## Read production diagnostics
+
+In a trusted checkout linked to an existing project, start
+`andromedus mcp --allow-diagnostics`. This adds one read-only tool to the
+default preview inspection tools. Call `diagnose_production` with `{}`. It
+uses the linked project's OS grant. It accepts no URL, project, token or
+filter. It cannot publish a release.
+
+The result includes recent execution summaries from the default hub, a
+project usage forecast when enough data exists, and any budget warning.
+Use execution IDs to investigate failures in the console. Requests, raw
+errors and user identifiers stay out of this report. A missing forecast
+means there is insufficient data. Check billing for actual charges.
+See [Production operations](https://andromedus.dev/docs/operations).
 
 ## Production tools
 
 Enable `andromedus mcp --allow-production` only in the trusted app directory
 when the owner wants the agent to manage a hosted release. This permission
-includes executing tests, builds and backend modules, publishing updates and
+includes `diagnose_production`, executing tests, builds and backend modules, publishing updates and
 reverting a compatible release. Local execution and public preview tools have
 separate flags. Production tools use the directory’s OS credential store and
 ignore CI tokens. No tool accepts a deployment URL, project ID or credential.

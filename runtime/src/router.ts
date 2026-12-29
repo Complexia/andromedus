@@ -1244,6 +1244,7 @@ const POST_WORKFLOW_ROUTES = new Set([
 ]);
 
 const POST_DB_SCHEMA_MANIFEST_ROUTES = new Set([
+  "/recovery",
   "/schema/apply",
   "/manifest",
   "/db/query",
@@ -2354,6 +2355,7 @@ export async function handleWorkerFetch(
       previewId !== null ||
       hosting ||
       route.subpath === "/fn/deploy" ||
+      route.subpath === "/recovery" ||
       route.subpath === "/fn/rollback"));
   if (verifyTarget) {
     // Throttle before control-plane I/O, including requests with a stale key.

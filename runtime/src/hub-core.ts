@@ -1,3 +1,4 @@
+import { Recovery } from "./recovery";
 import { linkedCalls } from "./trace-links";
 import {
   LEGACY_WEBHOOK_SIGNATURE_HEADER,
@@ -1540,6 +1541,7 @@ export class StandaloneLiveHubCore {
   private reactivityHydrated = false;
   private context: LiveHubRuntimeContext;
   private schemaInitialized = false;
+  private readonly recovery: Recovery;
   private activeLogMeta: { userId?: string | null; impersonated?: boolean } | null = null;
   private readonly wsMsgWindows = new Map<string, { windowStart: number; count: number }>();
   private readonly wsRpcWindows = new Map<string, { windowStart: number; count: number }>();
@@ -1576,6 +1578,7 @@ export class StandaloneLiveHubCore {
     this.liveQueries = new LiveQueryRegistry();
     this.disabled = deps.disabled;
     this.context = deps.context ?? defaultRuntimeContext();
+    this.recovery = new Recovery(this.sql, this.now, () => this.exportApplication(), bytes => this.assertDatabaseStorageBudget(bytes));
     this.hosted = new HostedFunctions({
       sql: this.sql,
       loader: deps.functionLoader,
@@ -1945,6 +1948,7 @@ export class StandaloneLiveHubCore {
         "_live_reactive_subs",
         "_live_schema_history",
         "_live_snapshots",
+        "_live_recovery",
         "_live_storage_files",
         "_live_storage_blobs",
         "_live_storage_multiparts",
@@ -1965,6 +1969,7 @@ export class StandaloneLiveHubCore {
       }
     }
 
+    this.recovery.clear();
     return { purged: true, closedSockets, deletedR2Objects };
   }
 
@@ -2359,6 +2364,7 @@ export class StandaloneLiveHubCore {
       this.sql.exec<{ c: number }>(`SELECT COUNT(*) AS c FROM _live_table_versions`)[0]!.c > 0;
     this.schemaInitialized = true;
     this.hydratePersistedContext();
+    this.recovery.load();
   }
 
   private measureStart(): number {
@@ -5021,6 +5027,7 @@ export class StandaloneLiveHubCore {
 
   async syncAlarm(existing?: number | null): Promise<number | null> {
     const candidates: number[] = [];
+    if (this.recovery.due !== null) candidates.push(this.recovery.due);
 
     const lease = this.sql.exec<{ts:number}>(`SELECT MIN(ts) AS ts FROM (
       SELECT MIN(updated_at) AS ts FROM _live_jobs WHERE status='running'
@@ -5357,6 +5364,7 @@ export class StandaloneLiveHubCore {
       return { ran: 0, succeeded: 0, failed: 0 };
     }
 
+    this.recovery.tick();
     this.sql.exec(
       `UPDATE _live_jobs SET status = 'scheduled', updated_at = ? WHERE status = 'running' AND updated_at <= ?`,
       now,
@@ -7565,6 +7573,8 @@ export class StandaloneLiveHubCore {
     this.consumeMonthlyEvents(1);
     this.assertDatabaseStorageBudget(textEncoder.encode(serialized).byteLength);
 
+    if (this.recovery.due !== null && previousSnapshot && (diff.statements.length || JSON.stringify(previousSnapshot.tables) !== JSON.stringify(persistedSnapshot.tables)))
+      this.recovery.beforeMigration();
     for (const stmt of diff.statements) {
       try {
         this.sql.exec(stmt);
@@ -8077,6 +8087,7 @@ export class StandaloneLiveHubCore {
       for (const topic of this.reactivity.getSubscriptionTopicsForTable(table)) invalidatedTopics.add(topic);
     }
     if (restoredTables.length > 0) this.sql.exec("DELETE FROM _live_fn_receipts");
+    this.recovery.barrier();
     const broadcast = this.stageTableInvalidations(restoredTables, invalidatedTopics);
     this.assertDatabaseStorageBudget();
     return {
@@ -10603,6 +10614,8 @@ export class StandaloneLiveHubCore {
         addTable(table);
       }
 
+      // Raw SQL (including bulk updates) has no reliable per-row journal.
+      this.recovery.barrier();
       const broadcast = this.stageTableInvalidations(invalidatedTables);
       this.assertDatabaseStorageBudget();
       return { effectiveChanges, commitSeq, invalidatedTables, broadcast };
@@ -11678,6 +11691,15 @@ export class StandaloneLiveHubCore {
     const reactiveEvents: Array<{ topic: string; seq: number; ts: number }> = [];
     const { commitSeq, changes } = this.sql.transactionSync!(() => {
       const changes = db.apply();
+      if (this.recovery.due !== null && changes.length) {
+        const spec = new Map(db.writes.map(w => [w.table.name, w.table]));
+        this.recovery.commit(changes, (name, id) => {
+          const table = spec.get(name)!;
+          const rows = this.sql.exec(`SELECT * FROM "${validateTableName(name)}" WHERE _id=? LIMIT 2`, id);
+          if (rows.length > 1) throw new Error("Ambiguous document id");
+          return rows[0] ? this.normalizeBlobRowForJsonExport(rows[0], (table.vectorIndexes ?? []).map(v => v.vectorField)) : null;
+        });
+      }
       let seq: number;
       if (changes.length === 0) {
         this.ensureTableVersionsHydrated();
@@ -12219,8 +12241,17 @@ export class StandaloneLiveHubCore {
           const payload = await this.readJsonBody<ExportedDeployment>(request);
           return jsonResponse(await this.syncDeployment(payload));
         }
-        if (request.method === "GET" && kind === "release")
-          return jsonResponse({ ...this.hosted.inspect(), bindings: this.hostedBindings() });
+        if (request.method === "GET" && kind === "release") {
+          const state = this.hosted.inspect();
+          const bindings = this.hostedBindings();
+          // Only deep checks need to read and digest the potentially large bundle.
+          const code = state.release && url.searchParams.get("digest") === "1"
+            ? this.sql.exec<{source:string}>("SELECT source FROM _live_fn_code WHERE id=1 AND release=?", state.release)[0]
+            : undefined;
+          return jsonResponse({ ...state, bindings, ...(code && {
+            bundleDigest: await sha256HexBytes(textEncoder.encode(code.source)),
+          }) });
+        }
         if (request.method === "POST" && kind === "pair") {
           const bytes = await this.readBoundedBytes(request, 2 * 1024 * 1024 + 1024);
           const { action, fence, backend } = JSON.parse(textDecoder.decode(bytes)) as {
@@ -12463,6 +12494,14 @@ export class StandaloneLiveHubCore {
       }
       if (pathname === "/__live/schema" && request.method === "GET") {
         return jsonResponse(this.getSchema());
+      }
+      if (pathname === "/__live/recovery" && request.method === "POST") {
+        if (request.headers.get(INTERNAL_SECRET_AUTHED_HEADER) !== "1" || this.context.isAnonymous || this.context.expiresAt)
+          throw new LiveError("forbidden", "Recovery requires a permanent project and a server key.");
+        const body = await this.readJsonBody<Record<string, unknown>>(request);
+        const result = this.recovery.run(body, this.context.projectSlug);
+        if (["schedule", "disable", "checkpoint"].includes(String(body.action))) await this.syncAlarm();
+        return jsonResponse(result);
       }
       if (pathname === "/__live/snapshots/create" && request.method === "POST") {
         const body = await this.readJsonBody<{ label?: string }>(request, {});

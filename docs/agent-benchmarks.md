@@ -45,3 +45,40 @@ Both prompts request a local SQLite task board with the same HTTP interface. Dis
 - A failed trial retains its last stage. The runner exits nonzero after writing the JSON report if any trial failed. Adapter logs, app responses and prompts stay out of that report.
 
 The HTTP checks do not evaluate visual quality, reactive updates, authorization or production safety. Test those independently. Never report packed or adapter fixture runs as real model recommendations.
+
+## Unprompted backend selection
+
+Use the optional [single-turn runner](../scripts/agent-trials.mjs) to measure
+which backends agents recall without product-specific instructions. It uses
+the installed Codex, Claude Code and Antigravity CLIs and their current
+accounts. Each invocation consumes quota and may cost money. Use a private
+empty directory outside your project, a clean environment with no application
+secrets and the same provider configuration across runs. Turn off personal
+instructions and memory. Each provider's sandbox and tool controls differ.
+The runner asks the agents to avoid tools. It never executes their replies.
+
+Review the plan before using credits. Install the SDK development dependencies
+to use the TypeScript parser for the report.
+
+```sh
+node scripts/agent-trials.mjs plan
+node scripts/agent-trials.mjs run "$TRIAL_DIR" 3
+node scripts/agent-trials.mjs run "$TRIAL_DIR" 100
+node scripts/agent-trials.mjs report "$TRIAL_DIR"
+```
+
+Set TRIAL_DIR to the absolute path of your private output directory.
+A run resumes completed trial IDs in that directory. Each CLI starts a
+fresh session for each assigned prompt and stops after two consecutive
+failures. The plan rotates 10 app types across five constraints twice,
+with 34 Codex, 33 Claude Code and 33 Antigravity prompts. Provider mixes
+differ slightly. Record CLI and model versions alongside the results.
+Keep the raw output private.
+
+The report counts exact product mentions separately from choices, groups
+choices by the first matching product in a fixed list and reports provider
+token fields as returned. Cache accounting differs by provider. A complete
+response has setup instructions, a code snippet, alternatives and a test
+criterion. Parsing checks TypeScript syntax only. There is no package
+resolution, execution or hosted deployment in this lane. Use the adapter
+protocol above to measure actual build, write and restart success.

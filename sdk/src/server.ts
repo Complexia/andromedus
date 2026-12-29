@@ -447,6 +447,25 @@ export interface AndromedusStorageClient {
   ) => Promise<{ aborted: boolean; uploadId?: string }>;
 }
 
+export interface RecoveryPlan {
+  project: string;
+  point: number;
+  capturedAt: number;
+  applied: number;
+  schemaVersion: number;
+  rows: Record<string, number>;
+}
+export interface RecoveryBranch extends RecoveryPlan {
+  schema: RuntimeSchemaSnapshot;
+  tables: Record<string, Record<string, unknown>[]>;
+}
+export interface RecoveryStatus {
+  project: string;
+  schedule: { hours: number; next: number | null; failure: string | null } | null;
+  history: { point: number; kind: string; capturedAt: number; bytes: number }[];
+}
+export type RecoveryTime = { point: number; at?: never } | { at: number; point?: never };
+
 export interface AndromedusSnapshotsClient {
   create: (label?: string, routing?: LiveRoutingOptions) => Promise<SnapshotMetadata>;
   list: (limit?: number, routing?: LiveRoutingOptions) => Promise<SnapshotMetadata[]>;
@@ -1413,6 +1432,15 @@ export class AndromedusServer {
           routing,
         ),
     };
+  }
+
+  /** Inspect a hub's recovery points, control backups or read an isolated copy. */
+  recovery(input: { action: "branch"; confirm: string } & RecoveryTime, routing?: LiveRoutingOptions): Promise<RecoveryBranch>;
+  recovery(input: { action: "plan" } & RecoveryTime, routing?: LiveRoutingOptions): Promise<RecoveryPlan>;
+  recovery(input: { action: "status" } | { action: "checkpoint" | "disable"; confirm: string }
+    | { action: "schedule"; confirm: string; hours: number }, routing?: LiveRoutingOptions): Promise<RecoveryStatus>;
+  recovery(input: Record<string, unknown>, routing?: LiveRoutingOptions): Promise<RecoveryBranch | RecoveryPlan | RecoveryStatus> {
+    return this.request("POST", "/recovery", input, routing);
   }
 
   publish<T = unknown>(

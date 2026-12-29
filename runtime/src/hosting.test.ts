@@ -1023,6 +1023,9 @@ test("deployment grants activate and recover exact application pairs without gra
   expect(await (await api("fn/release")).json()).toMatchObject({
     release: current.backendRelease, previous: { release: backendRelease, compatible: true },
   });
+  expect(await (await api("fn/release?digest=1")).json()).toMatchObject({
+    release: current.backendRelease, bundleDigest: await sha256Hex("code"),
+  });
   const revert = { expectedRelease: second.uploadId, expectedBackendRelease: current.backendRelease };
   expect((await request("revert", { ...revert, expectedBackendRelease: backendRelease })).status).toBe(409);
   expect(await (await request("revert", revert)).json()).toMatchObject({

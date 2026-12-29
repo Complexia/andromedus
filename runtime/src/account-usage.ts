@@ -30,7 +30,7 @@ export type Operation =
   | { kind: "summary" }
   | { kind: "restore" }
   | { kind: "history"; after?: string }
-  | { kind: "projects"; after?: string }
+  | { kind: "projects"; after?: string; project?: string }
   | { kind: "project"; project: string; cents: number | null }
   | { kind: "limit"; cents: number }
   | { kind: "credit"; cents: number; payment: string; attempt?: string }
@@ -716,7 +716,15 @@ export function accountOperation(kv: SyncKvStorage, input: MeterRequest, now: nu
   if (op.kind === "sockets") return { ok: true, socketsPending };
   if (op.kind === "history" || op.kind === "projects") {
     const prefix = key + (op.kind === "projects" ? ":project:" : ":history:");
-    const page = (prefix: string) => kv.list({ prefix, limit: 101, ...(op.after && { startAfter: prefix + op.after }) });
+    const selected = op.kind === "projects" ? op.project : undefined;
+    const page = (prefix: string) => {
+      if (selected !== undefined) {
+        const id = prefix + selected;
+        const value = kv.get<Project>(id);
+        return value ? [[id, value] as const] : [];
+      }
+      return kv.list({ prefix, limit: 101, ...(op.after && { startAfter: prefix + op.after }) });
+    };
     let rows = [...page(prefix)];
     if (op.kind === "projects" && key === "live") {
       // Use the same project cursor in both sorted lists. Live wins ties,
@@ -741,7 +749,7 @@ export function accountOperation(kv: SyncKvStorage, input: MeterRequest, now: nu
         connections: p.sockets, databaseBytes: p.database, fileBytes: p.files, deleted: !!kv.get("deleted:" + name),
         limitCents: p.cap === undefined ? null : p.cap / CENT };
     });
-    return { ok: true, items, after: rows.length > 100 ? rows[99]![0].slice(prefix.length) : undefined };
+    return { ok: true, items, ...(selected !== undefined && { periodStart: s.start, periodEnd: s.end, asOf: s.at }), after: rows.length > 100 ? rows[99]![0].slice(prefix.length) : undefined };
   }
   if (op.kind !== "summary" && op.kind !== "limit" && op.kind !== "restore" && op.kind !== "project") return { ok: true, grant,
     permit: op.kind === "admit" ? { cycle: s.cycle, epoch: s.epoch,

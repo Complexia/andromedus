@@ -9,7 +9,7 @@ Works across **browsers, Next.js, TanStack Start, Expo / React Native, Node.js, 
 With Bun and Node 22.13+ installed, run this in a trusted parent directory.
 
 ```sh
-bunx andromedus@latest create taskboard --start
+bunx andromedus@0.14.0 create taskboard --start
 ```
 
 Open the printed URL twice. Add a task in one tab, check it off in the other
@@ -19,12 +19,12 @@ and reload. Ctrl+C stops Vite and the backend. To restart, run
 For [coding agents](https://andromedus.dev/docs/agents), append `--json` and
 keep the process running. Wait for `ready: true`, then use the returned
 `frontend` and `backend` URLs. Read the generated AGENTS.md. The project
-includes app.jsx, typed functions and a schema. Check the CLI version. In 0.11 the
-board is shared. From 0.12, tasks are private per user by default. Simulated
+includes app.jsx, typed functions and a schema. The starter makes tasks private per user.
+Older apps keep their existing access rules after an SDK upgrade. Simulated
 users need no sign-in. Anyone who can reach the local server can switch users,
 so keep it on loopback and use synthetic data.
 
-With 0.12+, try `bunx andromedus templates` for ten starters. Inside a generated
+Try `bunx andromedus templates` for ten starters. Inside a generated
 project, run `bunx andromedus verify` for application tests and a frontend build.
 For existing projects, `bunx andromedus init --detect` reports the framework,
 database and auth setup. Inspect proposed files with `bunx andromedus add realtime --dry-run`.
@@ -33,7 +33,7 @@ and [access guide](https://github.com/Complexia/andromedus/blob/main/docs/access
 
 Install the optional [skill](https://github.com/Complexia/andromedus/blob/main/skills/andromedus/SKILL.md)
 for your chosen client or enable the [MCP tools](https://github.com/Complexia/andromedus/blob/main/sdk/MCP.md) with
-`bunx andromedus@0.11.0 mcp --allow-local` in a trusted folder.
+`bunx andromedus@0.14.0 mcp --allow-local` in a trusted folder.
 
 ```sh
 bunx skills add Complexia/andromedus --skill andromedus -a codex claude-code cursor
@@ -41,7 +41,7 @@ bunx skills add Complexia/andromedus --skill andromedus -a codex claude-code cur
 
 ## Launch a private app
 
-From an installed 0.13+ private starter, use `bunx andromedus launch --plan` to
+From an installed private starter, use `bunx andromedus launch --plan` to
 inspect access. When the owner requests publication, run `bunx andromedus launch`.
 The owner enters the CLI code in a browser, reviews access and approves hosting.
 The CLI publishes a paired frontend and backend. Local data and secrets stay
@@ -49,6 +49,14 @@ local. Run `bunx andromedus verify --production`, then test real login and
 isolation with two accounts. For an expiring private test deployment, use
 `bunx andromedus preview --private`. See the [launch guide](https://github.com/Complexia/andromedus/blob/main/docs/launch.md)
 for managed email and Google, CI grants, recovery and importing selected rows.
+
+To test the standard private tasks starter on an isolated one-hour replica,
+request owner approval with `bunx andromedus verify --production --deep`.
+Review outstanding checks separately, including actual mail delivery and
+custom permissions. The replica uses hosted capacity. For recent execution
+summaries and cost estimates run `bunx andromedus diagnostics --production`.
+Read [production operations](https://andromedus.dev/docs/operations) before
+changing a schema or restoring a retained checkpoint.
 
 ## Share a working app
 

@@ -45,11 +45,12 @@ export interface Session {
   providers: string[];
   costs?: { plan: string; monthlyCents: number; monthlyEvents: number };
   previewExpiresAt: string | null;
+  verification?: boolean;
 }
 
 export async function control(
   io: CliIo,
-  action: "start" | "poll" | "logout" | "session" | "complete",
+  action: "verification" | "diagnostics" | "start" | "poll" | "logout" | "session" | "complete",
   body: object,
   token?: string,
 ) {

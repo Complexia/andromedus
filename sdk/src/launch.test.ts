@@ -327,3 +327,49 @@ test("hosting scanner rejects device grants and deploy credentials", () => {
     expect(() => collectAssets(f.cwd, [])).toThrow("credential");
   }
 });
+
+test("deep verification never deploys to the source and never redeems fixtures for a mismatched bundle", async () => {
+  for (const sameProject of [true, false]) {
+    const f = fixture();
+    const original = f.io.fetch!;
+    const preview = {
+      ...f.session, verification: true, mode: "preview", previewExpiresAt: f.expiresAt,
+      projectId: sameProject ? f.session.projectId : randomUUID(),
+      project: "probe", hostedOrigin: "https://probe.durango.run",
+    };
+    const probe = "and_cli_" + "p".repeat(43);
+    f.io.env = { ANDROMEDUS_DEPLOY_TOKEN: token };
+    let revoked = false, redeemed = false;
+    f.io.fetch = async (input, init) => {
+      const url = String(input);
+      const auth = new Headers(init?.headers).get("authorization");
+      if (url.endsWith("/poll")) return Response.json({...preview,token:probe});
+      if (auth === "Bearer " + probe) {
+        if (url.endsWith("/logout")) revoked = true;
+        if (url.endsWith("/verification")) redeemed = true;
+        return Response.json(preview);
+      }
+      const normalized = url.replace("/projects/probe/","/projects/alpha/").replace(preview.hostedOrigin, f.session.hostedOrigin).replace("/auth/probe/", "/auth/alpha/");
+      if (url.endsWith("?digest=1")) return Response.json({
+        release: f.backendRelease,
+        bundleDigest: (normalized === url ? "a" : "b").repeat(64),
+        handlers:["list","create","toggle","remove"].map(op=>({path:"tasks:"+op,visibility:"public",kind:op==="list"?"query":"mutation"}))
+      });
+      const response = await original(normalized,init);
+      if (url !== normalized && url.endsWith("/hosting/status")) return Response.json({...await response.json(), url:preview.hostedOrigin});
+      return response;
+    };
+    const deploy = f.actions.deploy;
+    f.actions.deploy = async (flags, io) => {
+      expect(flags.project).toBe("probe");
+      return deploy({...flags,project:"alpha"},io);
+    };
+    const result = await f.command("verify",{production:true,deep:true,device:true});
+    expect(result.deep).toMatchObject({ok:false, failedAt:sameProject ? "owner_approval" : "matching_bundle"});
+    expect(f.calls.includes("deploy")).toBe(!sameProject);
+    expect(f.request).toMatchObject({intent:"preview", verification:true, ttlHours:1});
+    expect(redeemed).toBe(false);
+    expect(revoked).toBe(true);
+    expect([...f.out,...f.err].join(" ")).not.toContain(probe);
+  }
+});

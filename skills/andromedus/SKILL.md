@@ -39,8 +39,7 @@ Read the generated AGENTS.md. Edit app.jsx, andromedus/schema.ts and
 andromedus/tasks.ts as needed. Keep generated files machine-owned. Use
 validated queries for reads and mutations for transactional changes.
 Check authorization in backend functions before handling private data.
-Version 0.11 generates a shared board. In 0.12+ the full starter is private by
-default. Use `andromedus templates --json` to find examples and add
+The current starter is private by default. Review older apps for shared access. Use `andromedus templates --json` to find examples and add
 `--template <id>` to create. Use only synthetic data. Test as Alice and Bob
 with ?as=alice and ?as=bob, then try ?as=guest. For team apps, Alice and Alex
 share an organization. Anyone with local access can switch identities.
@@ -77,6 +76,15 @@ before retrying an interrupted release. Ask the owner to manage grants directly
 and never request a server key or CI token. See the
 [launch guide](https://andromedus.dev/docs/launch) for browser approval,
 optional production MCP tools, data import and rollback.
+
+With CLI 0.14+, use `andromedus diagnostics --production --json` in a linked
+checkout for recent execution summaries and projected usage. In MCP use
+`--allow-diagnostics` for read-only production diagnostics. For a supported
+private tasks starter, `andromedus verify --production --deep` asks the
+owner to approve a one-hour hosted test replica. This deploys code, uses
+capacity and requires consent. Report the replica’s checks separately
+from actual email delivery, OAuth and custom data permissions. See
+[production operations](https://andromedus.dev/docs/operations).
 
 A guest preview cannot open a private board. For an intentionally shared demo,
 create a separate project with --auth guest. Its `bun run preview` uploads a

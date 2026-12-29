@@ -3504,3 +3504,117 @@ describe("Unmetered tenants, scoped topic claims, and ephemeral/batch publish", 
     expect(afterRestore.hits.map((hit) => hit._id)).toEqual(["d_blob_best", "d_blob_tie_a"]);
   });
 });
+
+describe("hub recovery", () => {
+  function request(core: StandaloneLiveHubCore, body: unknown, authorized = true) {
+    return core.handleRpc(new Request("https://test.invalid/__live/recovery", {
+      method: "POST", headers: authorized ? { [INTERNAL_SECRET_AUTHED_HEADER]: "1" } : {}, body: JSON.stringify(body),
+    }));
+  }
+  const confirmed = { confirm: "acme" };
+  const schedule = { ...confirmed, action: "schedule", hours: 1 };
+  const schema = { version: 1, tables: [{ name:"tasks", indexes:[], columns: [
+    { name:"title", sqlType:"TEXT" as const, optional:false, nullable:false },
+  ] }] };
+
+  test("permanent projects only, explicit source confirmation, resumable alarms and isolated copies", async () => {
+    const sql = createSqliteBackend(), h = createHarness({ sql });
+    expect((await request(createHarness({ isAnonymous:true }).core, schedule)).status).toBe(403);
+    expect((await request(createHarness({ expiresAt:new Date(h.getNow()+1000).toISOString() }).core, schedule)).status).toBe(403);
+    expect((await request(h.core, schedule, false)).status).toBe(403);
+    expect((await request(h.core, { ...schedule, confirm:"different" })).status).toBe(403);
+    expect((await request(h.core, { ...schedule, hours:0 })).status).toBe(400);
+    h.core.applySchema(schema);
+    h.core.dbMutate([{sql:"INSERT INTO tasks VALUES ('a', 2, 'initial')"}]);
+    expect((await request(h.core, schedule)).status).toBe(200);
+    expect(h.getAlarmAt()).toBe(h.getNow()+3600000);
+    const cold = createHarness({ sql });
+    cold.advance(100);
+    cold.core.dbMutate([{sql:"UPDATE tasks SET title='later'"}]);
+    const branch = { ...confirmed, action:"branch", at:cold.getNow() };
+    expect((await request(cold.core, branch)).status).toBe(409);
+    expect(await (await request(cold.core, {...branch, at:h.getNow()})).json()).toMatchObject({
+      tables:{tasks:[{_id:"a",title:"initial"}]},
+    });
+    cold.advance(3600000);
+    await cold.core.runAlarm();
+    const plan = {action:"plan", at:cold.getNow()};
+    const response = await (await request(cold.core, plan)).json();
+    expect(response).toMatchObject({ rows:{ tasks:1 } });
+    expect(JSON.stringify(response)).not.toContain("later");
+    expect(await (await request(cold.core, {...branch,at:cold.getNow()})).json()).toMatchObject({
+      tables:{tasks:[{_id:"a",title:"later"}]},
+    });
+    cold.advance(1);
+    cold.core.applySchema({version:1,tables:[...schema.tables,{name:"notes",columns:[],indexes:[]}]});
+    const status = await (await request(cold.core, {action:"status"})).json() as {history:{kind:string;point:number}[]};
+    const migration = status.history.find(r=>r.kind==="migration");
+    expect(migration).toBeDefined();
+    expect(await (await request(cold.core,{...confirmed, action:"branch",point:migration!.point})).json()).toMatchObject({rows:{tasks:1}});
+    expect((await request(cold.core,{...confirmed,action:"disable"})).status).toBe(200);
+    expect(cold.getAlarmAt()).toBeNull();
+    expect(sql.exec("SELECT title FROM tasks")).toEqual([{title:"later"}]);
+  });
+
+  test("retention preserves six points, rejects truncated replay and clears on project purge", async () => {
+    const sql = createSqliteBackend(), h = createHarness({ sql });
+    h.core.applySchema(schema);
+    for (let i = 0; i < 7; i++) {
+      h.advance(1);
+      expect((await request(h.core, schedule)).status).toBe(200);
+    }
+    const bases = sql.exec<{seq:number}>("SELECT seq FROM _live_recovery WHERE kind='point' ORDER BY seq");
+    expect(bases.map(row => row.seq)).toEqual([2,3,4,5,6,7]);
+    const at = h.getNow();
+    h.advance(5);
+    for (let i = 0; i < 513; i++) h.core.dbMutate([{sql:"DELETE FROM tasks WHERE _id='absent'"}]);
+    expect(sql.exec("SELECT COUNT(*) AS n FROM _live_recovery")).toEqual([{n:518}]);
+    expect((await request(h.core,{action:"plan",at})).status).toBe(409);
+    expect((await request(h.core,{action:"plan",point:7})).status).toBe(200);
+    await h.core.purgeAllData();
+    expect(sql.exec("SELECT COUNT(*) AS n FROM _live_recovery")).toEqual([{n:0}]);
+    expect(await h.core.syncAlarm()).toBeNull();
+  });
+
+  test("failed scheduled captures are visible and do not lose previous points", async () => {
+    const h = createHarness({getDatabaseSize:()=>10});
+    h.core.applySchema(schema);
+    expect((await request(h.core, schedule)).status).toBe(200);
+    h.core.getLimits().maxStorageBytes = 1;
+    h.advance(3600000);
+    await h.core.runAlarm();
+    const status = await (await request(h.core,{action:"status"})).json() as {schedule:{failure:string}};
+    expect(status.schedule.failure).toBe("limit_exceeded");
+    expect((await request(h.core,{action:"plan",point:1})).status).toBe(200);
+  });
+
+  test("timestamp replay includes exactly the hosted transactions committed by then", async () => {
+    let title = "one";
+    const loader = {get: () => ({ getEntrypoint: () => ({
+      describe: async () => JSON.stringify([["tasks:create","mutation","public"]]),
+      run: async (_input: unknown, database: (operation:string) => string) => {
+        database(JSON.stringify({op:"insert",table:"tasks",value:{title}}));
+        return JSON.stringify({ value:true });
+      },
+    }) })} as unknown as WorkerLoader;
+    const h = createHarness({ functionLoader:loader });
+    const call = (route:string,body:unknown) => h.core.handleRpc(new Request("https://test.invalid/__live/fn/" + route, {
+      method:"POST", headers:{ [INTERNAL_SECRET_AUTHED_HEADER]:"1" }, body:JSON.stringify(body),
+    }));
+    expect((await call("deploy", {version:"v1",bundle:"v1", manifest:{
+      version:"v1",queries:[],actions:[],mutations:[{path:"tasks:create",kind:"mutation",visibility:"public"}],
+    },schema:{snapshot:schema}})).status).toBe(200);
+    expect((await request(h.core,schedule)).status).toBe(200);
+    h.advance(10);
+    const insert = () => call("mutation", {call:{path:"tasks:create"},user:null,server:false});
+    expect((await insert()).status).toBe(200);
+    const at = h.getNow();
+    h.advance(10);
+    title = "two";
+    expect((await insert()).status).toBe(200);
+    expect(await (await request(h.core, {...confirmed,action:"branch",at})).json()).toMatchObject({
+      rows:{ tasks:1 },tables:{ tasks:[{title:"one"}] },applied:1,
+    });
+    expect(h.core.getSchema().tables[0]?.rowCount).toBe(2);
+  });
+});
