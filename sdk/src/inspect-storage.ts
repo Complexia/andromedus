@@ -1,3 +1,4 @@
+import { gameHost } from "./game-host.js";
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join, relative } from "node:path";
 
@@ -70,7 +71,7 @@ export function inspectStorage(root: string) {
     }
   }
   walk(root, 0);
-  return { ok: true, scanned, skipped, truncated, findings, review: [...review],
+  return { ok: true, game: gameHost(root), scanned, skipped, truncated, findings, review: [...review],
     note: "Static candidates only. Wrappers, computed keys and generated code can be missed. No player data measured or changed.",
     next: "Confirm save ownership and preserve existing merge logic. Test a fresh account, an existing save and offline retry before switching reads. https://andromedus.dev/games/localstorage-migration" };
 }
@@ -80,6 +81,7 @@ export function describeStorage(report: ReturnType<typeof inspectStorage>) {
     `Scanned ${report.scanned} source files. Skipped ${report.skipped}.${report.truncated ? " Scan limit reached." : ""}`,
     ...report.findings.map(f => `${f.file}:${f.line}  ${f.store}.${f.operation}  ${f.key ?? "(dynamic or private)"}  ${f.recommendation}`),
     ...report.review.map(file => "Review possible merge, revision or compression logic in " + file),
+    ...(report.game ? [report.game.next, report.game.docs] : []),
     report.note, report.next,
   ].join("\n");
 }

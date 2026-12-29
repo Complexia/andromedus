@@ -66,11 +66,11 @@ export function collectAssets(dir: string, secrets: string[], reload = false) {
   let bytes = 0;
   function add(path: string, content: Buffer) {
     bytes += content.length;
-    if (files.length >= 512 || bytes > 10 * 1024 ** 2 || content.length > 4 * 1024 ** 2) {
-      throw new Error("App exceeds hosting limits (512 files, 4 MiB each, 10 MiB total).");
+    if (files.length >= 512 || bytes > 128 * 1024 ** 2 || content.length > 24 * 1024 ** 2) {
+      throw new Error("App exceeds hosting limits (512 files, 24 MiB each, 128 MiB total).");
     }
     if (secrets.some(secret => secret.length >= 8 && content.includes(secret)) ||
-        /(?:and|dl)_(?:sec|jwt|admin|claim|dp|cli)_[\w-]{12,}|dgo_[a-zA-Z0-9_-]{43}|-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----/.test(content.toString("latin1"))) {
+        /mtl_cli_[a-f0-9]{64}|(?:and|dl)_(?:sec|jwt|admin|claim|dp|cli)_[\w-]{12,}|dgo_[a-zA-Z0-9_-]{43}|-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----/.test(content.toString("latin1"))) {
       throw new Error("Refusing to publish a credential found in " + path);
     }
     const sha256 = createHash("sha256").update(content).digest("hex");
@@ -92,7 +92,7 @@ export function collectAssets(dir: string, secrets: string[], reload = false) {
         visit(file, depth + 1);
         continue;
       }
-      if (!entry.isFile() || lstatSync(file).size > 4 * 1024 ** 2) throw new Error("Invalid or oversized build asset: " + path);
+      if (!entry.isFile() || lstatSync(file).size > 24 * 1024 ** 2) throw new Error("Invalid or oversized build asset: " + path);
       let data = readFileSync(file);
       if (reload && path === "index.html") data = Buffer.concat([data, Buffer.from(RELOAD)]);
       add(path, data);
@@ -126,7 +126,8 @@ export async function stageAssets(fetchFn: FetchLike, baseUrl: string, key: stri
   );
   if (!prepare.uploadId || !Array.isArray(prepare.missing)) throw new Error("Invalid upload response.");
   const queue = [...new Set(prepare.missing)];
-  await Promise.all(Array.from({length: Math.min(4, queue.length)}, async () => {
+  const concurrency = assets.files.some(f => f.size > 4 * 1024 ** 2) ? 1 : 4;
+  await Promise.all(Array.from({length: Math.min(concurrency, queue.length)}, async () => {
     while (queue.length) {
       const hash = queue.shift()!;
       const bytes = assets.blobs.get(hash);

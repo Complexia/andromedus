@@ -211,16 +211,16 @@ export async function runLaunch(
     const config = deploy || (cmd === "launch" && !flags.status) ? plan(io.cwd, mode) : undefined;
     if (flags.auth !== undefined) {
       check(
-        config && config.access !== "public" && (flags.auth === "google" || flags.auth === "email"),
+        config && config.access !== "public" && (flags.auth === "google" || flags.auth === "durango" || flags.auth === "email"),
         "INVALID_ARGUMENT",
-        "Use --auth google to add Google to email sign-in.",
+        "Use --auth google or --auth durango to add a provider to email sign-in.",
       );
-      if (flags.auth === "google") config.providers = ["email", "google"];
+      if (flags.auth === "google" || flags.auth === "durango") config.providers = [...new Set([...config.providers, flags.auth])];
       else
         check(
-          !config.providers.includes("google"),
+          config.providers.every(provider => provider === "email"),
           "AUTH_CONFIG",
-          "Remove Google from andromedus.json before requesting email only.",
+          "Remove social providers from andromedus.json before requesting email only.",
         );
     }
     const named = flags.name;

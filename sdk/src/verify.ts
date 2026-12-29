@@ -1,3 +1,4 @@
+import { gameHost } from "./game-host.js";
 import { hostingEnabled, managedProviders } from "./launch-config.js";
 import { spawn } from "node:child_process";
 import { existsSync, readFileSync, readdirSync, lstatSync } from "node:fs";
@@ -63,10 +64,16 @@ export async function verifyProject(
   const production = command === "production-check";
   const verify = command === "verify" || production;
   const project = detectProject(io.cwd);
+  const game = command === "inspect" ? gameHost(io.cwd) : undefined;
+  if (game && !project.backend) {
+    io.stdout(flags.json ? JSON.stringify({ok: true, command, game}) : [game.next, game.docs].join("\n"));
+    return 0;
+  }
   const findings: Finding[] = [],
     checks: Check[] = [];
   const report: Record<string, unknown> = {
     command,
+    game,
     project,
     checks,
     findings,

@@ -113,9 +113,18 @@ describe("shareable static hosting", () => {
       expect((await call("prepare", { files: [item, { ...item, path }] })).status).toBe(400);
     }
     expect((await call("prepare", { files: Array(513).fill(item) })).status).toBe(400);
-    expect((await call("prepare", { files: [{ ...item, size: 4 * 1024 ** 2 + 1 }] })).status).toBe(413);
-    expect((await call("prepare", { files: ["index.html", "a", "b"].map(path => ({ ...item, path, size: 4 * 1024 ** 2 })) })).status).toBe(413);
+    expect((await call("prepare", { files: [{ ...item, size: 24 * 1024 ** 2 + 1 }] })).status).toBe(413);
+    expect((await call("prepare", { files: ["index.html", "a", "b", "c", "d", "e"].map(path => ({ ...item, path, size: 24 * 1024 ** 2 })) })).status).toBe(413);
     expect((await open()).status).toBe(404);
+  });
+
+  test("accepts a game at the 128 MiB boundary and screens large assets", async () => {
+    const { call, stage } = await fixture();
+    const files = ["index.html", "a.wasm", "b.glb", "c.gltf", "d.pck", "e.bin", "f.data", "g.ktx2"]
+      .map((path, i) => ({ path, size: 16 * 1024 ** 2, sha256: String(i).repeat(64) }));
+    expect((await call("prepare", { files })).status).toBe(200);
+    const large = await stage("x".repeat(256 * 1024 - 8) + "mtl_cli_" + crypto.randomUUID().replaceAll("-", "").repeat(2) + "x".repeat(11 * 1024 ** 2));
+    expect((await large.upload()).status).toBe(403);
   });
 
   test("only the shell controls the warning and the release-specific signed report", async () => {

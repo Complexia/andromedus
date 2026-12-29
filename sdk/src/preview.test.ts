@@ -151,6 +151,8 @@ test("refuses private content and links in static exports", () => {
   expect(() => collectAssets(dist, ["production-credential"])).toThrow(/credential/);
   writeFileSync(join(dist, "bundle.js"), "dgo_" + "k".repeat(43));
   expect(() => collectAssets(dist, [])).toThrow(/credential/);
+  writeFileSync(join(dist, "bundle.js"), "mtl_cli_" + "a".repeat(64));
+  expect(() => collectAssets(dist, [])).toThrow(/credential/);
   writeFileSync(join(dist, "bundle.js"), "");
   if (process.platform !== "win32") {
     symlinkSync("../", join(dist, "escape"));
@@ -416,4 +418,12 @@ test("paired rollback checks the exact previous release and never falls back to 
   previous = "fn1";
   expect(await run()).toBe(0);
   expect(writes).toHaveLength(1);
+});
+
+test("game preview accepts a 20 MiB build and rejects over-limit individual files", () => {
+  const { dist } = fixture();
+  writeFileSync(join(dist, "level.glb"), Buffer.alloc(20 * 1024 ** 2));
+  expect(collectAssets(dist, []).files.find(f => f.path === "level.glb")?.size).toBe(20 * 1024 ** 2);
+  writeFileSync(join(dist, "level.glb"), Buffer.alloc(24 * 1024 ** 2 + 1));
+  expect(() => collectAssets(dist, [])).toThrow("oversized");
 });

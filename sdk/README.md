@@ -13,7 +13,7 @@ symlinks, hidden paths and common build outputs, and reports possible
 storage keys, source locations and merge logic. It cannot measure browser
 records. Treat filenames and keys as private. Confirm dynamic keys manually.
 
-See [game recipes](https://andromedus.dev/games),
+See [game recipes](https://andromedus.dev/games), [publishing options](https://andromedus.dev/games/publishing),
 [HTTP and WebSocket contracts](https://github.com/Complexia/andromedus/blob/main/docs/protocol.md)
 and the [checkpoint example](https://github.com/Complexia/andromedus/tree/main/sdk/examples/checkpoints).
 The client examples work without a game SDK.
@@ -74,7 +74,7 @@ changing a schema or restoring a retained checkpoint.
 
 ## Share a working app
 
-Static previews support up to 512 files, 4 MiB each and 10 MiB total.
+Static previews support up to 512 files, 24 MiB each and 128 MiB total.
 For larger public media or server routes, [deploy a Worker with public media](#deploy-a-worker-with-public-media).
 
 ```sh
@@ -774,7 +774,7 @@ Use `andromedus dev --cloud` with the Vite frontend at `http://localhost:5173` f
 1. In **Authentication**, choose your sign-in methods. Select HS256 or Mixed and leave the
    custom issuer and audience blank. Enable email codes, email and password, or a social
    provider if new visitors should be able to create registered accounts.
-2. To offer managed Google, GitHub, Apple or Microsoft sign-in, switch on an available provider
+2. To offer managed Durango, Google, GitHub, Apple or Microsoft sign-in, switch on an available provider
    and save. Visitors confirm the app and site address in an Andromedus Auth window before
    continuing. No developer credentials are needed. GitHub requires a verified primary email.
    Apple supports private relay addresses. Microsoft and Google accounts outside Gmail or
@@ -914,6 +914,13 @@ Revoking sessions, disabling an account or turning off a provider prevents sessi
 Previously issued access tokens can still work for up to five minutes. Re-enabling access requires
 a fresh sign-in. Deleting an account leaves application records in place. Use the app's own
 data retention policy to handle those records.
+
+## Continue with Durango
+
+Enable Durango in managed app sign-in settings to offer it alongside other
+providers. Use `signInWithSocial("durango")` when the project advertises
+`methods.durango`. The app retains its own user IDs. Confirm mailbox access
+when prompted to link an existing account.
 
 ## Legacy Durango sign-in
 
@@ -1246,3 +1253,14 @@ The saved project shard count applies up to 64 and the plan limit, in both
 manual and automatic modes. Drain sockets and refresh data after a resize.
 Each hub has its own replay cursors. Grant writes fan out across the ring,
 so start with one shard and increase the count as load grows.
+
+
+## Publishing games
+
+Use [one backend on two hosts](https://andromedus.dev/games/publishing).
+Try [Lantern Relay](examples/shared-game/README.md) locally. For distribution
+and an embedded game page, [publish on Metaloot](https://andromedus.dev/games/publishing/metaloot).
+For a standalone site, [deploy to Durango Cloud](https://andromedus.dev/games/publishing/durango-cloud).
+Use the same project and public client settings on each approved origin.
+An existing Metaloot game can also use the built-in saves without installing this SDK.
+Run `andromedus inspect storage --json` for a local inventory.

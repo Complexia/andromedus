@@ -5,7 +5,7 @@ import { LiveError, type LiveEnv } from "./types";
 // platform shell and restrictive response policies are the boundary. Literal
 // screening is an additional filter for common unsafe content, not a malware
 // classifier: JavaScript is allowed and can create arbitrary controls.
-const WEB_ASSET = /\.(?:html|js|mjs|css|txt|json|webmanifest|svg|ico|jpe?g|png|gif|avif|webp|woff2?|ttf|otf|mp4|webm|mp3|ogg|wav)$/i;
+const WEB_ASSET = /\.(?:html|js|mjs|css|txt|json|webmanifest|svg|ico|jpe?g|png|gif|avif|webp|woff2?|ttf|otf|mp4|webm|mp3|ogg|wav|wasm|glb|gltf|ktx2|bin|pck|data)$/i;
 
 export function checkPreviewFiles(files: { path: string }[]) {
   if (files.some(f => !WEB_ASSET.test(f.path))) {
@@ -22,10 +22,18 @@ const UNSAFE_CONTENT = [
 
 // This applies to every public release, including those uploaded after claim.
 // Publishable application keys are intentionally allowed in client bundles.
-const SECRET = /-----BEGIN (?:[A-Z]{1,10} )?PRIVATE KEY-----|(?:and|dl)_(?:sec|jwt|claim|dp)_(?:local_)?[a-f0-9]{32}|(?:and_cli|dgo)_[a-z0-9_-]{43}/i;
+const SECRET = /mtl_cli_[a-f0-9]{64}|-----BEGIN (?:[A-Z]{1,10} )?PRIVATE KEY-----|(?:and|dl)_(?:sec|jwt|claim|dp)_(?:local_)?[a-f0-9]{32}|(?:and_cli|dgo)_[a-z0-9_-]{43}/i;
 
 export function screenUpload(bytes: Uint8Array, restricted: boolean) {
-  const contents = new TextDecoder().decode(bytes);
+  // Scan overlapping windows so binary game assets never require a full
+  // second copy as a UTF-16 string. The overlap exceeds every bounded pattern.
+  const step = 256 * 1024;
+  for (let at = 0; at < bytes.length; at += step) {
+    screenText(new TextDecoder().decode(bytes.subarray(at, at + step + 1024)), restricted);
+  }
+}
+
+function screenText(contents: string, restricted: boolean) {
   if (SECRET.test(contents)) {
     throw new LiveError("forbidden", "A private key or secret was found in a public file. Remove it from the build and rotate the credential.");
   }
@@ -99,7 +107,7 @@ export function previewPolicy(headers: Headers, shell: string, slug: string, env
   // Static exports can contain inline hydration scripts and styles.
   headers.set("content-security-policy", [
     "sandbox " + SANDBOX, "frame-ancestors " + shell, "base-uri 'none'", "form-action 'none'",
-    "default-src 'none'", "script-src 'self' 'unsafe-inline'", "style-src 'self' 'unsafe-inline'",
+    "default-src 'none'", "script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'", "style-src 'self' 'unsafe-inline'",
     "img-src 'self' data: blob:", "media-src 'self' blob:", "font-src 'self' data:",
     "connect-src 'self' https://" + api + " wss://" + api,
     "worker-src 'none'", "object-src 'none'", "frame-src 'none'",

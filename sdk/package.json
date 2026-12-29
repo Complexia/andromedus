@@ -22,6 +22,7 @@
     "dist",
     "examples/local-tasks.mjs",
     "examples/checkpoints",
+    "examples/shared-game",
     "examples/scoped-postgres.mjs",
     "examples/external-directory.mjs",
     "MCP.md",

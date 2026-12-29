@@ -214,7 +214,7 @@ test("social and password popups bind provider, address and code, then require t
     source: popup, origin, data: { type: "andromedus:" + type, project: app.project, state: page.searchParams.get("state"), code },
   }));
   try {
-    for (const provider of ["apple", "github", "microsoft", "password"] as const) {
+    for (const provider of ["durango", "apple", "github", "microsoft", "password"] as const) {
       const settings = { ...methods, [provider]: true, mfa: true };
       const calls: string[] = [];
       const client = createAppAuth({ ...app, fetch: async (input, init) => {
@@ -231,7 +231,7 @@ test("social and password popups bind provider, address and code, then require t
         return json(grant("verified", "email"), settings);
       } });
       const login = provider === "password" ? client.signInWithPassword("A@example.com", "reset", "111222")
-        : client.signInWithSocial(provider);
+        : provider === "durango" ? client.signInWithDurango() : client.signInWithSocial(provider);
       expect(page.pathname).toBe("/api/live/app-auth/demo/" + (provider === "password" ? "credential" : provider));
       if (provider === "password") {
         expect(page.href).not.toContain("example.com");

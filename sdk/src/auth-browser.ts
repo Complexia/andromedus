@@ -4,7 +4,7 @@ export const randomProof = () => hex(crypto.getRandomValues(new Uint8Array(32)))
 export const digest = async (value: string) =>
   hex(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value))));
 
-export const socialNames = { google: "Google", github: "GitHub", apple: "Apple", microsoft: "Microsoft" };
+export const socialNames = { durango: "Durango", google: "Google", github: "GitHub", apple: "Apple", microsoft: "Microsoft" };
 export type SocialProvider = keyof typeof socialNames;
 type Flow = SocialProvider | "challenge" | "password";
 type Details = { email?: string; key?: string; otp?: string };

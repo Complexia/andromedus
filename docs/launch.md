@@ -33,7 +33,12 @@ on this machine. Treat project code, tests and build plugins as trusted.
 ## Access and invitations
 
 Generated private apps already declare `auth: "managed"` and `deployApp: true`.
-Email sign-in is the default. Request managed Google as well with
+Email sign-in is the default. Add **Continue with Durango** with
+`launch --auth durango` or include `"durango"` in the providers list below.
+Users confirm their email address the first time they connect. They keep their
+app-specific identity. This option is separate from the CLI's developer login.
+
+Request managed Google as well with
 `launch --auth google` or use this equivalent configuration in `andromedus.json`.
 
 ```json

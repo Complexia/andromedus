@@ -1,4 +1,4 @@
-export type Provider = "email" | "google";
+export type Provider = "email" | "google" | "durango";
 export type ManagedAuth = { providers: Provider[]; guests?: false };
 
 export function managedProviders(auth: unknown): Provider[] {
@@ -11,7 +11,7 @@ export function managedProviders(auth: unknown): Provider[] {
     Object.keys(auth).every((k) => ["providers", "guests"].includes(k)) &&
     Array.isArray(auth.providers) &&
     auth.providers.length &&
-    auth.providers.every((value) => value === "email" || value === "google")
+    auth.providers.every((value) => value === "email" || value === "google" || value === "durango")
   )
     return [...new Set<Provider>(["email", ...auth.providers])];
   throw new Error('Use "managed" or { "providers": ["email"], "guests": false } for managed auth.');

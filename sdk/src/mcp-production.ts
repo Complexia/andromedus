@@ -114,7 +114,7 @@ export async function productionCall(
   for (const k of ["tableCount", "handlerCount", "schemaVersion"])
     if (Number.isSafeInteger(data[k])) out[k] = data[k];
   if (Array.isArray(data.providers))
-    out.providers = data.providers.filter((v) => ["email", "google", "guest"].includes(v));
+    out.providers = data.providers.filter((v) => ["email", "google", "durango", "guest"].includes(v));
   if (Array.isArray(data.pending))
     out.pending = data.pending.filter((v) =>
       [

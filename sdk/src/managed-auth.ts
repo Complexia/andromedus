@@ -373,6 +373,7 @@ export function createAppAuth(options: AppAuthOptions) {
       }),
     signInWithPassword,
     signInWithSocial,
+    signInWithDurango: () => signInWithSocial("durango"),
     signInWithGoogle: () => signInWithSocial("google"),
     signInWithGitHub: () => signInWithSocial("github"),
     signInWithApple: () => signInWithSocial("apple"),

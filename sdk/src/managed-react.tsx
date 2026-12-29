@@ -34,6 +34,7 @@ export function useUser() {
     hasAccountSignIn: hasAccountSignIn(state.methods),
     sendMagicLink: client.sendMagicLink,
     signInWithSocial: client.signInWithSocial,
+    signInWithDurango: client.signInWithDurango,
     signInWithGitHub: client.signInWithGitHub,
     signInWithApple: client.signInWithApple,
     signInWithMicrosoft: client.signInWithMicrosoft,
@@ -98,6 +99,11 @@ function actionStyle(accent?: string): CSSProperties {
 }
 
 function SocialMark({ provider }: { provider: SocialProvider }) {
+  if (provider === "durango") return (
+    <svg width="18" height="18" viewBox="0 0 20 20" fill="currentColor" aria-hidden>
+      <path fillRule="evenodd" d="M3 2h6a8 8 0 0 1 0 16H3V2Zm4 4v8h2a4 4 0 0 0 0-8H7Z"/>
+    </svg>
+  );
   if (provider === "google") return <GoogleMark />;
   if (provider === "microsoft") return (
     <svg width="18" height="18" viewBox="0 0 19 19" aria-hidden>
@@ -171,7 +177,7 @@ function SignInForm({ className, title, auth, allowGuest }: {
     <button key={provider} type="button" style={provider === "google" ? googleButton : {
       ...googleButton, ...(provider === "apple" || provider === "github" ? { background: "#111", color: "#fff" } : {}),
     }} disabled={!!busy} onClick={() => void run(provider, () => auth.signInWithSocial(provider))}>
-      <SocialMark provider={provider} />{provider === "google" || provider === "github" ? "Continue" : "Sign in"} with {socialNames[provider]}
+      <SocialMark provider={provider} />{provider === "durango" || provider === "google" || provider === "github" ? "Continue" : "Sign in"} with {socialNames[provider]}
     </button>
   ));
 

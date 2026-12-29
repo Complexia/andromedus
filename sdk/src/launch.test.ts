@@ -301,15 +301,18 @@ test("CLI launch plan reads old and new auth config without network or dotenv cr
   for (const config of [
     { auth: "managed", deployApp: true },
     { auth: { providers: ["google"] }, hosting: { enabled: true } },
+    { auth: { providers: ["durango"] }, hosting: { enabled: true } },
   ]) {
     writeFileSync(f.file, JSON.stringify({ ...config, access: "private" }));
     expect(await runCli(["launch", "--plan", "--json"], f.io)).toBe(0);
     expect(JSON.parse(f.out.at(-1)!)).toMatchObject({
       ok: true,
       linked: false,
-      providers: typeof config.auth === "string" ? ["email"] : ["email", "google"],
+      providers: typeof config.auth === "string" ? ["email"] : ["email", ...config.auth.providers],
     });
   }
+  expect(await runCli(["launch", "--plan", "--auth", "durango", "--json"], f.io)).toBe(0);
+  expect(JSON.parse(f.out.at(-1)!).providers).toEqual(["email", "durango"]);
   expect(await runCli(["deploy", "--production", "--json"], f.io)).toBe(1);
   expect(await runCli(["preview", "--private", "--branch", "x", "--json"], f.io)).toBe(1);
   expect(f.calls).toHaveLength(0);

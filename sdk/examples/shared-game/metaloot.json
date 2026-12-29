@@ -1,0 +1,7 @@
+{
+  "slug": "lantern-relay",
+  "title": "Lantern Relay",
+  "description": "Light nine lanterns. Each switch flips its neighbours. Can you find a five-move solution?",
+  "genre": "Puzzle",
+  "directory": "dist/client"
+}

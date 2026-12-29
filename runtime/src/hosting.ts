@@ -12,8 +12,8 @@ import { dailyHostedLimits, previewsDisabled, reserveRead, type DailyUsage } fro
 // Each project owns one stable origin and one release writer. Only immutable,
 // verified blobs are shared between its active, rollback and pending releases.
 const MIB = 1024 * 1024;
-const MAX_FILE_BYTES = 4 * MIB;
-const MAX_TOTAL_BYTES = 10 * MIB;
+const MAX_FILE_BYTES = 24 * MIB;
+const MAX_TOTAL_BYTES = 128 * MIB;
 const MAX_FILES = 512;
 const UPLOAD_TTL = 15 * 60_000;
 const CLAIM_GRACE_MS = 60_000;
@@ -83,7 +83,7 @@ function release(body: Record<string, unknown>): Release {
     }
     total += size;
     if (size > MAX_FILE_BYTES || total > MAX_TOTAL_BYTES) {
-      throw new LiveError("payload_too_large", "Static release exceeds 4 MiB/file or 10 MiB total.");
+      throw new LiveError("payload_too_large", "Static release exceeds 24 MiB/file or 128 MiB total.");
     }
     paths.add(path);
     sizes.set(sha256, size);
@@ -169,7 +169,7 @@ export async function revokeHosting(env: LiveEnv, id: string, op: "purge" | "sus
   if (!response.ok) throw new LiveError("unavailable", "Unable to revoke hosted application.");
 }
 
-async function bounded(request: Request, limit: number): Promise<Uint8Array> {
+async function bounded(request: Request, limit: number, reserve?: (size: number) => boolean): Promise<Uint8Array> {
   const reader = request.body?.getReader();
   if (!reader) return new Uint8Array();
   const chunks: Uint8Array[] = [];
@@ -181,6 +181,10 @@ async function bounded(request: Request, limit: number): Promise<Uint8Array> {
     if (total > limit) {
       await reader.cancel().catch(() => {});
       throw new LiveError("payload_too_large", "Hosting request too large.");
+    }
+    if (reserve && !reserve(value.byteLength)) {
+      await reader.cancel().catch(() => {});
+      throw new LiveError("limit_exceeded", "Upload busy. Retry in sequence.");
     }
     chunks.push(value);
   }
@@ -424,7 +428,10 @@ export class LiveHosting {
     }
   }
 
+  private bufferedUploads = 0;
+
   async fetch(request: Request): Promise<Response> {
+    let reserved = 0;
     try {
       const path = new URL(request.url).pathname;
       const owner = JSON.parse(request.headers.get("x-owner")!) as Owner;
@@ -437,7 +444,16 @@ export class LiveHosting {
       const preview = request.headers.get("x-preview") === "1";
       const upload = UPLOAD.exec(path);
       // Never hold a lock while waiting for a client to stream their payload.
-      const bytes = await bounded(request, upload ? MAX_FILE_BYTES : path === "/hosting/activate" ? 2 * MIB : 512 * 1024);
+      // Hashing, screening and storing need transient copies. Share a single
+      // byte budget across concurrent uploads to this project's writer.
+      const bytes = upload
+        ? await bounded(request, MAX_FILE_BYTES, size => {
+            if (this.bufferedUploads + size > MAX_FILE_BYTES) return false;
+            this.bufferedUploads += size;
+            reserved += size;
+            return true;
+          })
+        : await bounded(request, path === "/hosting/activate" ? 2 * MIB : 512 * 1024);
       let body: Record<string, unknown> = {};
       if (upload) {
         if (await sha256HexBytes(bytes) !== upload[2]) throw new LiveError("invalid", "Upload digest mismatch.");
@@ -456,6 +472,8 @@ export class LiveHosting {
       });
     } catch (err) {
       return this.error(err);
+    } finally {
+      this.bufferedUploads -= reserved;
     }
   }
 
@@ -881,6 +899,7 @@ const MIME = new Map(Object.entries({
   html: "text/html; charset=utf-8", css: "text/css; charset=utf-8",
   js: "text/javascript; charset=utf-8", mjs: "text/javascript; charset=utf-8",
   json: "application/json", webmanifest: "application/manifest+json",
+  glb: "model/gltf-binary", gltf: "model/gltf+json", ktx2: "image/ktx2",
   wasm: "application/wasm", txt: "text/plain; charset=utf-8", xml: "application/xml",
   svg: "image/svg+xml", ico: "image/x-icon", jpg: "image/jpeg", jpeg: "image/jpeg",
   avif: "image/avif", png: "image/png", gif: "image/gif", webp: "image/webp",

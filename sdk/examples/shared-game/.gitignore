@@ -1,0 +1,5 @@
+node_modules/
+.andromedus/
+.env*
+dist/
+andromedus/_generated/

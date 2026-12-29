@@ -37,3 +37,18 @@ throw Error("never execute")
     expect(inspectStorage(cwd).skipped).toBe(1);
   } finally { rmSync(cwd, { recursive: true, force: true }); }
 });
+
+test("Metaloot projects reveal platform services without installing an SDK or disclosing configuration", async () => {
+  const cwd = mkdtempSync(join(tmpdir(), "game-"));
+  try {
+    writeFileSync(join(cwd, "metaloot.json"), JSON.stringify({ profiles: true, andromedus: { publishableKey: "PRIVATE" } }));
+    for (const args of [["inspect"], ["inspect", "storage"]]) {
+      const out: string[] = [];
+      expect(await runCli([...args, "--json"], { cwd, env: {}, stdout: s => out.push(s),
+        fetch: () => { throw Error("Unexpected network"); } })).toBe(0);
+      expect(out.join("")).not.toContain("PRIVATE");
+      expect(JSON.parse(out[0]!).game).toMatchObject({ platform: "Metaloot", provider: "Andromedus",
+        directProjectDeclared: true, profiles: true, verified: false });
+    }
+  } finally { rmSync(cwd, { recursive: true, force: true }); }
+});
