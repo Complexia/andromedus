@@ -2144,7 +2144,7 @@ export async function handleWorkerFetch(
       return jsonWithCors(
         {
           error: "project_expired",
-          message: `Anonymous sandbox ${JSON.stringify(project.slug)} has expired. Run \`bunx andromedus dev --cloud --new\` for a fresh sandbox or claim a permanent project at https://andromedus.dev.`,
+          message: !project.isAnonymous ? "This project has expired." : `Anonymous sandbox ${JSON.stringify(project.slug)} has expired. Run \`bunx andromedus dev --cloud --new\` for a fresh sandbox or claim a permanent project at https://andromedus.dev.`,
         },
         410,
         corsHeaders,
@@ -2157,7 +2157,7 @@ export async function handleWorkerFetch(
   const runsCode =
     httpRoute ||
     (request.method === "POST" &&
-      ["/fn/deploy", "/fn/rollback", "/fn/query", "/fn/mutation", "/fn/action"].includes(route.subpath));
+      ["/hosting/activate", "/hosting/revert", "/fn/deploy", "/fn/rollback", "/fn/query", "/fn/mutation", "/fn/action"].includes(route.subpath));
   if ((runsCode && functionsDisabled(env)) || (previewsDisabled(env, project) &&
       (runsCode || (route.subpath.startsWith("/hosting/") && route.subpath !== "/hosting/delete")))) {
     return jsonWithCors({ error: "unavailable", message: "Hosting or execution temporarily disabled." }, 503, corsHeaders);
@@ -2228,7 +2228,7 @@ export async function handleWorkerFetch(
       try {
         const verified = await verifyJwt(
           token,
-          { projectId: project.id, authConfig: project.authConfig, signingSecret: project.signingSecret, managedSigningSecret: project.managedSigningSecret },
+          { projectId: project.id, authConfig: project.authConfig, signingSecret: project.signingSecret, managedSigningSecret: project.managedSigningSecret, protectedApp: project.protectedApp },
           { nowSec: Math.floor(now() / 1000), fetchImpl, scopedRealtime: scoped },
         );
         await verifySandboxSigner(project);
@@ -2320,7 +2320,16 @@ export async function handleWorkerFetch(
   const serverKey =
     explicitServerKey ||
     (hasPublishableKeyHeader && bearerLooksLikeJwt ? null : bearerToken);
-  const matchedServerKey = await verifyApiKey(serverKey, project.apiKeys, ["server", "admin"]);
+  const deploymentGrant = serverKey && /^and_dp_[a-f0-9]{64}$/.test(serverKey) && !project.isAnonymous && (
+    (request.method === "GET" && ["/schema", "/fn/manifest", "/fn/release", "/hosting/status"].includes(route.subpath)) ||
+    (request.method === "POST" && ["/hosting/reserve", "/hosting/prepare", "/hosting/activate", "/hosting/revert"].includes(route.subpath)) ||
+    (request.method === "PUT" && route.subpath.startsWith("/hosting/upload/"))
+  );
+  const verifyServer = async (target: LiveProjectConfig) => deploymentGrant
+    ? !target.isAnonymous && await verifyApiKey(serverKey,
+        (target.deployKeys ?? []).filter(key => Date.parse(key.expiresAt) > now()), ["deploy"])
+    : await verifyApiKey(serverKey, target.apiKeys, ["server", "admin"]);
+  let matchedServerKey = await verifyServer(project);
   const previewId = request.headers.get("x-andromedus-preview");
   const hosting = route.subpath.startsWith("/hosting/");
   const hostingUpload = hosting && route.subpath.startsWith("/hosting/upload/") && request.method === "PUT";
@@ -2332,13 +2341,14 @@ export async function handleWorkerFetch(
     return jsonWithCors({ error: "conflict", message: "Preview identity changed or project claimed." }, 409, corsHeaders);
   }
   const verifyTarget =
-    matchedServerKey &&
+    (deploymentGrant && (!hostingUpload || !matchedServerKey)) ||
+    (matchedServerKey &&
     !hostingUpload &&
     (cachedSandbox ||
       previewId !== null ||
       hosting ||
       route.subpath === "/fn/deploy" ||
-      route.subpath === "/fn/rollback");
+      route.subpath === "/fn/rollback"));
   if (verifyTarget) {
     // Throttle before control-plane I/O, including requests with a stale key.
     const limited = enforceProjectRateLimit(project, now(), corsHeaders);
@@ -2348,10 +2358,11 @@ export async function handleWorkerFetch(
       if (!current || current.id !== project.id || ((cachedSandbox || previewId !== null) && !current.isAnonymous)) {
         return jsonWithCors({ error: "conflict", message: "Project identity changed or preview claimed." }, 409, corsHeaders);
       }
-      if (current.status !== "active" || !(await verifyApiKey(serverKey, current.apiKeys, ["server", "admin"]))) {
+      matchedServerKey = await verifyServer(current);
+      if (current.status !== "active" || !matchedServerKey) {
         return jsonWithCors({ error: "forbidden", message: "Project access revoked." }, 403, corsHeaders);
       }
-      if (current.isAnonymous && !(Date.parse(current.expiresAt ?? "") > now())) {
+      if ((current.isAnonymous || current.expiresAt) && !(Date.parse(current.expiresAt ?? "") > now())) {
         return jsonWithCors({ error: "project_expired", message: "Preview expired." }, 410, corsHeaders);
       }
       project = current;
@@ -2405,7 +2416,7 @@ export async function handleWorkerFetch(
         }
         const token = extractBearerToken(request);
         if (token) {
-          user = (await verifyJwt(token, { projectId: project.id, authConfig: project.authConfig, signingSecret: project.signingSecret, managedSigningSecret: project.managedSigningSecret },
+          user = (await verifyJwt(token, { projectId: project.id, authConfig: project.authConfig, signingSecret: project.signingSecret, managedSigningSecret: project.managedSigningSecret, protectedApp: project.protectedApp },
             { nowSec: Math.floor(now() / 1000), fetchImpl })).user;
           await verifySandboxSigner(project);
         } else if (project.authConfig.mode !== "open" && !project.authConfig.allowAnonymous) {
@@ -2827,7 +2838,17 @@ export async function handleWorkerFetch(
       return attachCorsToResponse(res, corsHeaders);
     }
     if (hosting) {
-      const res = await hostingRequest(env, project, route.subpath, request);
+      const activating = route.subpath === "/hosting/activate" || route.subpath === "/hosting/revert";
+      if (activating) {
+        invalidateEdgeCacheForProject(project.id);
+        await flushEdgeHitsForProject(env, project.id, false);
+      }
+      const res = await hostingRequest(env, project, route.subpath, request, matchedServerKey.role === "deploy" ? matchedServerKey.id : undefined);
+      if (activating) {
+        const out = res.ok ? await res.clone().json<{ backendRelease?: string }>().catch(() => null) : null;
+        if (out?.backendRelease) onProjectDeploymentChanged(project.id, out.backendRelease, now());
+        else onProjectDeploymentChanged(project.id, null, now());
+      }
       return attachCorsToResponse(res, corsHeaders);
     }
 

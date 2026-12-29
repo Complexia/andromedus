@@ -4,6 +4,7 @@
 import { spawn } from "node:child_process";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
+import { productionCall, productionTools } from "./mcp-production.js";
 import { LocalSession } from "./mcp-local.js";
 import { inspectLocal } from "./mcp-inspect.js";
 import type { CliIo, runCli } from "./cli.js";
@@ -18,7 +19,8 @@ const TRACE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,95}$/;
 
 const RPC = { path: /^[A-Za-z0-9_][A-Za-z0-9_/-]{0,96}:[A-Za-z0-9_]{1,64}$/, identity: /^(alice|alex|admin|guest|bob|anonymous)$/ };
 
-const tools: { calls?: boolean; rpc?: boolean; name: string; description: string; build: boolean; local?: boolean; args: Record<string, RegExp> }[] = [
+const tools: { production?: boolean; calls?: boolean; rpc?: boolean; name: string; description: string; build: boolean; local?: boolean; args: Record<string, RegExp> }[] = [
+  ...productionTools,
   { name: "create_local", description: "Create, install and run a local React and SQLite starter. One new project per session. No upload.", local: true, build: true, args: { name: NAME } },
   { name: "start_local", description: "Start the installed Vite starter in the project or restart the app created here.", local: true, build: true, args: {} },
   { name: "inspect_local", description: "Get this session’s local URLs, database engine and HTTP readiness.", local: true, build: false, args: {} },
@@ -129,7 +131,7 @@ function isolatedBuild(argv: string[], cwd: string, signal: AbortSignal): Promis
   return new Promise((resolve, reject) => {
     const entry = fileURLToPath(new URL(import.meta.url.endsWith(".ts") ? "./mcp-child.ts" : "./mcp-child.js", import.meta.url));
     const child = spawn(process.execPath, [entry, ...argv, "--json"], {
-      cwd, stdio: ["ignore", "ignore", "ignore", "pipe"], timeout: 300_000, signal,
+      cwd, env: { ...process.env, ANDROMEDUS_DEPLOY_TOKEN: undefined }, stdio: ["ignore", "ignore", "ignore", "pipe"], timeout: 300_000, signal,
     });
     const stream = child.stdio[3] as NodeJS.ReadableStream;
     let output = "";
@@ -141,15 +143,16 @@ function isolatedBuild(argv: string[], cwd: string, signal: AbortSignal): Promis
     child.on("error", reject);
     child.on("close", code => {
       try {
-        if ((code !== 0 && !(argv[0] === "verify" && code === 1)) || output.length > 65536) throw new Error();
+        const structuredFailure = code === 1 && (argv[0] === "verify" || productionTools.some(t => t.argv[0] === argv[0]));
+        if ((code !== 0 && !structuredFailure) || output.length > 65536) throw new Error();
         resolve(JSON.parse(output));
       } catch { reject(new Error()); }
     });
   });
 }
 
-export function createMcpSession(allowBuild: boolean, invoke: (argv: string[], signal: AbortSignal) => Promise<Json>, local?: LocalSession, allowLocalCalls = false) {
-  const available = tools.filter(t => t.local ? !!local && (!t.calls || allowLocalCalls) : !t.build || allowBuild);
+export function createMcpSession(allowBuild: boolean, invoke: (argv: string[], signal: AbortSignal) => Promise<Json>, local?: LocalSession, allowLocalCalls = false, allowProduction = false) {
+  const available = tools.filter(t => t.production ? allowProduction : t.local ? !!local && (!t.calls || allowLocalCalls) : !t.build || allowBuild);
   let initialized = false;
   let busy = false;
   const active = new Map<string | number, AbortController>();
@@ -210,16 +213,22 @@ export function createMcpSession(allowBuild: boolean, invoke: (argv: string[], s
     active.set(id, controller);
     if (tool.build) busy = true;
     try {
-      const payload = tool.local && local
+      const payload = tool.production
+        ? await productionCall(tool.name, args as Record<string,string>, argv => invoke(argv,controller.signal))
+        : tool.local && local
         ? tool.name === "stop_local" ? await local.stop()
           : tool.name === "inspect_local" ? await local.inspect()
           : tool.name === "start_local" || tool.name === "create_local" ? await local.start(controller.signal, args.name as string | undefined)
           : await inspectLocal(tool.name, args, local, () => isolatedBuild(["verify"], local.directory, controller.signal))
         : await call(tool.name, args as Record<string, string>, argv => invoke(argv, controller.signal));
-      if (!controller.signal.aborted) return result({ content: [{ type: "text", text: JSON.stringify(payload) }] });
+      if (!controller.signal.aborted) return result({
+        ...(tool.production && "ok" in payload && payload.ok === false ? { isError: true } : {}),
+        content: [{ type: "text", text: JSON.stringify(payload) }],
+      });
     } catch {
       // Do not forward unstructured CLI logs, server errors, paths, or build output.
       if (!controller.signal.aborted) return result({ isError: true, content: [{ type: "text", text:
+        tool.production ? "Production operation failed. Inspect the linked project and active releases before retrying." :
         tool.rpc ? "Local call failed. Check list_functions, identity and get_local_errors before retrying." :
         tool.local ? "Local operation failed. Check the project and dependencies, or stop the running app before restarting." : "Preview operation failed. Check the branch, preview expiry and project setup in the local CLI." }] });
     } finally {
@@ -229,10 +238,11 @@ export function createMcpSession(allowBuild: boolean, invoke: (argv: string[], s
   };
 }
 
-export async function runMcp(io: CliIo, cli: Run, allowBuild = false, allowLocal = false, allowLocalCalls = false): Promise<number> {
+export async function runMcp(io: CliIo, cli: Run, allowBuild = false, allowLocal = false, allowLocalCalls = false, allowProduction = false): Promise<number> {
   if (allowLocalCalls && !allowLocal) throw new Error("--allow-local-calls requires --allow-local.");
   const local = allowLocal ? new LocalSession(io.cwd) : undefined;
   const dispatch = createMcpSession(allowBuild, async (argv, signal) => {
+    if (allowProduction && productionTools.some(t => t.argv.every((value, i) => argv[i] === value))) return isolatedBuild(argv, io.cwd, signal);
     if (argv[0] === "preview" && argv[1] === "--branch") return isolatedBuild(argv, io.cwd, signal);
     let text = "";
     const code = await cli([...argv, "--json"], {
@@ -244,7 +254,7 @@ export async function runMcp(io: CliIo, cli: Run, allowBuild = false, allowLocal
     });
     if (code !== 0) throw new Error();
     return JSON.parse(text);
-  }, local, allowLocalCalls);
+  }, local, allowLocalCalls, allowProduction);
   const lines = createInterface({ input: process.stdin, crlfDelay: Infinity });
   const pending = new Set<Promise<void>>();
   const shutdown = () => lines.close();

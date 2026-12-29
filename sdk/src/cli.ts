@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { buildFrontend, callEdge, projectFetch, stageAssets, type AppTarget, type Release } from "./hosting.js";
+import { managedProviders, hostingEnabled, type ManagedAuth } from "./launch-config.js";
 import { createApp, starterAccess, type StarterAuth } from "./starter.js";
 import { fork } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
@@ -100,7 +101,7 @@ export {
 const DEFAULT_EDGE_URL = "https://api.andromedus.dev";
 const DEFAULT_CONTROL_URL = "https://andromedus.dev";
 const CONSOLE_URL = "https://andromedus.dev";
-const CLI_VERSION = "0.12.0";
+const CLI_VERSION = "0.13.0";
 suppressNodeSqliteExperimentalWarning();
 
 const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
@@ -116,6 +117,13 @@ const BOOLEAN_FLAGS = new Set([
   "cloud",
   "app",
   "allow-build",
+  "allow-production",
+  "production",
+  "private",
+  "plan",
+  "status",
+  "approval-only",
+  "device",
   "allow-local",
   "allow-local-calls",
   "local",
@@ -146,7 +154,9 @@ const BOOLEAN_FLAGS = new Set([
 ]);
 
 export interface AndromedusConfigFile {
-  auth?: StarterAuth;
+  auth?: StarterAuth | ManagedAuth;
+  hosting?: { enabled: boolean };
+  access?: "private" | "organization" | "admin" | "public";
   deployApp?: boolean;
   storage?: "auto" | "r2";
   url?: string;
@@ -397,6 +407,7 @@ function starterAuth(value: unknown): StarterAuth {
 
 function configuredAuth(cwd: string) {
   const value = loadConfigFile(cwd)?.config.auth;
+  if (typeof value === "object") { managedProviders(value); return "managed"; }
   return value === undefined ? undefined : starterAuth(value);
 }
 
@@ -1107,7 +1118,18 @@ function printHelp(stdout: (line: string) => void): void {
       "  env unset <KEY> [--preview <branch>]                   Remove a project or preview environment variable",
       "  export [--out <file>] [--preview <branch>]             Export tables, schema & KV snapshot as JSON",
       "  introspect | connect postgres [--env DATABASE_URL]    Generate typed validators and reviewable outbox SQL",
-      "  mcp [--allow-local [--allow-local-calls]] [--allow-build]                   Serve project tools over stdio",
+      "  mcp [--allow-local [--allow-local-calls]] [--allow-build] [--allow-production]   Serve project tools over stdio",
+      "",
+      "Managed hosting (trusted apps only)",
+      "  launch --plan | launch [--device] [--auth google] [--name <app>]  Check config or request approval and deploy",
+      "  launch --approval-only | launch --status               Request or resume approval without publishing",
+      "  login [--device] | whoami | logout [--private|--production]   Manage OS credentials",
+      "  link <project-slug> [--device]                         Authorize an existing production project",
+      "  preview --private [--ttl-hours 1..168] [--device]      Publish an isolated private preview",
+      "  deploy [--production|--private]                        Deploy with a linked grant or ANDROMEDUS_DEPLOY_TOKEN",
+      "  inspect | verify | doctor --production|--private        Inspect or verify a hosted application",
+      "  costs | releases | rollback --confirm <backend-release> [--private]   Inspect limits or revert a paired release",
+      "  migrate --from <export> --tables <names>                Plan an offline, owner-reviewed data import",
       "  trace <id> [--linked] [--preview <branch>]              Inspect a call and related jobs",
       "  create <name> [--start] [--template <name>]            Scaffold a React app, optionally install and run locally",
       "    [--access private|organization|admin|public]          Private by default. Use public for a shared demo.",
@@ -2648,9 +2670,14 @@ async function deployApp(flags: Flags, io: CliIo, asJson: boolean, anonymous: bo
   const initial = await callEdge<Release>(fetchFn, server.baseUrl, target.secretKey, "/hosting/reserve", {});
   if (!asJson) io.stderr("Preparing " + initial.url);
   const fnDir = resolveFunctionsDir(io.cwd, cfg.functionsDir);
-  const expectedDeployment = fnDir ? (await server.manifest.get()).version : undefined;
+  const paired = !record && fnDir && initial.pairedReleases === true;
+  if (flags.unified && !paired) throw new Error("This deployment requires a functions directory and paired release support.");
+  const backend = paired ? await callEdge<{ release: string | null; version: string | null }>(
+    fetchFn, server.baseUrl, target.secretKey, "/fn/release",
+  ) : undefined;
+  const expectedDeployment = backend ? backend.version : fnDir ? (await server.manifest.get()).version : undefined;
   const fingerprint = (inputs: Set<string>) => previewFingerprint(io.cwd, fnDir!, envStorePath(io.cwd, branch).path, inputs);
-  const reuse = fnDir && cache?.version && expectedDeployment === cache.version &&
+  const reuse = !paired && fnDir && cache?.version && expectedDeployment === cache.version &&
     cache.fingerprint === fingerprint(cache.inputs);
   if (fnDir && !reuse) runCodegen(fnDir);
   const credentials = Object.entries(io.env).filter(([key]) =>
@@ -2674,12 +2701,20 @@ async function deployApp(flags: Flags, io: CliIo, asJson: boolean, anonymous: bo
     }
   }
   const publish = await stageAssets(fetchFn, server.baseUrl, target.secretKey, assets, !flags["no-spa"], initial.release);
+  let activated: Release | undefined;
   let backendVersion = reuse ? cache?.version : undefined;
   if (fnDir && !reuse) {
     const options: Flags = { ...flags, ...(branch && {preview:branch}) };
     delete options["control-url"];
     const inputs = cache ? new Set<string>() : undefined;
-    const code = await runDeployCommand(options, {...io, stdout: io.stderr}, false, expectedDeployment, version => { backendVersion = version; }, inputs);
+    const code = await runDeployCommand(options, {...io, stdout: io.stderr}, false, expectedDeployment, version => { backendVersion = version; }, inputs,
+      backend ? async payload => {
+        const { backend: committed, ...site } = await publish.activate<BackendActivation>(payload, backend.release);
+        if (!site.release || !committed?.release || site.backendRelease !== committed.release || site.backendVersion !== committed.version)
+          throw new Error("Activation unconfirmed. Run release inspect --app before retrying.");
+        activated = site;
+        return committed;
+      } : undefined);
     if (code) throw new Error("Backend deployment failed. Frontend unchanged.");
     if (cache && inputs?.size) {
       cache.inputs = inputs;
@@ -2692,7 +2727,7 @@ async function deployApp(flags: Flags, io: CliIo, asJson: boolean, anonymous: bo
     await forkData(source, io.fetch ?? fetch, server);
   }
   if (fresh && flagString(flags, "seed")) await server.fn.mutation(String(flags.seed), {});
-  const result = await publish(backendVersion).catch((error) => {
+  const result = activated ?? await publish(backendVersion).catch((error) => {
     if (!backendVersion) throw error;
     throw new Error(
       "Backend " +
@@ -2965,7 +3000,12 @@ async function isLocalDevServer(targetUrl: string, fetchFn: FetchLike): Promise<
   }
 }
 
-async function runDeployCommand(flags: Record<string, string | boolean>, io: CliIo, asJson: boolean, expectedDeployment?: string | null, onBackend?: (version:string)=>void, inputs?: Set<string>): Promise<number> {
+type BackendActivation = { version: string; release: string; schemaResult?: ApplySchemaResult | null };
+
+async function runDeployCommand(
+  flags: Flags, io: CliIo, asJson: boolean, expectedDeployment?: string | null, onBackend?: (version:string)=>void,
+  inputs?: Set<string>, activate?: (payload: unknown) => Promise<BackendActivation>,
+): Promise<number> {
   const cfg = resolveRuntimeConfig(flags, io);
   const dryRun = flags["dry-run"] === true;
   const previewBranch = flagString(flags, "preview");
@@ -3074,7 +3114,7 @@ async function runDeployCommand(flags: Record<string, string | boolean>, io: Cli
   const server = createLiveServer({ url: targetUrl, project: targetProject, secretKey: targetSecretKey, fetch: scopedFetch });
   // Local-only `andromedus dev` loads functions from disk. Self-hosted / local workerd edge workers
   // and hosted projects must receive an executable function bundle.
-  const localDev = !preview && (await isLocalDevServer(targetUrl, scopedFetch));
+  const localDev = !activate && !preview && (await isLocalDevServer(targetUrl, scopedFetch));
   const bundle = localDev ? undefined : await (await import("./bundle.js")).bundleFunctions(fnDir, local.manifest, inputs);
   const expectedVersion = parseExpectedVersionFlag(flags);
   const allowBreaking = flags["allow-breaking"] === true;
@@ -3106,11 +3146,13 @@ async function runDeployCommand(flags: Record<string, string | boolean>, io: Cli
     functionsDir: basename(fnDir),
     ...(bundle && (auth || storage) && { bindings: { auth, storage } }),
   };
+  const deploy = activate ?? ((payload: unknown) =>
+    callEdge<BackendActivation>(scopedFetch, server.baseUrl, targetSecretKey, "/fn/deploy", payload));
   const manifestResult = bundle
-    ? await callEdge<{version: string; schemaResult?: ApplySchemaResult}>(scopedFetch, server.baseUrl, targetSecretKey, "/fn/deploy", {
+    ? await deploy({
         bundle, manifest, version: manifest.version, expectedDeployment,
         schema: schemaSnapshot ? { snapshot: { version: schemaSnapshot.version, tables: Object.values(schemaSnapshot.tables) }, ...applyOpts } : undefined,
-        env: readOptionalEnv(envStorePath(io.cwd, previewBranch ?? flagString(flags, "claimed"),flagString(flags,"environment")).path),
+        env: flags["no-env"] ? undefined : readOptionalEnv(envStorePath(io.cwd, previewBranch ?? flagString(flags, "claimed"),flagString(flags,"environment")).path),
       })
     : await server.manifest.set(manifest, manifest.version);
   onBackend?.(manifestResult.version);
@@ -3583,6 +3625,54 @@ async function diagnoseApp(flags: Flags, io: CliIo) {
   return 0;
 }
 
+export async function releaseCommand(sub: string | undefined, flags: Flags, io: CliIo): Promise<number> {
+  const server = requireServerClient(flags, io);
+  const key = resolveRuntimeConfig(flags, io).secretKey!;
+  const edge = <T>(path: string, data?: unknown) =>
+    callEdge<T>(projectFetch(io.fetch ?? fetch), server.baseUrl, key, path, data);
+  // Inspect the site first so an interrupted activation can be reconciled
+  // before reading the backend revision.
+  const site = flags.app ? await edge<Release>("/hosting/status") : undefined;
+  const current = await edge<{
+    release: string | null;
+    version: string | null;
+    previous?: { release?: string; version: string; compatible: boolean };
+  }>("/fn/release");
+  const paired = !!site?.backendRelease && site.backendRelease === current.release && site.backendVersion === current.version;
+  const legacy = !!site && !site.backendRelease && !site.previousBackendRelease && !flags.unified;
+  const canRollback = !!current.previous?.compatible && (!site ||
+    (legacy && !!site.previous && site.backendVersion === current.version && site.previousBackendVersion === current.previous.version) ||
+    (paired && !!site.previous && !!site.previousBackendRelease &&
+      current.previous.release === site.previousBackendRelease && current.previous.version === site.previousBackendVersion));
+  if (sub === "inspect") {
+    io.stdout(JSON.stringify({ ok: true, backend: current, site, paired: site && paired, canRollback }, null, 2));
+    return 0;
+  }
+  if (sub !== "rollback" || !current.release || flags.confirm !== current.release || !current.previous?.compatible)
+    throw new Error("Inspect a compatible previous release and pass --confirm <active backend release id>.");
+  if (site && !legacy) {
+    if (!canRollback) throw new Error("Frontend and backend releases are not paired. Inspect both releases.");
+    const { backend, ...frontend } = await edge<Release & { backend: BackendActivation }>("/hosting/revert", {
+      expectedRelease: site.release, expectedBackendRelease: current.release,
+    });
+    if (frontend.release !== site.previous || !backend?.release || backend.release !== frontend.backendRelease ||
+        backend.version !== current.previous.version || frontend.backendVersion !== backend.version)
+      throw new Error("Rollback unconfirmed. Run release inspect --app before retrying.");
+    io.stdout(JSON.stringify({ ok: true, backend, site: frontend }, null, 2));
+    return 0;
+  }
+  if (flags.unified || !canRollback)
+    throw new Error("Frontend and backend versions are not paired. Inspect both releases.");
+  const backend = await edge("/fn/rollback", { expectedRelease: current.release });
+  const frontend = site
+    ? await edge("/hosting/rollback", { expectedRelease: site.release }).catch(() => {
+        throw new Error("Backend reverted. Frontend unconfirmed. Run release inspect --app before retrying.");
+      })
+    : undefined;
+  io.stdout(JSON.stringify({ ok: true, backend, site: frontend }, null, 2));
+  return 0;
+}
+
 export async function runCli(argv: readonly string[], customIo?: Partial<CliIo>): Promise<number> {
   const baseIo: CliIo = {
     stdout: customIo?.stdout ?? ((line) => process.stdout.write(`${line}\n`)),
@@ -3621,6 +3711,19 @@ export async function runCli(argv: readonly string[], customIo?: Partial<CliIo>)
         if (key !== "json" && !keys.includes(key)) throw new Error("Unexpected option --" + key);
       }
     };
+    if (cmd === "migrate") return await (await import("./migrate.js")).runMigration([...argv.slice(1)], baseIo);
+    if (flags["allow-production"] && cmd !== "mcp") throw Error("Use mcp --allow-production.");
+    if (["launch","login","logout","whoami","link","deploy","releases","costs","rollback"].includes(cmd) ||
+        flags.production || flags.private || flags.device || flags["approval-only"] || flags["ttl-hours"] !== undefined) {
+      const launch = await import("./launch.js");
+      if (launch.handlesLaunch(cmd, flags, baseIo)) return await launch.runLaunch(cmd, positionals.slice(1), flags, baseIo, {
+        preflight: async (options, safe) => (await import("./verify.js")).verifyProject(
+          "production-check", undefined, safe, options, loadLocalBackendSnapshot,
+        ),
+        deploy: (options, safe) => deployApp(options, safe, true, false),
+        rollback: (options, safe) => releaseCommand("rollback", options, safe),
+      });
+    }
     if (cmd === "studio") {
       if (sub) throw Error("Usage: andromedus studio [--port <n>] [--json]");
       return await (await import("./studio.js")).runStudio(flags, io, waitForShutdown);
@@ -3696,9 +3799,9 @@ export async function runCli(argv: readonly string[], customIo?: Partial<CliIo>)
       }
     }
     if (cmd === "deploy") {
-      if (loadConfigFile(io.cwd)?.config.deployApp === true && !flags.backend && !flags["dry-run"]) flags.app=true;
+      if (hostingEnabled(loadConfigFile(io.cwd)?.config ?? {}) && !flags.backend && !flags["dry-run"]) flags.app=true;
       if (flags.app && flags.backend) throw new Error("Choose --app or --backend.");
-      const accepted = new Set(["app", "dir", "backend", "environment", "preview", "claimed", "dry-run", "allow-breaking", "expected-version",
+      const accepted = new Set(["app", "no-env", "dir", "backend", "environment", "preview", "claimed", "dry-run", "allow-breaking", "expected-version",
         "url", "project", "secret-key", "publishable-key", "secret", "json", "out", "no-spa", "control-url"]);
       for (const key of Object.keys(flags)) {
         if (!accepted.has(key)) throw new Error("Unknown deploy flag --" + key);
@@ -3756,45 +3859,9 @@ export async function runCli(argv: readonly string[], customIo?: Partial<CliIo>)
       }
       Object.assign(flags, { url: edge, project:target.project, "secret-key":ownerKey, "publishable-key":target.publishableKey });
     }
-    if (cmd === "mcp") return (await import("./mcp.js")).runMcp(io, runCli, flags["allow-build"] === true, flags["allow-local"] === true, flags["allow-local-calls"] === true);
+    if (cmd === "mcp") return (await import("./mcp.js")).runMcp(io, runCli, flags["allow-build"] === true, flags["allow-local"] === true, flags["allow-local-calls"] === true, flags["allow-production"] === true);
     if (cmd === "doctor") return await diagnoseApp(flags, io);
-    if (cmd === "release") {
-      const server = requireServerClient(flags, io);
-      const key = resolveRuntimeConfig(flags, io).secretKey!;
-      const edge = <T>(path: string, data?: unknown) =>
-        callEdge<T>(projectFetch(io.fetch ?? fetch), server.baseUrl, key, path, data);
-      const current = await edge<{
-        release: string;
-        version: string;
-        previous?: { version: string; compatible: boolean };
-      }>("/fn/release");
-      const site = flags.app ? await edge<Release>("/hosting/status") : undefined;
-      if (sub === "inspect") {
-        io.stdout(JSON.stringify({ ok: true, backend: current, site }, null, 2));
-        return 0;
-      }
-      if (sub !== "rollback" || flags.confirm !== current.release || !current.previous?.compatible)
-        throw new Error(
-          "Inspect a compatible previous release and pass --confirm <active backend release id>.",
-        );
-      if (
-        site &&
-        (!site.previous ||
-          site.backendVersion !== current.version ||
-          site.previousBackendVersion !== current.previous.version)
-      )
-        throw new Error("Frontend and backend versions are not paired. Inspect both releases.");
-      const backend = await edge("/fn/rollback", { expectedRelease: current.release });
-      const frontend = site
-        ? await edge("/hosting/rollback", { expectedRelease: site.release }).catch(() => {
-            throw new Error(
-              "Backend reverted. Frontend unconfirmed. Run release inspect --app before retrying.",
-            );
-          })
-        : undefined;
-      io.stdout(JSON.stringify({ ok: true, backend, site: frontend }, null, 2));
-      return 0;
-    }
+    if (cmd === "release") return await releaseCommand(sub, flags, io);
     if (cmd === "trace") {
       let id = sub;
       if (flags["last-failure"]) {

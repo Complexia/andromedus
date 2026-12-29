@@ -1,3 +1,4 @@
+import { hostingEnabled } from "./launch-config.js";
 import {
   existsSync,
   readFileSync,
@@ -163,7 +164,7 @@ export function detectProject(cwd: string) {
     backend,
     functionsDir,
     access: config.access ?? null,
-    authMode: config.auth ?? null,
+    authMode: typeof config.auth === "object" && config.auth ? "managed" : config.auth ?? null,
     steps,
   };
 }
@@ -361,7 +362,7 @@ export function handoff(io: CliIo, json: boolean) {
     ["private", "organization", "admin", "public"].find(
       (x) => x === project.access,
     ) ?? "custom";
-  const full = readManifest(join(io.cwd, "andromedus.json")).deployApp === true;
+  const full = hostingEnabled(readManifest(join(io.cwd, "andromedus.json")));
   const steps = [
     "Install the project dependencies using the repository lockfile.",
     full
@@ -377,7 +378,12 @@ export function handoff(io: CliIo, json: boolean) {
             ? ["Configure trusted server memberships and test missing grants."]
             : []),
         ]),
-    "For an existing preview, the owner opens the private claim link and signs in. Never include the link or keys in this report.",
+    ...(full ? [
+      "Run andromedus launch --plan. On approval, use andromedus launch and ask the owner to enter the displayed code in the browser.",
+      "Check andromedus verify --production, then test sign-in and account isolation. Use andromedus deploy for approved updates.",
+      "Launch leaves local data and secrets on this computer. Plan any required migration separately.",
+    ] : []),
+    "For an existing public preview, the owner opens the private claim link and signs in. Never include the link or keys in this report.",
     "After claim, issue a fresh server key and check the project before an explicitly approved deploy.",
     "Inspect both releases and test the hosted app before retiring local data.",
   ];

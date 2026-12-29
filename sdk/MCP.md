@@ -23,11 +23,11 @@ and set the server working directory to your project or its parent.
 ```toml
 [mcp_servers.andromedus]
 command = "bunx"
-args = ["andromedus@0.12.0", "mcp", "--allow-local"]
+args = ["andromedus@0.13.0", "mcp", "--allow-local"]
 ```
 
 For Claude Code or Cursor use the JSON configuration above with command
-`bunx` and args `["andromedus@0.12.0", "mcp", "--allow-local"]`.
+`bunx` and args `["andromedus@0.13.0", "mcp", "--allow-local"]`.
 The flag permits installing dependencies, executing project code including Vite
 plugins and writing local files. It grants no preview publishing tools.
 Leave it off in untrusted projects. No account is required.
@@ -93,8 +93,8 @@ not been verified.
 
 ## Read-only preview tools
 
-Each branch must have a matching active local cloud preview record. The server
-does not accept production targets, credentials, arbitrary paths, SQL or shell commands.
+Each branch must have a matching active local cloud preview record. These tools
+do not accept production targets, credentials, arbitrary paths, SQL or shell commands.
 
 | Tool | Required string arguments | Output |
 | --- | --- | --- |
@@ -119,3 +119,26 @@ Treat published files and preview data as public. Do not include sensitive data.
 
 After scaffolding, install dependencies in the new directory and start the server there
 to work on that project. The server never switches directories automatically.
+
+
+## Production tools
+
+Enable `andromedus mcp --allow-production` only in the trusted app directory
+when the owner wants the agent to manage a hosted release. This permission
+includes executing tests, builds and backend modules, publishing updates and
+reverting a compatible release. Local execution and public preview tools have
+separate flags. Production tools use the directory’s OS credential store and
+ignore CI tokens. No tool accepts a deployment URL, project ID or credential.
+
+1. Call `plan_launch` with `{}`. Review configured access and authentication.
+2. For a new project call `request_owner_approval`. Give the owner the returned
+   URL and code privately. Only the owner should sign in, review access and
+   enter the code. Poll `get_launch_status` every three seconds until approved.
+   For an existing project the owner can use the CLI’s `link <project-slug>`.
+3. Only after a request to publish, call `deploy_application`. Check `ok`,
+   `checks` and `pending`. Follow up with `verify_deployment`. Test real sign-in
+   and account isolation separately.
+4. Use `inspect_production`, `inspect_costs` and `list_releases` to review the
+   project. For an explicitly requested compatible rollback call
+   `rollback_release` with `{"release":"<active backend release UUID>"}`.
+   All other tools take `{}`. Verify after a change or interruption.

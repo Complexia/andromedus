@@ -352,3 +352,68 @@ test("preview distinguishes atomic saves from changes to module resolution", () 
   rmSync(helper);
   expect(changed("shared.ts")).toBe(true);
 });
+
+test("paired app deployment uses a single activation and preserves the remote environment", async () => {
+  const { cwd, env, run } = fixture();
+  expect(await run("init", "--backend", "--project", "production")).toBe(0);
+  env.ANDROMEDUS_PUBLISHABLE_KEY = "production-publishable";
+  const secret = crypto.randomUUID();
+  expect(await run("env", "set", "LOCAL_VALUE", secret)).toBe(0);
+  const calls: string[] = [];
+  const output: string[] = [];
+  const url = "https://app.example";
+  const code = await runCli(["deploy", "--app", "--out", "dist", "--no-env", "--json"], {
+    cwd, env, stdout: line => output.push(line), stderr: line => output.push(line),
+    fetch: async (input, init) => {
+      const path = String(input);
+      calls.push(path);
+      if (path.endsWith("/hosting/reserve")) return Response.json({ url, release: "site1", pairedReleases: true });
+      if (path.endsWith("/fn/release")) return Response.json({ release: "fn1", version: "one" });
+      if (path.endsWith("/hosting/prepare")) return Response.json({ uploadId: "site2", missing: [] });
+      if (path.endsWith("/hosting/activate")) {
+        const payload = JSON.parse(String(init?.body));
+        expect(payload).toMatchObject({ expectedRelease: "site1", expectedBackendRelease: "fn1", uploadId: "site2",
+          backend: { expectedDeployment: "one" } });
+        expect(payload.backend.bundle.length).toBeGreaterThan(0);
+        expect(payload.backend.env).toBeUndefined();
+        expect(String(init?.body)).not.toContain(secret);
+        const version = payload.backend.version;
+        return Response.json({ url, release: "site2", backendRelease: "fn2", backendVersion: version,
+          backend: { release: "fn2", version, schemaResult: { version: 2, appliedStatements: [], tables: [] } } });
+      }
+      if (path === url) return new Response(null, { headers: { "x-andromedus-release": "site2" } });
+      throw new Error("Unexpected " + path);
+    },
+  });
+  expect(code, output.join(" ")).toBe(0);
+  expect(JSON.parse(output.at(-1)!)).toMatchObject({ release: "site2", backendRelease: "fn2" });
+  expect(calls).toHaveLength(5);
+  expect(output.join(" ")).not.toContain(secret);
+});
+
+test("paired rollback checks the exact previous release and never falls back to separate writes", async () => {
+  const { cwd, env } = fixture();
+  let previous = "unrelated";
+  const writes: string[] = [];
+  const run = () => runCli(["release", "rollback", "--app", "--confirm", "fn2", "--json"], {
+    cwd, env, stdout: () => {}, stderr: () => {},
+    fetch: async (input, init) => {
+      const path = String(input);
+      if (init?.method !== "GET") writes.push(path);
+      if (path.endsWith("/hosting/status")) return Response.json({ pairedReleases: true,
+        release: "site2", previous: "site1", backendRelease: "fn2", previousBackendRelease: "fn1",
+        backendVersion: "two", previousBackendVersion: "one" });
+      if (path.endsWith("/fn/release")) return Response.json({ release: "fn2", version: "two",
+        previous: { release: previous, version: "one", compatible: true } });
+      if (!path.endsWith("/hosting/revert")) throw new Error("Unexpected " + path);
+      expect(JSON.parse(String(init?.body))).toEqual({ expectedRelease: "site2", expectedBackendRelease: "fn2" });
+      return Response.json({ release: "site1", backendRelease: "fn3", backendVersion: "one",
+        backend: { release: "fn3", version: "one" } });
+    },
+  });
+  expect(await run()).toBe(1);
+  expect(writes).toEqual([]);
+  previous = "fn1";
+  expect(await run()).toBe(0);
+  expect(writes).toHaveLength(1);
+});

@@ -490,6 +490,12 @@ class QueryResultCache {
 }
 
 type Input = Record<string, unknown>;
+export interface ReleaseFence {
+  operation: string;
+  expectedBackendRelease: string | null;
+  revert?: boolean;
+  previousBackendRelease?: string;
+}
 type Handler = [string, string, string];
 export interface FunctionTrace {
   traceId: string;
@@ -794,6 +800,9 @@ export class HostedFunctions {
     this.deps.sql.exec(`CREATE TABLE IF NOT EXISTS _live_fn_code (
       id INTEGER PRIMARY KEY CHECK (id = 1), release TEXT NOT NULL, source TEXT NOT NULL, vars TEXT NOT NULL
     )`);
+    this.deps.sql.exec(`CREATE TABLE IF NOT EXISTS _live_fn_pair (
+      id INTEGER PRIMARY KEY CHECK (id = 1), pending TEXT, operation TEXT, active TEXT, previous TEXT, version TEXT
+    )`);
     this.deps.sql.exec(`CREATE TABLE IF NOT EXISTS _live_fn_receipts (
       key TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, result TEXT NOT NULL, expires INTEGER NOT NULL
     )`);
@@ -833,6 +842,34 @@ export class HostedFunctions {
     return raw ? JSON.stringify(JSON.parse(raw).tables) : "";
   }
 
+  // The site writer reserves a single-use token before storing its R2 barrier.
+  // A timed-out commit and a recovery race only here, in the hub transaction.
+  private pair() {
+    return this.deps.sql.exec<{
+      pending: string | null; operation: string | null; active: string | null; previous: string | null; version: string | null;
+    }>("SELECT pending,operation,active,previous,version FROM _live_fn_pair WHERE id=1")[0];
+  }
+
+  beginPair(fence: ReleaseFence) {
+    this.deps.assertActive();
+    const state = this.inspect();
+    if (this.deps.anonymous() || !fence.operation || state.release !== fence.expectedBackendRelease ||
+        (fence.revert && (!state.previous?.compatible || !state.previous.release ||
+          state.previous.release !== fence.previousBackendRelease)))
+      throw new LiveError("conflict", "Backend release changed or no compatible previous pair.");
+    this.deps.sql.exec(
+      "INSERT INTO _live_fn_pair (id,pending) VALUES (1,?) ON CONFLICT(id) DO UPDATE SET pending=excluded.pending",
+      fence.operation,
+    );
+    return { ok: true };
+  }
+
+  resolvePair(operation: string) {
+    const pair = this.pair();
+    if (pair?.pending === operation) this.deps.sql.exec("UPDATE _live_fn_pair SET pending=NULL WHERE id=1");
+    return pair?.operation === operation ? { release: pair.active, version: pair.version } : null;
+  }
+
   inspect() {
     const { sql } = this.deps;
     const active = sql.exec<{ release: string; vars: string }>(
@@ -844,6 +881,7 @@ export class HostedFunctions {
       Number(this.deps.anonymous()),
     )[0];
     const manifest = this.deps.manifest();
+    const pair = history?.previous ? this.pair() : undefined;
     const describe = (m: Input | null) =>
       m ? handlers(m).map(([path, kind, visibility]) => ({ path, kind, visibility })) : [];
     return {
@@ -853,6 +891,7 @@ export class HostedFunctions {
       handlers: active ? describe(manifest) : [],
       previous: history?.previous
         ? {
+            ...(pair?.active === active?.release && pair?.previous && { release: pair.previous }),
             version: history.previous,
             compatible: history.schema_json === this.schema(),
             handlers: describe(JSON.parse(history.manifest)),
@@ -861,7 +900,7 @@ export class HostedFunctions {
     };
   }
 
-  async rollback(expected: unknown) {
+  async rollback(expected: unknown, fence?: ReleaseFence) {
     const state = this.inspect();
     if (!expected || expected !== state.release || !state.previous?.compatible)
       throw new LiveError("conflict", "Release changed or no compatible previous backend.");
@@ -874,10 +913,10 @@ export class HostedFunctions {
       manifest: JSON.parse(old.manifest),
       version: state.previous.version,
       expectedDeployment: state.version,
-    });
+    }, fence);
   }
 
-  async deploy(input: Input) {
+  async deploy(input: Input, fence?: ReleaseFence) {
     const { bundle, manifest, version } = input;
     bounded(bundle, 768 * 1024, "function bundle");
     bounded(version, 128, "version");
@@ -939,6 +978,18 @@ export class HostedFunctions {
         if (active !== input.expectedDeployment || active === version.trim()) {
           throw new LiveError("conflict", "Application deployment changed. Refresh before publishing.");
         }
+      }
+      if (fence) {
+        const pair = this.pair();
+        const active = this.deps.sql.exec<{ release: string }>("SELECT release FROM _live_fn_code WHERE id=1")[0];
+        if (pair?.pending !== fence.operation || input.expectedDeployment === undefined ||
+            (active?.release ?? null) !== fence.expectedBackendRelease ||
+            (fence.revert && !this.inspect().previous?.compatible))
+          throw new LiveError("conflict", "Application release changed. Inspect before retrying.");
+        this.deps.sql.exec(
+          "UPDATE _live_fn_pair SET pending=NULL,operation=?,active=?,previous=?,version=? WHERE id=1",
+          fence.operation, release, fence.expectedBackendRelease, version,
+        );
       }
       const oldSchema = this.schema();
       const prior = this.deps.sql.exec<{

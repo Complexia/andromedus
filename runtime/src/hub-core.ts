@@ -13,7 +13,7 @@ import {
   verifyJwt,
 } from "./auth";
 export { isPrivateOrLoopbackHost } from "./auth";
-import { HostedFunctions, type FunctionTrace } from "./hosted-functions";
+import { HostedFunctions, type FunctionTrace, type ReleaseFence } from "./hosted-functions";
 import { FunctionAnalytics, initFunctionAnalytics } from "./function-analytics";
 import type { FunctionDatabase } from "./function-db";
 import { computeDelta, LiveQueryRegistry, type LiveQueryDeltaSpec, type SocketQuerySubRecord } from "./live-queries";
@@ -223,7 +223,7 @@ const textDecoder = new TextDecoder();
 
 export function isBackendRelease(request: Request, path: string): boolean {
   const write = request.method === "POST" &&
-    (path === "/__live/fn/deploy" || path === "/__live/fn/rollback" || path === "/__live/fn/sync-deployment");
+    (path === "/__live/fn/deploy" || path === "/__live/fn/pair" || path === "/__live/fn/rollback" || path === "/__live/fn/sync-deployment");
   const read = request.method === "GET" && (path === "/__live/fn/export-deployment" || path === "/__live/fn/release");
   return (read || write) && request.headers.get(INTERNAL_SECRET_AUTHED_HEADER) === "1";
 }
@@ -1617,7 +1617,10 @@ export class StandaloneLiveHubCore {
       setManifest: (manifest, version) => {
         const requirements = manifest.bindings as {auth?:string;storage?:string} | undefined;
         const bindings = this.hostedBindings();
-        if ((requirements?.auth === "guest" || requirements?.auth === "managed") && !bindings.guest)
+        if (this.context.protectedApp && (requirements?.auth !== "managed" || bindings.guest ||
+            this.context.authConfig.mode === "open" || this.context.authConfig.allowAnonymous))
+          throw new LiveError("forbidden", "Protected applications require managed sign-in without guest access.");
+        if ((requirements?.auth === "guest" || (requirements?.auth === "managed" && this.context.isAnonymous)) && !bindings.guest)
           throw new LiveError("invalid","Enable managed guest sessions for this project before deploying.");
         if (requirements?.auth === "managed" && !this.context.isAnonymous && !bindings.email)
           throw new LiveError("invalid","Enable managed email sign-in for this project before deploying.");
@@ -1767,7 +1770,7 @@ export class StandaloneLiveHubCore {
   }
 
   async ensureAnonymousExpiryAlarm(): Promise<void> {
-    if (this.context.isAnonymous && this.context.expiresAt) {
+    if ((this.context.isAnonymous || this.context.protectedApp) && this.context.expiresAt) {
       const expMs = Date.parse(this.context.expiresAt);
       if (Number.isFinite(expMs) && expMs > this.now()) {
         const syncedKey = `expiry_alarm_synced:${this.context.expiresAt}`;
@@ -1788,7 +1791,7 @@ export class StandaloneLiveHubCore {
   }
 
   private async preserveAnonymousExpiryOrDeleteAlarm(): Promise<void> {
-    if (this.context.isAnonymous && this.context.expiresAt) {
+    if ((this.context.isAnonymous || this.context.protectedApp) && this.context.expiresAt) {
       const expMs = Date.parse(this.context.expiresAt);
       if (Number.isFinite(expMs) && expMs > this.now()) {
         await this.alarm.set(expMs);
@@ -1934,6 +1937,7 @@ export class StandaloneLiveHubCore {
         "_live_fn_code",
         "_live_fn_spend",
         "_live_fn_history",
+        "_live_fn_pair",
         "_live_fn_receipts",
         "_live_change_log",
         "_live_cdc_cursors",
@@ -3455,6 +3459,7 @@ export class StandaloneLiveHubCore {
             projectId: this.context.projectId,
             authConfig: this.context.authConfig,
             signingSecret: this.context.signingSecret,
+            protectedApp: this.context.protectedApp,
             managedSigningSecret: this.context.managedSigningSecret,
           },
           {
@@ -5051,7 +5056,7 @@ export class StandaloneLiveHubCore {
     )[0];
     if (typeof mpExpireRow?.next_run === "number") candidates.push(mpExpireRow.next_run);
 
-    if (this.context.isAnonymous && this.context.expiresAt) {
+    if ((this.context.isAnonymous || this.context.protectedApp) && this.context.expiresAt) {
       const expiresAtMs = Date.parse(this.context.expiresAt);
       if (Number.isFinite(expiresAtMs)) {
         candidates.push(expiresAtMs);
@@ -5341,7 +5346,7 @@ export class StandaloneLiveHubCore {
         // A claim started immediately before expiry may still be committing.
         // Give it one minute and make another uncached check before deletion.
         const purgeAt = Date.parse(current.expiresAt!) + 60_000;
-        if (!current.isAnonymous) await this.alarm.set(this.now() + 3_600_000);
+        if (!current.isAnonymous && !(prior.protectedApp && current.protectedApp)) await this.alarm.set(this.now() + 3_600_000);
         else if (this.now() < purgeAt) await this.alarm.set(purgeAt);
         else await this.purgeAllData();
         return idle;
@@ -11781,6 +11786,7 @@ export class StandaloneLiveHubCore {
       a.configVersion !== b.configVersion ||
       a.signingSecret !== b.signingSecret ||
       a.managedSigningSecret !== b.managedSigningSecret ||
+      a.protectedApp !== b.protectedApp ||
       a.isAnonymous !== b.isAnonymous ||
       a.expiresAt !== b.expiresAt ||
       a.unmetered !== b.unmetered ||
@@ -12038,7 +12044,7 @@ export class StandaloneLiveHubCore {
         errorMessage: "Execution disabled.",
       };
     }
-    if (access.isAnonymous && access.expiresAt) await this.ensureAnonymousExpiryAlarm();
+    if ((access.isAnonymous || access.protectedApp) && access.expiresAt) await this.ensureAnonymousExpiryAlarm();
     if (this.alarmRepairPending && access.status === "active") await this.repairHostedAlarm();
     this.assertSameAccess(access);
     this.consumeMonthlyEvents(1);
@@ -12215,6 +12221,20 @@ export class StandaloneLiveHubCore {
         }
         if (request.method === "GET" && kind === "release")
           return jsonResponse({ ...this.hosted.inspect(), bindings: this.hostedBindings() });
+        if (request.method === "POST" && kind === "pair") {
+          const bytes = await this.readBoundedBytes(request, 2 * 1024 * 1024 + 1024);
+          const { action, fence, backend } = JSON.parse(textDecoder.decode(bytes)) as {
+            action: string; fence: ReleaseFence; backend: Record<string, unknown>;
+          };
+          if (action === "begin") return jsonResponse(this.hosted.beginPair(fence));
+          if (action === "resolve") return jsonResponse({ committed: this.hosted.resolvePair(fence.operation) });
+          if (action !== "commit") throw new LiveError("invalid", "Unknown activation action.");
+          this.flushDeferredObservability();
+          const out = fence.revert ? await this.hosted.rollback(fence.expectedBackendRelease, fence)
+            : await this.hosted.deploy(backend, fence);
+          await this.pushLiveQueries();
+          return jsonResponse(out);
+        }
         if (request.method === "POST" && kind === "rollback") {
           this.flushDeferredObservability();
           const { expectedRelease } = await this.readJsonBody<{ expectedRelease: string }>(request);

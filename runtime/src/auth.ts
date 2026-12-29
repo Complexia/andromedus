@@ -819,7 +819,7 @@ const MANAGED_ISSUER_SKEW_SEC = 30;
 
 export async function verifyJwt(
   token: string,
-  config: { authConfig: LiveProjectAuthConfig; signingSecret: string; projectId?: string; managedSigningSecret?: string },
+  config: { authConfig: LiveProjectAuthConfig; signingSecret: string; projectId?: string; protectedApp?: boolean; managedSigningSecret?: string },
   opts?: { nowSec?: number; fetchImpl?: typeof fetch; clockSkewSec?: number; scopedRealtime?: boolean },
 ): Promise<VerifiedJwtResult> {
   if (typeof token !== "string" || token.trim().length === 0) {
@@ -869,6 +869,7 @@ export async function verifyJwt(
   // managed identity. The control plane supplies a separate project key.
   const managed = (typeof payload.sub === "string" && /^amu_[a-f0-9]{40}$/.test(payload.sub)) ||
     payload.iss === "https://andromedus.dev/auth";
+  if (config.protectedApp && !managed) throw new LiveError("unauthorized", "This project requires a managed app identity.");
   if (managed && alg !== "HS256") throw new LiveError("unauthorized", "Invalid Andromedus Auth signature.");
   let signatureValid = false;
   if (alg === "HS256") {

@@ -228,9 +228,9 @@ function normalizeProjectConfig(
   const apiKeys: LiveProjectApiKey[] = Array.isArray(raw.apiKeys)
     ? raw.apiKeys
         .filter((k): k is Record<string, unknown> => Boolean(k && typeof k === "object"))
+        .filter(k => k.role === "publishable" || k.role === "server" || k.role === "admin")
         .map((k): LiveProjectApiKey => {
-          const role: LiveApiKeyRole =
-            k.role === "publishable" || k.role === "server" || k.role === "admin" ? k.role : "server";
+          const role = k.role as LiveApiKeyRole;
           return {
             id: typeof k.id === "string" ? k.id : "",
             role,
@@ -240,8 +240,16 @@ function normalizeProjectConfig(
         .filter((k) => k.id.length > 0 && k.keyHash.length > 0)
     : [];
 
+  // Separate field so older runtimes never interpret a deployment grant
+  // as a server key. No grant without an explicit, parseable expiry.
+  const deployKeys = Array.isArray(raw.deployKeys) ? raw.deployKeys.flatMap(k =>
+    k && typeof k.id === "string" && k.id && typeof k.keyHash === "string" && /^[a-f0-9]{64}$/.test(k.keyHash) &&
+      typeof k.expiresAt === "string" && Number.isFinite(Date.parse(k.expiresAt))
+      ? [{ id: k.id, keyHash: k.keyHash, role: "deploy" as const, expiresAt: k.expiresAt }] : []) : [];
   return {
     id,
+    ...(deployKeys.length && { deployKeys }),
+    ...(raw.protectedApp === true && { protectedApp: true }),
     ...(account && { account }),
     slug,
     status,
@@ -310,6 +318,7 @@ export function buildRuntimeContext(project: LiveProjectConfig, hub: string): Li
     webhookUrl: project.webhookUrl ?? null,
     status: project.status,
     configVersion: project.configVersion,
+    ...(project.protectedApp && { protectedApp: true }),
     isAnonymous: project.isAnonymous ?? false,
     expiresAt: project.expiresAt ?? null,
     ...(project.unmetered && { unmetered: true }),

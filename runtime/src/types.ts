@@ -1,7 +1,7 @@
 export type LiveProjectStatus = "active" | "suspended";
 export type LiveTier = "free" | "payg" | "pro" | "scale";
 export type LiveAuthMode = "jwks" | "hs256" | "mixed" | "open";
-export type LiveApiKeyRole = "publishable" | "server" | "admin";
+export type LiveApiKeyRole = "publishable" | "server" | "admin" | "deploy";
 export type LiveShardStrategy = "auto" | "manual";
 
 export interface LiveProjectLimits {
@@ -66,8 +66,10 @@ export interface LiveProjectConfig {
   managedSigningSecret?: string;
   shardConfig: LiveProjectShardConfig;
   apiKeys: LiveProjectApiKey[];
+  deployKeys?: (LiveProjectApiKey & { role: "deploy"; expiresAt: string })[];
   webhookUrl?: string | null;
   configVersion?: number;
+  protectedApp?: boolean;
   isAnonymous?: boolean;
   expiresAt?: string | null;
   /** When true (static trusted project config only), disables metering, quotas, and rate limits. */
@@ -98,6 +100,7 @@ export interface LiveHubRuntimeContext {
   webhookUrl?: string | null;
   status?: LiveProjectStatus;
   configVersion?: number;
+  protectedApp?: boolean;
   isAnonymous?: boolean;
   expiresAt?: string | null;
   unmetered?: boolean;

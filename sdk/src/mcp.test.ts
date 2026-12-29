@@ -128,3 +128,38 @@ test("local calls require separate consent, fixture identities and bounded argum
   }
   expect(await run(tool("run_query", args))).toMatchObject({ result: { isError: true } });
 });
+
+test("production is opt-in, pins the project and projects safe fields only", async () => {
+  const id = "12345678-1234-1234-1234-123456789abc";
+  const calls: string[][] = [];
+  const invoke = async (argv: string[]) => {
+    calls.push(argv);
+    return {
+      ok: true, secretKey: "SECRET", token: "SECRET", ownerId: "SECRET", handoffUrl: "SECRET",
+      url: "https://wrong.invalid/SECRET", backendRelease: id, code: "and_cli_SECRET",
+      checks: { SECRET: true, authentication: true }, pending: ["real_sign_in","SECRET"],
+      providers: ["email","SECRET"], costs: { plan: "free", monthlyCents: 0, SECRET: true },
+      status: "pending", verificationUrl: "https://andromedus.dev/launch/" + id, userCode: "0000-A1F2",
+    };
+  };
+  const off = createMcpSession(true,invoke);
+  await off(request("initialize"));
+  expect(JSON.stringify(await off(request("tools/list")))).not.toContain("deploy_application");
+  expect(await off(tool("deploy_application",{}))).toMatchObject({error:{code:-32602}});
+  const send = createMcpSession(false, invoke, undefined, false, true);
+  await send(request("initialize"));
+  expect(await send(tool("deploy_application",{project:"other"}))).toMatchObject({error:{code:-32602}});
+  expect(await send(tool("rollback_release",{release:"--production"}))).toMatchObject({error:{code:-32602}});
+  const requestResult=JSON.stringify(await send(tool("request_owner_approval",{})));
+  expect(requestResult).toContain("0000-A1F2");
+  expect(requestResult).not.toContain("SECRET");
+  for (const name of ["get_launch_status","deploy_application","verify_deployment","inspect_costs","list_releases","rollback_release"]) {
+    const result=JSON.stringify(await send(tool(name,name==="rollback_release"?{release:id}:{})));
+    expect(result).not.toContain("SECRET");
+    expect(result).toContain(id);
+  }
+  expect(calls).toEqual([
+    ["launch","--approval-only","--device"],["launch","--status"],["deploy","--production"],
+    ["verify","--production"],["costs"],["releases"],["rollback","--confirm",id],
+  ]);
+});

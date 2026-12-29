@@ -39,6 +39,17 @@ for your chosen client or enable the [MCP tools](https://github.com/Complexia/an
 bunx skills add Complexia/andromedus --skill andromedus -a codex claude-code cursor
 ```
 
+## Launch a private app
+
+From an installed 0.13+ private starter, use `bunx andromedus launch --plan` to
+inspect access. When the owner requests publication, run `bunx andromedus launch`.
+The owner enters the CLI code in a browser, reviews access and approves hosting.
+The CLI publishes a paired frontend and backend. Local data and secrets stay
+local. Run `bunx andromedus verify --production`, then test real login and
+isolation with two accounts. For an expiring private test deployment, use
+`bunx andromedus preview --private`. See the [launch guide](https://github.com/Complexia/andromedus/blob/main/docs/launch.md)
+for managed email and Google, CI grants, recovery and importing selected rows.
+
 ## Share a working app
 
 Static previews support up to 512 files, 4 MiB each and 10 MiB total.

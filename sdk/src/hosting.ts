@@ -15,6 +15,9 @@ export interface Release {
   url: string;
   release: string | null;
   previous: string | null;
+  pairedReleases?: boolean;
+  backendRelease?: string;
+  previousBackendRelease?: string;
   backendVersion?: string;
   previousBackendVersion?: string;
   expiresAt: string | null;
@@ -67,7 +70,7 @@ export function collectAssets(dir: string, secrets: string[], reload = false) {
       throw new Error("App exceeds hosting limits (512 files, 4 MiB each, 10 MiB total).");
     }
     if (secrets.some(secret => secret.length >= 8 && content.includes(secret)) ||
-        /(?:and|dl)_(?:sec|jwt|admin|claim)_[\w-]{12,}|dgo_[a-zA-Z0-9_-]{43}|-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----/.test(content.toString("latin1"))) {
+        /(?:and|dl)_(?:sec|jwt|admin|claim|dp|cli)_[\w-]{12,}|dgo_[a-zA-Z0-9_-]{43}|-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----/.test(content.toString("latin1"))) {
       throw new Error("Refusing to publish a credential found in " + path);
     }
     const sha256 = createHash("sha256").update(content).digest("hex");
@@ -131,10 +134,16 @@ export async function stageAssets(fetchFn: FetchLike, baseUrl: string, key: stri
       await callEdge(fetchFn, baseUrl, key, "/hosting/upload/" + encodeURIComponent(prepare.uploadId) + "/" + hash, bytes);
     }
   }));
-  return (backendVersion?: string) =>
+  const publish = (backendVersion?: string) =>
     callEdge<Release>(fetchFn, baseUrl, key, "/hosting/publish", {
       uploadId: prepare.uploadId,
       backendVersion,
     });
+  return Object.assign(publish, {
+    activate: <T>(backend: unknown, expectedBackendRelease: string | null) =>
+      callEdge<Release & { backend: T }>(fetchFn, baseUrl, key, "/hosting/activate", {
+        uploadId: prepare.uploadId, expectedRelease, expectedBackendRelease, backend,
+      }),
+  });
 }
 

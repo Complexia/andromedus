@@ -828,6 +828,23 @@ describe("Abuse protection, quotas, SSRF blocking, and expiry self-destruct", ()
     expect(h.getAlarmAt()).toBeNull();
   });
 
+  test("owned preview cleanup requires protected status and a confirmed expiry", async () => {
+    for (const confirmed of [true, false]) {
+      let purged = false;
+      const h = createHarness({
+        nowStart: 100_000, expiresAt: new Date(120_000).toISOString(),
+        refreshContext: async prior => ({ ...prior, protectedApp: confirmed }),
+        deleteAll: async () => { purged = true; },
+      });
+      h.core.setRuntimeContext({ ...h.core.getRuntimeContext(), protectedApp: true });
+      await h.core.ensureAnonymousExpiryAlarm();
+      expect(h.getAlarmAt()).toBe(120_000);
+      h.advance(90_000);
+      await h.core.runAlarm();
+      expect(purged).toBe(confirmed);
+    }
+  });
+
   test("claiming an idle sandbox preserves the database, function environment and claimed identity at expiry", async () => {
     const sql = createSqliteBackend();
     const nowStart = 1_750_000_000_000;

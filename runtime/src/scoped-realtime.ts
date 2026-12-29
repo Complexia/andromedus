@@ -349,6 +349,7 @@ export function createScopedRealtimeWorker({ project, tenantPrefix = "org", pres
                   projectId: config.id,
                   authConfig: config.authConfig,
                   signingSecret: config.signingSecret,
+                  protectedApp: config.protectedApp,
                   managedSigningSecret: config.managedSigningSecret,
                 },
                 { nowSec: Math.floor(Date.now() / 1000) },

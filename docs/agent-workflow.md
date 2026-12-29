@@ -110,7 +110,10 @@ sessions before launch. Include the frontend URL, restart command, tests,
 skips and outstanding owner steps in the handoff. Never include claim links,
 raw errors, credentials or customer records.
 
-Publishing requires a separate decision. Guest previews are public and
+Publishing requires a separate decision. In a trusted 0.13+ private app, run
+`bunx andromedus launch --plan`. Once the owner requests hosting, follow
+[the launch guide](launch.md) for browser approval and production verification.
+Guest previews are public and
 expire after 72 hours if unclaimed. The owner uses the private claim flow and
 a new server key. See [deployment and recovery](../sdk/README.md#share-a-working-app).
 On a configured target, `logs --follow` and `trace --last-failure` help diagnose

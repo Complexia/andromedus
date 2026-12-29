@@ -2,8 +2,10 @@ import { meter } from "./account-usage";
 import { UsageBatch } from "./usage-batch";
 import { previewShell, previewPolicy, reportLink, screenUpload, checkPreviewFiles } from "./preview-policy";
 import { sha256Hex, sha256HexBytes } from "./auth";
-import { DEFAULT_CONFIG_CACHE_TTL_MS, getProjectConfig } from "./config-store";
-import { LiveError, type LiveEnv, type LiveProjectConfig } from "./types";
+import { buildRuntimeContext, DEFAULT_CONFIG_CACHE_TTL_MS, getProjectConfig } from "./config-store";
+import type { ReleaseFence } from "./hosted-functions";
+import { projectHubObjectName } from "./sharding";
+import { INTERNAL_CONTEXT_HEADER, INTERNAL_SECRET_AUTHED_HEADER, LiveError, type LiveEnv, type LiveProjectConfig } from "./types";
 import { dailyHostedLimits, previewsDisabled, reserveRead, type DailyUsage } from "./hosted-budgets";
 
 // Hosting never accepts bucket keys, project IDs or hostnames from a manifest.
@@ -24,14 +26,16 @@ const BLOCKED = /(?:^|\/)(?:package(?:-lock)?\.json|bun\.lockb?|pnpm-lock\.yaml|
 
 type FileEntry = { path: string; sha256: string; size: number };
 // Only a fresh deployment made by the claimed owner can leave the shell.
-type Release = { backendVersion?: string; id: string; spa: boolean; files: FileEntry[]; ownerPublished?: true };
-type Owner = Pick<LiveProjectConfig, "id" | "slug" | "expiresAt" | "isAnonymous" | "hostedLabel" | "account"> & { tier?: LiveProjectConfig["tier"] };
+type Release = { backendRelease?: string; backendVersion?: string; id: string; spa: boolean; files: FileEntry[]; ownerPublished?: true };
+type Owner = Pick<LiveProjectConfig, "id" | "slug" | "expiresAt" | "isAnonymous" | "protectedApp" | "hostedLabel" | "account"> & { tier?: LiveProjectConfig["tier"] };
 export type HostingChargeOwner = Pick<Owner, "id" | "isAnonymous" | "tier" | "account">;
 export type HostingChargeResult = { status: 204 | 429 | 503 };
 const READ_USAGE_FLUSH_THRESHOLD = 64;
 const READ_USAGE_FLUSH_DELAY_MS = 5_000;
 const READ_USAGE_ALARM_DELAY_MS = 30_000;
+type Commit = { release: string; version: string };
 type State = {
+  transition?: ReleaseFence;
   owner: Owner;
   active?: Release;
   previous?: Release;
@@ -110,6 +114,9 @@ function result(site: string, owner: Owner, state: State | null, extra = {}) {
     url: origin(owner.hostedLabel || site),
     release: state?.active?.id ?? null,
     previous: state?.previous?.id ?? null,
+    pairedReleases: !owner.isAnonymous,
+    backendRelease: state?.active?.backendRelease,
+    previousBackendRelease: state?.previous?.backendRelease,
     backendVersion: state?.active?.backendVersion,
     previousBackendVersion: state?.previous?.backendVersion,
     expiresAt: owner.expiresAt ?? null,
@@ -125,22 +132,23 @@ function writer(env: LiveEnv, site: string) {
 
 // Only the authenticated Worker constructs these internal headers. In particular,
 // the public read service never forwards an arbitrary request to the writer.
-export async function hostingRequest(env: LiveEnv, project: LiveProjectConfig, path: string, request: Request) {
-  const { id, slug, expiresAt, isAnonymous, tier, hostedLabel } = project;
+export async function hostingRequest(env: LiveEnv, project: LiveProjectConfig, path: string, request: Request, grantId?: string) {
+  const { id, slug, expiresAt, isAnonymous, protectedApp, tier, hostedLabel } = project;
   const site = await siteLabel(id);
   const stub = writer(env, site);
   if (request.method === "GET" && path === "/hosting/status") {
-    return result(site, project, await readState(env.STORAGE_BUCKET!, site));
-  }
-  if (!(request.method === "PUT" && UPLOAD.test(path))
-    && !(request.method === "POST" && /^\/hosting\/(reserve|prepare|publish|rollback|delete)$/.test(path))) {
+    const state = await readState(env.STORAGE_BUCKET!, site);
+    if (!state?.transition) return result(site, project, state);
+  } else if (!(request.method === "PUT" && UPLOAD.test(path))
+    && !(request.method === "POST" && /^\/hosting\/(reserve|prepare|activate|revert|publish|rollback|delete)$/.test(path))) {
     throw new LiveError("not_found", "Unknown hosting endpoint.");
   }
   return stub.fetch(new Request("https://writer.internal" + path, {
     method: request.method,
     body: request.body,
     headers: {
-      "x-owner": JSON.stringify({ id, slug, expiresAt, isAnonymous, tier, hostedLabel, account: project.account }),
+      "x-owner": JSON.stringify({ id, slug, expiresAt, isAnonymous, protectedApp, tier, hostedLabel, account: project.account }),
+      ...(grantId && { "x-grant": grantId }),
       "x-preview": request.headers.has("x-andromedus-preview") ? "1" : "0",
     },
   }));
@@ -429,7 +437,7 @@ export class LiveHosting {
       const preview = request.headers.get("x-preview") === "1";
       const upload = UPLOAD.exec(path);
       // Never hold a lock while waiting for a client to stream their payload.
-      const bytes = await bounded(request, upload ? MAX_FILE_BYTES : 512 * 1024);
+      const bytes = await bounded(request, upload ? MAX_FILE_BYTES : path === "/hosting/activate" ? 2 * MIB : 512 * 1024);
       let body: Record<string, unknown> = {};
       if (upload) {
         if (await sha256HexBytes(bytes) !== upload[2]) throw new LiveError("invalid", "Upload digest mismatch.");
@@ -440,7 +448,7 @@ export class LiveHosting {
       }
       return await this.ctx.blockConcurrencyWhile(async () => {
         try {
-          return await this.write(site, owner, path, upload, bytes, body, preview);
+          return await this.write(site, owner, path, upload, bytes, body, preview, request.headers.get("x-grant"));
         } catch (err) {
           // A rejected blockConcurrencyWhile resets the object and aborts other uploads.
           return this.error(err);
@@ -471,7 +479,7 @@ export class LiveHosting {
 
   private async write(
     site: string, owner: Owner, path: string, upload: RegExpExecArray | null, bytes: Uint8Array,
-    body: Record<string, unknown>, preview: boolean,
+    body: Record<string, unknown>, preview: boolean, grantId: string | null,
   ): Promise<Response> {
     if (path === "/purge") {
       // Purging permanently fences an in-flight upload or a cached project key.
@@ -525,19 +533,23 @@ export class LiveHosting {
         units: { requests: 1, hubRequests: 1, fileWrites: 1, fileReads: 1 },
       }, owner.id + ":site");
     }
-    const state = await readState(this.bucket, site);
+    let state = await readState(this.bucket, site);
     if (state && state.owner.id !== owner.id) throw new LiveError("conflict", "Hosting identity changed.");
     if (path === "/suspend") {
       const pausedAt = Date.now();
       await this.ctx.storage.put("pausedUntil", pausedAt + DEFAULT_CONFIG_CACHE_TTL_MS);
       if (state) {
-        const suspended: State = { ...state, pausedAt, pending: undefined };
+        const suspended: State = { ...state, pausedAt, pending: state.transition ? state.pending : undefined };
         await this.save(site, suspended);
-        if (state.pending) await this.collect(site, suspended);
+        if (state.pending && !state.transition) await this.collect(site, suspended);
       }
       return result(site, owner, state);
     }
     if (expired(owner)) throw new LiveError("project_expired", "Project expired.");
+    if (state?.transition) state = await this.recover(site, state);
+    if (path === "/hosting/status") return result(site, owner, state);
+    if (owner.protectedApp && (path === "/hosting/publish" || path === "/hosting/rollback"))
+      throw new LiveError("forbidden", "Protected applications require a paired deployment.");
     if (path === "/hosting/delete") {
       await this.clear(site, owner);
       return result(site, owner, null);
@@ -564,6 +576,12 @@ export class LiveHosting {
       return result(site, owner, updated, {
         uploadId: next.id, missing: this.missing(next, existing),
       });
+    }
+    if (path === "/hosting/revert") {
+      if (!state?.previous?.backendRelease || !state.active?.backendRelease ||
+          state.active.backendRelease !== body.expectedBackendRelease)
+        throw new LiveError("conflict", "No matching paired release.");
+      return this.commitPair(site, { ...state, owner }, body, grantId, true);
     }
     if (path === "/hosting/rollback") {
       if (!state?.previous) throw new LiveError("conflict", "No previous release.");
@@ -613,6 +631,7 @@ export class LiveHosting {
     if (!pending.ownerPublished) checkPreviewFiles(pending.files);
     const existing = await this.collect(site, state);
     if (this.missing(pending, existing).length) throw new LiveError("conflict", "Release upload incomplete.");
+    if (path === "/hosting/activate") return this.commitPair(site, { ...state, owner }, body, grantId, false);
     const { files, id, spa, ownerPublished } = pending;
     const backendVersion = body.backendVersion;
     if (backendVersion !== undefined && (typeof backendVersion !== "string" || backendVersion.length > 128))
@@ -624,6 +643,83 @@ export class LiveHosting {
     };
     await this.activate(site, updated);
     return result(site, owner, updated);
+  }
+
+  private async hub(owner: Owner, grantId?: string | null) {
+    const project = await getProjectConfig(owner.slug, this.env, { bypassCache: true });
+    const ns = this.env.LIVE_HUB;
+    if (!ns || !project || project.id !== owner.id || project.status !== "active" ||
+        project.isAnonymous || expired(project) || !!project.protectedApp !== !!owner.protectedApp)
+      throw new LiveError("conflict", "Deployment target changed or unavailable.");
+    if (grantId && !project.deployKeys?.some(key => key.id === grantId && Date.parse(key.expiresAt) > Date.now()))
+      throw new LiveError("forbidden", "Deployment authorization expired.");
+    const stub = ns.get(ns.idFromName(projectHubObjectName(owner.id, "global")));
+    const headers = {
+      [INTERNAL_CONTEXT_HEADER]: JSON.stringify(buildRuntimeContext(project, "global")),
+      [INTERNAL_SECRET_AUTHED_HEADER]: "1",
+      "content-type": "application/json",
+    };
+    return (action: "begin" | "commit" | "resolve", fence: ReleaseFence, backend?: unknown) =>
+      stub.fetch(new Request("https://hub.internal/__live/fn/pair", {
+        method: "POST", headers, body: JSON.stringify({ action, fence, backend }),
+      }));
+  }
+
+  // Commit code, schema and a receipt together in the global hub. The R2
+  // barrier contains only identities, never backend code or secrets. It also
+  // pins both sets of blobs until a failed or interrupted request is resolved.
+  private async commitPair(site: string, state: State, body: Record<string, unknown>, grantId: string | null, revert: boolean) {
+    const expected = body.expectedBackendRelease;
+    if (state.owner.isAnonymous || body.expectedRelease === undefined ||
+        (expected !== null && (typeof expected !== "string" || !/^[a-f0-9-]{36}$/.test(expected))))
+      throw new LiveError("invalid", "Expected both current release IDs.");
+    const backend = body.backend as { expectedDeployment?: unknown; env?: unknown; schema?: { allowBreaking?: boolean } } | undefined;
+    if (!revert && (!backend || backend.expectedDeployment === undefined))
+      throw new LiveError("invalid", "Expected the current deployment version.");
+    if (grantId && (backend?.env !== undefined || backend?.schema?.allowBreaking))
+      throw new LiveError("forbidden", "Deployment grants cannot replace secrets or allow breaking migrations.");
+    const fence: ReleaseFence = {
+      operation: crypto.randomUUID(), expectedBackendRelease: expected, revert,
+      ...(revert && { previousBackendRelease: state.previous!.backendRelease }),
+    };
+    const rpc = await this.hub(state.owner, grantId);
+    const begin = await rpc("begin", fence);
+    if (!begin.ok) return begin;
+    const blocked = { ...state, transition: fence };
+    await this.save(site, blocked);
+    const response = await rpc("commit", fence, revert ? undefined : backend).catch(() => null);
+    const commit = response?.ok ? await response.json<Commit>().catch(() => null) : null;
+    if (!commit?.release || !commit.version) {
+      const resolved = await this.recover(site, blocked);
+      if (resolved.active?.id !== state.active?.id) return result(site, state.owner, resolved, { recovered: true });
+      if (response && !response.ok) return response;
+      throw new LiveError("unavailable", "Activation unconfirmed. Inspect the release before retrying.");
+    }
+    const updated = this.committed(blocked, commit);
+    await this.activate(site, updated);
+    return result(site, state.owner, updated, { backend: commit });
+  }
+
+  private committed(state: State, commit: Commit): State {
+    const target = state.transition!.revert ? state.previous : state.pending;
+    if (!target?.ownerPublished || !commit.release || !commit.version)
+      throw new LiveError("conflict", "Incomplete activation record.");
+    const { id, files, spa, ownerPublished } = target;
+    return {
+      owner: state.owner, previous: state.active, pausedAt: state.pausedAt,
+      active: { id, files, spa, ownerPublished, backendVersion: commit.version, backendRelease: commit.release },
+    };
+  }
+
+  private async recover(site: string, state: State): Promise<State> {
+    const rpc = await this.hub(state.owner);
+    const response = await rpc("resolve", state.transition!);
+    if (!response.ok) throw new LiveError("unavailable", "Release reconciliation pending.");
+    const { committed } = await response.json<{ committed: Commit | null }>();
+    if (committed === undefined) throw new LiveError("unavailable", "Release reconciliation pending.");
+    const updated = committed ? this.committed(state, committed) : { ...state, transition: undefined };
+    await this.activate(site, updated);
+    return updated;
   }
 
   private async activate(site: string, updated: State) {
@@ -644,14 +740,9 @@ export class LiveHosting {
 
   private async save(site: string, state: State) {
     await this.ctx.storage.put("site", site);
-    const at = Math.min(state.reservedUntil ?? state.pending?.until ?? Infinity, state.owner.expiresAt ? Date.parse(state.owner.expiresAt) : Infinity);
+    const at = Math.min(state.transition ? Date.now() + 60_000 : state.reservedUntil ?? state.pending?.until ?? Infinity, state.owner.expiresAt ? Date.parse(state.owner.expiresAt) : Infinity);
     if (Number.isFinite(at)) {
       await this.setBusinessAlarm(Math.max(Date.now() + 1000, at));
-    } else {
-      await this.ctx.storage.delete("businessAlarmAt");
-      if (!(await this.ctx.storage.get<boolean>("readFlushAlarm"))) {
-        await this.ctx.storage.deleteAlarm();
-      }
     }
     // A reservation, manifest and activation can arrive within a second.
     // R2 throttles rapid writes to the same key. Only retry the same content
@@ -666,6 +757,11 @@ export class LiveHosting {
         if (attempt >= 2) throw error;
         await new Promise(resolve => setTimeout(resolve, 1050 * (attempt + 1)));
       }
+    }
+    // Leave any recovery alarm armed until the new pointer is durable.
+    if (!Number.isFinite(at)) {
+      await this.ctx.storage.delete("businessAlarmAt");
+      if (!(await this.ctx.storage.get<boolean>("readFlushAlarm"))) await this.ctx.storage.deleteAlarm();
     }
   }
 
@@ -750,25 +846,31 @@ export class LiveHosting {
       if (!site) return;
       const state = await readState(this.bucket, site);
       if (!state || await this.ctx.storage.get("purged")) return this.clear(site);
-      if (state.pending && state.pending.until <= Date.now()) delete state.pending;
-      if (!state.active && !state.pending && (state.reservedUntil ?? 0) <= Date.now()) return this.clear(site, state.owner);
       if (expired(state.owner)) {
         // Serving stops immediately, but a claim started before expiry can still
         // be committing. Only a fresh, matching sandbox may authorize deletion.
         const current = await getProjectConfig(state.owner.slug, this.env, { bypassCache: true }).catch(() => null);
         const expiresAt = Date.parse(current?.expiresAt ?? "");
         if (!current || current.id !== state.owner.id || current.slug !== state.owner.slug ||
-            (current.isAnonymous ? !Number.isFinite(expiresAt) : !!current.expiresAt)) {
+            (current.isAnonymous ? !Number.isFinite(expiresAt) :
+              !!current.expiresAt && !(current.protectedApp && state.owner.protectedApp && Number.isFinite(expiresAt)))) {
           await this.setBusinessAlarm(Date.now() + CONFIG_RETRY_MS);
           return;
         }
-        if (current.isAnonymous && expiresAt <= Date.now()) {
+        if (Number.isFinite(expiresAt) && expiresAt <= Date.now()) {
           if (expiresAt + CLAIM_GRACE_MS <= Date.now()) return this.clear(site, state.owner);
           await this.setBusinessAlarm(expiresAt + CLAIM_GRACE_MS);
           return;
         }
-        state.owner = { account: current.account, tier: current.tier, id: current.id, slug: current.slug, expiresAt: current.expiresAt, isAnonymous: current.isAnonymous };
+        state.owner = { protectedApp: current.protectedApp, hostedLabel: current.hostedLabel, account: current.account, tier: current.tier, id: current.id, slug: current.slug, expiresAt: current.expiresAt, isAnonymous: current.isAnonymous };
       }
+      if (state.transition) {
+        try { await this.recover(site, state); }
+        catch { await this.setBusinessAlarm(Date.now() + 60_000); }
+        return;
+      }
+      if (state.pending && state.pending.until <= Date.now()) delete state.pending;
+      if (!state.active && !state.pending && (state.reservedUntil ?? 0) <= Date.now()) return this.clear(site, state.owner);
       await this.save(site, state);
       await this.collect(site, state);
     });
@@ -832,6 +934,10 @@ export async function serveHosted(request: Request, env: LiveEnv): Promise<Respo
     let path: string;
     try { path = decodeURIComponent(url.pathname.slice(1)); }
     catch { return notFound(); }
+    if (state.transition) {
+      headers.set("retry-after", "3");
+      return reply(503, "Application release in progress.");
+    }
     const active = state.active;
     if (!active) {
       if (guest || (state.reservedUntil ?? state.pending?.until ?? 0) <= Date.now() || path) return notFound();

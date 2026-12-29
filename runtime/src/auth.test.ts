@@ -73,6 +73,8 @@ describe("JWT verification (HS256, RS256, ES256)", () => {
     };
 
     const res = await verifyJwt(token, { authConfig, signingSecret: secret }, { nowSec });
+    await expect(verifyJwt(token, { authConfig, signingSecret: secret, protectedApp: true }, { nowSec }))
+      .rejects.toThrow("managed app identity");
     expect(res.algorithm).toBe("HS256");
     expect(res.user.id).toBe("user_123");
     expect(res.user.email).toBe("alice@example.com");

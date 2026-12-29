@@ -3,6 +3,9 @@
 import { writeSync } from "node:fs";
 import { runCli } from "./cli.js";
 
+// Bun may have loaded a project dotenv file after the parent scrubbed its environment.
+delete process.env.ANDROMEDUS_DEPLOY_TOKEN;
+
 const local = process.argv.includes("--start") || process.argv[2] === "start";
 const controller = new AbortController();
 if (local) {

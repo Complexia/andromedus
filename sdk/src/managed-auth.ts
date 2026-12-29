@@ -21,6 +21,9 @@ export type AppUser = {
   image: string | null;
   provider: SignInMethod;
   isAnonymous: boolean;
+  /** Display hints for managed members. Authorize data in functions with requireAccess. */
+  organizationId?: string;
+  roles?: string[];
 };
 export type AppSession = { token: string; expiresAt: number; user: AppUser };
 export interface AppAuthOptions {

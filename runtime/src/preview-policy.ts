@@ -22,7 +22,7 @@ const UNSAFE_CONTENT = [
 
 // This applies to every public release, including those uploaded after claim.
 // Publishable application keys are intentionally allowed in client bundles.
-const SECRET = /-----BEGIN (?:[A-Z]{1,10} )?PRIVATE KEY-----|(?:and|dl)_(?:sec|jwt|claim)_(?:local_)?[a-f0-9]{32}|dgo_[a-z0-9_-]{43}/i;
+const SECRET = /-----BEGIN (?:[A-Z]{1,10} )?PRIVATE KEY-----|(?:and|dl)_(?:sec|jwt|claim|dp)_(?:local_)?[a-f0-9]{32}|(?:and_cli|dgo)_[a-z0-9_-]{43}/i;
 
 export function screenUpload(bytes: Uint8Array, restricted: boolean) {
   const contents = new TextDecoder().decode(bytes);

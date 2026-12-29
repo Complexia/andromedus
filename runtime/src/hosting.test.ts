@@ -1,10 +1,12 @@
+import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
 import { createHmac } from "node:crypto";
 import { accountOperation, type MeterRequest, type UsageAccount } from "./account-usage";
 import { sha256Hex } from "./auth";
-import { invalidateProjectConfig } from "./config-store";
+import { buildRuntimeContext, getProjectConfig, invalidateProjectConfig } from "./config-store";
 import { LiveHosting, revokeHosting, serveHosted } from "./hosting";
 import { handleWorkerFetch } from "./router";
+import { StandaloneLiveHubCore } from "./hub-core";
 import type { LiveEnv } from "./types";
 
 async function fixture() {
@@ -915,4 +917,133 @@ describe("durable hosting budgets", () => {
     expect(records.get("readFlushAlarm")).toBeUndefined();
     expect(records.get("alarm")).toBe(Date.parse(futureExpiry));
   });
+});
+
+test("deployment grants activate and recover exact application pairs without granting server access", async () => {
+  const { project, env, open, call, map, writer, records } = await fixture();
+  const grant = "and_dp_" + "a".repeat(64);
+  const token = { id: "grant", keyHash: await sha256Hex(grant), expiresAt: project.expiresAt };
+  const owned = {
+    ...project, isAnonymous: false, protectedApp: true, deployKeys: [token],
+    managedSigningSecret: "managed",
+    authConfig: { mode: "hs256", allowAnonymous: false, managed: { email: true, guest: false } },
+  };
+  env.DURANGO_LIVE_STATIC_PROJECTS_JSON = JSON.stringify([owned]);
+  invalidateProjectConfig(project.slug);
+  const config = (await getProjectConfig(project.slug, env))!;
+  const db = new Database(":memory:");
+  const hub = new StandaloneLiveHubCore({
+    sql: {
+      exec<T extends Record<string, unknown>>(query: string, ...params: unknown[]): T[] {
+        return db.query(query).all(...(params as never[])) as T[];
+      },
+      transactionSync: <T>(fn: () => T) => db.transaction(fn)(),
+    },
+    context: buildRuntimeContext(config, "global"),
+    alarm: { set: async () => {}, delete: async () => {} },
+    sockets: { list: () => [] },
+    functionLoader: {
+      get: () => ({ getEntrypoint: () => ({ describe: async () => "[]" }) }),
+    } as unknown as WorkerLoader,
+  });
+  hub.initSchema();
+  let fault: "after" | "before" | undefined;
+  const delayed: Request[] = [];
+  env.LIVE_HUB = {
+    idFromName: (name: string) => name,
+    get: () => ({
+      async fetch(request: Request) {
+        if (request.url.endsWith("/pair")) {
+          const { action } = await request.clone().json<{ action: string }>();
+          if (action === "commit") {
+            expect((await open()).status).toBe(503);
+            if (fault === "before") {
+              delayed.push(request);
+              throw new Error("Timeout");
+            }
+            const response = await hub.handleRpc(request);
+            if (fault === "after") throw new Error("Connection lost");
+            return response;
+          }
+          if (action === "resolve" && fault === "after") throw new Error("Hub unavailable");
+        }
+        return hub.handleRpc(request);
+      },
+    }),
+  } as unknown as DurableObjectNamespace;
+  const request = (action: string, data?: unknown) => call(action, data, grant, false);
+  const api = (path: string, post = false) => handleWorkerFetch(
+    new Request("https://edge.invalid/v1/projects/" + project.slug + "/" + path, {
+      headers: { Authorization: "Bearer " + grant }, method: post ? "POST" : "GET",
+    }), env,
+  );
+  for (const path of ["db/query", "snapshots/create", "fn/deploy", "fn/rollback", "hosting/delete", "hosting/publish"])
+    expect((await api(path, true)).status).toBe(401);
+  expect((await api("fn/logs")).status).toBe(401);
+  expect((await api("schema")).status).toBe(200);
+  expect(await (await request("reserve", {})).json()).toMatchObject({ pairedReleases: true });
+  const activate = async (name: string, expected: string | null, expectedBackend: string | null, version: string | null) => {
+    const hash = await sha256Hex(name);
+    const files = [{ path: "index.html", sha256: hash, size: name.length }];
+    const prepared = await request("prepare", { files, expectedRelease: expected });
+    const { uploadId } = await prepared.json<{ uploadId: string }>();
+    const payload = {
+      uploadId, expectedRelease: expected, expectedBackendRelease: expectedBackend,
+      backend: { expectedDeployment: version, version: name, bundle: "code",
+        manifest: { queries: [], mutations: [], actions: [], bindings: { auth: "managed" } } },
+    };
+    expect((await request("activate", payload)).status).toBe(409);
+    expect((await request("upload/" + uploadId + "/" + hash, new TextEncoder().encode(name))).status).toBe(200);
+    return payload;
+  };
+  const first = await activate("one", null, null, null);
+  const attempt = (extra: object) => request("activate", { ...first, backend: { ...first.backend, ...extra } });
+  expect((await attempt({ env: { SECRET: "no" } })).status).toBe(403);
+  expect((await attempt({ schema: { allowBreaking: true } })).status).toBe(403);
+  expect((await attempt({ manifest: { ...first.backend.manifest, bindings: {} } })).status).toBe(403);
+  expect((await attempt({ expectedDeployment: "stale" })).status).toBe(409);
+  expect(await (await request("status")).json()).toMatchObject({ release: null });
+  const firstResult = await request("activate", first);
+  expect(firstResult.status).toBe(200);
+  const { backendRelease } = await firstResult.json<{ backendRelease: string }>();
+  expect(await (await open()).text()).toBe("one");
+  const second = await activate("two", first.uploadId, backendRelease, "one");
+  fault = "before";
+  expect((await request("activate", second)).status).toBe(503);
+  expect((await hub.handleRpc(delayed[0]!)).status).toBe(409);
+  expect(await (await open()).text()).toBe("one");
+  fault = "after";
+  expect((await request("activate", second)).status).toBe(503);
+  expect((await open()).status).toBe(503);
+  expect(records.get("alarm") as number).toBeGreaterThan(Date.now());
+  fault = undefined;
+  const current = await (await request("status")).json<{ backendRelease: string }>();
+  expect(current).toMatchObject({ release: second.uploadId, previousBackendRelease: backendRelease });
+  expect(await (await open()).text()).toBe("two");
+  expect(await (await api("fn/release")).json()).toMatchObject({
+    release: current.backendRelease, previous: { release: backendRelease, compatible: true },
+  });
+  const revert = { expectedRelease: second.uploadId, expectedBackendRelease: current.backendRelease };
+  expect((await request("revert", { ...revert, expectedBackendRelease: backendRelease })).status).toBe(409);
+  expect(await (await request("revert", revert)).json()).toMatchObject({
+    release: first.uploadId, previous: second.uploadId, backendVersion: "one", previousBackendRelease: current.backendRelease,
+  });
+  expect(await (await open()).text()).toBe("one");
+  expect((await request("revert", revert)).status).toBe(409);
+  const old = new Date(0).toISOString();
+  env.DURANGO_LIVE_STATIC_PROJECTS_JSON = JSON.stringify([{ ...owned, deployKeys: [{ ...token, expiresAt: old }] }]);
+  expect((await request("status")).status).toBe(403);
+  env.DURANGO_LIVE_STATIC_PROJECTS_JSON = JSON.stringify([{ ...owned, deployKeys: [] }]);
+  expect((await request("reserve", {})).status).toBe(403);
+  const key = [...map.keys()].find(key => key.endsWith("state.json"))!;
+  const state = JSON.parse(new TextDecoder().decode(map.get(key)!));
+  state.owner.expiresAt = old;
+  map.set(key, new TextEncoder().encode(JSON.stringify(state)));
+  env.DURANGO_LIVE_STATIC_PROJECTS_JSON = JSON.stringify([{ ...owned, expiresAt: old, protectedApp: false }]);
+  await writer.alarm();
+  expect(map.has(key)).toBe(true);
+  env.DURANGO_LIVE_STATIC_PROJECTS_JSON = JSON.stringify([{ ...owned, expiresAt: old }]);
+  await writer.alarm();
+  expect(map.size).toBe(0);
+  db.close();
 });

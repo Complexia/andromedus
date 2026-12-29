@@ -1,3 +1,4 @@
+import { hostingEnabled, managedProviders } from "./launch-config.js";
 import { spawn } from "node:child_process";
 import { existsSync, readFileSync, readdirSync, lstatSync } from "node:fs";
 import { join, relative } from "node:path";
@@ -278,7 +279,7 @@ export async function verifyProject(
   }
   const cfg = readManifest(join(io.cwd, "andromedus.json"));
   if (verify) {
-    if (cfg.deployApp === true) {
+    if (hostingEnabled(cfg)) {
       try {
         const result = await buildFrontend(
           io.cwd,
@@ -309,8 +310,10 @@ export async function verifyProject(
     } else record("frontend", null);
   }
   if (production) {
+    let managed = false;
+    try { managed = managedProviders(cfg.auth).length > 0; } catch {}
     if (
-      cfg.auth !== "managed" ||
+      !managed ||
       !["private", "organization", "admin"].includes(cfg.access)
     )
       issue(
@@ -318,6 +321,8 @@ export async function verifyProject(
         "This project may allow public or guest access.",
         "Review every read, mutation and file grant before handling private data.",
         "andromedus.json",
+        undefined,
+        flags.public === true && cfg.access === "public",
       );
     const ignore = join(io.cwd, ".gitignore");
     const rules = existsSync(ignore)

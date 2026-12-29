@@ -1,0 +1,329 @@
+import { afterEach, expect, test } from "bun:test";
+import { createHash, randomUUID } from "node:crypto";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { runCli, type CliIo } from "./cli.js";
+import { runLaunch, type Actions } from "./launch.js";
+import { CONTROL, EDGE } from "./launch-auth.js";
+import { collectAssets } from "./hosting.js";
+
+const token = "and_cli_" + "t".repeat(43),
+  secretKey = "and_dp_" + "a".repeat(64),
+  publishableKey = "and_pub_" + "b".repeat(32);
+const dirs: string[] = [];
+afterEach(() => {
+  for (const cwd of dirs.splice(0)) rmSync(cwd, { force: true, recursive: true });
+});
+
+function fixture() {
+  const cwd = mkdtempSync(join(process.cwd(), ".launch-test-"));
+  dirs.push(cwd);
+  const file = join(cwd, "andromedus.json");
+  writeFileSync(
+    file,
+    JSON.stringify({
+      access: "private",
+      auth: { providers: ["email"], guests: false },
+      hosting: { enabled: true },
+    }),
+  );
+  writeFileSync(
+    join(cwd, ".env"),
+    "ANDROMEDUS_DEPLOY_TOKEN=" + token + "\nANDROMEDUS_URL=https://bad.example\n",
+  );
+  const saved = new Map<string, string>();
+  const vault = {
+    get: (key: string) => saved.get(key),
+    put: (key: string, v: string) => {
+      saved.set(key, v);
+    },
+    remove: (key: string) => {
+      saved.delete(key);
+    },
+  };
+  const id = randomUUID(),
+    projectId = randomUUID(),
+    release = randomUUID(),
+    backendRelease = randomUUID();
+  const origin = "https://project.durango.run";
+  const expiresAt = new Date(Date.now() + 600000).toISOString();
+  const session = {
+    status: "approved",
+    url: EDGE,
+    project: "alpha",
+    projectId,
+    ownerId: "owner",
+    hostedOrigin: origin,
+    mode: "production",
+    publishableKey,
+    secretKey,
+    access: "private",
+    providers: ["email"],
+    costs: { plan: "free", monthlyCents: 0, monthlyEvents: 10000 },
+    handoffUrl: CONTROL + "/launch/" + id + "/manage",
+    expiresAt,
+    previewExpiresAt: null as string | null,
+  };
+  const calls: string[] = [],
+    out: string[] = [],
+    err: string[] = [];
+  let challenge = "",
+    verifier = "";
+  const options = {
+    pending: false,
+    denied: true,
+    providers: true,
+    pair: true,
+    login: false,
+    failComplete: false,
+  };
+  const request: Record<string, unknown> = {};
+  const io: CliIo = {
+    cwd,
+    env: {},
+    stdout: (v) => out.push(v),
+    stderr: (v) => err.push(v),
+    fetch: async (input, init) => {
+      const url = String(input);
+      calls.push(url);
+      expect(init?.redirect).toBe("error");
+      const auth = new Headers(init?.headers).get("authorization");
+      if (url.startsWith(CONTROL + "/api/live/cli/")) {
+        const body = JSON.parse(String(init?.body));
+        if (url.endsWith("/start")) {
+          challenge = body.challenge;
+          Object.assign(request, body);
+          return Response.json({
+            id,
+            verificationUrl: CONTROL + "/launch/" + id,
+            userCode: "ABCD-1234",
+            expiresAt,
+          });
+        }
+        if (url.endsWith("/poll")) {
+          verifier = body.verifier;
+          expect(challenge).toBe(createHash("sha256").update(verifier).digest("base64url"));
+          expect(body.id).toBe(id);
+          if (options.pending) return Response.json({ status: "pending" }, { status: 202 });
+          return Response.json({
+            ...(options.login ? { ownerId: "owner", status: "approved", expiresAt } : session),
+            token,
+          });
+        }
+        expect(auth).toBe("Bearer " + token);
+        if (url.endsWith("/logout")) return Response.json({ status: "revoked" });
+        if (url.endsWith("/complete"))
+          return Response.json({ status: "complete", token }, { status: options.failComplete ? 502 : 200 });
+        if (url.endsWith("/session"))
+          return Response.json(options.login ? { ownerId: "owner", expiresAt } : session);
+      }
+      if (url.startsWith(EDGE + "/v1/projects/alpha/") && !url.endsWith("/fn/query")) {
+        expect(auth).toBe("Bearer " + secretKey);
+        if (url.endsWith("/hosting/status"))
+          return Response.json({
+            url: origin,
+            release,
+            backendRelease,
+            backendVersion: options.pair ? "v1" : "v2",
+          });
+        if (url.endsWith("/fn/release"))
+          return Response.json({
+            release: backendRelease,
+            version: "v1",
+            handlers: [{ path: "tasks:list", kind: "query", visibility: "public" }],
+          });
+        if (url.endsWith("/schema"))
+          return Response.json({ tables: [{ name: "tasks" }], snapshot: {}, version: 1 });
+      }
+      expect(auth).toBeNull();
+      if (url === origin) return new Response(null, { headers: { "x-andromedus-release": release } });
+      expect(new Headers(init?.headers).get("x-andromedus-publishable-key")).toEqual(publishableKey);
+      if (url === origin + "/__andromedus/auth/alpha/session")
+        return Response.json({ session: null, methods: { guest: false, email: options.providers } });
+      if (url.endsWith("/fn/query"))
+        return Response.json({ error: "unauthorized" }, { status: options.denied ? 401 : 200 });
+      throw Error("unexpected " + url);
+    },
+  };
+  const actions: Actions = {
+    preflight: async (_, safe) => {
+      calls.push("preflight");
+      expect(safe.env).toEqual({});
+      safe.stdout(JSON.stringify({ ok: true, tables: ["tasks"] }));
+      return 0;
+    },
+    deploy: async (flags, safe) => {
+      calls.push("deploy");
+      expect(flags).toMatchObject({
+        project: "alpha",
+        "secret-key": secretKey,
+        "publishable-key": publishableKey,
+        "no-env": true,
+        unified: true,
+      });
+      expect(safe.env).toEqual({});
+      safe.stderr(token);
+      safe.stdout(JSON.stringify({ ok: true, release, backendRelease, token, secretKey }));
+      return 0;
+    },
+    rollback: async (flags, safe) => {
+      expect(flags).toMatchObject({ confirm: backendRelease, unified: true });
+      safe.stdout(JSON.stringify({ ok: true, site: { release, backendRelease } }));
+      return 0;
+    },
+  };
+  const command = async (cmd: string, flags: Record<string, string | boolean> = {}, args: string[] = []) => {
+    const exit = await runLaunch(cmd, args, { json: true, ...flags }, io, actions, vault);
+    const result = JSON.parse(out.at(-1)!);
+    expect(exit).toBe(result.ok ? 0 : 1);
+    for (const secret of [token, secretKey, publishableKey, verifier].filter(Boolean))
+      expect([...out, ...err].join(" ")).not.toContain(secret);
+    return result;
+  };
+  return {
+    cwd,
+    file,
+    command,
+    saved,
+    calls,
+    io,
+    out,
+    err,
+    request,
+    options,
+    actions,
+    session,
+    backendRelease,
+    expiresAt,
+  };
+}
+
+test("browser approval binds the scoped token to this device, then preflight, deployment, completion and verification use the approved project", async () => {
+  const f = fixture();
+  const result = await f.command("launch", { device: true });
+  expect(result).toMatchObject({
+    ok: true,
+    project: "alpha",
+    completion: "confirmed",
+    activated: true,
+    checks: { authentication: true, paired: true, anonymousDenied: true },
+  });
+  expect(result.pending).toContain("real_sign_in");
+  expect(f.err[0]).toContain("ABCD-1234");
+  expect(f.calls[0]).toBe("preflight");
+  expect(f.calls).toContain(CONTROL + "/api/live/cli/complete");
+  expect([...f.saved.values()]).toEqual([token]);
+  expect(JSON.parse(readFileSync(join(f.cwd, ".andromedus/launch-production.json"), "utf8"))).toEqual({
+    project: "alpha",
+    projectId: f.session.projectId,
+  });
+  expect(await f.command("costs")).toMatchObject({ ok: true, costs: { plan: "free", monthlyCents: 0 } });
+  expect(await f.command("rollback", { confirm: f.backendRelease })).toMatchObject({
+    ok: true,
+    activated: true,
+  });
+  expect((await f.command("logout")).ok).toBe(true);
+  expect(f.saved.size).toBe(0);
+  expect(f.calls.at(-1)).toEndWith("/logout");
+});
+
+test("resumable approval keeps verifier in the vault and remains separate from deploy", async () => {
+  const f = fixture();
+  expect(await f.command("launch", { device: true, "approval-only": true, auth: "google" })).toMatchObject({
+    userCode: "ABCD-1234",
+    status: "pending",
+  });
+  expect(f.request.providers).toEqual(["email", "google"]);
+  const text = readFileSync(join(f.cwd, ".andromedus/launch-pending.json"), "utf8");
+  expect(text).not.toContain([...f.saved.values()][0]!);
+  f.options.pending = true;
+  expect((await f.command("launch", { status: true })).status).toBe("pending");
+  f.options.pending = false;
+  expect((await f.command("launch", { status: true })).status).toBe("approved");
+  expect(f.calls).not.toContain("deploy");
+  expect((await f.command("deploy")).ok).toBe(true);
+});
+
+test("managed preview validates TTL, remains isolated, and rejects alternate targets", async () => {
+  const f = fixture();
+  expect((await f.command("preview", { private: true, "ttl-hours": "0" })).code).toBe("INVALID_TTL");
+  expect((await f.command("preview", { private: true, project: "alternate" })).code).toBe("INVALID_ARGUMENT");
+  expect(f.calls).toHaveLength(0);
+  f.session.mode = "preview";
+  f.session.previewExpiresAt = f.expiresAt;
+  expect(await f.command("preview", { private: true, device: true, "ttl-hours": "8" })).toMatchObject({
+    ok: true,
+    mode: "preview",
+  });
+  expect(f.request).toMatchObject({ intent: "preview", ttlHours: 8, access: "private" });
+  expect((await f.command("deploy", { production: true })).code).toBe("UNLINKED");
+  expect((await f.command("verify", { private: true })).ok).toBe(true);
+});
+
+test("CI token cannot override local binding, read private data, or be returned in an error", async () => {
+  const f = fixture();
+  expect((await f.command("link", { device: true }, ["alpha"])).ok).toBe(true);
+  f.io.env.ANDROMEDUS_DEPLOY_TOKEN = token;
+  f.session.projectId = randomUUID();
+  expect((await f.command("deploy")).code).toBe("WRONG_TARGET");
+  expect(f.calls).not.toContain("deploy");
+  const ci = fixture();
+  ci.io.env.ANDROMEDUS_DEPLOY_TOKEN = token;
+  ci.options.failComplete = true;
+  expect(await ci.command("deploy")).toMatchObject({ ok: false, activated: true, completion: "unconfirmed" });
+  ci.actions.deploy = async () => {
+    throw Error(secretKey);
+  };
+  expect((await ci.command("deploy")).code).toBe("RELEASE_UNCONFIRMED");
+});
+
+test("live verification fails closed on mismatched releases, missing auth and successful anonymous reads", async () => {
+  const f = fixture();
+  f.io.env.ANDROMEDUS_DEPLOY_TOKEN = token;
+  Object.assign(f.options, { denied: false, providers: false, pair: false });
+  expect(await f.command("verify", { production: true })).toMatchObject({
+    ok: false,
+    checks: { paired: false, authentication: false, anonymousDenied: false },
+  });
+});
+
+test("login establishes developer identity only and cannot publish", async () => {
+  const f = fixture();
+  f.options.login = true;
+  expect(await f.command("login", { device: true })).toMatchObject({ ok: true, ownerId: "owner" });
+  expect((await f.command("whoami")).ownerId).toBe("owner");
+  expect((await f.command("deploy")).code).toBe("UNLINKED");
+  expect((await f.command("logout")).ok).toBe(true);
+});
+
+test("CLI launch plan reads old and new auth config without network or dotenv credentials", async () => {
+  const f = fixture();
+  for (const config of [
+    { auth: "managed", deployApp: true },
+    { auth: { providers: ["google"] }, hosting: { enabled: true } },
+  ]) {
+    writeFileSync(f.file, JSON.stringify({ ...config, access: "private" }));
+    expect(await runCli(["launch", "--plan", "--json"], f.io)).toBe(0);
+    expect(JSON.parse(f.out.at(-1)!)).toMatchObject({
+      ok: true,
+      linked: false,
+      providers: typeof config.auth === "string" ? ["email"] : ["email", "google"],
+    });
+  }
+  expect(await runCli(["deploy", "--production", "--json"], f.io)).toBe(1);
+  expect(await runCli(["preview", "--private", "--branch", "x", "--json"], f.io)).toBe(1);
+  expect(f.calls).toHaveLength(0);
+  writeFileSync(
+    f.file,
+    JSON.stringify({ auth: { providers: ["email"], guests: true }, access: "private", deployApp: true }),
+  );
+  expect(await runCli(["launch", "--plan", "--json"], f.io)).toBe(1);
+});
+
+test("hosting scanner rejects device grants and deploy credentials", () => {
+  const f = fixture();
+  for (const key of [token, secretKey]) {
+    writeFileSync(join(f.cwd, "index.html"), key);
+    expect(() => collectAssets(f.cwd, [])).toThrow("credential");
+  }
+});

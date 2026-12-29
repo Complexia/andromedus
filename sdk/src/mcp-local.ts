@@ -74,6 +74,7 @@ export class LocalSession {
     // accept the bounded readiness message from the dedicated control pipe.
     const child = spawn(process.execPath, [entry, ...args, "--json"], {
       cwd,
+      env: { ...process.env, ANDROMEDUS_DEPLOY_TOKEN: undefined },
       stdio: ["pipe", "ignore", "ignore", "pipe"],
     });
     child.stdin?.on("error", () => {});
