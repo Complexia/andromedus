@@ -35,6 +35,9 @@ import {
   type OptionalArgsTuple,
   type PresenceHandle,
 } from "./client.js";
+import type { DocObject } from "./doc-engine.js";
+import type { LiveDoc, LiveDocOptions, LiveDocSnapshot } from "./live-doc.js";
+export type { LiveDoc, LiveDocOptions, LiveDocSnapshot, LiveDocStatus } from "./live-doc.js";
 import {
   getFunctionPath, snapshotQuery, type SnapshotRefs, type SnapshotArgs, type SnapshotResult,
   isFunctionReference,
@@ -159,6 +162,7 @@ export function DurangoSignInButton({ project, onSession, className }: DurangoSi
 }
 
 interface LiveContextValue {
+  switchingToken?: boolean;
   getClient: (opts?: LiveRoutingOptions) => DurangoLiveClient;
 }
 
@@ -292,15 +296,21 @@ function LiveProvider(props: DurangoLiveProviderProps): ReactNode {
   // Propagate static `token` prop updates in-band without reconnecting.
   const firstTokenRenderRef = useRef(true);
   const configToken = configProps?.token;
+  // Children render before the effect updates the pool. Hide documents until
+  // setToken has synchronously invalidated the previous account's handles.
+  const [appliedToken, setAppliedToken] = useState(configToken);
+  const switchingToken = !!ownedPool && configToken !== appliedToken;
   useEffect(() => {
     if (!ownedPool) return;
     if (firstTokenRenderRef.current) {
       firstTokenRenderRef.current = false;
+      setAppliedToken(configToken);
       return;
     }
     void ownedPool.setToken(configToken ?? null).catch(() => {
       // Errors are surfaced via client.onError listeners.
     });
+    setAppliedToken(configToken);
   }, [ownedPool, configToken]);
 
   // React StrictMode remounts effects synchronously with the same pool.
@@ -325,9 +335,10 @@ function LiveProvider(props: DurangoLiveProviderProps): ReactNode {
     }
     const pool = externalPool ?? ownedPool!;
     return {
+      switchingToken,
       getClient: (opts) => pool.get(opts),
     };
-  }, [externalClient, externalPool, ownedPool]);
+  }, [externalClient, externalPool, ownedPool, switchingToken]);
 
   return (
     <DurangoLiveContext.Provider value={contextValue}>
@@ -1833,6 +1844,61 @@ export function useLiveAction<
   options?: UseLiveActionOptions<FunctionArgs<Ref>, FunctionReturnType<Ref>>,
 ): LiveActionHandle<FunctionArgs<Ref>, FunctionReturnType<Ref>> {
   return useLiveCallable("action", fnRef, options);
+}
+
+export interface UseLiveDocOptions extends LiveHookOptions, LiveDocOptions {}
+
+export interface UseLiveDocResult<T extends object> extends LiveDocSnapshot<T> {
+  change: (edit: (draft: T) => void) => void;
+  set: (value: T) => void;
+  add: (path: string | readonly string[], amount: number) => void;
+  /** For `saved()`, `pending` and `version`. Null until the component has mounted. */
+  doc: LiveDoc<T> | null;
+}
+
+const NO_DOC: LiveDocSnapshot<any> = Object.freeze({ data: Object.freeze({}), status: "loading", error: null });
+
+/**
+ * A live document in a component: shared with everyone who has it open,
+ * editable offline and saved as it changes. Pass null to open nothing.
+ */
+export function useLiveDoc<T extends object = DocObject>(
+  id: string | null | undefined,
+  options?: UseLiveDocOptions,
+): UseLiveDocResult<T> {
+  const client = useLiveClient(options);
+  const scope = useCacheScope(client);
+  const context = useContext(DurangoLiveContext);
+  const switching = context?.switchingToken;
+  const latest = useRef(options);
+  latest.current = options;
+  const [handle, setHandle] = useState<{ client: DurangoLiveClient; scope: number; doc: LiveDoc<T> } | null>(null);
+  useEffect(() => {
+    if (!id || switching) return;
+    const { persist, flushMs } = latest.current ?? {};
+    const opened = client.doc<T>(id, { persist, flushMs });
+    setHandle({ client, scope, doc: opened });
+    return () => {
+      setHandle(null);
+      opened.close();
+    };
+  }, [client, id, scope, switching]);
+  const current = !switching && handle?.client === client && handle.scope === scope && handle.doc.id === id
+    ? handle.doc : null;
+  const subscribe = useCallback((listener: () => void) => current?.subscribe(listener) ?? (() => {}), [current]);
+  const snapshot = useSyncExternalStore<LiveDocSnapshot<T>>(subscribe, () => current?.getSnapshot() ?? NO_DOC, () => NO_DOC);
+  const actions = useMemo(() => {
+    const open = () => {
+      if (current) return current;
+      throw new AndromedusError("unavailable", "The document is not open yet.");
+    };
+    return {
+      change: (edit: (draft: T) => void) => open().change(edit),
+      set: (value: T) => open().set(value),
+      add: (path: string | readonly string[], amount: number) => open().add(path, amount),
+    };
+  }, [current]);
+  return { ...snapshot, ...actions, doc: current };
 }
 
 /** Real-time presence for rooms, documents, or channels over the shared multiplexed WebSocket. SSR-safe. */

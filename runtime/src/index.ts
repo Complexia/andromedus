@@ -73,6 +73,7 @@ export class HostingService extends WorkerEntrypoint<LiveEnv> {
 
 export { ScopedRealtimeHub } from "./scoped-realtime";
 export { DurangoLiveHub } from "./hub-do";
+export { LiveDocs } from "./live-docs";
 export { handleWorkerFetch, parseProjectRoute, type ParsedProjectRoute, type WorkerDeps } from "./router";
 
 export default {

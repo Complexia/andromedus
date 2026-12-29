@@ -934,6 +934,26 @@ During `dev --share`, frontend edits can reuse the last deployed backend if
 the remote version, function tree, bundle inputs and configuration still match.
 Restart the watcher after changing dependencies or environment files.
 
+## Live documents
+
+A JSON object that every connected client shares. It updates as people edit
+it, saves itself and keeps working offline. Useful for game saves, shared
+worlds and collaborative screens, where a function call per change would be
+slow and expensive.
+
+```ts
+const save = client.doc<{ coins: number }>(`user/${userId}`, { persist: true });
+await save.ready;
+save.change(d => { d.coins = 10; });
+save.subscribe(() => render(save.data));
+```
+
+React apps can use `useLiveDoc(id)`. A signed-in user owns `user/<their id>`.
+Grant other documents with `docs`, `docsRead` or `docPrefixes` in
+`live.tokens.create`. See the
+[guide](https://github.com/Complexia/andromedus/blob/main/docs/live-documents.md)
+for conflicts, access, cost and limits.
+
 ## Realtime queries and offline use
 
 Pass `{ watch: true }` to a typed `useLiveQuery` to share a server-pushed

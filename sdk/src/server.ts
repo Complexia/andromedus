@@ -11,6 +11,7 @@ import {
   type SchemaSnapshot,
   type TableSnapshot,
 } from "./schema.js";
+import type { DocObject, DocValue } from "./doc-engine.js";
 import type { CdcIngestResult, CdcIngestTarget } from "./postgres.js";
 import type {
   ReactivityEngineStats,
@@ -472,6 +473,12 @@ export interface CreateHostedClientTokenInput {
   topics?: readonly string[];
   /** Topic prefixes the user may subscribe to (`topicPrefixes` claim). */
   topicPrefixes?: readonly string[];
+  /** Live documents the user may open and change, such as `world/lobby` (`docs` claim). */
+  docs?: readonly string[];
+  /** Live documents the user may only read (`docsRead` claim). */
+  docsRead?: readonly string[];
+  /** Grants every document whose id starts this way. Include the space: `world/`. */
+  docPrefixes?: readonly string[];
   /** Defaults to 15 minutes; capped at 24 hours. */
   expiresInSeconds?: number;
 }
@@ -491,6 +498,27 @@ export interface AndromedusTokensClient {
    * topics under the project's scoped prefixes require such a grant.
    */
   create: (input: CreateHostedClientTokenInput) => Promise<HostedClientToken>;
+}
+
+/** One change to a live document. `path` lists the field names from the top. */
+export type LiveDocumentChange =
+  | { path: readonly string[]; value: DocValue }
+  | { path: readonly string[]; add: number }
+  | { path: readonly string[]; delete: true };
+
+export interface LiveDocumentInfo { id: string; version: number; bytes: number; updatedAt: number }
+
+/** Live documents from trusted code. Open clients see changes at once. */
+export interface AndromedusDocsClient {
+  get: <T extends object = DocObject>(id: string) => Promise<{ id: string; data: T; version: number } | null>;
+  /** Resolves once the change is on disk. */
+  change: (id: string, changes: readonly LiveDocumentChange[]) => Promise<{ version: number }>;
+  /** Replaces the whole document. */
+  set: (id: string, data: object) => Promise<{ version: number }>;
+  /** Deletes the document for everyone, including what they have open. */
+  delete: (id: string) => Promise<{ deleted: boolean }>;
+  /** Documents in a space, by id. Pass the last id as `after` for the next page. */
+  list: (space: string, options?: { prefix?: string; after?: string; limit?: number }) => Promise<LiveDocumentInfo[]>;
 }
 
 export interface AndromedusCdcClient extends CdcIngestTarget {
@@ -603,6 +631,7 @@ export class AndromedusServer {
   readonly db: AndromedusDbClient;
   readonly cdc: AndromedusCdcClient;
   readonly tokens: AndromedusTokensClient;
+  readonly docs: AndromedusDocsClient;
   readonly grants: ReturnType<typeof createRealtimeGrants>;
   readonly reactivity: AndromedusReactivityClient;
   readonly storage: AndromedusStorageClient;
@@ -1164,9 +1193,23 @@ export class AndromedusServer {
           user: input.user,
           topics: input.topics,
           topicPrefixes: input.topicPrefixes,
+          docs: input.docs,
+          docsRead: input.docsRead,
+          docPrefixes: input.docPrefixes,
           expiresInSeconds: input.expiresInSeconds,
         });
       },
+    };
+
+    this.docs = {
+      get: async <T extends object = DocObject>(id: string) =>
+        (await this.request<{ doc: { id: string; data: T; version: number } | null }>("POST", "/docs/get", { id })).doc,
+      change: (id, changes) => this.request<{ version: number }>("POST", "/docs/change", {
+        id, ops: changes.map(change => ({ p: change.path, ...("add" in change ? { add: change.add } : "value" in change ? { v: change.value } : {}) })),
+      }),
+      set: (id, data) => this.request<{ version: number }>("POST", "/docs/change", { id, ops: [{ p: [], v: data }] }),
+      delete: id => this.request<{ deleted: boolean }>("POST", "/docs/delete", { id }),
+      list: async (space, options) => (await this.request<{ docs: LiveDocumentInfo[] }>("POST", "/docs/list", { space, ...options })).docs,
     };
 
     this.reactivity = {

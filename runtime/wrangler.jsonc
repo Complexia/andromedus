@@ -17,7 +17,8 @@
       {
         "name": "LIVE_HOSTING",
         "class_name": "LiveHosting"
-      }
+      },
+      { "name": "LIVE_DOCS", "class_name": "LiveDocs" }
     ]
   },
   "r2_buckets": [
@@ -36,7 +37,8 @@
       "new_sqlite_classes": ["LiveHosting"]
     },
     { "tag": "v3", "new_sqlite_classes": ["LiveUsage"] },
-    { "tag": "v4", "new_sqlite_classes": ["ScopedRealtimeHub"] }
+    { "tag": "v4", "new_sqlite_classes": ["ScopedRealtimeHub"] },
+    { "tag": "v5", "new_sqlite_classes": ["LiveDocs"] }
   ],
   "vars": {
     "LIVE_DISABLE_ANONYMOUS_PREVIEWS": "true",

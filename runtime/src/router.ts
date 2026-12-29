@@ -1,4 +1,6 @@
 import { applyGrant, closeScopedHubs, rememberRing, scopedHub, scopedTopics, socketHub } from "./managed-scopes";
+import { closeDocHubs, documentRequest, openDocument, refuseSocket } from "./docs-routes";
+import { DOC_CLOSE, DOC_MAX_MESSAGE_BYTES } from "./doc-engine";
 import { meter, type MeterRequest } from "./account-usage";
 import { mintClientToken } from "./client-tokens";
 import {
@@ -1962,6 +1964,7 @@ export async function handleWorkerFetch(
         }
       }
       closedSockets += await closeScopedHubs(env, projectId);
+      closedSockets += await closeDocHubs(env, projectId);
       return jsonWithCors(
         { ok: true, projectId, slug: slug ?? null, purgedHubs, totalHubs: hubs.length, closedSockets, deletedR2Objects },
         200,
@@ -2047,6 +2050,7 @@ export async function handleWorkerFetch(
         }
       }
       closedSockets += await closeScopedHubs(env, projectId, { reason, suspend, current });
+      closedSockets += await closeDocHubs(env, projectId, { reason, suspend, current });
       const ok = hostingOk && disconnectedHubs === hubs.length && (!slug || !!current);
       return jsonWithCors({ ok, projectId, slug: slug ?? null, closedSockets, totalHubs: hubs.length, disconnectedHubs }, ok ? 200 : 503);
     } catch (err) {
@@ -2198,7 +2202,7 @@ export async function handleWorkerFetch(
   };
 
   // 4. WebSocket connection endpoint
-  if (route.subpath === "/ws" && request.method === "GET") {
+  if ((route.subpath === "/ws" || route.subpath === "/docs/ws") && request.method === "GET") {
     if (request.headers.get("upgrade")?.toLowerCase() !== "websocket") {
       return jsonWithCors(
         { error: "upgrade_required", message: "Connect to /ws with a WebSocket upgrade." },
@@ -2209,17 +2213,15 @@ export async function handleWorkerFetch(
     }
 
     const { publishableKey, token, offeredV1Subprotocol } = extractWsCredentials(request, url);
+    const document = route.subpath === "/docs/ws";
+    const deny = (error: string, message: string, status = 401) => document
+      ? refuseSocket(DOC_CLOSE.unauthorized, message, status, offeredV1Subprotocol ? WS_SUBPROTOCOL_V1 : null)
+      : jsonWithCors({ error, message }, status, corsHeaders);
 
     const hasPublishableKeys = project.apiKeys.some((k) => k.role === "publishable");
     if (hasPublishableKeys || publishableKey) {
       const matchedKey = await verifyApiKey(publishableKey, project.apiKeys, ["publishable"]);
-      if (!matchedKey) {
-        return jsonWithCors(
-          { error: "unauthorized", message: "Missing or invalid publishable key." },
-          401,
-          corsHeaders,
-        );
-      }
+      if (!matchedKey) return deny("unauthorized", "Missing or invalid publishable key.");
     }
 
     let user: LiveUser | null = null;
@@ -2236,20 +2238,24 @@ export async function handleWorkerFetch(
         expiresAt = verified.expiresAt;
       } catch (err) {
         if (err instanceof LiveError) {
-          return jsonWithCors({ error: err.code, message: err.message }, err.status, corsHeaders);
+          return deny(err.code, err.message, err.status);
         }
-        return jsonWithCors({ error: "unauthorized", message: "Invalid authentication token." }, 401, corsHeaders);
+        return deny("unauthorized", "Invalid authentication token.");
       }
     } else if (scoped || (project.authConfig.mode !== "open" && !project.authConfig.allowAnonymous)) {
-      return jsonWithCors(
-        { error: "unauthorized", message: "Authentication token required for this project." },
-        401,
-        corsHeaders,
-      );
+      return deny("unauthorized", "Authentication token required for this project.");
     }
 
     const wsRateLimited = enforceProjectRateLimit(project, now(), corsHeaders);
     if (wsRateLimited) return wsRateLimited;
+    if (document) {
+      try {
+        return attachCorsToResponse(await openDocument(env, project, url, offeredV1Subprotocol, user, expiresAt), corsHeaders);
+      } catch (err) {
+        const known = err instanceof LiveError ? err : new LiveError("unavailable", "Failed to open the document.");
+        return jsonWithCors({ error: known.code, message: known.message }, known.status, corsHeaders);
+      }
+    }
 
     let resolvedHub: string;
     try {
@@ -2893,6 +2899,13 @@ export async function handleWorkerFetch(
         return jsonWithCors(await applyGrant(project, body, send), 200, corsHeaders);
       }
       if (route.subpath !== "/tokens") await rememberRing(project, send);
+    }
+
+    // POST /docs/get|change|delete|list: live documents (docs-routes.ts)
+    const documentAction = /^\/docs\/(get|change|delete|list)$/.exec(route.subpath)?.[1];
+    if (documentAction && request.method === "POST") {
+      const body = await readOptionalJsonObject(request, DOC_MAX_MESSAGE_BYTES);
+      return attachCorsToResponse(await documentRequest(env, project, documentAction, body), corsHeaders);
     }
 
     // POST /tokens: short-lived client tokens granting topics (client-tokens.ts)

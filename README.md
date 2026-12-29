@@ -2,7 +2,7 @@
 
 Andromedus is an MIT-licensed reactive TypeScript backend. Write typed queries and mutations, subscribe to changes from web or mobile, and run durable jobs. Use the built-in SQLite runtime or keep your existing Postgres database and publish changes after commit.
 
-[Documentation](https://andromedus.dev/docs) · [SDK and CLI](sdk/README.md) · [Self-hosting](docs/self-hosting.md) · [Architecture](docs/architecture.md) · [Managed service](https://andromedus.dev) · [npm](https://www.npmjs.com/package/andromedus)
+[Documentation](https://andromedus.dev/docs) · [SDK and CLI](sdk/README.md) · [Live documents](docs/live-documents.md) · [Self-hosting](docs/self-hosting.md) · [Architecture](docs/architecture.md) · [Managed service](https://andromedus.dev) · [npm](https://www.npmjs.com/package/andromedus)
 
 ## Start a local app without an account
 

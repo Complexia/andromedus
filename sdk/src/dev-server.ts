@@ -9,6 +9,8 @@ import { basename, dirname, isAbsolute, join, posix, resolve, sep } from "node:p
 import type { Duplex } from "node:stream";
 import { pathToFileURL } from "node:url";
 import { resolveFunctionsDir, runCodegen } from "./codegen.js";
+import { createDevDocs, type DocAdmission } from "./dev-docs.js";
+import { DOC_CLOSE, DOC_USER_SPACE, parseDocId } from "./doc-engine.js";
 import {
   createBackendRuntime,
   normalizeFunctionError,
@@ -743,15 +745,24 @@ function mintLocalClientToken(
   if (typeof id !== "string" || !id.trim() || id.length > 256 || id.startsWith("amu_")) {
     throw new DurangoLiveError("invalid", "tokens requires a user.id (not using the reserved amu_ prefix).");
   }
-  const list = (value: unknown, field: string, max: number): string[] | undefined => {
+  const list = (value: unknown, field: string, max: number, length = 256): string[] | undefined => {
     if (value === undefined || value === null) return undefined;
-    if (!Array.isArray(value) || value.length > max || value.some((v) => typeof v !== "string" || !v || v.length > 256)) {
+    if (!Array.isArray(value) || value.length > max || value.some((v) => typeof v !== "string" || !v || v.length > length)) {
       throw new DurangoLiveError("invalid", `${field} must be a list of at most ${max} non-empty strings.`);
     }
     return [...new Set(value as string[])];
   };
   const topics = list(body.topics, "topics", 200);
   const topicPrefixes = list(body.topicPrefixes, "topicPrefixes", 20);
+  const [granted, docsRead] = (["docs", "docsRead"] as const).map(field => list(body[field], field, 50, 400));
+  const docPrefixes = list(body.docPrefixes, "docPrefixes", 20);
+  try {
+    for (const id of [...granted ?? [], ...docsRead ?? []]) parseDocId(id);
+    for (const prefix of docPrefixes ?? []) {
+      parseDocId(prefix.endsWith("/") ? prefix + "x" : prefix);
+      if (prefix.startsWith(DOC_USER_SPACE + "/")) throw new Error("Personal documents can only be granted one by one, with docs.");
+    }
+  } catch (error) { throw new DurangoLiveError("invalid", (error as Error).message); }
   const ttlRaw = body.expiresInSeconds ?? 900;
   if (typeof ttlRaw !== "number" || !Number.isFinite(ttlRaw) || ttlRaw < 1) {
     throw new DurangoLiveError("invalid", "expiresInSeconds must be a positive number.");
@@ -763,6 +774,9 @@ function mintLocalClientToken(
   if (typeof user?.email === "string") payload.email = user.email;
   if (topics) payload.topics = topics;
   if (topicPrefixes) payload.topicPrefixes = topicPrefixes;
+  if (granted) payload.docs = granted;
+  if (docsRead) payload.docsRead = docsRead;
+  if (docPrefixes) payload.docPrefixes = docPrefixes;
   const header = Buffer.from(JSON.stringify({ alg: "HS256", typ: "JWT" })).toString("base64url");
   const claims = Buffer.from(JSON.stringify(payload)).toString("base64url");
   const sig = createHmac("sha256", signingSecret).update(`${header}.${claims}`).digest("base64url");
@@ -1582,6 +1596,8 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
     dbPath: rawDbPath,
     backend: options.storageBackend ?? "auto",
   });
+
+  const docs = createDevDocs(storage);
 
   const maxStorageBytes =
     typeof options.maxStorageBytes === "number" &&
@@ -4848,6 +4864,13 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
         return;
       }
 
+      // POST /docs/get|change|delete|list: live documents
+      const documentAction = /^\/docs\/(get|change|delete|list)$/.exec(route.subpath)?.[1];
+      if (documentAction) {
+        sendJson(res, 200, docs.request(documentAction, body), cors);
+        return;
+      }
+
       // POST /tokens: client tokens granting topics (same contract as the hosted runtime)
       if (route.subpath === "/tokens") {
         sendJson(res, 200, mintLocalClientToken(body, credentials.signingSecret), cors);
@@ -5608,7 +5631,7 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
     url: URL,
     getHdr: (name: string) => string | null,
   ):
-    | { ok: true; hub: string; user: LiveUser | null; expiresAt: number | null }
+    | { ok: true; hub: string; user: LiveUser | null; expiresAt: number | null; document?: DocAdmission }
     | { ok: false; status: number; body: Record<string, unknown> } => {
     const origin = getHdr("origin");
     if (origin && !isAllowedDevOrigin(origin, allowedOrigins)) {
@@ -5633,7 +5656,7 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
       };
     }
 
-    if (!route || route.subpath !== "/ws") {
+    if (!route || (route.subpath !== "/ws" && route.subpath !== "/docs/ws")) {
       return { ok: false, status: 404, body: { error: "not_found", message: "WebSocket route not found." } };
     }
 
@@ -5691,6 +5714,8 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
         hasValidKey = true;
       } catch (err) {
         const message = err instanceof Error ? err.message : "Invalid authentication token.";
+        if (route.subpath === "/docs/ws")
+          return { ok: true, hub: "", user, expiresAt, document: { code: DOC_CLOSE.unauthorized, reason: message } };
         return { ok: false, status: 401, body: { error: "unauthorized", message } };
       }
     }
@@ -5702,6 +5727,8 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
         body: { error: "unauthorized", message: "Valid publishable key or auth token required." },
       };
     }
+
+    if (route.subpath === "/docs/ws") return { ok: true, hub: "", user, expiresAt, document: docs.admit(url, user) };
 
     let hub: string;
     try {
@@ -5722,12 +5749,16 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
 
   const registerConnection = (
     transport: DevSocketTransport,
-    info: { hub: string; user: LiveUser | null; expiresAt: number | null },
+    info: { hub: string; user: LiveUser | null; expiresAt: number | null; document?: DocAdmission },
   ): {
-    conn: ConnectedSocket;
     onMessage: (data: string | Uint8Array) => void;
     onClose: () => void;
   } => {
+    if (info.document) {
+      if ("access" in info.document) return docs.open(transport, { ...info.document.access, expiresAt: info.expiresAt });
+      transport.close(info.document.code, info.document.reason);
+      return { onMessage: () => {}, onClose: () => {} };
+    }
     const conn: ConnectedSocket = {
       ws: transport,
       connId: randomUUID(),
@@ -5754,7 +5785,6 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
 
     let closedOnce = false;
     return {
-      conn,
       onMessage: (data) => handleWsMessage(conn, data),
       onClose: () => {
         if (closedOnce) return;
@@ -5781,6 +5811,7 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
       hub: string;
       user: LiveUser | null;
       expiresAt: number | null;
+      document?: DocAdmission;
       onMessage?: (data: string | Uint8Array) => void;
       onClose?: () => void;
     };
@@ -5845,6 +5876,7 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
                     hub: validated.hub,
                     user: validated.user,
                     expiresAt: validated.expiresAt,
+                    document: validated.document,
                   },
                 });
                 if (upgraded) return undefined;
@@ -5899,6 +5931,7 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
                     hub: bws.data.hub,
                     user: bws.data.user,
                     expiresAt: bws.data.expiresAt,
+                    document: bws.data.document,
                   },
                 );
                 bws.data.onMessage = registered.onMessage;
@@ -6038,6 +6071,7 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
       conn.ws.close(1001, "server_shutdown");
     }
     connections.clear();
+    docs.close();
     if (bunServer) {
       bunServer.stop(true);
     }

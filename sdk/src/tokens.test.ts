@@ -23,6 +23,10 @@ describe("live.tokens.create", () => {
       expect(claims.exp - claims.iat).toBe(60);
       expect(expiresAt).toBeGreaterThanOrEqual(before);
 
+      const granted = await live.tokens.create({ user: { id: "user_1" }, docs: ["world/1"], docsRead: ["world/2"], docPrefixes: ["team/"] });
+      expect(JSON.parse(Buffer.from(granted.token.split(".")[1]!, "base64url").toString("utf8")))
+        .toMatchObject({ docs: ["world/1"], docsRead: ["world/2"], docPrefixes: ["team/"] });
+
       await expect(live.tokens.create({ user: { id: "amu_" + "a".repeat(40) } })).rejects.toThrow(/amu_/);
       await expect(live.tokens.create({ user: { id: "" } })).rejects.toThrow(/user\.id/);
     } finally {

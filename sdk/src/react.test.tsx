@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { onlineManager, QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { Window } from "happy-dom";
-import { act, StrictMode, useState } from "react";
+import { act, StrictMode, useLayoutEffect, useState } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
 import {
@@ -21,6 +21,7 @@ import {
   useLiveStatus,
   useLiveClient,
   usePresence,
+  useLiveDoc,
   type ClientFetchLike,
   type LiveActionHandle,
   type LiveMutationHandle,
@@ -28,6 +29,8 @@ import {
   type UseLivePaginatedQueryResult,
 } from "./react.js";
 import { ROW_DIFF_EVENT, type QueryReactivitySpec } from "./reactivity.js";
+import { startLocalDevServer } from "./dev-server.js";
+import { createLiveServer } from "./server.js";
 import { AndromedusError } from "./types.js";
 import type {
   LiveEventMessage,
@@ -2361,5 +2364,92 @@ test("typed watchers share one subscription and a late async read cannot overwri
   } finally {
     await act(async () => { activeRoot?.unmount(); activeRoot=null; });
     client.dispose(); qc.clear();
+  }
+});
+
+test("useLiveDoc shows, edits and shares a document, also in StrictMode", async () => {
+  const dev = await startLocalDevServer({ port: 0, project: "docs", dbPath: ":memory:", functionsDir: false, persistCredentials: false });
+  const server = createLiveServer({ url: dev.url, project: dev.project, secretKey: dev.credentials.secretKey });
+  await server.docs.set("room/1", { clicks: 1 });
+  const { token } = await server.tokens.create({ user: { id: "ada" }, docPrefixes: ["room/"] });
+  const client = new AndromedusClient({ url: dev.url, project: dev.project, publishableKey: dev.credentials.publishableKey, token });
+  let show = (_: string | null) => {};
+  function Room() {
+    const [id, setId] = useState<string | null>("room/1");
+    show = setId;
+    const { data, status, change } = useLiveDoc<{ clicks?: number }>(id);
+    return <button onClick={() => change(d => { d.clicks = (d.clicks ?? 0) + 1; })}>{`${status} ${data.clicks ?? "none"}`}</button>;
+  }
+  const app = <StrictMode><AndromedusProvider client={client}><Room /></AndromedusProvider></StrictMode>;
+  expect(renderToStaticMarkup(app)).toContain("loading none");
+  const container = setupDom();
+  const shows = async (text: string) => {
+    for (let i = 0; i < 200 && container.textContent !== text; i++) await act(() => new Promise(resolve => setTimeout(resolve, 10)));
+    expect(container.textContent).toBe(text);
+  };
+  try {
+    activeRoot = createRoot(container);
+    await act(async () => { activeRoot!.render(app); });
+    await shows("live 1");
+    await act(async () => { container.querySelector("button")!.click(); });
+    expect(container.textContent).toBe("live 2");
+    await act(async () => {
+      while ((await server.docs.get<{ clicks: number }>("room/1"))!.data.clicks < 2) await Bun.sleep(10);
+      await server.docs.change("room/1", [{ path: ["clicks"], add: 10 }]);
+    });
+    await shows("live 12");
+    await act(async () => { show("room/2"); });
+    await shows("live none");
+    await act(async () => { show(null); });
+    await shows("loading none");
+  } finally {
+    client.dispose();
+    await dev.close();
+  }
+});
+
+
+for (const mode of ["external", "provider", "forwarded"]) test(`useLiveDoc never commits a previous account's document, client=${mode}`, async () => {
+  const dev = await startLocalDevServer({ port: 0, project: "docs", dbPath: ":memory:", functionsDir: false, persistCredentials: false });
+  const config = { url: dev.url, project: dev.project, publishableKey: dev.credentials.publishableKey };
+  const server = createLiveServer({ ...config, secretKey: dev.credentials.secretKey });
+  await server.docs.set("user/ada", { secret: "private" });
+  const session = async (id: string) => {
+    const { token } = await server.tokens.create({ user: { id } });
+    return { token, client: new AndromedusClient({ ...config, token }) };
+  };
+  const ada = await session("ada"), bob = await session("bob");
+  let original: unknown;
+  const stale: boolean[] = [];
+  function Save({ account }: { account: typeof ada }) {
+    const fromProvider = useLiveClient();
+    const client = mode === "external" ? account.client : mode === "forwarded" ? fromProvider : undefined;
+    const { doc, data, status } = useLiveDoc("user/ada", { client });
+    useLayoutEffect(() => {
+      if (account === ada) original = doc;
+      else stale.push(doc === original || !!data.secret);
+    });
+    return <span>{status}</span>;
+  }
+  const container = setupDom();
+  const render = async (account: typeof ada, status: string) => {
+    const provider = mode === "external" ? <AndromedusProvider client={account.client}><Save account={account} /></AndromedusProvider>
+      : <AndromedusProvider {...config} token={account.token}><Save account={account} /></AndromedusProvider>;
+    await act(async () => { activeRoot!.render(provider); });
+    for (let i = 0; i < 150 && container.textContent !== status; i++) await act(() => Bun.sleep(10));
+    expect(container.textContent).toBe(status);
+  };
+  try {
+    activeRoot = createRoot(container);
+    await render(ada, "live");
+    expect(original).toBeTruthy();
+    await render(bob, "denied");
+    expect(stale.length).toBeGreaterThan(0);
+    expect(stale).not.toContain(true);
+  } finally {
+    await act(async () => { activeRoot?.unmount(); activeRoot = null; });
+    ada.client.dispose();
+    bob.client.dispose();
+    await dev.close();
   }
 });

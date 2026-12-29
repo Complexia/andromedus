@@ -119,6 +119,7 @@ export interface LiveEnv {
   LIVE_HUB: DurableObjectNamespace;
   LIVE_SCOPED_HUB?: DurableObjectNamespace;
   LIVE_HOSTING?: DurableObjectNamespace;
+  LIVE_DOCS?: DurableObjectNamespace;
   STORAGE_BUCKET?: R2Bucket;
   DURANGO_CONTROL_PLANE_URL?: string;
   DURANGO_LIVE_CONTROL_SECRET?: string;

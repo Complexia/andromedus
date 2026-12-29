@@ -4,6 +4,8 @@ import {
   type FunctionReference,
   type FunctionReturnType,
 } from "./functions.js";
+import { LiveDoc, type LiveDocOptions } from "./live-doc.js";
+import type { DocObject } from "./doc-engine.js";
 import { canonicalizeArgsKey, compareSqlValues, type QueryReactivitySpec } from "./reactivity.js";
 import {
   AndromedusError,
@@ -764,16 +766,17 @@ export class AndromedusClient {
     this.currentToken = token;
     this.hasResolvedToken = true;
     if (changed) {
-      if (opts?.preserveCursors && Boolean(prevToken) && Boolean(token)) {
-        const prevSub = jwtPayload(prevToken)?.sub;
-        const nextSub = jwtPayload(token)?.sub;
-        if (prevSub === nextSub) {
-          return;
-        }
-      }
+      const subject = jwtPayload(token)?.sub;
+      const sameSubject = subject === jwtPayload(prevToken)?.sub;
+      const preserve = opts?.preserveCursors && prevToken && token && sameSubject;
+      const closeDocs = this.docs.size > 0 && (!sameSubject || typeof subject !== "string" || !subject);
+      if (closeDocs) for (const doc of [...this.docs.values()]) doc.dispose();
+      if (preserve && !closeDocs) return;
       this.cacheScope = ++nextCacheScope;
-      this.topicSeq.clear();
-      this.topicPeers.clear();
+      if (!preserve) {
+        this.topicSeq.clear();
+        this.topicPeers.clear();
+      }
       for (const listener of this.scopeListeners) listener();
     }
   }
@@ -1105,8 +1108,13 @@ export class AndromedusClient {
     if (getToken !== this.getTokenFn) {
       this.tokenEpoch++;
       this.pendingToken = undefined;
+      this.getTokenFn = getToken;
+      if (this.docs.size) {
+        for (const doc of [...this.docs.values()]) doc.dispose();
+        this.cacheScope = ++nextCacheScope;
+        for (const listener of this.scopeListeners) listener();
+      }
     }
-    this.getTokenFn = getToken;
   }
 
   // -------------------------------------------------------------------------
@@ -1183,6 +1191,7 @@ export class AndromedusClient {
     this.rejectReadyWaiters(new AndromedusError("network", "WebSocket closed while waiting for RPC response."));
     this.setStatus("idle");
     if (options?.discardSession) {
+      for (const doc of [...this.docs.values()]) doc.dispose();
       this.tokenEpoch++;
       this.pendingToken = undefined;
       this.getTokenFn = undefined;
@@ -1196,9 +1205,59 @@ export class AndromedusClient {
     }
   }
 
+  // -------------------------------------------------------------------------
+  // Live documents
+  // -------------------------------------------------------------------------
+
+  private readonly docs = new Map<string, LiveDoc<any>>();
+
+  /**
+   * Opens a live document: JSON that every connected client shares, that can
+   * be edited offline and that is saved as it changes. Asking for the same id
+   * again returns the same document. Call `close()` once for every `doc()`.
+   */
+  doc<T extends object = DocObject>(id: string, options?: LiveDocOptions): LiveDoc<T> {
+    const open = this.docs.get(id);
+    if (open) return open.retain() as LiveDoc<T>;
+    const endpoint = new URL(buildLiveHttpEndpoint(this.url, this.project, "/docs/ws"));
+    let credential: string | null = null;
+    const doc: LiveDoc<T> = new LiveDoc<T>(id, {
+      authorize: async () => {
+        const epoch = this.tokenEpoch;
+        const token = await this.readToken();
+        if (epoch !== this.tokenEpoch || this.docs.get(id) !== doc) {
+          throw new AndromedusError("unauthorized", "Document session changed.");
+        }
+        this.replaceToken(token, { preserveCursors: true });
+        credential = token;
+        const sub = jwtPayload(token)?.sub;
+        return typeof sub === "string" && sub ? sub : null;
+      },
+      scope: endpoint.origin + endpoint.pathname,
+      lifecycle: this.lifecycleAdapter,
+      connect: (name, clients) => this.openDocSocket(endpoint.pathname, name, clients, credential),
+      closed: () => { if (this.docs.get(id) === doc) this.docs.delete(id); },
+    }, options);
+    this.docs.set(id, doc);
+    return doc;
+  }
+
+  private async openDocSocket(pathname: string, id: string, clients: string[], token: string | null): Promise<WebSocketLike> {
+    const auth = this.authTransport === "header" || this.authTransport === "query" ? this.authTransport : "subprotocol";
+    const { wsUrl, protocols, headers, fallbackProtocols } = this.buildSocketUpgradeParams(token, auth);
+    const url = new URL(wsUrl);
+    url.pathname = pathname;
+    url.searchParams.delete("hub");
+    url.searchParams.delete("shardKey");
+    url.searchParams.set("doc", id);
+    url.searchParams.set("clients", clients.slice(0, 16).join(","));
+    return createSocketWithFallback(this.resolveWebSocketCtor(), url.toString(), protocols, headers, fallbackProtocols).ws;
+  }
+
   /** Disconnect, abort any in-flight token fetch, and release all listeners and subscriptions. */
   dispose(): void {
     this.disconnect();
+    for (const doc of [...this.docs.values()]) doc.dispose();
     this.eventListeners.clear();
     this.resyncListeners.clear();
     this.presenceListeners.clear();
@@ -1247,6 +1306,12 @@ export class AndromedusClient {
     const hadToken = Boolean(this.currentToken);
     const prevSub = jwtPayload(this.currentToken)?.sub;
     const nextSub = jwtPayload(token)?.sub;
+    // An unresolved provider must not carry edits into an explicitly set session.
+    if (!this.hasResolvedToken && this.docs.size) {
+      for (const doc of [...this.docs.values()]) doc.dispose();
+      this.cacheScope = ++nextCacheScope;
+      for (const listener of this.scopeListeners) listener();
+    }
     const preserveCursorsForOverlap =
       this.tokenRotation === "reconnect-overlap" &&
       Boolean(token) &&
@@ -1254,8 +1319,7 @@ export class AndromedusClient {
       Boolean(this.ws && (this.ws.readyState === WS_OPEN || this.ws.readyState === WS_CONNECTING));
 
     if (preserveCursorsForOverlap) {
-      this.currentToken = token;
-      this.hasResolvedToken = true;
+      this.replaceToken(token, { preserveCursors: true });
     } else {
       this.replaceToken(token);
     }

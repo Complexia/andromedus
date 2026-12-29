@@ -1,4 +1,5 @@
 import { signHs256Jwt } from "./auth";
+import { DOC_USER_SPACE, parseDocId } from "./doc-engine";
 import { LiveError, type LiveProjectConfig } from "./types";
 
 // POST /v1/projects/:slug/tokens (server or admin key).
@@ -7,7 +8,8 @@ import { LiveError, type LiveProjectConfig } from "./types";
 // secret, so a backend hosted anywhere can grant a signed-in user exactly the
 // topics it may read (`topics` / `topicPrefixes` claims, checked against
 // `authConfig.scopedTopicPrefixes`) without ever handling that secret.
-// Only identity and topic grants are accepted: callers cannot set issuer,
+// `docs`, `docsRead` and `docPrefixes` grant live documents (doc-engine.ts).
+// Only identity and these grants are accepted: callers cannot set issuer,
 // audience or other claims, and cannot mint managed (Andromedus Auth)
 // identities.
 
@@ -15,7 +17,9 @@ export const CLIENT_TOKEN_DEFAULT_TTL_SECONDS = 15 * 60;
 export const CLIENT_TOKEN_MAX_TTL_SECONDS = 24 * 60 * 60;
 export const CLIENT_TOKEN_MAX_TOPICS = 200;
 export const CLIENT_TOKEN_MAX_TOPIC_PREFIXES = 20;
+export const CLIENT_TOKEN_MAX_DOCS = 50;
 const MAX_TOPIC_LENGTH = 256;
+const MAX_DOC_ID_LENGTH = 400;
 const MAX_ID_LENGTH = 256;
 const MANAGED_SUBJECT = /^amu_/;
 
@@ -32,19 +36,28 @@ function optionalString(value: unknown, field: string, max: number): string | un
   return value;
 }
 
-function stringList(value: unknown, field: string, maxItems: number): string[] | undefined {
+function stringList(value: unknown, field: string, maxItems: number, maxLength = MAX_TOPIC_LENGTH): string[] | undefined {
   if (value === undefined || value === null) return undefined;
   if (!Array.isArray(value) || value.length > maxItems) {
     throw new LiveError("invalid", `${field} must be a list of at most ${maxItems} strings.`);
   }
   const out = new Set<string>();
   for (const entry of value) {
-    if (typeof entry !== "string" || entry.length === 0 || entry.length > MAX_TOPIC_LENGTH) {
-      throw new LiveError("invalid", `${field} entries must be non-empty strings of at most ${MAX_TOPIC_LENGTH} characters.`);
+    if (typeof entry !== "string" || entry.length === 0 || entry.length > maxLength) {
+      throw new LiveError("invalid", `${field} entries must be non-empty strings of at most ${maxLength} characters.`);
     }
     out.add(entry);
   }
   return [...out];
+}
+
+function documentIds(value: unknown, field: string): string[] | undefined {
+  const ids = stringList(value, field, CLIENT_TOKEN_MAX_DOCS, MAX_DOC_ID_LENGTH);
+  for (const id of ids ?? []) {
+    try { parseDocId(id); }
+    catch (error) { throw new LiveError("invalid", `${field}: ${(error as Error).message}`); }
+  }
+  return ids;
 }
 
 export async function mintClientToken(
@@ -75,6 +88,15 @@ export async function mintClientToken(
   const topics = stringList(body.topics, "topics", CLIENT_TOKEN_MAX_TOPICS);
   const topicPrefixes = stringList(body.topicPrefixes, "topicPrefixes", CLIENT_TOKEN_MAX_TOPIC_PREFIXES);
 
+  const docs = documentIds(body.docs, "docs");
+  const docsRead = documentIds(body.docsRead, "docsRead");
+  const docPrefixes = stringList(body.docPrefixes, "docPrefixes", CLIENT_TOKEN_MAX_TOPIC_PREFIXES);
+  for (const prefix of docPrefixes ?? []) {
+    try { parseDocId(prefix.endsWith("/") ? prefix + "x" : prefix); }
+    catch { throw new LiveError("invalid", 'docPrefixes entries must include the space, such as "world/" or "world/team-1:".'); }
+    if (prefix.startsWith(DOC_USER_SPACE + "/")) throw new LiveError("invalid", "Personal documents can only be granted one by one, with docs.");
+  }
+
   const ttlRaw = body.expiresInSeconds ?? CLIENT_TOKEN_DEFAULT_TTL_SECONDS;
   if (typeof ttlRaw !== "number" || !Number.isFinite(ttlRaw) || ttlRaw <= 0) {
     throw new LiveError("invalid", "expiresInSeconds must be a positive number.");
@@ -85,7 +107,7 @@ export async function mintClientToken(
   const iat = Math.floor(nowMs / 1000);
   const payload: Record<string, unknown> = { sub: id, iat, exp: iat + ttl };
   if (scopedJti) {
-    if (ttl > 900 || topicPrefixes) throw new LiveError("invalid", "Scoped tokens require exact topics and a lifetime of at most 900 seconds.");
+    if (ttl > 900 || topicPrefixes || docs || docsRead || docPrefixes) throw new LiveError("invalid", "Scoped tokens require exact topics and a lifetime of at most 900 seconds.");
     payload.andromedusScoped = true;
     payload.jti = scopedJti;
   }
@@ -93,6 +115,9 @@ export async function mintClientToken(
   if (email !== undefined) payload.email = email;
   if (topics) payload.topics = topics;
   if (topicPrefixes) payload.topicPrefixes = topicPrefixes;
+  if (docs) payload.docs = docs;
+  if (docsRead) payload.docsRead = docsRead;
+  if (docPrefixes) payload.docPrefixes = docPrefixes;
   // Satisfy the project's own issuer/audience checks.
   if (project.authConfig.issuer) payload.iss = project.authConfig.issuer;
   if (project.authConfig.audience) payload.aud = project.authConfig.audience;

@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { verifyJwt } from "./auth";
 import { mintClientToken, CLIENT_TOKEN_MAX_TTL_SECONDS } from "./client-tokens";
+import { docAccess } from "./doc-engine";
 import { defaultTopicAllowed } from "./hub-core";
 import type { LiveProjectAuthConfig } from "./types";
 
@@ -54,6 +55,18 @@ describe("mintClientToken", () => {
     await expect(
       mintClientToken({ authConfig: { ...authConfig, mode: "jwks" }, signingSecret: secret }, { user: { id: "u" } }, nowMs),
     ).rejects.toThrow(/HS256/);
+  });
+
+  test("grants documents, but never everyone's personal ones", async () => {
+    const project = { authConfig, signingSecret: secret }, user = { id: "u" };
+    const { token } = await mintClientToken(project, { user, docs: ["world/1", "user/other"], docsRead: ["board/1"], docPrefixes: ["team/", "game/7:"] }, nowMs);
+    const verified = await verifyJwt(token, { authConfig, signingSecret: secret }, { nowSec });
+    const access = (id: string) => docAccess(id, verified.user);
+    expect(["user/u", "world/1", "user/other", "team/9", "game/7:x"].map(access)).toEqual(Array(5).fill("write"));
+    expect(["board/1", "world/2", "user/third", "game/70", "teams/1"].map(access)).toEqual(["read", null, null, null, null]);
+    for (const bad of [{ docs: ["world"] }, { docs: "world/1" }, { docsRead: ["/x"] }, { docPrefixes: ["world"] }, { docPrefixes: ["user/"] }, { docPrefixes: ["user/u"] }])
+      await expect(mintClientToken(project, { user, ...bad }, nowMs)).rejects.toThrow();
+    await expect(mintClientToken(project, { user, topics: ["todos:a"], docs: ["world/1"] }, nowMs, "jti")).rejects.toThrow(/Scoped/);
   });
 
   test("ignores extra claims such as iss or roles", async () => {

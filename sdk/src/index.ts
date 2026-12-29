@@ -27,6 +27,10 @@ export {
   type TokenProvider,
 } from "./client.js";
 
+export { LiveDoc, type LiveDocOptions, type LiveDocSnapshot, type LiveDocStatus } from "./live-doc.js";
+export { DOC_MAX_BYTES, type DocObject, type DocValue } from "./doc-engine.js";
+export { createIndexedDBStorage, type AsyncOfflineStorage } from "./offline-storage.js";
+
 export {
   AppError,
   FUNCTION_REF_SYMBOL,
