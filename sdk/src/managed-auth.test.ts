@@ -187,6 +187,12 @@ test("hosted requests stay first-party and Google accepts only the bound popup, 
     await expect(denied).rejects.toThrow("failed or was cancelled");
     expect(popup.closed).toBe(true);
     expect(calls).toHaveLength(1);
+    Object.assign(target, { location: new URL("https://metaloot--garden.durango.run") });
+    popup.closed = false;
+    const gameLogin = client.signInWithGoogle();
+    send(url!.searchParams.get("state")!, popup);
+    expect((await gameLogin)?.token).toBe("new");
+    expect(calls[1]).toBe("https://andromedus.dev/api/live/app-auth/demo/exchange");
     const second = client.signInWithGoogle();
     client.cancelGoogle();
     await expect(second).rejects.toThrow("cancelled");

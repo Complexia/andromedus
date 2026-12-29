@@ -105,7 +105,8 @@ export function createAppAuth(options: AppAuthOptions) {
   }
 
   async function fetchJSON<T>(action: string, body = {}): Promise<T> {
-    const hosted = !options.authOrigin && typeof window !== "undefined" && window.location.hostname.endsWith(".durango.run");
+    const hosted = !options.authOrigin && typeof window !== "undefined" && window.location.hostname.endsWith(".durango.run")
+      && !window.location.hostname.startsWith("metaloot--");
     const url = hosted ? window.location.origin + "/__andromedus/auth/" + options.project + "/" : control.origin + path;
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 25_000);
