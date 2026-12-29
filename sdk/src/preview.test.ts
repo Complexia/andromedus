@@ -153,6 +153,8 @@ test("refuses private content and links in static exports", () => {
   expect(() => collectAssets(dist, [])).toThrow(/credential/);
   writeFileSync(join(dist, "bundle.js"), "mtl_cli_" + "a".repeat(64));
   expect(() => collectAssets(dist, [])).toThrow(/credential/);
+  writeFileSync(join(dist, "bundle.js"), "and_revoke_" + "a".repeat(64));
+  expect(() => collectAssets(dist, [])).toThrow(/credential/);
   writeFileSync(join(dist, "bundle.js"), "");
   if (process.platform !== "win32") {
     symlinkSync("../", join(dist, "escape"));
@@ -426,4 +428,32 @@ test("game preview accepts a 20 MiB build and rejects over-limit individual file
   expect(collectAssets(dist, []).files.find(f => f.path === "level.glb")?.size).toBe(20 * 1024 ** 2);
   writeFileSync(join(dist, "level.glb"), Buffer.alloc(24 * 1024 ** 2 + 1));
   expect(() => collectAssets(dist, [])).toThrow("oversized");
+});
+
+test("dashboard attachment uses a login only at the official origin and keeps the claim out of URLs", async () => {
+  const { attachPreview } = await import("./launch-auth");
+  const { cwd, env, file, run } = fixture();
+  expect(await run("preview", "--branch", "feat/x", "--out", "dist")).toBe(0);
+  const record = JSON.parse(readFileSync(file, "utf8"));
+  record.project.id = crypto.randomUUID();
+  record.claim.token = "and_claim_" + "b".repeat(48);
+  const token = "and_cli_" + "z".repeat(43);
+  let calls = 0;
+  const io: import("./cli").CliIo = {
+    cwd, env, stdout: () => {}, stderr: () => {},
+    fetch: async (url, init) => {
+      calls++;
+      expect(String(url)).toBe("https://andromedus.dev/api/live/cli/attach-preview");
+      expect(init?.redirect).toBe("error");
+      expect(new Headers(init?.headers).get("authorization")).toBe("Bearer " + token);
+      expect(JSON.parse(String(init?.body))).toEqual({ projectId: record.project.id, claim: record.claim.token, branch: "feat/x" });
+      return Response.json({ attached: true });
+    },
+  };
+  const vault = { get: () => token, put() {}, remove() {} };
+  await expect(attachPreview(io, { ...record, controlUrl: "https://example.org" }, "feat/x", vault)).rejects.toThrow();
+  await expect(attachPreview(io, record, "feat/x", { ...vault, get: () => undefined })).rejects.toThrow();
+  expect(calls).toBe(0);
+  expect(await attachPreview(io, record, "feat/x", vault)).toBe("https://andromedus.dev/console/previews");
+  expect(calls).toBe(1);
 });

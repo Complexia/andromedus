@@ -1,6 +1,8 @@
 #!/usr/bin/env node
 import { buildFrontend, callEdge, projectFetch, stageAssets, type AppTarget, type Release } from "./hosting.js";
 import { managedProviders, hostingEnabled, type ManagedAuth } from "./launch-config.js";
+import { provisionCloudSandbox } from "./sandbox.js";
+export { solveSandboxPowChallenge } from "./sandbox.js";
 import { createApp, starterAccess, type StarterAuth } from "./starter.js";
 import { fork } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
@@ -136,6 +138,7 @@ const BOOLEAN_FLAGS = new Set([
   "start",
   "share",
   "no-spa",
+  "no-dashboard",
   "local-only",
   "new",
   "no-env",
@@ -1145,8 +1148,9 @@ function printHelp(stdout: (line: string) => void): void {
       "    [--auth guest|managed|none]                         Explicit guest/none selects public access by default.",
       "  templates                                             List local examples and access defaults",
       "  start [--port <backend>] [--frontend-port <n>] [--json]  Run the installed starter locally without an account",
-      "  preview [--branch <name>] [--name <app>] [--out <dir>] [--seed <mutation>] [--from <branch>] Publish an isolated app",
+      "  preview [--branch <name>] [--no-dashboard] [--name <app>] [--out <dir>] [--seed <mutation>] [--from <branch>] Publish an isolated app",
       "  dev --share [--branch <name>]                         Rebuild and refresh a hosted preview on file changes",
+      "  preview attach [branch]                               Add an existing link to the signed-in dashboard",
       "  preview status|rollback [branch]                      Inspect or roll back the frontend release",
       "  deploy --app [--claimed <branch>] [--out <dir>]         Publish an app. Set ANDROMEDUS_CLAIMED_KEY in the shell after claiming.",
       "  preview create [branch] [--cloud] [--control-url <url>] Create an isolated local or cloud preview branch",
@@ -1469,116 +1473,6 @@ async function runLocalDevCommand(flags: Record<string, string | boolean>, io: C
   } finally {
     await devServer.close();
   }
-}
-
-interface SandboxPowChallenge {
-  algorithm?: string;
-  token?: string;
-  prefix?: string;
-  difficulty?: number;
-  expiresAt?: string;
-}
-
-const MAX_CLI_POW_DIFFICULTY = 24;
-const MAX_CLI_POW_ITERATIONS = 25_000_000;
-
-function countLeadingZeroBits(bytes: Uint8Array): number {
-  let bits = 0;
-  for (let i = 0; i < bytes.length; i += 1) {
-    const b = bytes[i]!;
-    if (b === 0) {
-      bits += 8;
-    } else {
-      bits += Math.clz32(b) - 24;
-      break;
-    }
-  }
-  return bits;
-}
-
-export function solveSandboxPowChallenge(prefix: string, difficulty: number): string {
-  if (!prefix || !Number.isInteger(difficulty) || difficulty < 1 || difficulty > MAX_CLI_POW_DIFFICULTY) {
-    throw new Error(`Unsupported proof-of-work difficulty (${String(difficulty)}).`);
-  }
-  for (let n = 0; n < MAX_CLI_POW_ITERATIONS; n += 1) {
-    const nonce = n.toString(36);
-    const digest = createHash("sha256").update(`${prefix}:${nonce}`, "utf8").digest();
-    if (countLeadingZeroBits(digest) >= difficulty) {
-      return nonce;
-    }
-  }
-  throw new Error(`Failed to solve sandbox proof-of-work challenge (difficulty ${difficulty}).`);
-}
-
-async function provisionCloudSandbox(
-  controlUrl: string,
-  sandboxName: string,
-  fetchFn: FetchLike,
-  auth?: StarterAuth | "durango",
-  origin?: string,
-): Promise<CloudSandboxRecord> {
-  type SandboxProvisionResponse = {
-    project?: CloudSandboxProject;
-    credentials?: CloudSandboxCredentials;
-    claim?: CloudSandboxClaim;
-    limits?: Record<string, unknown>;
-    challenge?: SandboxPowChallenge;
-    code?: string;
-    error?: string;
-    message?: string;
-  };
-
-  let powProof: { token: string; nonce: string } | undefined;
-
-  for (let attempt = 0; attempt < 3; attempt += 1) {
-    const res = await fetchFn(`${controlUrl}/api/live/sandbox`, {
-      method: "POST",
-      redirect: "error",
-      signal: AbortSignal.timeout(30000),
-      headers: {
-        "Content-Type": "application/json",
-        Accept: "application/json",
-      },
-      body: JSON.stringify({
-        name: sandboxName, pow: powProof, origin,
-        ...(auth === "durango" && { appAuth: true }),
-        ...((auth === "managed" || auth === "guest") && { managedAuth: auth }),
-      }),
-    });
-
-    const parsed = await safeParseJsonResponse<SandboxProvisionResponse>(res);
-
-    if (
-      res.status === 428 &&
-      attempt < 2 &&
-      parsed?.challenge &&
-      parsed.challenge.algorithm === "sha256" &&
-      typeof parsed.challenge.token === "string" &&
-      typeof parsed.challenge.prefix === "string" &&
-      typeof parsed.challenge.difficulty === "number"
-    ) {
-      const nonce = solveSandboxPowChallenge(parsed.challenge.prefix, parsed.challenge.difficulty);
-      powProof = { token: parsed.challenge.token, nonce };
-      continue;
-    }
-
-    if (!res.ok || !parsed?.project || !parsed?.credentials || !parsed?.claim) {
-      const detail = parsed?.message ?? parsed?.error ?? `HTTP ${res.status}`;
-      throw new Error(`Failed to provision cloud sandbox at ${controlUrl}/api/live/sandbox: ${detail}`);
-    }
-
-    return {
-      controlUrl,
-      status: "claimable",
-      project: parsed.project,
-      credentials: parsed.credentials,
-      claim: parsed.claim,
-      limits: parsed.limits,
-      createdAt: new Date().toISOString(),
-    };
-  }
-
-  throw new Error(`Failed to provision cloud sandbox at ${controlUrl}/api/live/sandbox: proof-of-work verification failed.`);
 }
 
 async function runCloudDevCommand(flags: Record<string, string | boolean>, io: CliIo, asJson: boolean): Promise<number> {
@@ -2732,10 +2626,17 @@ async function deployApp(flags: Flags, io: CliIo, asJson: boolean, anonymous: bo
   if (live.status !== 200 || live.headers.get("x-andromedus-release") !== result.release) {
     throw new Error("Release accepted, but not confirmed at " + result.url + ". Check preview status before retrying.");
   }
-  const output = {ok:true, ...result, branch, project:target.project, files:assets.files.length, fresh};
+  let dashboard: string | undefined;
+  if (branch && record && record.controlUrl === DEFAULT_CONTROL_URL && !io.fetch && !flags["no-dashboard"]) {
+    const { attachPreview } = await import("./launch-auth.js");
+    dashboard = await attachPreview(io, record, branch).catch(() => undefined);
+  }
+  const output = {ok:true, ...result, branch, project:target.project, files:assets.files.length, fresh, dashboard};
   io.stdout(asJson ? JSON.stringify(output) : [
     "Published " + result.url, "  Project: " + target.project,
     ...(result.expiresAt ? ["  Expires: " + result.expiresAt] : []),
+    ...(dashboard ? ["  Manage: " + dashboard] : branch && record?.controlUrl === DEFAULT_CONTROL_URL
+      ? ["  Add to dashboard: andromedus login, then andromedus preview attach " + JSON.stringify(branch)] : []),
     ...(branch ? ["  Keep this app: andromedus claim --preview " + JSON.stringify(branch)] : []),
   ].join("\n"));
   return 0;
@@ -2816,6 +2717,14 @@ async function runPreviewCommand(
   asJson: boolean,
 ): Promise<number> {
   if (!sub) return deployApp(flags, io, asJson, true);
+  if (sub === "attach") {
+    const branch = arg1 ?? defaultBranch(io);
+    const record = requirePreview(io.cwd, branch, flags);
+    const { attachPreview } = await import("./launch-auth.js");
+    const dashboard = await attachPreview(io, record, branch);
+    io.stdout(asJson ? JSON.stringify({ ok: true, dashboard }) : "Manage your preview at " + dashboard);
+    return 0;
+  }
   if (sub === "status" || sub === "rollback") {
     const record = requirePreview(io.cwd, arg1 ?? defaultBranch(io), flags);
     const t = previewTarget(record);
@@ -2952,7 +2861,7 @@ async function runPreviewCommand(
     return 0;
   }
 
-  throw new Error("Unknown preview subcommand. Use: create, list, status, rollback, or delete.");
+  throw new Error("Unknown preview subcommand. Use: create, list, attach, status, rollback, or delete.");
 }
 
 async function isLocalDevServer(targetUrl: string, fetchFn: FetchLike): Promise<boolean> {

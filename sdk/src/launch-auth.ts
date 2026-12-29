@@ -50,7 +50,7 @@ export interface Session {
 
 export async function control(
   io: CliIo,
-  action: "verification" | "diagnostics" | "start" | "poll" | "logout" | "session" | "complete",
+  action: "attach-preview" | "verification" | "diagnostics" | "start" | "poll" | "logout" | "session" | "complete",
   body: object,
   token?: string,
 ) {
@@ -350,4 +350,20 @@ export async function logout(io: CliIo, vault: Vault, only?: Mode) {
     clearPending(io, vault, validateRequest(JSON.parse(readFileSync(pending, "utf8"))));
   if (!only) await revoke(account);
   return { status: "logged-out", ...(io.env.ANDROMEDUS_DEPLOY_TOKEN ? { ciToken: "unchanged" } : {}) };
+}
+
+// Keep the login credential on the official control origin, never the target
+// in a checkout. Public previews still work without a login or keychain.
+export async function attachPreview(io: CliIo, record: import("./cli.js").CloudSandboxRecord,
+  branch: string, vault: Vault = systemVault()) {
+  check(record.controlUrl === CONTROL && ID.test(record.project.id) &&
+    /^(?:and|dl)_claim_[a-f0-9]{48}$/.test(record.claim.token),
+    "INVALID_PREVIEW", "Only an Andromedus cloud preview can be attached.");
+  const token = credential(vault, account);
+  check(token && TOKEN.test(token), "AUTH_REQUIRED", "Run andromedus login first.");
+  const response = await control(io, "attach-preview", {
+    projectId: record.project.id, claim: record.claim.token, branch,
+  }, token);
+  check(response.attached === true, "CONTROL_ERROR", "Unable to attach this preview.");
+  return CONTROL + "/console/previews";
 }

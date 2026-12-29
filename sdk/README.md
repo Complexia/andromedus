@@ -90,6 +90,20 @@ stages changed assets, deploys the schema and hosted functions, publishes the st
 and checks the public release ID. Anonymous apps expire after 72 hours. Keep the private
 `.andromedus/` directory out of source control and backups shared with other users.
 
+### Manage a preview link
+
+With an active `andromedus login`, the CLI adds new public previews to
+[Console → Previews](https://andromedus.dev/console/previews). Private previews already
+belong to the approving account. Check live status and expiry, open or copy a working
+link, or choose **Kill preview** to permanently remove the preview and its data.
+Sharing a private link still requires the recipient to sign in.
+
+Account-free creation still works. Use `--no-dashboard` to skip automatic attachment. To add an existing anonymous preview, run
+`andromedus login` and then `andromedus preview attach demo` in the original checkout,
+replacing `demo` with the branch name. Attachment keeps the same URL, sandbox
+restrictions and expiry. It does not claim the app. Never share the claim link.
+For a Metaloot CLI preview, use the Metaloot creator dashboard instead.
+
 Unclaimed releases run inside a warning page. Use synthetic data and avoid collecting
 sensitive information. The preview permits local scripts and connections to its own
 Andromedus API. Native form submissions, third-party requests, popups and service

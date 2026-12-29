@@ -70,7 +70,7 @@ export function collectAssets(dir: string, secrets: string[], reload = false) {
       throw new Error("App exceeds hosting limits (512 files, 24 MiB each, 128 MiB total).");
     }
     if (secrets.some(secret => secret.length >= 8 && content.includes(secret)) ||
-        /mtl_cli_[a-f0-9]{64}|(?:and|dl)_(?:sec|jwt|admin|claim|dp|cli)_[\w-]{12,}|dgo_[a-zA-Z0-9_-]{43}|-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----/.test(content.toString("latin1"))) {
+        /mtl_cli_[a-f0-9]{64}|(?:and|dl)_(?:sec|jwt|admin|claim|revoke|dp|cli)_[\w-]{12,}|dgo_[a-zA-Z0-9_-]{43}|-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----/.test(content.toString("latin1"))) {
       throw new Error("Refusing to publish a credential found in " + path);
     }
     const sha256 = createHash("sha256").update(content).digest("hex");
