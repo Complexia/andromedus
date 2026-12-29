@@ -15,7 +15,7 @@ export interface LiveProjectLimits {
   maxStorageBytes: number;
 }
 
-export const managedProviders = ["guest", "email", "durango", "google", "github", "apple", "microsoft", "magic", "password", "passkey"] as const;
+export const managedProviders = ["guest", "email", "durango", "google", "github", "apple", "microsoft", "magic", "password", "passkey", "sso"] as const;
 export type ManagedProvider = typeof managedProviders[number];
 export function isManagedProvider(value: unknown): value is ManagedProvider {
   return typeof value === "string" && managedProviders.some(method => method === value);

@@ -31,7 +31,9 @@ export function useUser() {
     user: session?.user ?? null,
     isSignedIn: Boolean(session),
     ...state,
-    hasAccountSignIn: hasAccountSignIn(state.methods),
+    hasAccountSignIn: hasAccountSignIn(state.methods) || !!state.canSignInWithParent,
+    connectFrame: client.connectFrame,
+    signInWithParent: client.signInWithParent,
     sendMagicLink: client.sendMagicLink,
     signInWithSocial: client.signInWithSocial,
     signInWithDurango: client.signInWithDurango,
@@ -229,6 +231,10 @@ function SignInForm({ className, title, auth, allowGuest }: {
           <>
             {mode === "login" && (
               <>
+                {auth.canSignInWithParent && <button type="button" style={secondary} disabled={!!busy}
+                  onClick={() => void run("parent", async () => {
+                    if (!(await auth.signInWithParent())) throw new Error("Sign in on the host page or choose another method.");
+                  })}>Continue with host account</button>}
                 {socialButtons?.length ? <div style={{ ...row, gap: 9 }}>{socialButtons}</div> : null}
                 {methods.passkey && <button type="button" style={secondary} disabled={!!busy}
                   onClick={() => void run("key", auth.signInWithPasskey)}>Sign in with a passkey</button>}
@@ -276,7 +282,7 @@ function SignInForm({ className, title, auth, allowGuest }: {
         )}
       {busy && <span role="status" style={{ ...help, textAlign: "center" }}>
         {busy === "email" ? "Checking your request…" : "Signing in…"}{" "}
-        {busy !== "guest" && busy !== "factor" && <button type="button" style={link} onClick={auth.cancelSignIn}>Cancel</button>}
+        {busy !== "guest" && busy !== "factor" && busy !== "parent" && <button type="button" style={link} onClick={auth.cancelSignIn}>Cancel</button>}
       </span>}
       {(error || auth.error) && <span role="alert" style={{ color: "#c4493a" }}>{error || auth.error?.message}</span>}
     </section>
@@ -397,13 +403,13 @@ export function UserButton({ className }: { className?: string }) {
   if (!user) return null;
   return (
     <span className={className} style={{ display: "inline-flex", alignItems: "center", flexWrap: "wrap", gap: 12, font: "14px/1.5 system-ui" }}>
-      <span style={{ overflowWrap: "anywhere" }}>{user.isAnonymous ? "Guest" : user.name || user.email}</span>
+      <span style={{ overflowWrap: "anywhere" }}>{user.isAnonymous ? "Guest" : user.provider === "sso" ? "Host account" : user.name || user.email}</span>
       <button type="button" disabled={busy} style={link} onClick={async () => {
         setBusy(true); setError(""); setEditing(undefined);
         try { await signOut(); } catch (err) { setError(failure(err)); } finally { setBusy(false); }
       }}>{busy ? "Signing out…" : "Sign out"}</button>
-      {!user.isAnonymous && <button type="button" style={link} disabled={busy} onClick={() => setEditing(user.id)}>Security</button>}
-      {!user.isAnonymous && editing === user.id && <SecurityDialog key={user.id} close={() => setEditing(undefined)} />}
+      {!user.isAnonymous && user.provider !== "sso" && <button type="button" style={link} disabled={busy} onClick={() => setEditing(user.id)}>Security</button>}
+      {!user.isAnonymous && user.provider !== "sso" && editing === user.id && <SecurityDialog key={user.id} close={() => setEditing(undefined)} />}
       {error && <span role="alert">{error}</span>}
     </span>
   );

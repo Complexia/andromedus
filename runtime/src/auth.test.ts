@@ -510,7 +510,7 @@ test("managed accounts require the project, issuer, short expiry and enabled pro
   const result = await verifyJwt(token, config, { nowSec: 1001 });
   expect(result.user.isAnonymous).toBe(true);
   expect(result.user.provider).toBe("guest");
-  for (const provider of ["durango", "github", "apple", "microsoft", "magic", "password", "passkey"] as const) {
+  for (const provider of ["durango", "github", "apple", "microsoft", "magic", "password", "passkey", "sso"] as const) {
     const jwt = await signHs256Jwt({ ...claims, provider, isAnonymous: false }, managedSigningSecret);
     await expect(verifyJwt(jwt, config, { nowSec: 1001 })).rejects.toThrow();
     const enabled = { ...config, authConfig: { ...config.authConfig, managed: { ...managed, [provider]: true } } };

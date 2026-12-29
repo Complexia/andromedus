@@ -2,8 +2,9 @@
 
 Light all nine lanterns. Each tap flips one lantern and its neighbours. Open
 the game on two hosts with the same account and watch both boards change.
-The game uses one Andromedus project and one browser build. Metaloot profiles
-and the game's accounts are independent. No Metaloot game SDK is needed.
+The game uses one Andromedus project and one browser build. Metaloot can
+provide single sign-on while the game keeps its own accounts. No Metaloot
+game SDK is needed.
 
 ## Try the backend without an account
 
@@ -70,7 +71,17 @@ Both paths publish publicly. Use them only when ready to release.
   just `dist/client`. Use a CLI and portal supporting verified Andromedus
   origins. See the [Metaloot setup guide](https://metaloot.app/docs#andromedus).
 
-Sign in separately on each host with the same game account. Tap a corner on
-one host. The other should show the same three lit lanterns without a refresh.
+## Optional single sign-on
+
+Use a version of `andromedus` with trusted app support in the browser build.
+In the game's **Authentication → Trusted apps** settings, choose **Trust
+Metaloot** for the dedicated HTTPS origin printed by `metaloot origin`.
+Choose **Save auth & CORS**. Rebuild and republish if upgrading an older SDK.
+
+Open the game on Metaloot as a signed-in player with a regular personal
+account. The board should open automatically. The game still offers its own
+sign-in methods when single sign-on is unavailable. Open the standalone site
+and sign in with the same verified address. Tap a corner on one host.
+The other should show the same three lit lanterns without a refresh.
 Reload, then sign in as another player and check for an independent board.
 To solve a fresh board in five moves, light all four corners and the centre.

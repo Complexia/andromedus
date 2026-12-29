@@ -794,6 +794,59 @@ then enter the client ID and secret in the console and save. Keep the secret out
 and build variables. Replacing the client or switching to Andromedus signs Google users out.
 Their app accounts remain.
 
+### Single sign-on for embedded apps
+
+For example, a signed-in player can open a puzzle on a game portal without
+entering credentials again. The portal and puzzle each use their own managed
+Andromedus project. The puzzle gets a short-lived session for its own backend.
+
+1. Add each site's exact HTTPS origin to its own project's allowed origins.
+   Use a dedicated origin for each embedded app. Keep third-party code off
+   the parent origin. Use `authOrigin: "https://andromedus.dev"` on both
+   clients so the browser can send the partitioned session cookie.
+2. In the embedded project's **Authentication → Trusted apps**, add the
+   parent project slug, parent site origin and embedded app origin. Check
+   the pinned project ID, then choose **Save auth & CORS**. Enable a
+   registered sign-in method and use open signup or no membership policy.
+3. In the signed-in parent, register the frame for the project and origin
+   you approved. Mount it before assigning the app URL.
+
+```ts
+// auth is the parent's signed-in createAppAuth client.
+const frame = document.createElement("iframe");
+frame.title = "Puzzle";
+document.body.append(frame);
+const origin = "https://puzzle.example.com";
+const disconnect = auth.connectFrame(frame, { project: "puzzle", origin });
+frame.src = origin;
+
+// Run when closing the app, disconnecting or switching players.
+function closePuzzle() {
+  disconnect();
+  frame.remove();
+}
+```
+
+The same `connectFrame` helper is available on React's `useUser()`. Always
+check the player's permission to launch before mounting a frame. Bind the
+project and origin from your trusted app catalog. Never copy them from an
+incoming message. Remove the iframe on logout, even if the listener has
+already stopped. The current session can last up to five minutes.
+
+The embedded SDK automatically requests a single-use code from its immediate
+parent on launch and refresh. No session token crosses the frame boundary.
+An eligible personal account uses the same app user ID across hosts when
+the same address is verified. The SSO session has `user.provider === "sso"`.
+It contains no email, profile picture, display name or organization roles.
+Keep the app's own sign-in screen available for standalone visits, blocked
+cookies, unavailable parents and accounts requiring extra verification.
+Use a current SDK in both builds.
+
+Signing out of the embedded app pauses automatic sign-in in that browser
+partition. Use **Continue with host account** or `auth.signInWithParent()`
+to resume. To stop new exchanges and refreshes, revoke trust in the
+embedded project's settings and save.
+
 ### Account access and email
 
 - **Email codes** distinguish registration from login. Codes expire in five minutes and allow

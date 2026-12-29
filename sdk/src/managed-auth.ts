@@ -1,11 +1,12 @@
 import { authPopup, randomProof, digest, magicReturn, passkey, type SocialProvider } from "./auth-browser.js";
+import { askParent, serveFrame, trustedParents } from "./auth-frame.js";
 export type { SocialProvider } from "./auth-browser.js";
 import type { SnapshotRefs, SnapshotArgs } from "./functions.js";
 import { createLiveClient, type ClientFetchLike } from "./client.js";
 import { AndromedusError } from "./types.js";
 
 export type AppAuthMode = "guest" | "managed" | "lazy";
-export type SignInMethod = SocialProvider | "guest" | "email" | "magic" | "password" | "passkey";
+export type SignInMethod = SocialProvider | "guest" | "email" | "magic" | "password" | "passkey" | "sso";
 export type SignInMethods = { guest: boolean; email: boolean; google: boolean } &
   Partial<Record<SignInMethod | "mfa", boolean>>;
 export type MailPurpose = "email" | "signup" | "social" | "password-signup" | "reset" | "magic";
@@ -13,7 +14,7 @@ export type AuthBranding = { accent?: string; logo?: string; template?: "standar
 export type AccountSecurity = { mfa: boolean; recoveryRemaining: number; passkeys: { id: string; createdAt: string }[] };
 export type AuthenticatorSetup = { ticket: string; qr: string; secret: string };
 export const hasAccountSignIn = (methods: SignInMethods | null) =>
-  !!methods && Object.entries(methods).some(([name, on]) => on && name !== "guest" && name !== "mfa");
+  !!methods && Object.entries(methods).some(([name, on]) => on && name !== "guest" && name !== "mfa" && name !== "sso");
 export type AppUser = {
   id: string;
   name: string | null;
@@ -43,6 +44,7 @@ export type AppAuthState = {
   methods: SignInMethods | null;
   branding?: AuthBranding;
   requiresMfa?: boolean;
+  canSignInWithParent?: boolean;
   verificationProvider?: SocialProvider;
   /** A social identity may need a one-time mailbox ownership check. */
   verificationEmail: string | null;
@@ -51,7 +53,7 @@ export type AppAuthState = {
 };
 
 type SocialVerification = { email: string; challenge: string; provider: SocialProvider };
-type Reply = { methods: SignInMethods; session: AppSession | null; branding?: AuthBranding;
+type Reply = { methods: SignInMethods; session: AppSession | null; branding?: AuthBranding; trustedParents?: string[];
   verification?: SocialVerification; mfa?: { ticket: string } };
 const initial: AppAuthState = { session: null, methods: null, verificationEmail: null, isLoading: true, error: null };
 // Refresh before the live client's one-minute WebSocket refresh timer.
@@ -85,6 +87,25 @@ export function createAppAuth(options: AppAuthOptions) {
   let active = false;
   let refreshAt = 0;
   let revision = 0;
+  let handshake: AbortController | undefined;
+  let embedded = false;
+  let directUser: string | undefined;
+  let paused = false;
+  const pauseKey = channelName + ":sso-paused";
+  const frames = new Set<() => void>();
+
+  function pauseParent(value: boolean) {
+    paused = value;
+    try {
+      if (value) window.localStorage.setItem(pauseKey, "1");
+      else window.localStorage.removeItem(pauseKey);
+    } catch { /* Keep the decision in memory when storage is disabled. */ }
+  }
+
+  function parentPaused() {
+    try { return paused || window.localStorage.getItem(pauseKey) === "1"; }
+    catch { return paused; }
+  }
 
   function schedule() {
     clearTimeout(timer);
@@ -94,6 +115,9 @@ export function createAppAuth(options: AppAuthOptions) {
   }
 
   function update(state: AppAuthState) {
+    if (state.session?.user.id !== current.session?.user.id) {
+      for (const stop of frames) stop();
+    }
     current = state;
     if (state.session) {
       const remaining = state.session.expiresAt - Date.now();
@@ -104,11 +128,10 @@ export function createAppAuth(options: AppAuthOptions) {
     for (const listener of listeners) listener();
   }
 
-  async function fetchJSON<T>(action: string, body = {}): Promise<T> {
+  async function fetchJSON<T>(action: string, body = {}, controller = new AbortController()): Promise<T> {
     const hosted = !options.authOrigin && typeof window !== "undefined" && window.location.hostname.endsWith(".durango.run")
       && !window.location.hostname.startsWith("metaloot--");
     const url = hosted ? window.location.origin + "/__andromedus/auth/" + options.project + "/" : control.origin + path;
-    const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 25_000);
     try {
       const response = await (options.fetch ?? fetch)(url + action, {
@@ -126,13 +149,49 @@ export function createAppAuth(options: AppAuthOptions) {
     } finally { clearTimeout(timeout); }
   }
 
-  async function request(action: string, body = {}) {
-    const data = await fetchJSON<Reply>(action, body);
+  async function request(action: string, body = {}, controller?: AbortController) {
+    const data = await fetchJSON<Reply>(action, body, controller);
     if (!data.methods || (data.session !== null && (!data.session?.user?.id || !data.session.token ||
         !Number.isFinite(data.session.expiresAt) || data.session.expiresAt <= Date.now()))) {
       throw new Error("Invalid Andromedus Auth response.");
     }
+    // The guest endpoint can return a previously signed-in account.
+    if (embedded && action === "guest" && !data.session?.user.isAnonymous) data.session = null;
     return data;
+  }
+
+  // Embedded identity is valid only for this launch. A regular session cookie
+  // in this partition may belong to the last person who used the host.
+  async function fromParent(data: Reply, parents: string[]) {
+    if (directUser && data.session?.user.id === directUser) return data;
+    if (!data.session?.user.isAnonymous) data.session = null;
+    if (!parents.length || parentPaused() || verification || secondFactor || popup) return data;
+    const controller = handshake = new AbortController();
+    try {
+      const proof = await askParent(options.project, parents, controller.signal);
+      if (proof && !controller.signal.aborted) {
+        const result = await request("sso-redeem", proof, controller);
+        if (result.session?.user.provider === "sso" && !result.session.user.isAnonymous) return result;
+      }
+    } catch { /* A denied or expired launch falls back to the app's own sign-in. */ }
+    finally { handshake = undefined; }
+    return data;
+  }
+
+  /** Enable one signed-in host account to launch one trusted frame. */
+  function connectFrame(frame: HTMLIFrameElement, target: { project: string; origin: string }) {
+    const user = current.session?.user;
+    if (!user || user.isAnonymous || user.provider === "sso") throw new Error("Sign in before launching the app.");
+    const { project, origin } = target;
+    const detach = serveFrame(frame, { project, origin }, async nonce => {
+      if (current.session?.user.id !== user.id) return null;
+      const version = revision;
+      const { code } = await fetchJSON<{ code: string }>("sso-authorize", { project, origin, nonce, userId: user.id });
+      return version === revision && current.session?.user.id === user.id ? code : null;
+    });
+    const stop = () => { detach(); frames.delete(stop); };
+    frames.add(stop);
+    return stop;
   }
 
   // Serialize cookie changes locally and, where supported, across tabs.
@@ -141,10 +200,18 @@ export function createAppAuth(options: AppAuthOptions) {
     // A visibility event may queue a refresh behind a user action. Do
     // not let it suppress the action's result or the cross-tab signal.
     const version = action === "session" ? revision : ++revision;
+    if (action !== "session") handshake?.abort();
     const operation = async () => {
       try {
         let data = await request(action, body);
-        if (startGuest && options.mode !== "lazy" && !data.session && data.methods.guest &&
+        let canSignInWithParent = current.canSignInWithParent;
+        if (action === "session" && version === revision) {
+          const parents = options.mode === "guest" ? [] : trustedParents(data.trustedParents);
+          canSignInWithParent = parents.length > 0;
+          embedded ||= canSignInWithParent;
+          if (embedded) data = await fromParent(data, parents);
+        }
+        if (version === revision && startGuest && options.mode !== "lazy" && !data.session && data.methods.guest &&
             (options.mode === "guest" || !hasAccountSignIn(data.methods))) {
           data = await request("guest");
         }
@@ -164,8 +231,10 @@ export function createAppAuth(options: AppAuthOptions) {
             secondFactor = data.mfa.ticket;
           }
           const incomplete = !!(data.mfa || data.verification);
+          if (action !== "session" && !incomplete) directUser = data.session?.user.id;
           update({
             session: incomplete ? current.session : data.session, methods: data.methods, branding: data.branding,
+            canSignInWithParent,
             verificationEmail: verification?.email ?? null, verificationProvider: verification?.provider,
             requiresMfa: !!secondFactor, isLoading: false, error: null,
           });
@@ -175,7 +244,7 @@ export function createAppAuth(options: AppAuthOptions) {
         return current.session;
       } catch (err) {
         if (version === revision) {
-          const expired = !current.session || current.session.expiresAt <= Date.now();
+          const expired = !current.session || current.session.expiresAt <= Date.now() || current.session.user.provider === "sso";
           const rejected = action === "session" && err instanceof AndromedusError && [401, 403].includes(err.status);
           if (action === "mfa-verify") {
             secondFactor = undefined;
@@ -212,7 +281,8 @@ export function createAppAuth(options: AppAuthOptions) {
           throw err;
         }
       };
-      pending = start().finally(() => { pending = undefined; });
+      const attempt = start().finally(() => { if (pending === attempt) pending = undefined; });
+      pending = attempt;
     }
     return pending;
   }
@@ -235,6 +305,12 @@ export function createAppAuth(options: AppAuthOptions) {
       active = false;
       clearTimeout(timer);
       popup?.abort();
+      for (const stop of frames) stop();
+      if ((pending || embedded) && typeof window !== "undefined" && window.parent && window.parent !== window) {
+        revision++;
+        handshake?.abort();
+        pending = undefined;
+      }
       channel?.close();
       channel = undefined;
       if (typeof window !== "undefined") {
@@ -332,6 +408,7 @@ export function createAppAuth(options: AppAuthOptions) {
 
   return {
     connect,
+    connectFrame,
     getSnapshot: () => current,
     subscribe(listener: () => void) {
       listeners.add(listener);
@@ -365,6 +442,11 @@ export function createAppAuth(options: AppAuthOptions) {
       }
     },
     signInAsGuest: () => run("guest"),
+    signInWithParent() {
+      directUser = undefined;
+      pauseParent(false);
+      return run("session");
+    },
     sendCode,
     sendMagicLink: (email: string) => sendCode(email, "magic"),
     verifyCode: (email: string, otp: string, purpose: "signup" | "email" | "social" = verification ? "social" : "email") =>
@@ -392,6 +474,17 @@ export function createAppAuth(options: AppAuthOptions) {
     signOut() {
       cancelSignIn();
       forgetMagic();
+      if (embedded) {
+        pauseParent(true);
+        directUser = undefined;
+        if (current.session?.user.provider === "sso") {
+          revision++;
+          handshake?.abort();
+          update({ ...current, session: null, isLoading: false, error: null });
+          channel?.postMessage("changed");
+          return Promise.resolve(null);
+        }
+      }
       return run("sign-out");
     },
   };
