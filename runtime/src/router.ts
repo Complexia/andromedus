@@ -1,4 +1,5 @@
-import { advertisePreview, regionalPreview } from "./regional-preview";
+import { registered, validRoute } from "./registered-policy";
+import { advertisePreview, regionalPreview, routeKey } from "./regional-preview";
 import { PreviewTiming, type HubTiming, type PreviewSource } from "./preview-timing";
 import { localPreview, PREVIEW_HEADER, singleHubPreview } from "./preview-access";
 import { applyGrant, closeScopedHubs, rememberRing, scopedHub, scopedTopics, socketHub } from "./managed-scopes";
@@ -1139,6 +1140,22 @@ function getHubStub(env: LiveEnv, project: LiveProjectConfig, hub: string): Dura
   return env.LIVE_HUB.get(id);
 }
 
+const preparing = new WeakSet<LiveProjectConfig>();
+function prepareRoute(env: LiveEnv, project: LiveProjectConfig, ctx?: ExecutionContext) {
+  if (!ctx || !registered(project, Date.now()) || preparing.has(project)) return;
+  if (project.routeUntil) {
+    advertisePreview(env, project, ctx);
+    return;
+  }
+  preparing.add(project);
+  ctx.waitUntil((async () => {
+    const stub = getHubStub(env, project, "global") as DurableObjectStub & {
+      prepareRouteRpc(id: string, slug: string): Promise<boolean>;
+    };
+    if (await stub.prepareRouteRpc(project.id, project.slug)) advertisePreview(env, project, ctx);
+  })().catch(() => { preparing.delete(project); }));
+}
+
 const runtimeContextCache = new WeakMap<LiveProjectConfig, Map<string, ReturnType<typeof buildRuntimeContext>>>();
 const serializedContextCache = new WeakMap<LiveProjectConfig, Map<string, string>>();
 
@@ -1983,6 +2000,7 @@ export async function handleWorkerFetch(
           }
         }
       }
+      if (slug && env.STORAGE_BUCKET) await env.STORAGE_BUCKET.delete(routeKey(slug));
       closedSockets += await closeScopedHubs(env, projectId);
       closedSockets += await closeDocHubs(env, projectId);
       return jsonWithCors(
@@ -2000,7 +2018,8 @@ export async function handleWorkerFetch(
 
   // 2a-bis. Internal project WebSocket disconnect (used on project suspension)
   const retirePreview = url.pathname === "/v1/internal/projects/retire-preview";
-  if ((retirePreview || url.pathname === "/v1/internal/projects/disconnect") && request.method === "POST") {
+  const retireRoutes = url.pathname === "/v1/internal/projects/retire-routes";
+  if ((retireRoutes || retirePreview || url.pathname === "/v1/internal/projects/disconnect") && request.method === "POST") {
     const secret = getControlPlaneSecret(env);
     if (!secret) {
       return jsonWithCors(
@@ -2014,6 +2033,20 @@ export async function handleWorkerFetch(
     }
     try {
       const body = await readOptionalJsonObject(request);
+      if (retireRoutes) {
+        if (!Array.isArray(body.projectIds) || !body.projectIds.length || body.projectIds.length > 32)
+          throw new LiveError("invalid", "Expected 1 to 32 project IDs.");
+        const projectIds = body.projectIds.map(id => validateProjectId(typeof id === "string" ? id : ""));
+        const ns = env.LIVE_HUB;
+        const results = await Promise.all(projectIds.map(id => {
+          const hub = ns.get(ns.idFromName(projectHubObjectName(id, "global"))) as DurableObjectStub & {
+            retireRouteRpc(): Promise<boolean>;
+          };
+          return hub.retireRouteRpc();
+        }));
+        const retired = results.every(value => value === true);
+        return jsonWithCors({ retired, projectIds }, retired ? 200 : 503);
+      }
       const projectId = validateProjectId(typeof body.projectId === "string" ? body.projectId.trim() : "");
       if (retirePreview) {
         // Never call back into control here. A project transition may be
@@ -2138,12 +2171,12 @@ export async function handleWorkerFetch(
   const timing = previewCall && url.searchParams.get("timing") === "1" ? new PreviewTiming(nowMs, now) : undefined;
   let source: PreviewSource = "memory";
   let cachedSandbox = project?.isAnonymous === true;
-  const canRestore = !project && (previewCall || previewSocket) && route.slug.startsWith("dev-");
+  const canRestore = !project && !scoped && (previewCall || previewSocket);
   const allowLegacyRoute = previewRead && !!extractBearerToken(request);
   if (canRestore) {
     const candidate = cachedPreviewRoute(route.slug, nowMs);
-    if (candidate && (allowLegacyRoute || localPreview(candidate))) project = candidate;
-    cachedSandbox = !!project;
+    if (candidate && (allowLegacyRoute || localPreview(candidate) || validRoute(candidate, nowMs))) project = candidate;
+    cachedSandbox = project?.isAnonymous === true;
   }
   if (!project) {
     const unknownCheck = checkUnknownSlugRateLimit(getClientIp(), nowMs);
@@ -2162,10 +2195,10 @@ export async function handleWorkerFetch(
     try {
       if (canRestore && mayRestorePreview(route.slug, env, nowMs)) {
         const restored = await regionalPreview(env, route.slug, now);
-        if (restored && (allowLegacyRoute || localPreview(restored.project))) {
+        if (restored && (allowLegacyRoute || localPreview(restored.project) || validRoute(restored.project, now()))) {
           project = restored.project;
-          source = restored.refreshed ? "regional-refresh" : "regional";
-          cachedSandbox = true;
+          source = restored.durable ? "directory" : restored.refreshed ? "regional-refresh" : "regional";
+          cachedSandbox = project.isAnonymous === true;
           rememberPreviewRoute(project, nowMs);
         }
       }
@@ -2364,6 +2397,7 @@ export async function handleWorkerFetch(
       const forwardUrl = new URL("https://durango-live.internal/__live/ws");
       forwardUrl.search = url.search;
       const res = await stub.fetch(new Request(forwardUrl.toString(), { method: "GET", headers: forwardHeaders }));
+      if (!scoped && res.status === 101) prepareRoute(env, project, ctx);
       if (local && res.status === 403) invalidateProjectConfig(route.slug);
       if (local && res.status === 101) {
         if (source === "control") rememberPreviewRoute(project, nowMs);
@@ -2510,6 +2544,16 @@ export async function handleWorkerFetch(
       const trace = timing && (matchedServerKey || user) && singleHubPreview(project) ? timing : undefined;
       trace?.authDone();
       const body = await readOptionalJsonObject(request, maxJsonBytesForProject(project));
+      if (project.registeredRoute && route.subpath === "/fn/compute" &&
+          (body.op === "usage" || body.op === "configure")) {
+        const fresh = await getProjectConfig(route.slug, env, { fetchImpl, now, bypassCache: true });
+        if (!matchedServerKey || !fresh || fresh.id !== project.id || fresh.status !== "active" ||
+            fresh.isAnonymous || !(await verifyServer(fresh)))
+          throw new LiveError("forbidden", "Project access changed.");
+        project = fresh;
+      } else {
+        prepareRoute(env, project, ctx);
+      }
       const targetHub = resolveHubName({
         hub: typeof body.hub === "string" ? body.hub : url.searchParams.get("hub"),
         shardKey: typeof body.shardKey === "string" ? body.shardKey : url.searchParams.get("shardKey"),

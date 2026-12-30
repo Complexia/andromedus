@@ -46,6 +46,11 @@ const preview = {
   ...config, id: "project3", slug: "dev-preview", webhookUrl: null, isAnonymous: true,
   updatedAt: new Date().toISOString(), expiresAt: new Date(Date.now() + 600_000).toISOString(),
 };
+let routeReads = 0;
+const registered = {
+  ...config, id: "project4", slug: "registered", webhookUrl: null, ownerId: "owner4",
+  registeredRoute: true, usageMode: "enforce", updatedAt: new Date().toISOString(),
+};
 const effects = [];
 const handoffs=[];
 const mf = new Miniflare(
@@ -56,6 +61,11 @@ const mf = new Miniflare(
       dailyCents:2,subjectCents:2,maxCents:1,release:req.release
     }])})(sql,req,now,report)`),
     outboundService: async request => {
+      if (request.url.startsWith("https://control.example/api/live/internal/projects/registered")) {
+        routeReads++;
+        if (controlOffline) return new Response(null, { status: 503 });
+        return Response.json({ ...registered, ...(request.url.endsWith("?route=1") && {routeUntil: Date.now()+600_000}) });
+      }
       if (request.url === "https://control.example/api/live/internal/projects/dev-preview") {
         previewLookups++;
         if (controlOffline) return new Response(null, { status: 503 });
@@ -77,7 +87,8 @@ const mf = new Miniflare(
       DURANGO_LIVE_STATIC_PROJECTS_JSON: JSON.stringify([config, { ...config, id: "project2", slug: "sibling" }]),
     },
     workerLoaders: { FUNCTION_LOADER: {} },
-    durableObjects: { LIVE_HUB: { className: "DurangoLiveHub", useSQLite: true } },
+    r2Buckets: ["STORAGE_BUCKET"],
+    durableObjects: { LIVE_USAGE: { className: "LiveUsage", useSQLite: true }, LIVE_HUB: { className: "DurangoLiveHub", useSQLite: true } },
   }),
 );
 try {
@@ -458,11 +469,22 @@ try {
   await invalidate();
   await hints.delete("https://control.example/.well-known/preview-hub/dev-preview");
   await request("query", identity, signed, 200, "dev-preview");
+  const bucket = await mf.getR2Bucket("STORAGE_BUCKET");
+  const waitForId = async project => {
+    for (let i=0; i<100; i++) {
+      if (await (await bucket.get("routing/v1/" + project.slug))?.text() === project.id) return;
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    assert.fail("No durable route for " + project.slug);
+  };
+  await waitForId(preview);
+  await hints.delete("https://control.example/.well-known/preview-hub/dev-preview");
   const beforeOutage = previewLookups;
   await invalidate();
   controlOffline = true;
   const recovered = await timed("query", identity, signed);
   assert.equal((await recovered.json()).value, "verified");
+  assert.match(recovered.headers.get("server-timing"), /config;dur=\d+;desc="directory"/);
   assert.match(recovered.headers.get("server-timing"), /access;dur=\d+;desc="local"/);
   await request("action", { path: "other:ping" }, auth, 200, "dev-preview");
   await request("mutation", { path: "other:insertAndCheck" }, signed, 200, "dev-preview");
@@ -502,6 +524,49 @@ try {
   const revoked = await timed("query", identity, signed);
   assert.equal(revoked.status, 403);
   assert.equal(revoked.headers.get("server-timing"), null);
+  // One registered policy supplies the global hub and two independent shards.
+  assert.equal(await runCli(["deploy", "--json"], {
+    ...io, env: { ...io.env, ANDROMEDUS_PROJECT: registered.slug },
+    fetch: (url, init) => mf.dispatchFetch(String(url), {
+      ...init, headers: Object.fromEntries(new Headers(init.headers)), signal: undefined,
+    }),
+  }), 0);
+  await request("query", identity, signed, 200, registered.slug);
+  await waitForId(registered);
+  const clearRoute = async () => {
+    await hints.delete("https://control.example/.well-known/preview-hub/registered");
+    await mf.dispatchFetch(api + "/v1/internal/cache/invalidate", {
+      method: "POST", headers: { "x-control-plane-secret": "test-control" },
+      body: JSON.stringify({ slug: registered.slug }),
+    });
+  };
+  await clearRoute();
+  const provisioned = routeReads;
+  controlOffline = true;
+  for (const hub of ["shard-0", "shard-1", "global"]) {
+    const value = await request("query", { ...identity, hub }, signed, 200, registered.slug);
+    assert.equal(value.value, "verified");
+  }
+  await request("mutation", { path:"other:insertAndCheck", hub:"shard-1" }, signed, 200, registered.slug);
+  for (const hub of ["shard-0", "shard-1"]) {
+    const count = await request("query", { path:"other:count", hub }, signed, 200, registered.slug);
+    assert.equal(count.value, hub === "shard-1" ? 1 : 0);
+  }
+  await request("action", { path:"other:ping" }, auth, 200, registered.slug);
+  await request("compute", calculation, signed, 200, registered.slug);
+  assert.equal(routeReads, provisioned);
+  await request("compute", { op:"usage" }, auth, 503, registered.slug);
+  const revokeRoutes = token => mf.dispatchFetch(api + "/v1/internal/projects/retire-routes", {
+    method: "POST", headers: { "x-control-plane-secret": token },
+    body: JSON.stringify({ projectIds: [registered.id] }),
+  });
+  assert.equal((await revokeRoutes("invalid")).status, 401);
+  assert.deepEqual(await (await revokeRoutes("test-control")).json(), { retired:true, projectIds:[registered.id] });
+  await clearRoute();
+  await request("query", identity, signed, 503, registered.slug);
+  controlOffline = false;
+  registered.status = "suspended";
+  await request("query", identity, signed, 403, registered.slug);
   const usage = await server.fn.computeUsage();
   assert.equal(usage.reservedCpuMs, 7510);
   assert.equal(usage.attempts, 7);

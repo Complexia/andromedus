@@ -1,6 +1,6 @@
 # Hosted applications and recovery
 
-This guide covers Andromedus 0.10.4. Use a compatible Worker when self-hosting.
+Use a compatible Worker when self-hosting.
 Rebuild and redeploy existing workflow bundles with the updated SDK to use
 checkpointed failure handling. The local trials below run from the source repository.
 
@@ -72,6 +72,36 @@ including an empty object. Otherwise hosted values persist. Hosted variables liv
 in private project SQLite and are visible to all deployed application code.
 Asset scanning is best effort. Build only trusted code and never expose secrets
 through frontend variables.
+
+## Diagnose preview latency
+
+On eligible unclaimed public previews, a single hub stores the database and a
+verified copy of the project's access policy. The router checks credentials
+on every request. After setup the hub can check that policy locally for
+queries, mutations, actions, Compute runs and ordinary WebSocket connections,
+even after hibernation. No SDK option or keepalive is needed. Your handlers
+still need to check whether the caller may read or change each record.
+
+1. Choose a read-only query in your preview. Send the same authenticated
+   `POST /v1/projects/<slug>/fn/query?timing=1` twice, then repeat after a
+   pause. Use your usual request body and credentials in headers. A
+   publishable key alone does not enable timing.
+2. Inspect the `Server-Timing` response header on each successful call.
+   Compare `config` (finding the project) with `auth` (checking credentials
+   and request limits). A router may need to look up the project even when
+   the hub already has its policy.
+3. Inside `rpc`, look for `access` with `desc="local"` when the hub used its
+   saved policy. A description of `lookup` indicates a fresh policy check.
+   The `exec` metric includes admission and execution. Both are already
+   included in `rpc`. All durations are elapsed milliseconds.
+
+If the route or policy is missing, the control service may still be needed.
+Claiming, suspending or deleting a preview requires the hub to retire the
+policy first. If that acknowledgement fails, check the preview status before
+retrying the operation. A retired policy requires fresh checks even if the
+operation rolled back. See the
+[runtime reference](https://github.com/Complexia/andromedus/blob/main/runtime/README.md#local-authorization-for-anonymous-previews)
+for scope and deployment requirements.
 
 ## How long can a hosted function run?
 

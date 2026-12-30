@@ -181,6 +181,12 @@ checkout. Substitute your branch name for `playtest`. Attachment preserves guest
 access and expiry and leaves the app unclaimed. Manage Metaloot CLI previews in
 the [Metaloot creator dashboard](https://metaloot.app/create?tab=previews).
 
+Eligible public previews keep their access policy on the database hub. After
+the first check, the hub can authorize calls locally even after a long pause.
+Every request still needs valid credentials. See
+[Diagnose preview latency](HOSTED.md#diagnose-preview-latency) to distinguish
+a routing lookup from time spent running your function.
+
 **Kill preview** permanently removes the preview and its data. After the service
 confirms a public preview was killed or expired, running the same preview command
 creates a fresh link. Share the new URL.

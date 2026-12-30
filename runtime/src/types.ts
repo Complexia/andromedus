@@ -70,6 +70,8 @@ export interface LiveProjectConfig {
   webhookUrl?: string | null;
   /** Control must retire hub authority before changing this preview. */
   localPreview?: boolean;
+  registeredRoute?: boolean;
+  routeUntil?: number;
   configVersion?: number;
   protectedApp?: boolean;
   isAnonymous?: boolean;

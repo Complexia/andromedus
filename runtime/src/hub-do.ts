@@ -7,7 +7,9 @@ import { ReadCheckpoint } from "./read-checkpoint";
 import { UsageBatch } from "./usage-batch";
 import { meter, type Counters, type MeterRequest, type Operation, type UsageAccount } from "./account-usage";
 import { DurableObject, env as currentEnv, withEnv } from "cloudflare:workers";
-import { PREVIEW_HEADER, PreviewAccess } from "./preview-access";
+import { RegisteredPolicy } from "./registered-policy";
+import { routeKey } from "./regional-preview";
+import { PREVIEW_HEADER, PreviewAccess, localPreview } from "./preview-access";
 import { buildRuntimeContext, getProjectConfig } from "./config-store";
 import {
   decodeWsFrame,
@@ -392,6 +394,42 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
     write: value => this.ctx.storage.kv.put("previewPolicyV1", value),
   });
 
+  private directoryWrite?: Promise<void>;
+  private publishedSlug?: string;
+  private publishRoute(project: LiveProjectConfig) {
+    const bucket = this.env.STORAGE_BUCKET;
+    if (!bucket || this.publishedSlug === project.slug || this.directoryWrite) return;
+    if (this.ctx.storage.kv.get<string>("publishedRoute") === project.slug) {
+      this.publishedSlug = project.slug;
+      return;
+    }
+    const slug = project.slug;
+    this.directoryWrite = bucket.put(routeKey(slug), project.id).then(() => {
+      this.ctx.storage.kv.put("publishedRoute", slug);
+      this.publishedSlug = slug;
+    }).catch(() => {}).finally(() => { this.directoryWrite = undefined; });
+    this.ctx.waitUntil(this.directoryWrite);
+  }
+
+  private readonly registeredPolicy = new RegisteredPolicy({
+    read: () => this.ctx.storage.kv.get<LiveProjectConfig>("registeredPolicyV1"),
+    write: value => value ? this.ctx.storage.kv.put("registeredPolicyV1", value)
+      : this.ctx.storage.kv.delete("registeredPolicyV1"),
+  });
+
+  async prepareRouteRpc(id: string, slug: string) {
+    const project = await this.registeredPolicy.resolve(id, slug,
+      () => getProjectConfig(slug, this.env, { bypassCache: true, route: true }));
+    if (project) this.publishRoute(project);
+    return !!project;
+  }
+
+  async retireRouteRpc() {
+    this.registeredPolicy.retire();
+    await this.ctx.storage.sync();
+    return true;
+  }
+
   async retirePreviewRpc() {
     this.previewAccess.retire();
     await this.ctx.storage.sync();
@@ -399,6 +437,8 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
   }
 
   async previewConfigRpc(slug: string, withSource = false) {
+    const current = withSource && this.registeredPolicy.current(slug);
+    if (current) return { project: current, refreshed: false };
     const route = await this.previewAccess.resolveRoute(slug,
       () => getProjectConfig(slug, this.env, { bypassCache: true }));
     // Routers deployed before the source flag expect just the config.
@@ -441,6 +481,7 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
       );
       const verified = timing ? Date.now() : 0;
       this.previewAccess.assertCurrent(epoch);
+      if (localPreview(project)) this.publishRoute(project);
       const context = buildRuntimeContext(project, "global");
       // The router skips result caching for these calls.
       try {
@@ -576,6 +617,8 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
     const path = new URL(request.url).pathname;
     if (path === "/__live/disconnect" || path === "/__live/purge") {
       this.previewAccess.disconnect();
+      this.registeredPolicy.retire();
+      if (path === "/__live/purge") await this.directoryWrite;
     }
     if (isBackendRelease(request, path)) {
       // Scope the entire operation, including storage inventory at settlement.
@@ -705,6 +748,7 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
           epoch = await this.previewAccess.verify(project,
             () => getProjectConfig(project.slug, this.env, { bypassCache: true }));
           this.previewAccess.assertCurrent(epoch);
+          if (localPreview(project)) this.publishRoute(project);
         }
         this.core.applyContextFromRequest(request);
         const access = this.core.getRuntimeContext();

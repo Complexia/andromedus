@@ -6,6 +6,14 @@ verifies credentials and routes the request to a Durable Object for that
 project and shard. Each object has its own SQLite database. Use a consistent
 shard key for related writes and reads. Transactions are local to one object.
 
+For an eligible public preview, the global hub persists the verified project
+policy alongside the data. When a client reconnects, the router checks the
+credentials again and the hub compares the request's project configuration
+with its saved policy. A claim, suspension or deletion must retire that
+policy before the change can commit. See the
+[preview authorization protocol](../runtime/README.md#local-authorization-for-anonymous-previews)
+and [request timing guide](../sdk/HOSTED.md#diagnose-preview-latency).
+
 For a [hosted function](../sdk/HOSTED.md), a successful mutation commits
 writes and invalidations together. The client can subscribe from a query's
 replay position. On reconnect, the SDK can resume from the last cursor.
