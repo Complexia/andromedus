@@ -1,4 +1,5 @@
-import { readStreamBatch, STREAM_MAX, STREAM_PREFIX, streamHeader, streamUpdate, type StreamSample } from "./stream.js";
+import { streamSender } from "./stream-sender.js";
+import { readStreamBatch, STREAM_PREFIX, streamHeader, type StreamSample } from "./stream.js";
 import {
   getFunctionPath, snapshotQuery, type SnapshotRefs, type SnapshotArgs, type SnapshotResult,
   type FunctionArgs,
@@ -1424,46 +1425,23 @@ export class AndromedusClient {
     if (!Number.isFinite(hz) || hz < 1 || hz > 30) throw new RangeError("Choose a stream rate between 1 and 30 Hz.");
     if (this.isTopicActive(topic)) throw new Error("Already streaming this room.");
     const unsubscribe = this.subscribe(topic, { onEvent: () => {} });
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    let pending: Uint8Array | undefined;
-    let next = 0;
     let closed = false;
+    const sender = streamSender(header, hz, () => {
+      const socket = this.ws;
+      if (closed || !socket || this.streams.get(topic)?.readyOn !== socket ||
+          !this.streamSessionReady() || socket.readyState !== WS_OPEN || this.awaitingHello ||
+          this.awaitingInitialMessageAuth || (socket.bufferedAmount ?? 0) > 16384) return null;
+      return socket;
+    }, () => this.currentToken);
     const close = () => {
       if (closed) return;
       closed = true;
-      clearTimeout(timer);
-      pending = undefined;
+      sender.clear();
       this.streams.delete(topic);
       unsubscribe();
     };
     this.streams.set(topic, { receive: options.onBatch, close });
-    const send = (data: Uint8Array) => {
-      const socket = this.ws;
-      if (closed || !socket || this.streams.get(topic)?.readyOn !== socket || !this.streamSessionReady() || socket.readyState !== WS_OPEN || this.awaitingHello ||
-          this.awaitingInitialMessageAuth || (socket.bufferedAmount ?? 0) > 16384) return false;
-      if (!(data instanceof Uint8Array) || !data.length || data.byteLength > STREAM_MAX) throw new RangeError("Stream updates must be 1–512 bytes.");
-      // Replace pending data in place. Never replay across a reconnect or account change.
-      if (pending?.length === data.length) pending.set(data);
-      else pending = new Uint8Array(data);
-      if (timer === undefined) {
-        const token = this.currentToken;
-        const flush = () => {
-          timer = undefined;
-          const bytes = pending;
-          pending = undefined;
-          if (closed || !bytes || this.ws !== socket || this.currentToken !== token ||
-              this.streams.get(topic)?.readyOn !== socket || !this.streamSessionReady() ||
-              socket.readyState !== WS_OPEN || (socket.bufferedAmount ?? 0) > 16384) return;
-          next = Date.now() + 1000 / hz;
-          try { socket.send(streamUpdate(header, bytes)); } catch { /* Best effort. */ }
-        };
-        const delay = next - Date.now();
-        if (delay <= 0) flush();
-        else timer = setTimeout(flush, Math.ceil(delay));
-      }
-      return true;
-    };
-    return { send, close };
+    return { send: sender.send, close };
   }
 
   private receiveStream(raw: unknown) {

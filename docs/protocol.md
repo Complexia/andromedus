@@ -74,7 +74,36 @@ reconnection. Room names match `[A-Za-z0-9_-]{1,64}`.
 The relay allows 32 sockets per room and 30 samples/s per socket across
 rooms with a burst of eight. Unsent samples may be replaced or dropped.
 No sequence cursor, replay or persistence applies. Standard message and
-connection metering still applies. Run `bun scripts/stream-benchmark.ts`
-in the runtime directory for a ten-second simulation with aligned and staggered senders.
-Counts exclude framing and transport overhead. Staggered senders can
-produce more batches.
+connection metering still applies.
+
+In this source build a full batch leaves immediately. Partial batches use
+shared timers of 6 ms for 2–4 sockets, 12 ms for 5–8 and 16 ms for 9–32.
+These are scheduling targets. Timer delays, congestion and network transit
+can increase end-to-end latency. Receivers should interpolate absolute
+positions and tolerate gaps. The frame format is unchanged from 0.18.0.
+
+### Measure stream performance
+
+From the runtime directory, run `bun scripts/stream-benchmark.ts` for a
+ten-second simulation with aligned and staggered senders. For a live
+loopback test, build the SDK and use Node 22.13 or later.
+
+```sh
+(cd ../sdk && bun install --frozen-lockfile && bun run build)
+node scripts/stream-loopback.mjs
+```
+
+To compare a prior release, pass its installed `andromedus/dist` directory
+as the first argument. Each run uses the same SDK version on both ends.
+The jitter cases inject ordered upstream delays on local WebSockets.
+They do not measure hosted performance.
+
+- `pct` counts received peer samples divided by scheduled peer samples,
+  excluding self echoes. Check `writes` to distinguish client coalescing
+  from updates replaced at the relay.
+- `p95` measures milliseconds from an application send to a peer callback.
+  `relayP95` starts at the WebSocket write after the simulated delay.
+  `gapP95` measures time between updates from a given peer.
+- `bytesSec` and `framesSec` count average incoming stream payload bytes
+  and frames per second per receiver. These include echoes and exclude
+  WebSocket framing and transport overhead. Shorter waits can increase both.

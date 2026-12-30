@@ -10,19 +10,19 @@ test("local and hosted servers ship the same codec and relay", () => {
   }
 });
 
-test("one tick across rooms, one shared batch per room, bounded fanout", () => {
+test("complete batches go out immediately and each timing group shares one timer", () => {
   const topic = "auth:stream:locked:" + "x".repeat(64);
   const peers = Array.from({ length: 33 }, (_, i) => ({ id: String(i).padStart(255, "a") }));
   const a = new Set(peers);
   const b = new Set(peers.slice(0, 2));
-  const ticks: (() => void)[] = [];
+  const ticks = new Map<number, () => void>();
   const deliveries: Uint8Array[] = [];
   let charges = 0;
   const relay = new StreamRelay<{ id: string }>({
     now: () => 0,
     members: (_, key) => key === topic ? a : b,
     identity: peer => peer.id,
-    schedule: run => ticks.push(run),
+    schedule: (run, delay) => { expect(ticks.has(delay)).toBe(false); ticks.set(delay, run); },
     deliver: (_, bytes) => deliveries.push(bytes),
     charge: () => charges++,
   });
@@ -32,9 +32,11 @@ test("one tick across rooms, one shared batch per room, bounded fanout", () => {
   a.delete(peers[32]!);
   for (const peer of a) expect(relay.accept(peer, frame)).toBeUndefined();
   expect(relay.accept(sender, streamUpdate(streamHeader("auth:stream:b"), Uint8Array.of(2)))).toBeUndefined();
-  expect(ticks).toHaveLength(1);
+  expect([...ticks.keys()]).toEqual([16, 6]);
   expect(charges).toBe(33);
-  ticks[0]!();
+  expect(deliveries).toHaveLength(32);
+  ticks.get(6)!();
+  ticks.get(16)!();
   expect(deliveries).toHaveLength(33);
   expect(new Set(deliveries).size).toBe(2);
   expect(readStreamBatch(deliveries[0]!)?.samples).toHaveLength(32);
@@ -45,5 +47,73 @@ test("one tick across rooms, one shared batch per room, bounded fanout", () => {
     expect(relay.accept(sender, invalid)).toBe("invalid");
   }
   expect(charges).toBe(33);
-  expect(ticks).toHaveLength(1);
+  expect(ticks.size).toBe(2);
+});
+
+test("timers stay bounded across room churn and never resend a completed batch", () => {
+  const a = { id: "a" }, b = { id: "b" };
+  const first = new Set([a, b]);
+  const second = new Set([a, b]);
+  const timers: { delay: number; run: () => void }[] = [];
+  const received: string[] = [];
+  const relay = new StreamRelay<typeof a>({
+    now: () => 0,
+    members: (_, topic) => topic.endsWith("a") ? first : second,
+    identity: peer => peer.id,
+    schedule: (run, delay) => timers.push({ run, delay }),
+    deliver: (peer, bytes) => {
+      if (peer !== b) return;
+      const batch = readStreamBatch(bytes)!;
+      received.push(batch.topic + "=" + batch.samples[0]!.userId + "/" + batch.samples[0]!.data[0]);
+    },
+    charge: () => {},
+  });
+  const send = (peer: typeof a, room: string, value: number) =>
+    relay.accept(peer, streamUpdate(streamHeader("auth:stream:" + room), Uint8Array.of(value)));
+  send(a, "a", 1);
+  send(a, "b", 2);
+  send(b, "a", 3);
+  expect(received).toEqual(["auth:stream:a=a/1"]);
+  // Slot reuse cannot carry an old encoded ID into a new session.
+  a.id = "new";
+  send(a, "a", 4);
+  for (let i = 0; i < 5; i++) first.add({ id: String(i) });
+  send(a, "a", 5);
+  expect(timers.map(t => t.delay)).toEqual([6]);
+  timers.shift()!.run();
+  // The revoked sender's other update was discarded.
+  expect(received).toEqual(["auth:stream:a=a/1", "auth:stream:a=new/5"]);
+  send(a, "a", 6);
+  expect(timers.map(t => t.delay)).toEqual([12]);
+  first.clear();
+  timers.shift()!.run();
+  expect(timers).toHaveLength(0);
+  expect(received).toHaveLength(2);
+});
+
+test("a delayed 30 Hz update drains before the next position arrives", () => {
+  const members = new Set(Array.from({ length: 8 }, (_, i) => ({ id: String(i) })));
+  const [source, observer] = [...members];
+  const header = streamHeader("auth:stream:demo");
+  let now = 0;
+  const timer: { run: () => void; at: number }[] = [];
+  const samples: number[] = [];
+  const relay = new StreamRelay<{ id: string }>({
+    now: () => now,
+    members: () => members,
+    identity: peer => peer.id,
+    schedule: (run, delay) => timer.push({ run, at: now + delay }),
+    deliver: (peer, bytes) => {
+      if (peer === observer) samples.push(readStreamBatch(bytes)!.samples[0]!.data[0]!);
+    },
+    charge: () => {},
+  });
+  for (let i = 0; i < 180; i++) {
+    // Alternating 18 ms of network delay leaves only 15 ms between some arrivals.
+    now = i * 1000 / 30 + (i % 2 === 0 ? 18 : 0);
+    if (timer[0] && timer[0].at <= now) timer.shift()!.run();
+    expect(relay.accept(source!, streamUpdate(header, Uint8Array.of(i)))).toBeUndefined();
+  }
+  timer.shift()!.run();
+  expect(samples).toEqual(Array.from({length: 180}, (_, i) => i));
 });

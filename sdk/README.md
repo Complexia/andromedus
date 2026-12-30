@@ -54,8 +54,11 @@ sample. The client defaults to 10 Hz, with a shared ceiling of 30 updates
 per second per connection. A false return means the client skipped the
 update. A true return only means it accepted a sample for best-effort delivery.
 Changing accounts closes existing streams. Rejoin after authentication.
-The relay keeps the latest pending sample per sender, batches active rooms
-after about 33 ms and stores no replay. Validate peer data. Keep physics
+The relay keeps the latest pending sample per sender and stores no replay.
+The 0.18.0 relay uses a 33 ms timer. This checkout sends complete batches
+immediately and uses shorter, room-size dependent timers for partial batches.
+Start at 10 Hz and interpolate between updates. Higher rates and shorter
+windows can increase downstream traffic. Validate peer data. Keep physics
 local and validate important outcomes on a trusted server.
 
 [Rivals](https://github.com/Complexia/andromedus/blob/main/sdk/examples/stream-rivals.mjs)

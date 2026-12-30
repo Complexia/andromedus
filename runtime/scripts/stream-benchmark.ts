@@ -13,7 +13,7 @@ function simulate(players: number, hz: number, staggered: boolean) {
     now: () => now,
     members: () => room,
     identity: player => player.id,
-    schedule: run => { deadline = now + 33; flush = run; },
+    schedule: (run, delay) => { deadline = now + delay; flush = run; },
     charge: () => { charged++; },
     deliver: (target, batch) => {
       frames++;
