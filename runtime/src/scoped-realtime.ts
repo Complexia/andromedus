@@ -597,7 +597,7 @@ export class ScopedRealtimeHub extends Hub {
       return this.peers.retire(ws);
     }
     const frame = decodeWsFrame(raw, 65536);
-    if (!frame.ok) return ws.close(1008, "Invalid frame");
+    if (!frame.ok || frame.kind === "stream") return ws.close(1008, "Invalid frame");
     if (frame.kind === "json") {
       const msg = frame.msg;
       // In-band auth and arbitrary RPCs bypass the connection scope. Renew by reconnecting.

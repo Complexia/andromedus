@@ -1,6 +1,8 @@
 // Full zero-account local Andromedus HTTP + WebSocket dev server (`andromedus dev`).
 // Implements the exact `api.andromedus.dev` wire protocol using zero runtime dependencies.
 
+import { STREAM_FRAME, STREAM_PREFIX, STREAM_ROOM, streamAllowed } from "./stream.js";
+import { StreamRelay } from "./stream-relay.js";
 import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server as HttpServer, type ServerResponse } from "node:http";
@@ -155,7 +157,7 @@ export interface LocalDevServerOptions {
   credentials?: Partial<LocalDevCredentials>;
   /** Ring buffer size per topic (default 250). */
   maxRingEventsPerTopic?: number;
-  /** Max JSON payload size in bytes (default 256 KiB). */
+  /** Max JSON payload size in bytes (default 256 KiB, 64 KiB for WebSocket frames). */
   maxPayloadBytes?: number;
   /** Max topic subscriptions per WebSocket (default 256). */
   maxTopicsPerSocket?: number;
@@ -586,6 +588,7 @@ function safeParseJson<T>(text: string, fallback: T): T {
 }
 
 function defaultTopicAllowed(topic: string, user: LiveUser | null): boolean {
+  if (!streamAllowed(topic, user?.claims)) return false;
   if (topic.startsWith("user:")) {
     const rest = topic.slice("user:".length);
     const colon = rest.indexOf(":");
@@ -1061,7 +1064,7 @@ function parseJsonBodyText(rawText: string, maxBytes: number): Record<string, un
 // ---------------------------------------------------------------------------
 
 interface DevSocketTransport {
-  send(data: string): void;
+  send(data: string | Uint8Array): void;
   close(code?: number, reason?: string): void;
 }
 
@@ -3156,17 +3159,41 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
     }
   };
 
+  const rooms = new Map<string, Set<ConnectedSocket>>();
+  const roomKey = (conn: ConnectedSocket, topic: string) => conn.hub + "/" + topic;
+  function leaveRoom(conn: ConnectedSocket, topic: string) {
+    const key = roomKey(conn, topic);
+    const members = rooms.get(key);
+    if (members?.delete(conn) && members.size === 0) rooms.delete(key);
+  }
+  const streams = new StreamRelay<ConnectedSocket>({
+    now: Date.now,
+    members: (conn, topic) => rooms.get(roomKey(conn, topic)),
+    identity: (conn, topic) => {
+      const { user } = effectiveUser(conn);
+      if (user && conn.topics.includes(topic) && maySubscribe(topic, user)) return user.id;
+    },
+    deliver: (conn, bytes) => conn.ws.send(bytes),
+    charge: () => {},
+  });
+  const maxFrameBytes = options.maxPayloadBytes ?? 64 * 1024;
   const handleWsMessage = (conn: ConnectedSocket, raw: string | Uint8Array): void => {
     const byteLength = typeof raw === "string" ? textEncoder.encode(raw).byteLength : raw.byteLength;
-    if (byteLength > limits.maxPayloadBytes) {
+    if (byteLength > maxFrameBytes) {
       sendWs(conn.ws, {
         type: "error",
         code: "payload_too_large",
-        message: `Frame (${byteLength} bytes) exceeds the ${limits.maxPayloadBytes} byte limit.`,
+        message: `Frame (${byteLength} bytes) exceeds the ${maxFrameBytes} byte limit.`,
       });
       return;
     }
 
+    if (typeof raw !== "string" && raw[0] === STREAM_FRAME) {
+      const error = streams.accept(conn, raw);
+      if (error === "close") conn.ws.close(1008, "Stream rate exceeded");
+      else if (error) sendWs(conn.ws, { type: "error", code: error, message: "Stream update rejected: " + error });
+      return;
+    }
     const text = typeof raw === "string" ? raw : textDecoder.decode(raw);
     if (text === "ping") {
       conn.ws.send("pong");
@@ -3217,6 +3244,7 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
         conn.topics = keptTopics;
 
         for (const topic of revokedTopics) {
+          leaveRoom(conn, topic);
           sendWs(conn.ws, { type: "unsubscribed", topic, reason: "unauthorized" });
         }
         for (const topic of presenceChanged) {
@@ -3278,6 +3306,16 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
           });
           return;
         }
+        if (topic.startsWith(STREAM_PREFIX)) {
+          const key = roomKey(conn, topic);
+          const members = rooms.get(key) ?? new Set<ConnectedSocket>();
+          if (members.size >= STREAM_ROOM) {
+            sendWs(conn.ws, { type: "error", code: "limit_exceeded", message: "Stream room full.", topic });
+            return;
+          }
+          members.add(conn);
+          rooms.set(key, members);
+        }
         conn.topics.push(topic);
       }
       if (topic.startsWith(SUBSCRIPTION_TOPIC_PREFIX)) {
@@ -3309,6 +3347,7 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
 
       sendWs(conn.ws, {
         type: "subscribed",
+        ...(topic.startsWith(STREAM_PREFIX) ? { streamVersion: 1 as const } : {}),
         topic,
         seq: latest,
         peers: peersForTopic(conn.hub, topic),
@@ -3319,6 +3358,7 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
     if (msg.type === "unsubscribe") {
       const topic = msg.topic;
       if (typeof topic !== "string") return;
+      leaveRoom(conn, topic);
       const hadPresence = topic in conn.presence;
       conn.topics = conn.topics.filter((t) => t !== topic);
       if (hadPresence) {
@@ -3332,6 +3372,10 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
     }
 
     if (msg.type === "presence") {
+      if (typeof msg.topic === "string" && msg.topic.startsWith(STREAM_PREFIX)) {
+        sendWs(conn.ws, { type: "error", code: "invalid", message: "Use binary stream updates for this topic.", topic: msg.topic });
+        return;
+      }
       let topic: string;
       try {
         topic = validateTopic(msg.topic);
@@ -3375,7 +3419,7 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
 
       const data = msg.data && typeof msg.data === "object" && !Array.isArray(msg.data) ? msg.data : {};
       try {
-        serializePayload(data, "presence data", limits.maxPayloadBytes);
+        serializePayload(data, "presence data", Math.min(512, limits.maxPayloadBytes));
       } catch (err) {
         sendWs(conn.ws, {
           type: "error",
@@ -5792,6 +5836,7 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
         if (closedOnce) return;
         closedOnce = true;
         connections.delete(conn);
+        for (const topic of conn.topics) leaveRoom(conn, topic);
         conn.querySubs.clear();
         conn.querySubGen.clear();
         const topicsWithPresence = Object.keys(conn.presence);
@@ -5809,6 +5854,7 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
   // -------------------------------------------------------------------------
 
   interface BunServerWsLike {
+    getBufferedAmount?(): number;
     data: {
       hub: string;
       user: LiveUser | null;
@@ -5817,7 +5863,7 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
       onMessage?: (data: string | Uint8Array) => void;
       onClose?: () => void;
     };
-    send(data: string): void;
+    send(data: string | Uint8Array): void;
     close(code?: number, reason?: string): void;
   }
 
@@ -5926,7 +5972,10 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
               open(bws) {
                 const registered = registerConnection(
                   {
-                    send: (data) => bws.send(data),
+                    send: (data) => {
+                      if (typeof data !== "string" && (bws.getBufferedAmount?.() ?? 0) > 65536) return;
+                      bws.send(data);
+                    },
                     close: (code, reason) => bws.close(code, reason),
                   },
                   {

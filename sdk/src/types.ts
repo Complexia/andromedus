@@ -184,7 +184,7 @@ export type ServerLiveMessage =
       code: string;
       message: string;
     }
-  | { type: "subscribed"; topic: string; seq: number; peers: LivePresencePeer[] }
+  | { type: "subscribed"; streamVersion?: 1; topic: string; seq: number; peers: LivePresencePeer[] }
   | { type: "unsubscribed"; topic: string; reason?: string }
   | {
       type: "event";
@@ -248,7 +248,9 @@ export interface WebSocketCloseEventLike {
 export interface WebSocketLike {
   readonly readyState: number;
   readonly protocol?: string;
-  send(data: string): void;
+  binaryType?: string;
+  readonly bufferedAmount?: number;
+  send(data: string | Uint8Array): void;
   close(code?: number, reason?: string): void;
   addEventListener(type: "open", listener: () => void): void;
   addEventListener(type: "message", listener: (event: WebSocketMessageEventLike) => void): void;

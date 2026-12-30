@@ -1,3 +1,4 @@
+export type { StreamSample } from "./stream.js";
 export { signInWithDurango } from "./app-auth.js";
 export {
   AndromedusClient,

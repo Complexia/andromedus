@@ -225,7 +225,7 @@ export type ServerLiveMessage =
     }
   | { type: "auth_ok"; user: LiveUser; expiresAt: number | null }
   | { type: "auth_error"; code: string; message: string }
-  | { type: "subscribed"; topic: string; seq: number; peers: PresencePeer[] }
+  | { type: "subscribed"; streamVersion?: 1; topic: string; seq: number; peers: PresencePeer[] }
   | { type: "unsubscribed"; topic: string; reason?: string }
   | {
       type: "event";

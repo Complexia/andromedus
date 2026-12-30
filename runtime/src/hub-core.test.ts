@@ -3618,3 +3618,74 @@ describe("hub recovery", () => {
     expect(h.core.getSchema().tables[0]?.rowCount).toBe(2);
   });
 });
+
+import { readStreamBatch, streamHeader, streamUpdate } from "./stream";
+
+test("streams enforce topic grants, recheck both identities at flush and leave presence untouched", async () => {
+  const topic = "auth:stream:locked:race";
+  const h = createHarness({ unmetered: true });
+  const claims = { topics: [topic] };
+  const a = h.connect({ id: "a", claims }), b = h.connect({ id: "b", claims });
+  const guest = h.connect(), other = h.connect({ id: "c" });
+  const join = JSON.stringify({ type: "subscribe", topic });
+  for (const ws of [a,b,guest,other]) await h.core.onMessage(ws, join);
+  const send = (ws: MockSocket, i: number) => h.core.onMessage(ws, streamUpdate(streamHeader(topic), Uint8Array.of(i)).buffer as ArrayBuffer);
+  const batches: Uint8Array[] = [];
+  const sink: LiveSocketHandle = b;
+  sink.send = data => { if (typeof data !== "string") batches.push(data); };
+  for (const ws of [guest, other]) {
+    await send(ws, 1);
+    expect(ws.messages().at(-1)).toMatchObject({type:"error", code:"forbidden"});
+  }
+  for (let i = 0; i < 6; i++) await send(a, i);
+  await Bun.sleep(60);
+  expect(batches).toHaveLength(1);
+  expect(readStreamBatch(batches[0]!)?.samples).toEqual([{userId:"a", data: Uint8Array.of(5)}]);
+  expect(a.getAttachment()!.presence).toEqual({});
+  await send(a, 6);
+  b.getAttachment()!.expiresAt = h.getNow();
+  await Bun.sleep(60);
+  b.getAttachment()!.expiresAt = null;
+  await send(a, 7);
+  a.getAttachment()!.user = { id: "d", claims };
+  await Bun.sleep(60);
+  expect(batches).toHaveLength(1);
+});
+
+test("stream rates are independent of the control budget, bounded and recover after throttling", async () => {
+  const h = createHarness({ unmetered: true });
+  const a = h.connect({ id: "alice" });
+  const topic = "auth:stream:room";
+  await h.core.onMessage(a, JSON.stringify({ type: "subscribe", topic }));
+  const update = streamUpdate(streamHeader(topic), new Uint8Array(512)).buffer as ArrayBuffer;
+  for (let i=0;i<100;i++) {
+    await h.core.onMessage(a, update);
+    h.advance(100);
+  }
+  expect(a.messages().some(m=>m.type === "error")).toBe(false);
+  await h.core.onMessage(a, new Uint8Array(610).fill(0xa1).buffer);
+  expect(a.messages().at(-1)).toMatchObject({type:"error",code:"invalid"});
+  for (let i=0;i<16;i++) await h.core.onMessage(a, update);
+  expect(a.messages().at(-1)).toMatchObject({type:"error",code:"limit_exceeded"});
+  await h.core.onMessage(a, JSON.stringify({type:"ping"}));
+  expect(a.messages().at(-1)?.type).toBe("pong");
+  h.advance(1000);
+  a.clear();
+  await h.core.onMessage(a, update);
+  expect(a.sent).toHaveLength(0);
+});
+
+test("stream room capacity frees on leave and presence cannot bypass admission", async () => {
+  const h = createHarness({ unmetered: true });
+  const topic = "auth:stream:race";
+  const join = JSON.stringify({ type: "subscribe", topic });
+  const sockets = Array.from({length: 33}, (_, i) => h.connect({id: String(i)}));
+  for (const socket of sockets) await h.core.onMessage(socket, join);
+  const last = sockets[32]!;
+  expect(last.messages().at(-1)).toMatchObject({ type: "error", code: "limit_exceeded" });
+  await h.core.onMessage(last, JSON.stringify({ type: "presence", topic, data: {} }));
+  expect(last.getAttachment()!.topics).not.toContain(topic);
+  await h.core.onMessage(sockets[0]!, JSON.stringify({ type: "unsubscribe", topic }));
+  await h.core.onMessage(last, join);
+  expect(last.messages().at(-1)).toMatchObject({ type: "subscribed", streamVersion: 1 });
+});

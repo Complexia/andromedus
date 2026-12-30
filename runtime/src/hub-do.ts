@@ -43,7 +43,10 @@ function wrapWebSocket(ws: WebSocket): LiveSocketHandle {
   let handle = socketHandleCache.get(ws);
   if (handle) return handle;
   handle = {
-    send: (data) => ws.send(data),
+    send: (data) => {
+      if (typeof data !== "string" && ws.bufferedAmount > 65536) return;
+      ws.send(data);
+    },
     close: (code, reason) => ws.close(code, reason),
     getAttachment: () => {
       const cached = socketAttachmentCache.get(ws);

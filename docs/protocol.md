@@ -54,3 +54,27 @@ Use text frames. A text ping gets a text pong.
 5. Stop on 4400 (invalid) and 4403 (denied), refresh on 4401 (authentication)
    and back off on 1013 (busy). The one-batch native.mjs example handles a
    durable write. Use the universal client for full replica management.
+
+### Binary position streams (source preview)
+
+Use the existing authenticated socket. Subscribe to `auth:stream:<room>`
+or `auth:stream:locked:<room>`. The second form requires the exact topic
+in the signed `topics` array. Project topic restrictions also apply. Wait
+for `subscribed` with `streamVersion: 1` before sending. Recheck this on
+reconnection. Room names match `[A-Za-z0-9_-]{1,64}`.
+
+* Client frames start with byte `0xa1`, a one-byte topic length, the
+  ASCII topic and 1–512 bytes of absolute state.
+* Server frames start with byte `0xa2`, a one-byte topic length and the
+  ASCII topic. Each following record contains a one-byte user ID length,
+  a server-assigned UTF-8 user ID, a two-byte big-endian sample length
+  and the sample. Lengths count bytes. Read up to 32 records to end of
+  frame. A shared batch may include your own sample.
+
+The relay allows 32 sockets per room and 30 samples/s per socket across
+rooms with a burst of eight. Unsent samples may be replaced or dropped.
+No sequence cursor, replay or persistence applies. Standard message and
+connection metering still applies. Run `bun scripts/stream-benchmark.ts`
+in the runtime directory for a ten-second simulation with aligned and staggered senders.
+Counts exclude framing and transport overhead. Staggered senders can
+produce more batches.

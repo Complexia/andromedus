@@ -90,6 +90,10 @@ class MockWebSocket implements WebSocketLike {
     for (const fn of this.messageListeners) fn({ data });
   }
 
+  simulateBinary(data: Uint8Array): void {
+    for (const fn of this.messageListeners) fn({ data });
+  }
+
   simulateDrop(code = 1006, reason = "network_lost"): void {
     this.readyState = 3;
     for (const fn of this.closeListeners) fn({ code, reason, wasClean: false });
@@ -2942,4 +2946,52 @@ describe("AndromedusClient 0.10.3 convergence fixes & hooks", () => {
     unsub();
     client.disconnect();
   });
+});
+
+test("stream data cannot cross a pending or rejected account switch", async () => {
+  resetMocks();
+  const client = createLiveClient({
+    url: "https://example.com", project: "acme", WebSocket: MockWebSocket,
+    token: makeUnsignedJwt({ sub: "alice" }), pingIntervalMs: 0,
+  });
+  const topic = "auth:stream:locked:race";
+  let received = 0;
+  const join = () => client.stream("race", { restricted: true, hz: 20, onBatch: () => received++ });
+  const frame = Uint8Array.of(0xa2, topic.length, ...new TextEncoder().encode(topic), 1, 65, 0, 1, 42);
+  const data = Uint8Array.of(3);
+  try {
+    const first = join();
+    await flushMicrotasks();
+    const ws = MockWebSocket.instances[0]!;
+    ws.simulateOpen();
+    ws.simulateServerMessage({ type: "hello", connId: "a", project: "acme", hub: "global", user: { id: "alice" }, expiresAt: null });
+    const ack = { type: "subscribed", topic, seq: 0, peers: [], streamVersion: 1 } as const;
+    expect(first.send(data)).toBe(false);
+    ws.simulateServerMessage({ ...ack, peers: [] });
+    expect(first.send(data)).toBe(true);
+    expect(first.send(data)).toBe(true);
+    ws.simulateBinary(frame);
+    expect(received).toBe(1);
+    const changed = client.setToken(makeUnsignedJwt({ sub: "bob" }));
+    expect(first.send(data)).toBe(false);
+    const second = join();
+    ws.simulateServerMessage({ ...ack, peers: [] });
+    expect(second.send(data)).toBe(false);
+    ws.simulateBinary(frame);
+    ws.simulateServerMessage({ type: "auth_error", code: "unauthorized", message: "Rejected" });
+    await expect(changed).rejects.toThrow("Rejected");
+    ws.simulateBinary(frame);
+    expect(second.send(data)).toBe(false);
+    await Bun.sleep(80);
+    expect(received).toBe(1);
+    expect(ws.sent.filter(item => typeof item !== "string")).toHaveLength(1);
+    const retry = client.setToken(makeUnsignedJwt({ sub: "bob" }));
+    ws.simulateServerMessage({ type: "auth_ok", user: { id: "bob" }, expiresAt: null });
+    await retry;
+    expect(second.send(data)).toBe(true);
+    client.disconnect({ discardSession: true });
+    expect(second.send(data)).toBe(false);
+  } finally {
+    client.dispose();
+  }
 });

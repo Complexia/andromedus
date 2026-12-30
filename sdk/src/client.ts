@@ -1,3 +1,4 @@
+import { readStreamBatch, STREAM_MAX, STREAM_PREFIX, streamHeader, streamUpdate, type StreamSample } from "./stream.js";
 import {
   getFunctionPath, snapshotQuery, type SnapshotRefs, type SnapshotArgs, type SnapshotResult,
   type FunctionArgs,
@@ -764,12 +765,15 @@ export class AndromedusClient {
     const prevToken = this.currentToken;
     const changed = prevToken !== token && this.hasResolvedToken;
     this.currentToken = token;
+    if (prevToken !== token) this.streamSubject = undefined;
     this.hasResolvedToken = true;
     if (changed) {
       const subject = jwtPayload(token)?.sub;
       const sameSubject = subject === jwtPayload(prevToken)?.sub;
       const preserve = opts?.preserveCursors && prevToken && token && sameSubject;
-      const closeDocs = this.docs.size > 0 && (!sameSubject || typeof subject !== "string" || !subject);
+      const changedAccount = !sameSubject || typeof subject !== "string" || !subject;
+      if (changedAccount) this.closeStreams();
+      const closeDocs = this.docs.size > 0 && changedAccount;
       if (closeDocs) for (const doc of [...this.docs.values()]) doc.dispose();
       if (preserve && !closeDocs) return;
       this.cacheScope = ++nextCacheScope;
@@ -1191,11 +1195,13 @@ export class AndromedusClient {
     this.rejectReadyWaiters(new AndromedusError("network", "WebSocket closed while waiting for RPC response."));
     this.setStatus("idle");
     if (options?.discardSession) {
+      this.closeStreams();
       for (const doc of [...this.docs.values()]) doc.dispose();
       this.tokenEpoch++;
       this.pendingToken = undefined;
       this.getTokenFn = undefined;
       this.currentToken = this.lastRefreshedToken = null;
+      this.streamSubject = undefined;
       this.scheduledTokenExpiresAt = null;
       this.setAuthState(INITIAL_AUTH_STATE);
       this.cacheScope = ++nextCacheScope;
@@ -1258,6 +1264,7 @@ export class AndromedusClient {
   dispose(): void {
     this.disconnect();
     for (const doc of [...this.docs.values()]) doc.dispose();
+    this.closeStreams();
     this.eventListeners.clear();
     this.resyncListeners.clear();
     this.presenceListeners.clear();
@@ -1307,7 +1314,8 @@ export class AndromedusClient {
     const prevSub = jwtPayload(this.currentToken)?.sub;
     const nextSub = jwtPayload(token)?.sub;
     // An unresolved provider must not carry edits into an explicitly set session.
-    if (!this.hasResolvedToken && this.docs.size) {
+    if (!this.hasResolvedToken && (this.docs.size || this.streams.size)) {
+      this.closeStreams();
       for (const doc of [...this.docs.values()]) doc.dispose();
       this.cacheScope = ++nextCacheScope;
       for (const listener of this.scopeListeners) listener();
@@ -1388,6 +1396,85 @@ export class AndromedusClient {
   // -------------------------------------------------------------------------
   // Subscriptions & presence
   // -------------------------------------------------------------------------
+
+  private readonly streams = new Map<string, { readyOn?: WebSocketLike | null; receive: (samples: readonly StreamSample[]) => void; close(): void }>();
+
+  private closeStreams() {
+    for (const stream of this.streams.values()) stream.close();
+  }
+
+  // The selected credential can change before the server acknowledges it.
+  // Compare the intended subject with the server identity, including on a
+  // newly opened stream after failed in-band auth. Cache parsing off the hot path.
+  private streamSubject?: unknown;
+  private streamSessionReady() {
+    if (!this.authState.user || this.pendingAuthRequests.length || this.lastSocketAuthError) return false;
+    if (this.streamSubject === undefined) this.streamSubject = jwtPayload(this.currentToken)?.sub ?? null;
+    return this.streamSubject === this.authState.user.id;
+  }
+
+  /** Ephemeral authenticated room. Send absolute snapshots, never durable events.
+   * Any signed-in project user can join unless scoped topic claims restrict auth:stream:.
+   * The rate budget of 30 updates/sec is shared by all rooms on this connection. */
+  stream(room: string, options: { hz?: number; restricted?: boolean; onBatch(samples: readonly StreamSample[]): void }) {
+    if (!/^[A-Za-z0-9_-]{1,64}$/.test(room)) throw new Error("Invalid stream room.");
+    const topic = STREAM_PREFIX + (options.restricted ? "locked:" : "") + room;
+    const header = streamHeader(topic);
+    const hz = options.hz ?? 10;
+    if (!Number.isFinite(hz) || hz < 1 || hz > 30) throw new RangeError("Choose a stream rate between 1 and 30 Hz.");
+    if (this.isTopicActive(topic)) throw new Error("Already streaming this room.");
+    const unsubscribe = this.subscribe(topic, { onEvent: () => {} });
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let pending: Uint8Array | undefined;
+    let next = 0;
+    let closed = false;
+    const close = () => {
+      if (closed) return;
+      closed = true;
+      clearTimeout(timer);
+      pending = undefined;
+      this.streams.delete(topic);
+      unsubscribe();
+    };
+    this.streams.set(topic, { receive: options.onBatch, close });
+    const send = (data: Uint8Array) => {
+      const socket = this.ws;
+      if (closed || !socket || this.streams.get(topic)?.readyOn !== socket || !this.streamSessionReady() || socket.readyState !== WS_OPEN || this.awaitingHello ||
+          this.awaitingInitialMessageAuth || (socket.bufferedAmount ?? 0) > 16384) return false;
+      if (!(data instanceof Uint8Array) || !data.length || data.byteLength > STREAM_MAX) throw new RangeError("Stream updates must be 1–512 bytes.");
+      // Replace pending data in place. Never replay across a reconnect or account change.
+      if (pending?.length === data.length) pending.set(data);
+      else pending = new Uint8Array(data);
+      if (timer === undefined) {
+        const token = this.currentToken;
+        const flush = () => {
+          timer = undefined;
+          const bytes = pending;
+          pending = undefined;
+          if (closed || !bytes || this.ws !== socket || this.currentToken !== token ||
+              this.streams.get(topic)?.readyOn !== socket || !this.streamSessionReady() ||
+              socket.readyState !== WS_OPEN || (socket.bufferedAmount ?? 0) > 16384) return;
+          next = Date.now() + 1000 / hz;
+          try { socket.send(streamUpdate(header, bytes)); } catch { /* Best effort. */ }
+        };
+        const delay = next - Date.now();
+        if (delay <= 0) flush();
+        else timer = setTimeout(flush, Math.ceil(delay));
+      }
+      return true;
+    };
+    return { send, close };
+  }
+
+  private receiveStream(raw: unknown) {
+    if (!this.streams.size || !this.streamSessionReady()) return;
+    const bytes = raw instanceof ArrayBuffer ? new Uint8Array(raw) : raw instanceof Uint8Array ? raw : undefined;
+    if (!bytes) return;
+    const batch = readStreamBatch(bytes);
+    if (!batch) return;
+    const stream = this.streams.get(batch.topic);
+    if (stream?.readyOn && stream.readyOn === this.ws) stream.receive(batch.samples);
+  }
 
   subscribe<T = unknown, TPresence = Record<string, unknown>>(
     topic: string,
@@ -2951,7 +3038,9 @@ export class AndromedusClient {
         maybeCompleteSwap();
       });
 
+      if ("binaryType" in nextWs) nextWs.binaryType = "arraybuffer";
       nextWs.addEventListener("message", (event) => {
+        if (typeof event.data !== "string" && swapped && this.ws === nextWs) this.receiveStream(event.data);
         if (swapped && this.ws === nextWs) {
           this.clearPongTimer();
         }
@@ -3224,6 +3313,7 @@ export class AndromedusClient {
         return;
       }
 
+      if ("binaryType" in ws) ws.binaryType = "arraybuffer";
       this.ws = ws;
       this.lastSocketAuthError = null;
       const shouldSendMessageAuthOnOpen =
@@ -3279,6 +3369,7 @@ export class AndromedusClient {
       ws.addEventListener("message", (event) => {
         if (this.ws !== ws) return;
         this.clearPongTimer();
+        if (typeof event.data !== "string") return this.receiveStream(event.data);
         const raw = typeof event.data === "string" ? event.data : "";
         if (!raw || raw === "pong") return;
         let msg: ServerLiveMessage;
@@ -3400,6 +3491,11 @@ export class AndromedusClient {
       }
 
       case "subscribed": {
+        const stream = this.streams.get(msg.topic);
+        if (stream) {
+          stream.readyOn = msg.streamVersion === 1 ? this.ws : null;
+          if (!stream.readyOn) this.emitError(new AndromedusError("invalid", "This server does not support binary streams.", { topic: msg.topic }));
+        }
         const prior = this.topicSeq.get(msg.topic);
         const hasValidSeq = this.isValidSeq(msg.seq);
         if (!this.handshakeCompleted && this.handshakeExpectedTopics.has(msg.topic)) {
@@ -3621,6 +3717,8 @@ export class AndromedusClient {
       }
 
       case "unsubscribed": {
+        const stream = this.streams.get(msg.topic);
+        if (stream) stream.readyOn = null;
         if (this.strictFrames && (this.isTopicActive(msg.topic) || Boolean(msg.reason))) {
           const err = new AndromedusError(
             "invalid",

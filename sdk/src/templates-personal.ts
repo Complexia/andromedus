@@ -39,7 +39,7 @@ export const begin = mutation({
     const { scopeId } = requireAccess(ctx, "private");
     if (!name.trim() || name.length > 180) throw new Error("Choose a shorter file name.");
     const { uploadUrl } = await ctx.storage.generateUploadUrl({
-      access: "signed", maxBytes: 1048576, expiresInSeconds: 120,
+      access: "private", maxBytes: 1048576, expiresInSeconds: 120,
       contentType: "application/octet-stream", metadata: { scopeId, name },
     });
     return uploadUrl;
@@ -52,7 +52,7 @@ export const finish = mutation({
     const { scopeId } = requireAccess(ctx, "private");
     const file = await ctx.storage.getMetadata(storageId);
     // Ownership comes from signed upload metadata, never from the submitted ID.
-    if (!file || file.access !== "signed" || file.metadata?.scopeId !== scopeId ||
+    if (!file || file.access !== "private" || file.metadata?.scopeId !== scopeId ||
         typeof file.metadata.name !== "string") throw new Error("File unavailable.");
     const [existing] = await ctx.db.query("files").withIndex("by_file", q => q.eq("storageId", storageId)).collect();
     if (existing) return requireRow(scopeId, existing)._id;

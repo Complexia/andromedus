@@ -18,6 +18,58 @@ See [game recipes](https://andromedus.dev/games), [publishing options](https://a
 and the [checkpoint example](https://github.com/Complexia/andromedus/tree/main/sdk/examples/checkpoints).
 The client examples work without a game SDK.
 
+### Stream positions and save replays
+
+**Source preview.** Build the matching SDK and local server from this checkout.
+The 0.17.0 npm release predates streams. The client waits for the server to
+acknowledge stream support before sending binary frames.
+
+Use presence for a lobby roster and a stream for changing positions. For a
+private race, admit the player on your server before minting a short-lived
+token with the exact topic. Derive the player ID from your verified session.
+
+```ts
+// Server, after checking membership
+const { token } = await server.tokens.create({
+  user: { id: playerId }, topics: ["auth:stream:locked:race1"],
+});
+
+// Client authenticated with that token
+const race = client.stream("race1", {
+  restricted: true, hz: 10,
+  onBatch(samples) {
+    for (const { userId, data } of samples) {
+      if (userId !== playerId) drawRemotePlayer(userId, data);
+    }
+  },
+});
+race.send(Uint8Array.of(10, 42)); // absolute position in a small grid
+// Call race.close() when leaving the race.
+```
+
+By default any signed-in player allowed by project policy can join the
+unlocked room. Restricted rooms are separate. Room names accept 1–64 ASCII
+letters, digits, underscores or dashes. Each room holds up to 32 sockets in
+one hub. Use distinct rooms for separate matches. Encode 1–512 bytes per
+sample. The client defaults to 10 Hz, with a shared ceiling of 30 updates
+per second per connection. A false return means the client skipped the
+update. A true return only means it accepted a sample for best-effort delivery.
+Changing accounts closes existing streams. Rejoin after authentication.
+The relay keeps the latest pending sample per sender, batches active rooms
+after about 33 ms and stores no replay. Validate peer data. Keep physics
+local and validate important outcomes on a trusted server.
+
+[Rivals](https://github.com/Complexia/andromedus/blob/main/sdk/examples/stream-rivals.mjs)
+and [replays](https://github.com/Complexia/andromedus/blob/main/sdk/examples/stream-replays.mjs)
+show 16-byte positions, interpolation, idle throttling and a 96 KB replay.
+Save each run to IndexedDB before calling `syncReplay` with the files
+starter's workspace functions. Retry with the last checkpoint under the same
+account. Keep one uploader per run. The starter accepts private files up to
+1 MiB. If the upload succeeds but the storage ID was never saved, a retry
+can leave an unreferenced upload. Once checkpointed, a retry reuses the
+storage ID and the same mutation ID. Run `node examples/stream-verify.mjs`
+from the SDK directory for an offline test.
+
 ## Start a local app without an account
 
 With Bun and Node 22.13+ installed, run this in a trusted parent directory.

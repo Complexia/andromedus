@@ -1,3 +1,5 @@
+import { STREAM_FRAME, STREAM_PREFIX, STREAM_ROOM, streamAllowed } from "./stream.js";
+import { StreamRelay } from "./stream-relay.js";
 import { Recovery } from "./recovery";
 import { linkedCalls } from "./trace-links";
 import {
@@ -236,6 +238,7 @@ export function isInternalBookkeepingSql(query: string): boolean {
 }
 
 export type DecodedWsFrame =
+  | { ok: true; kind: "stream"; bytes: Uint8Array }
   | { ok: true; kind: "ping_text" }
   | { ok: true; kind: "json"; msg: ClientLiveMessage }
   | { ok: false; code: "payload_too_large"; byteLength: number; maxBytes: number }
@@ -260,6 +263,10 @@ export function decodeWsFrame(raw: string | ArrayBuffer | Uint8Array, maxBytes: 
     }
   }
 
+  if (typeof raw !== "string") {
+    const bytes = raw instanceof Uint8Array ? raw : new Uint8Array(raw);
+    if (bytes[0] === STREAM_FRAME) return { ok: true, kind: "stream", bytes };
+  }
   const text = typeof raw === "string" ? raw : textDecoder.decode(raw);
   if (text === "ping") {
     return { ok: true, kind: "ping_text" };
@@ -758,6 +765,7 @@ export function defaultTopicAllowed(
   if (authMode !== "open" && !allowAnonymous && !user) {
     return false;
   }
+  if (!streamAllowed(topic, user?.claims)) return false;
   if (topic.startsWith("user:")) {
     const rest = topic.slice("user:".length);
     const colon = rest.indexOf(":");
@@ -881,7 +889,7 @@ export interface StandaloneSocketAttachment {
 }
 
 export interface LiveSocketHandle {
-  send(data: string): void;
+  send(data: string | Uint8Array): void;
   close(code?: number, reason?: string): void;
   getAttachment(): StandaloneSocketAttachment | null;
   setAttachment(attachment: StandaloneSocketAttachment): void;
@@ -1548,6 +1556,24 @@ export class StandaloneLiveHubCore {
   private topicIndexesHydrated = false;
   private readonly topicSockets = new Map<string, Set<LiveSocketHandle>>();
   private readonly topicPresence = new Map<string, Set<LiveSocketHandle>>();
+  private readonly streams = new StreamRelay<LiveSocketHandle>({
+    now: () => this.now(),
+    members: (_, topic) => {
+      this.ensureTopicIndexesHydrated();
+      return this.topicSockets.get(topic);
+    },
+    identity: (socket, topic) => {
+      const att = socket.getAttachment();
+      if (!att || att.consoleObserver || !att.topics.includes(topic) ||
+          this.context.status !== "active" || this.isProjectExpired()) return;
+      const { user } = this.effectiveSocketUser(att);
+      const auth = this.context.authConfig;
+      if (user && defaultTopicAllowed(topic, user, auth.mode, auth.allowAnonymous, auth.scopedTopicPrefixes))
+        return user.id;
+    },
+    deliver: (socket, bytes) => socket.send(bytes),
+    charge: () => this.consumeMonthlyEvents(1),
+  });
   private consoleObsHydrated = false;
   private readonly consoleObsTopicCounts = new Map<string, number>();
   private unnotifiedExecLogCount = 0;
@@ -3246,6 +3272,7 @@ export class StandaloneLiveHubCore {
       return;
     }
 
+    if (decoded.kind === "stream") return;
     if (decoded.kind === "ping_text") {
       try {
         ws.send("pong");
@@ -3349,6 +3376,18 @@ export class StandaloneLiveHubCore {
     // (never raw string prefix sniffing, which lets duplicate-key frames bypass control limits).
     const maxBytes = this.context.limits.maxPayloadBytes;
     const decoded = preDecoded ?? decodeWsFrame(raw, maxBytes);
+
+    if (decoded.ok && decoded.kind === "stream") {
+      try {
+        const error = this.streams.accept(ws, decoded.bytes);
+        if (error === "close") ws.close(1008, "Stream rate exceeded");
+        else if (error) this.send(ws, { type: "error", code: error, message: "Stream update rejected: " + error });
+      } catch (error) {
+        this.send(ws, { type: "error", code: error instanceof LiveError ? error.code : "invalid",
+          message: "Stream update unavailable." });
+      }
+      return;
+    }
 
     const wsNow = this.now();
     const WS_MSG_WINDOW_MS = 10_000;
@@ -3560,6 +3599,13 @@ export class StandaloneLiveHubCore {
       const alreadySubscribed = att.topics.includes(topic);
       const maxTopics = this.context.limits.maxTopicsPerSocket;
       if (!alreadySubscribed) {
+        if (topic.startsWith(STREAM_PREFIX)) {
+          this.ensureTopicIndexesHydrated();
+          if ((this.topicSockets.get(topic)?.size ?? 0) >= STREAM_ROOM) {
+            this.send(ws, { type: "error", code: "limit_exceeded", message: "Stream room full.", topic });
+            return;
+          }
+        }
         if (att.topics.length >= maxTopics) {
           this.send(ws, {
             type: "error",
@@ -3662,7 +3708,8 @@ export class StandaloneLiveHubCore {
         }
       }
       // Acknowledging latest before replay makes clients discard every replayed event.
-      this.send(ws, { type: "subscribed", topic, seq: latest, peers: this.peersForTopic(topic) });
+      this.send(ws, { type: "subscribed", topic, seq: latest, peers: this.peersForTopic(topic),
+        ...(topic.startsWith(STREAM_PREFIX) ? { streamVersion: 1 as const } : {}) });
       return;
     }
 
@@ -3724,6 +3771,10 @@ export class StandaloneLiveHubCore {
         return;
       }
 
+      if (topic.startsWith(STREAM_PREFIX)) {
+        this.send(ws, { type: "error", code: "invalid", message: "Use binary stream updates for this topic.", topic });
+        return;
+      }
       const needsAutoSubscribe = !att.topics.includes(topic);
       if (needsAutoSubscribe) {
         const maxTopics = this.context.limits.maxTopicsPerSocket;
