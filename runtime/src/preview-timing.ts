@@ -1,5 +1,5 @@
 export type PreviewSource = "memory" | "regional" | "regional-refresh" | "control";
-export type HubTiming = { access: number; execution: number; source: "confirmed" | "lookup" | "coalesced" };
+export type HubTiming = { access: number; execution: number; source: "local" | "confirmed" | "lookup" | "coalesced" };
 
 // Only elapsed times measured on the same clock cross the RPC boundary.
 export class PreviewTiming {

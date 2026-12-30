@@ -41,6 +41,7 @@ const source = await build({
 });
 // A local operator grants exactly one handler permission on its current release.
 let previewLookups = 0;
+let controlOffline = false;
 const preview = {
   ...config, id: "project3", slug: "dev-preview", webhookUrl: null, isAnonymous: true,
   updatedAt: new Date().toISOString(), expiresAt: new Date(Date.now() + 600_000).toISOString(),
@@ -57,6 +58,7 @@ const mf = new Miniflare(
     outboundService: async request => {
       if (request.url === "https://control.example/api/live/internal/projects/dev-preview") {
         previewLookups++;
+        if (controlOffline) return new Response(null, { status: 503 });
         return Response.json(preview);
       }
       if (request.url!=="https://trial.example/queue") return new Response(null,{status:403});
@@ -446,22 +448,60 @@ try {
   assert.equal((await resumedCompute.json()).value, 9);
   assert.match(resumedCompute.headers.get("server-timing"), /config;dur=\d+;desc="memory"/);
   assert.equal(previewLookups, warm + 2);
-  // Simulate a control notification arriving at a different isolate.
-  // Without a slug the router cannot invalidate its own positive cache.
+  // Upgrade an existing preview, then lose both router memory and control.
+  const invalidate = () => mf.dispatchFetch(api + "/v1/internal/cache/invalidate", {
+    method: "POST", headers: { "x-control-plane-secret": "test-control" },
+    body: JSON.stringify({ slug: preview.slug }),
+  });
+  preview.localPreview = true;
+  preview.updatedAt = new Date().toISOString();
+  await invalidate();
+  await hints.delete("https://control.example/.well-known/preview-hub/dev-preview");
+  await request("query", identity, signed, 200, "dev-preview");
+  const beforeOutage = previewLookups;
+  await invalidate();
+  controlOffline = true;
+  const recovered = await timed("query", identity, signed);
+  assert.equal((await recovered.json()).value, "verified");
+  assert.match(recovered.headers.get("server-timing"), /access;dur=\d+;desc="local"/);
+  await request("action", { path: "other:ping" }, auth, 200, "dev-preview");
+  await request("mutation", { path: "other:insertAndCheck" }, signed, 200, "dev-preview");
+  assert.equal((await request("query", { path: "other:count" }, pub, 200, "dev-preview")).value, 1);
+  await request("compute", calculation, signed, 200, "dev-preview");
+  await request("compute", calculation, pub, 401, "dev-preview");
+  await request("query", identity, { ...pub, Authorization: "Bearer bad" }, 401, "dev-preview");
+  const connect = () => mf.dispatchFetch(api + "/v1/projects/dev-preview/ws", {
+    headers: { ...signed, Upgrade: "websocket", "x-durango-live-preview-policy": "spoof" },
+  });
+  const socket = await connect();
+  assert.equal(socket.status, 101);
+  socket.webSocket.accept();
+  socket.webSocket.close();
+  assert.equal(previewLookups, beforeOutage);
+  await request("compute", { op: "usage" }, auth, 503, "dev-preview");
+  const retire = token => mf.dispatchFetch(api + "/v1/internal/projects/retire-preview", {
+    method: "POST", headers: { "x-control-plane-secret": token },
+    body: JSON.stringify({ projectId: preview.id }),
+  });
+  assert.equal((await retire("wrong")).status, 401);
+  await request("query", identity, signed, 200, "dev-preview");
+  assert.deepEqual(await (await retire("test-control")).json(), { retired: true, projectId: preview.id });
+  assert.equal((await retire("test-control")).status, 200);
+  await request("query", identity, signed, 503, "dev-preview");
+  assert.equal((await connect()).status, 503);
+  controlOffline = false;
+  // The old record is still visible before commit. It cannot re-enrol.
+  await request("query", identity, signed, 200, "dev-preview");
   preview.status = "suspended";
+  await request("mutation", { path: "other:insertAndCheck" }, signed, 403, "dev-preview");
   const disconnect = await mf.dispatchFetch(api + "/v1/internal/projects/disconnect", {
     method: "POST", headers: { "x-control-plane-secret": "test-control" },
     body: JSON.stringify({ projectId: preview.id, maxShards: 1, suspend: true }),
   });
   assert.equal(disconnect.status, 200);
-  await request("query", identity, signed, 403, "dev-preview");
-  assert.equal(previewLookups, warm + 3);
-  // The directory still knows the id. The invalidated hub cannot supply
-  // authority and a fresh lookup must observe the suspended project.
   const revoked = await timed("query", identity, signed);
   assert.equal(revoked.status, 403);
   assert.equal(revoked.headers.get("server-timing"), null);
-  assert.equal(previewLookups, warm + 4);
   const usage = await server.fn.computeUsage();
   assert.equal(usage.reservedCpuMs, 7510);
   assert.equal(usage.attempts, 7);

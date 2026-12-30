@@ -350,3 +350,67 @@ test("new demand or revocation cancels the final speculative check", async () =>
     else expect(b.timers[3]!.at).toBe(9150);
   }
 });
+
+function durablePreview() {
+  let record: string | false | undefined;
+  let now = 0;
+  const preview = { ...project, localPreview: true, expiresAt: new Date(86_400_000).toISOString() };
+  const restart = () => new PreviewAccess(() => now, undefined, () => {
+    throw new Error("A local policy must not schedule refreshes");
+  }, {
+    read: () => record,
+    write: value => { record = value; },
+  });
+  return { preview, restart, advance: (ms: number) => { now += ms; } };
+}
+
+test("a verified policy survives hours idle and hub restart without authorizing a different snapshot", async () => {
+  const { preview, restart, advance } = durablePreview();
+  const first = restart();
+  const offline = async () => { throw new Error("offline"); };
+  await expect(first.verify(preview, offline)).rejects.toThrow("Cannot verify");
+  expect(await restart().resolveRoute(project.slug, offline)).toBeNull();
+  await first.verify(preview, async () => preview);
+  advance(12 * 3_600_000);
+  const resumed = restart();
+  expect((await resumed.resolveRoute(project.slug, offline))?.project).toEqual(preview);
+  expect(await resumed.resolveRoute("wrong", offline)).toBeNull();
+  await resumed.verify(preview, offline);
+  await expect(resumed.verify(preview, offline, true)).rejects.toThrow("Cannot verify");
+  for (const patch of [
+    { signingSecret: "rotated" }, { allowedOrigins: ["*"] }, { apiKeys: [] },
+    { configVersion: 101 }, { id: "replacement" }, { expiresAt: new Date(86_400_001).toISOString() },
+  ]) {
+    await expect(resumed.verify({ ...preview, ...patch }, offline)).rejects.toThrow("access changed");
+  }
+  advance(12 * 3_600_000);
+  await expect(resumed.verify(preview, offline)).rejects.toThrow("Inactive");
+  expect(await restart().resolveRoute(project.slug, offline)).toBeNull();
+});
+
+test("retirement wins against bootstrap, a late control response and restart", async () => {
+  const { preview, restart } = durablePreview();
+  const hub = restart();
+  let complete!: (p: LiveProjectConfig) => void;
+  const request = hub.verify(preview, () => new Promise(resolve => { complete = resolve; }));
+  hub.retire();
+  complete(preview);
+  await expect(request).rejects.toThrow("access changed");
+  // A rolled-back transition can serve fresh requests but cannot install authority.
+  const resumed = restart();
+  await resumed.verify(preview, async () => preview);
+  await expect(resumed.verify(preview, async () => null)).rejects.toThrow("access changed");
+  expect(await restart().resolveRoute(project.slug, async () => preview)).toBeNull();
+});
+
+test("disconnect, claim, suspension and rotation invalidate access across restarts", async () => {
+  for (const patch of [{ isAnonymous: false }, { status: "suspended" as const }, { signingSecret: "new" }]) {
+    const { preview, restart } = durablePreview();
+    const hub = restart();
+    const epoch = await hub.verify(preview, async () => preview);
+    hub.disconnect();
+    expect(() => hub.assertCurrent(epoch)).toThrow("access changed");
+    const resumed = restart();
+    await expect(resumed.verify(preview, async () => ({ ...preview, ...patch }))).rejects.toThrow("access changed");
+  }
+});

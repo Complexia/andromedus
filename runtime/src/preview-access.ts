@@ -1,8 +1,7 @@
 import type { HubTiming } from "./preview-timing";
 import { LiveError, type LiveProjectConfig } from "./types";
 
-// Only the preview's global Durable Object can reuse this check. It is also
-// the object that must acknowledge claim, suspension and purge. Bound reuse
+// Legacy control planes do not promise synchronous retirement. Bound reuse
 // from the start of the lookup even if a notification is delayed.
 export const PREVIEW_CHECK_MS = 3_000;
 const REFRESH_LEAD_MS = 750;
@@ -14,6 +13,20 @@ export function singleHubPreview(p: LiveProjectConfig): boolean {
     !!p.configVersion && !!p.expiresAt && !p.protectedApp && !p.account;
 }
 
+export function localPreview(p: LiveProjectConfig): boolean {
+  return p.localPreview === true && singleHubPreview(p) && !p.unmetered &&
+    !p.authConfig.jwksUrl && !p.authConfig.jwks && !p.deployKeys?.length;
+}
+
+export const PREVIEW_HEADER = "x-durango-live-preview-policy";
+
+// A retired project may never re-enrol, even if a lookup races the control
+// transaction or the hub restarts before the transaction commits.
+interface PolicyStore {
+  read(): string | false | undefined;
+  write(value: string | false): void;
+}
+
 type Load = () => Promise<LiveProjectConfig | null>;
 
 export class PreviewAccess {
@@ -21,7 +34,31 @@ export class PreviewAccess {
     private readonly now: () => number = Date.now,
     private readonly waitUntil?: (task: Promise<void>) => void,
     private readonly schedule?: (run: () => void, ms: number) => () => void,
+    private readonly store?: PolicyStore,
   ) {}
+
+  private policy?: string | false;
+  private loaded = false;
+
+  private stored() {
+    if (!this.loaded) {
+      this.policy = this.store?.read();
+      this.loaded = true;
+    }
+    return this.policy;
+  }
+
+  retire() {
+    this.invalidate();
+    this.store?.write(false);
+    this.loaded = true;
+    this.policy = false;
+  }
+
+  disconnect() {
+    if (this.stored()) this.retire();
+    else this.invalidate();
+  }
 
   private generation = 0;
   private lastRead?: number;
@@ -50,6 +87,27 @@ export class PreviewAccess {
       throw new LiveError("forbidden", "Inactive preview.");
     const snapshot = JSON.stringify(project);
     const generation = this.generation;
+    const policy = this.stored();
+    if (this.store && (policy !== undefined || localPreview(project))) {
+      if (!fresh && policy) {
+        if (policy !== snapshot) throw new LiveError("forbidden", "Preview access changed.");
+        if (trace) trace.source = "local";
+        return generation;
+      }
+      // Only a hub-originated, uncached control response can install authority.
+      // An administrative read or a retired policy always checks independently.
+      const direct = fresh || policy === false;
+      if (trace) trace.source = !direct && this.pending && start < this.pending.until ? "coalesced" : "lookup";
+      await this.refresh(load, snapshot, start, generation, direct);
+      this.assertCurrent(generation);
+      if (!direct && this.policy === undefined) {
+        this.store.write(snapshot);
+        this.policy = snapshot;
+        this.checked = undefined;
+        this.cancelTimer();
+      }
+      return generation;
+    }
     const checked = this.checked;
     const hit = !fresh && checked && start < checked.until && snapshot === checked.snapshot;
     if (!hit) {
@@ -95,6 +153,13 @@ export class PreviewAccess {
   // lapsed, do the required control lookup here so the next call can reuse
   // it. A routing request alone never counts as activity or arms timers.
   async resolveRoute(slug: string, load: Load) {
+    const policy = this.stored();
+    if (policy) {
+      const project = JSON.parse(policy) as LiveProjectConfig;
+      return localPreview(project) && project.slug === slug && Date.parse(project.expiresAt!) > this.now()
+        ? { project, refreshed: false } : null;
+    }
+    if (policy === false) return null;
     const checked = this.checked;
     if (!checked) return null;
     const project = JSON.parse(checked.snapshot) as LiveProjectConfig;
@@ -163,7 +228,7 @@ export class PreviewAccess {
     this.assertCurrent(generation);
     if (!current || !singleHubPreview(current) || JSON.stringify(current) !== snapshot ||
         !(Date.parse(current.expiresAt!) > this.now())) {
-      this.invalidate();
+      this.disconnect();
       throw new LiveError("forbidden", "Preview access changed.");
     }
     if (this.now() >= lookup.until)

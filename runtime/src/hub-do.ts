@@ -7,7 +7,7 @@ import { ReadCheckpoint } from "./read-checkpoint";
 import { UsageBatch } from "./usage-batch";
 import { meter, type Counters, type MeterRequest, type Operation, type UsageAccount } from "./account-usage";
 import { DurableObject, env as currentEnv, withEnv } from "cloudflare:workers";
-import { PreviewAccess } from "./preview-access";
+import { PREVIEW_HEADER, PreviewAccess } from "./preview-access";
 import { buildRuntimeContext, getProjectConfig } from "./config-store";
 import {
   decodeWsFrame,
@@ -387,7 +387,16 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
   private readonly previewAccess = new PreviewAccess(Date.now, task => this.ctx.waitUntil(task), (run, ms) => {
     const timer = setTimeout(run, ms);
     return () => clearTimeout(timer);
+  }, {
+    read: () => this.ctx.storage.kv.get<string | false>("previewPolicyV1"),
+    write: value => this.ctx.storage.kv.put("previewPolicyV1", value),
   });
+
+  async retirePreviewRpc() {
+    this.previewAccess.retire();
+    await this.ctx.storage.sync();
+    return true;
+  }
 
   async previewConfigRpc(slug: string, withSource = false) {
     const route = await this.previewAccess.resolveRoute(slug,
@@ -408,6 +417,19 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
     inlineJson = false,
     trace = false,
   ): Promise<Response | { status: number; json: string; timing?: HubTiming }> {
+    return this.previewInvokeRpc(project, kind, call, user, server, baseUrl, inlineJson, trace);
+  }
+
+  async previewInvokeRpc(
+    project: LiveProjectConfig,
+    kind: "query" | "compute" | "mutation" | "action",
+    call: Record<string, unknown>,
+    user: LiveUser | null,
+    server: boolean,
+    baseUrl: string,
+    inlineJson = false,
+    trace = false,
+  ): Promise<Response | { status: number; json: string; timing?: HubTiming }> {
     const timing: HubTiming | undefined = trace ? { source: "lookup", access: 0, execution: 0 } : undefined;
     const start = timing ? Date.now() : 0;
     try {
@@ -420,12 +442,11 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
       const verified = timing ? Date.now() : 0;
       this.previewAccess.assertCurrent(epoch);
       const context = buildRuntimeContext(project, "global");
-      // Neither path enters the edge result cache. Skip socket metadata
-      // collection and the internal HTTP conversion for Compute.
+      // The router skips result caching for these calls.
       try {
         const result = await this.measured(
           context, { requests: 1, hubRequests: 1 }, kind === "query" ? 0 : 1,
-          () => kind === "query"
+          () => kind !== "compute"
             ? this.core.invokeHostedFunctionDirect(context, kind, call, user, server, baseUrl)
             : this.core.invokeComputeDirect(context, call, user, server),
         );
@@ -554,7 +575,7 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
   override async fetch(request: Request): Promise<Response> {
     const path = new URL(request.url).pathname;
     if (path === "/__live/disconnect" || path === "/__live/purge") {
-      this.previewAccess.invalidate();
+      this.previewAccess.disconnect();
     }
     if (isBackendRelease(request, path)) {
       // Scope the entire operation, including storage inventory at settlement.
@@ -676,7 +697,15 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
   private async execute(request: Request): Promise<Response> {
     const url = new URL(request.url);
     if (url.pathname === "/__live/ws") {
+      let epoch: number | undefined;
       try {
+        const raw = request.headers.get(PREVIEW_HEADER);
+        if (raw) {
+          const project = JSON.parse(raw) as LiveProjectConfig;
+          epoch = await this.previewAccess.verify(project,
+            () => getProjectConfig(project.slug, this.env, { bypassCache: true }));
+          this.previewAccess.assertCurrent(epoch);
+        }
         this.core.applyContextFromRequest(request);
         const access = this.core.getRuntimeContext();
         await this.core.ensureAnonymousExpiryAlarm();
@@ -725,6 +754,7 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
       }
       try {
         this.core.assertSameAccess(context);
+        if (epoch !== undefined) this.previewAccess.assertCurrent(epoch);
         this.authorizeSocket?.(server, attachment);
         this.ctx.acceptWebSocket(server);
       } catch (err) {

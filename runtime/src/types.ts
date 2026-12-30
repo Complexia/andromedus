@@ -68,6 +68,8 @@ export interface LiveProjectConfig {
   apiKeys: LiveProjectApiKey[];
   deployKeys?: (LiveProjectApiKey & { role: "deploy"; expiresAt: string })[];
   webhookUrl?: string | null;
+  /** Control must retire hub authority before changing this preview. */
+  localPreview?: boolean;
   configVersion?: number;
   protectedApp?: boolean;
   isAnonymous?: boolean;

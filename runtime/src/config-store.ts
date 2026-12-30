@@ -29,8 +29,9 @@ interface NegativeCacheEntry {
 }
 
 const positiveConfigCache = new Map<string, PositiveCacheEntry>();
-// Supplied by the hub for credential verification only. Never feed this
-// back into the general project cache, deployments or public reads.
+// For calls gated by the hub only. Never feed a route into the general
+// project cache. Keep the router TTL short so a new owner's credentials
+// can replace those of a claimed project even on an otherwise idle isolate.
 const previewRouting = new Map<string, PositiveCacheEntry>();
 const negativeConfigCache = new Map<string, NegativeCacheEntry>();
 
@@ -288,6 +289,7 @@ function normalizeProjectConfig(
     webhookUrl: typeof raw.webhookUrl === "string" && raw.webhookUrl.trim() ? raw.webhookUrl.trim() : null,
     hostedLabel: typeof raw.hostedLabel === "string" && /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(raw.hostedLabel)
       ? raw.hostedLabel : null,
+    ...(isAnonymous && !opts?.allowUnmetered && raw.localPreview === true && { localPreview: true }),
     configVersion: typeof raw.updatedAt === "string" ? Date.parse(raw.updatedAt) || undefined : undefined,
     isAnonymous: typeof raw.isAnonymous === "boolean" ? raw.isAnonymous : false,
     expiresAt: typeof raw.expiresAt === "string" && raw.expiresAt.trim() ? raw.expiresAt.trim() : null,

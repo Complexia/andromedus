@@ -17,7 +17,7 @@ export function advertisePreview(env: LiveEnv, project: LiveProjectConfig, ctx?:
   ctx.waitUntil((async () => {
     const directory = await caches.open(DIRECTORY);
     await directory.put(key(env, project.slug), new Response(project.id, {
-      headers: { "cache-control": "max-age=60" },
+      headers: { "cache-control": project.localPreview ? "max-age=259200" : "max-age=60" },
     }));
   })().catch(() => {}));
 }

@@ -114,44 +114,45 @@ resuming access. A retry must be restricted to the same authenticated owner.
 Send a monotonically increasing ISO `updatedAt` on access changes. Hubs reject
 requests authorized against an older configuration.
 
-Signed queries and Compute calls on versioned, single-hub anonymous previews
-can reuse the global hub's project check for up to three seconds from the
-start of the lookup. The router verifies each credential and skips its query
-result cache for those calls. A repeat read can schedule an advance check
-after 2.25 seconds. If reads span at least three seconds, one final check
-can cover a change in traffic cadence around 4.5 seconds after the last
-read. New demand replaces that final check. After repeated gaps of 5–8
-seconds the hub can instead schedule a single check closer to the next
-expected burst. An idle gap over eight seconds resets the prediction.
+### Local authorization for anonymous previews
 
-A request in the last 750 ms of a valid check can start a refresh
-immediately. The hub can stay awake longer and make up to two unused
-scheduled lookups after activity stops. There is no recurring poll. Each
-check has its own fixed three-second deadline. A timer, a prediction or a
-pending lookup never extends it.
+The control service can set `localPreview: true` for active, versioned,
+fixed-lifetime anonymous projects with a single global hub and local signing
+keys. The router still verifies credentials, origin and expiry on each call.
+For queries, mutations, actions, Compute runs and ordinary WebSocket opens,
+the hub independently fetches and compares the complete normalized project
+configuration on first use. It persists the matching policy in private hub
+storage. Later calls compare against that policy, including after hibernation.
+There is no refresh timer, cached user or shared query result on this path.
+Deployment, Compute budget administration and document sockets retain their
+own checks. Registered, protected, multi-shard and static projects do not opt in.
 
-For `dev-` previews, the regional Cache API stores only the project ID for
-60 seconds. On a local config miss a bearer-authenticated request can use
-the ID to ask the global hub for a current snapshot. If the hub's matching
-check has expired, the hub can perform or join a fresh control-plane lookup
-and share that check with subsequent reads. This still costs a round trip
-on the first request. A routing lookup alone never schedules a refresh.
+The router can keep a route for 30 seconds. For `dev-` previews, the regional
+Cache API stores only the project ID for up to three days. A router memory
+miss can cost an extra hub round trip. If the hint or the hub policy is also
+missing, the router needs the control service. An ID alone grants no access.
 
-The router keeps this routing information separate from the general project
-cache. Each request still passes credential checks and the hub compares the
-entire snapshot. If the directory or snapshot is unavailable the router
-uses the control plane.
+Deploy the runtime before enabling the flag. **Before committing** a claim,
+deletion, suspension, key change or other access change, send an authenticated
+`POST /v1/internal/projects/retire-preview` with `{ "projectId": "..." }`.
+Require HTTP success, `retired: true` and the matching ID. On failure abort
+the change and retry. The hub durably records retirement and fences pending
+checks. A retired preview requires fresh lookups, even if the transaction
+rolls back. Complete socket disconnect and storage cleanup as usual.
+Expiry is enforced locally. Keep retirement support when rolling back control
+until every opted-in preview has expired or been retired.
 
-Disconnect and purge invalidate the check and fence in-flight responses
-immediately at the hub. A delayed notification can leave old authority
-valid within the three-second window. Keep the strict acknowledgements
-above. Deploys, mutations, actions, budget administration and new socket
-handshakes still check independently.
+Without this contract, signed queries and Compute calls on single-hub
+anonymous previews can reuse a matching check for at most three seconds
+from the start of the lookup. Repeated reads can schedule up to two advance
+checks after activity stops. Regional hints last 60 seconds. Disconnect and
+purge invalidate pending checks. A delayed notification can leave old
+authority valid within that three-second window.
 
 ### Trace a preview request
 
-Append `?timing=1` to an authenticated preview POST to `/fn/query` or
-`/fn/compute`. Read the `Server-Timing` response header on success. Use
+Append `?timing=1` to an authenticated preview POST to `/fn/query`,
+`/fn/mutation`, `/fn/action` or `/fn/compute`. Read the `Server-Timing` response header on success. Use
 the same request credentials as usual. Never put tokens in the URL.
 
 | Metric | Elapsed milliseconds |
@@ -161,7 +162,7 @@ the same request credentials as usual. Never put tokens in the URL.
 | `route` | Read the body and select the hub |
 | `rpc` | Wait for the hub and prepare the reply |
 | `edge` | Total of the four phases above |
-| `access` | Hub check within `rpc`, marked `confirmed`, `coalesced` or `lookup` |
+| `access` | Hub check within `rpc`, marked `local`, `confirmed`, `coalesced` or `lookup` |
 | `exec` | Work within `rpc` after the check, including admission and execution |
 
 A direct control lookup or an older hub can omit the nested metrics.
