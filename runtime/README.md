@@ -117,18 +117,49 @@ requests authorized against an older configuration.
 Signed queries and Compute calls on versioned, single-hub anonymous previews
 can reuse the global hub's project check for up to three seconds from the
 start of the lookup. The router verifies each credential and skips its query
-result cache for those calls. A repeat read can schedule one check 2.25
-seconds later to cover a short pause. This can cost one additional lookup
-after a burst. The timer never re-arms itself. A request in the last 750 ms
-can start that check immediately. Neither a pending timer nor a slow or
-failed lookup extends the deadline. After expiry callers wait for a valid
-check. A first request or a longer pause can still incur the full control
-plane round trip. Disconnect
-and purge invalidate the check and fence in-flight responses immediately
-at the hub. If notification is delayed, the old configuration can still
-authorize calls within that three-second window. Keep the strict disconnect
-and purge acknowledgements above. Deploys, mutations, actions, budget
-administration and new socket handshakes still check independently.
+result cache for those calls. A repeat read can schedule one advance check,
+normally 2.25 seconds later. After a gap of 5–8 seconds the hub can move
+that check closer to the next expected burst, up to 6.5 seconds after the
+read. This can keep a hub awake longer and cost one unused lookup per
+burst. Only requests schedule checks. A request in the last 750 ms can
+start a check immediately. A timer, a prediction or a pending lookup never
+extends the three-second deadline.
+
+For `dev-` previews, the regional Cache API stores only the project ID for
+60 seconds. On a local config miss a bearer-authenticated request can use
+the ID to ask the global hub for a current snapshot. The router keeps this
+routing information separate from the general project cache. Each request
+still passes credential checks and the hub compares the entire snapshot.
+If the directory or snapshot is unavailable the router uses the control
+plane. A first request or an unexpected pause can incur the full lookup.
+
+Disconnect and purge invalidate the check and fence in-flight responses
+immediately at the hub. A delayed notification can leave old authority
+valid within the three-second window. Keep the strict acknowledgements
+above. Deploys, mutations, actions, budget administration and new socket
+handshakes still check independently.
+
+### Trace a preview request
+
+Append `?timing=1` to an authenticated preview POST to `/fn/query` or
+`/fn/compute`. Read the `Server-Timing` response header on success. Use
+the same request credentials as usual. Never put tokens in the URL.
+
+| Metric | Elapsed milliseconds |
+| --- | --- |
+| `config` | Resolve the project via router memory, the regional directory or the control plane |
+| `auth` | Check origin, credentials and rate limit |
+| `route` | Read the body and select the hub |
+| `rpc` | Wait for the hub and prepare the reply |
+| `edge` | Total of the four phases above |
+| `access` | Hub check within `rpc`, marked `confirmed`, `coalesced` or `lookup` |
+| `exec` | Work within `rpc` after the check, including admission and execution |
+
+A direct control lookup or an older hub can omit the nested metrics.
+Subtract `edge` from client elapsed time to estimate transport and client
+overhead. The difference includes response transfer. Worker clocks can
+report zero between I/O events. These values are elapsed times and cannot
+measure billable CPU.
 
 ## Development & Verification
 

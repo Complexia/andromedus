@@ -1,3 +1,5 @@
+import { advertisePreview, regionalPreview } from "./regional-preview";
+import { PreviewTiming, type HubTiming, type PreviewSource } from "./preview-timing";
 import { singleHubPreview } from "./preview-access";
 import { applyGrant, closeScopedHubs, rememberRing, scopedHub, scopedTopics, socketHub } from "./managed-scopes";
 import { closeDocHubs, documentRequest, openDocument, refuseSocket } from "./docs-routes";
@@ -17,6 +19,9 @@ import {
 import {
   buildRuntimeContext,
   getCachedProjectConfig,
+  cachedPreviewRoute,
+  rememberPreviewRoute,
+  mayRestorePreview,
   getProjectConfig,
   invalidateProjectConfig,
   probeControlPlane,
@@ -206,7 +211,8 @@ type HubRpcStub = DurableObjectStub & {
     server: boolean,
     baseUrl: string,
     inlineJson: boolean,
-  ) => Promise<Response | { status: number; json: string }>;
+    trace: boolean,
+  ) => Promise<Response | { status: number; json: string; timing?: HubTiming }>;
   fnInvokeRpc?: (
     context: ReturnType<typeof buildRuntimeContext>,
     kind: "query" | "mutation" | "action",
@@ -2110,7 +2116,16 @@ export async function handleWorkerFetch(
   const nowMs = now();
   // Check positive config cache BEFORE unknown-slug rate limit so shared-NAT/IPv6-subnet scans never block known cached projects
   let project: LiveProjectConfig | null = getCachedProjectConfig(route.slug, nowMs);
-  const cachedSandbox = project?.isAnonymous === true;
+  const previewRead = request.method === "POST" && (route.subpath === "/fn/query" || route.subpath === "/fn/compute") &&
+    !request.headers.has("x-andromedus-preview");
+  const timing = previewRead && url.searchParams.get("timing") === "1" ? new PreviewTiming(nowMs, now) : undefined;
+  let source: PreviewSource = "memory";
+  let cachedSandbox = project?.isAnonymous === true;
+  const canRestore = !project && previewRead && route.slug.startsWith("dev-") && !!extractBearerToken(request);
+  if (canRestore) {
+    project = cachedPreviewRoute(route.slug, nowMs);
+    cachedSandbox = !!project;
+  }
   if (!project) {
     const unknownCheck = checkUnknownSlugRateLimit(getClientIp(), nowMs);
     if (!unknownCheck.allowed) {
@@ -2126,7 +2141,18 @@ export async function handleWorkerFetch(
     }
 
     try {
-      project = await getProjectConfig(route.slug, env, { fetchImpl, now });
+      if (canRestore && mayRestorePreview(route.slug, env, nowMs)) {
+        project = await regionalPreview(env, route.slug, now);
+        if (project) {
+          source = "regional";
+          cachedSandbox = true;
+          rememberPreviewRoute(project, nowMs);
+        }
+      }
+      if (!project) {
+        source = "control";
+        project = await getProjectConfig(route.slug, env, { fetchImpl, now });
+      }
     } catch (err) {
       if (err instanceof LiveError) {
         return jsonWithCors({ error: err.code, message: err.message }, err.status);
@@ -2135,6 +2161,7 @@ export async function handleWorkerFetch(
     }
   }
 
+  timing?.configDone();
   if (!project) {
     recordUnknownSlugMiss(getClientIp(), now());
     return jsonWithCors({ error: "not_found", message: `Project ${JSON.stringify(route.slug)} not found.` }, 404);
@@ -2359,8 +2386,7 @@ export async function handleWorkerFetch(
   }
   // Never serve these requests from the edge query cache. The one hub
   // that accepts them is also the revocation point for the preview.
-  const previewHub = cachedSandbox && previewId === null && singleHubPreview(project) &&
-    request.method === "POST" && (route.subpath === "/fn/query" || route.subpath === "/fn/compute") &&
+  const previewHub = cachedSandbox && previewRead && singleHubPreview(project) &&
     (matchedServerKey || bearerLooksLikeJwt)
     ? getHubStub(env, project, "global") as HubRpcStub : undefined;
   const hubChecksAccess = typeof previewHub?.previewReadRpc === "function";
@@ -2450,6 +2476,8 @@ export async function handleWorkerFetch(
       }
       const limited = !verifyTarget && enforceProjectRateLimit(project, now(), corsHeaders);
       if (limited) return limited;
+      const trace = timing && (matchedServerKey || user) && singleHubPreview(project) ? timing : undefined;
+      trace?.authDone();
       const body = await readOptionalJsonObject(request, maxJsonBytesForProject(project));
       const targetHub = resolveHubName({
         hub: typeof body.hub === "string" ? body.hub : url.searchParams.get("hub"),
@@ -2457,25 +2485,30 @@ export async function handleWorkerFetch(
         shardConfig: project.shardConfig,
         maxShards: project.limits.maxShards,
       });
+      trace?.dispatch();
       if (hubChecksAccess && (user || matchedServerKey)) {
         if (targetHub !== "global") throw new LiveError("invalid", "Preview requires the global hub.");
         const response = await previewHub.previewReadRpc!(
           project, route.subpath === "/fn/query" ? "query" : "compute",
-          body, user, Boolean(matchedServerKey), projectBaseUrl(url, route, project), true,
+          body, user, Boolean(matchedServerKey), projectBaseUrl(url, route, project), true, !!trace,
         );
         if (response.status === 403) invalidateProjectConfig(route.slug);
+        if (response.status === 200) advertisePreview(env, project, ctx);
         // Older hubs and large replies still use a streaming Response.
-        if (!(response instanceof Response)) {
-          return buildFnJsonResponse(response.json, response.status, origin, allowedOrigins, corsHeaders);
+        if (response instanceof Response) {
+          const out = attachCorsToResponse(response, corsHeaders);
+          return trace ? trace.finish(out, source) : out;
         }
-        return attachCorsToResponse(response, corsHeaders);
+        const out = buildFnJsonResponse(response.json, response.status, origin, allowedOrigins, corsHeaders);
+        return trace ? trace.finish(out, source, response.timing) : out;
       }
       if (route.subpath === "/fn/compute") {
         if (targetHub !== "global") throw new LiveError("invalid", "Compute requires the global hub.");
         if (!user && !matchedServerKey) throw new LiveError("unauthorized", "Sign in to use compute.");
-        return attachCorsToResponse(await forwardRpc(env, project, targetHub, "POST", "/__live/fn/compute", {
+        const out = attachCorsToResponse(await forwardRpc(env, project, targetHub, "POST", "/__live/fn/compute", {
           call: body, user, server: Boolean(matchedServerKey),
         }), corsHeaders);
+        return trace ? trace.finish(out, source) : out;
       }
       if (targetHub !== "global") {
         await ensureShardSynced(env, project, targetHub, now());
@@ -2602,7 +2635,8 @@ export async function handleWorkerFetch(
           }
         }
 
-        return buildFnJsonResponse(rpc.json, rpc.status, origin, allowedOrigins, corsHeaders);
+        const out = buildFnJsonResponse(rpc.json, rpc.status, origin, allowedOrigins, corsHeaders);
+        return trace ? trace.finish(out, source) : out;
       }
 
       let res = await forwardRpc(env, project, targetHub, "POST", "/__live" + route.subpath, {

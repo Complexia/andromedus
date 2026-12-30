@@ -1,3 +1,4 @@
+import { hubMetrics, type HubTiming } from "./preview-timing";
 import { payerName, updateBudget, type Reservation } from "./payer-budget";
 import { enqueueShard } from "./workflow-shard";
 import { provider } from "./capabilities";
@@ -388,6 +389,10 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
     return () => clearTimeout(timer);
   });
 
+  previewConfigRpc(slug: string) {
+    return this.previewAccess.confirmed(slug);
+  }
+
   // A separate method prevents an older hub from silently ignoring an
   // authorization argument while rolling out a new router.
   async previewReadRpc(
@@ -398,13 +403,18 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
     server: boolean,
     baseUrl: string,
     inlineJson = false,
-  ): Promise<Response | { status: number; json: string }> {
+    trace = false,
+  ): Promise<Response | { status: number; json: string; timing?: HubTiming }> {
+    const timing: HubTiming | undefined = trace ? { source: "lookup", access: 0, execution: 0 } : undefined;
+    const start = timing ? Date.now() : 0;
     try {
       const epoch = await this.previewAccess.verify(
         project,
         () => getProjectConfig(project.slug, this.env, { bypassCache: true }),
         kind === "compute" && (call.op === "configure" || call.op === "usage"),
+        timing,
       );
+      const verified = timing ? Date.now() : 0;
       this.previewAccess.assertCurrent(epoch);
       const context = buildRuntimeContext(project, "global");
       // Neither path enters the edge result cache. Skip socket metadata
@@ -416,8 +426,14 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
             ? this.core.invokeHostedFunctionDirect(context, kind, call, user, server, baseUrl)
             : this.core.invokeComputeDirect(context, call, user, server),
         );
-        if (inlineJson && result.json.length <= 32 * 1024) return { status: result.status, json: result.json };
-        return new Response(result.json, { status: result.status, headers: { "content-type": "application/json" } });
+        if (timing) {
+          timing.access = verified - start;
+          timing.execution = Date.now() - verified;
+        }
+        if (inlineJson && result.json.length <= 32 * 1024) return { status: result.status, json: result.json, timing };
+        const response = new Response(result.json, { status: result.status, headers: { "content-type": "application/json" } });
+        if (timing && response.ok) response.headers.set("server-timing", hubMetrics(timing));
+        return response;
       } finally {
         this.previewAccess.assertCurrent(epoch);
       }

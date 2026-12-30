@@ -205,3 +205,54 @@ test("foreground recheck supersedes a delayed timer and fences an in-flight revo
   expect(() => b.gate.assertCurrent(epoch)).toThrow("access changed");
   await expect(b.gate.verify(project, async () => null)).rejects.toMatchObject({ status: 403 });
 });
+
+test("the hub only shares current, matching snapshots and never extends their deadline", async () => {
+  const b = burst();
+  expect(b.gate.confirmed(project.slug)).toBeNull();
+  await b.read();
+  b.at(2999);
+  expect(b.gate.confirmed("another")).toBeNull();
+  expect(b.gate.confirmed(project.slug)).toEqual(project);
+  expect(b.timers).toHaveLength(0);
+  b.at(3000);
+  expect(b.gate.confirmed(project.slug)).toBeNull();
+  await b.read();
+  b.gate.invalidate();
+  expect(b.gate.confirmed(project.slug)).toBeNull();
+});
+
+test("a repeated gap moves one timer without granting access through the gap", async () => {
+  const b = burst();
+  await b.read();
+  b.at(6100);
+  await b.read();
+  b.at(6400);
+  await b.read();
+  expect(b.timers).toHaveLength(1);
+  const timer = b.timers[0]!;
+  expect(timer.at).toBe(10700);
+  b.at(10000);
+  expect(b.gate.confirmed(project.slug)).toBeNull();
+  b.at(timer.at);
+  timer.run();
+  await Promise.all(b.tasks);
+  b.at(12200);
+  expect(b.gate.confirmed(project.slug)).toEqual(project);
+  expect(b.timers).toHaveLength(1);
+  b.at(timer.at + PREVIEW_CHECK_MS);
+  expect(b.gate.confirmed(project.slug)).toBeNull();
+});
+
+test("an unexpected early return during a predicted pause must recheck access", async () => {
+  const b = burst();
+  await b.read();
+  b.at(6500);
+  await b.read();
+  await b.read();
+  b.at(9800);
+  await expect(b.gate.verify(project, async () => null)).rejects.toMatchObject({ status: 403 });
+  b.at(11500);
+  b.timers[0]!.run();
+  expect(b.tasks).toHaveLength(0);
+  expect(b.gate.confirmed(project.slug)).toBeNull();
+});

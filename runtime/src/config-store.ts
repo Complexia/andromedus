@@ -29,6 +29,9 @@ interface NegativeCacheEntry {
 }
 
 const positiveConfigCache = new Map<string, PositiveCacheEntry>();
+// Supplied by the hub for credential verification only. Never feed this
+// back into the general project cache, deployments or public reads.
+const previewRouting = new Map<string, PositiveCacheEntry>();
 const negativeConfigCache = new Map<string, NegativeCacheEntry>();
 
 function setBoundedCacheEntry<T extends { fetchedAt: number; ttlMs: number }>(
@@ -60,6 +63,7 @@ function setPositiveConfigCacheEntry(
   fetchedAt: number,
   ttlMs: number,
 ): void {
+  previewRouting.delete(slug);
   negativeConfigCache.delete(slug);
   setBoundedCacheEntry(
     positiveConfigCache,
@@ -71,6 +75,7 @@ function setPositiveConfigCacheEntry(
 }
 
 function setNegativeConfigCacheEntry(slug: string, fetchedAt: number, ttlMs: number): void {
+  previewRouting.delete(slug);
   positiveConfigCache.delete(slug);
   setBoundedCacheEntry(
     negativeConfigCache,
@@ -91,12 +96,31 @@ export function getCachedProjectConfig(slug: string, nowMs = Date.now()): LivePr
   return null;
 }
 
+// Never let a regional hint shadow static configuration or a known deletion.
+export function mayRestorePreview(slug: string, env: LiveEnv, now: number) {
+  const missing = negativeConfigCache.get(slug);
+  return !!env.DURANGO_CONTROL_PLANE_URL && !(missing && now - missing.fetchedAt < missing.ttlMs) &&
+    !lookupStaticProject(slug, env.DURANGO_LIVE_STATIC_PROJECTS_JSON);
+}
+
+export function rememberPreviewRoute(project: LiveProjectConfig, now: number) {
+  setBoundedCacheEntry(previewRouting, MAX_POSITIVE_CONFIG_CACHE_ENTRIES, project.slug,
+    { config: project, fetchedAt: now, ttlMs: DEFAULT_CONFIG_CACHE_TTL_MS }, now);
+}
+
+export function cachedPreviewRoute(slug: string, now: number) {
+  const entry = previewRouting.get(slug);
+  return entry && now - entry.fetchedAt < entry.ttlMs ? entry.config : null;
+}
+
 export function invalidateProjectConfig(slug?: string): void {
   if (slug && slug.trim().length > 0) {
     const key = slug.trim().toLowerCase();
+    previewRouting.delete(key);
     positiveConfigCache.delete(key);
     negativeConfigCache.delete(key);
   } else {
+    previewRouting.clear();
     positiveConfigCache.clear();
     negativeConfigCache.clear();
     probe = undefined;

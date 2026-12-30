@@ -42,7 +42,7 @@ const source = await build({
 // A local operator grants exactly one handler permission on its current release.
 let previewLookups = 0;
 const preview = {
-  ...config, id: "project3", slug: "preview", webhookUrl: null, isAnonymous: true,
+  ...config, id: "project3", slug: "dev-preview", webhookUrl: null, isAnonymous: true,
   updatedAt: new Date().toISOString(), expiresAt: new Date(Date.now() + 600_000).toISOString(),
 };
 const effects = [];
@@ -55,7 +55,7 @@ const mf = new Miniflare(
       dailyCents:2,subjectCents:2,maxCents:1,release:req.release
     }])})(sql,req,now,report)`),
     outboundService: async request => {
-      if (request.url === "https://control.example/api/live/internal/projects/preview") {
+      if (request.url === "https://control.example/api/live/internal/projects/dev-preview") {
         previewLookups++;
         return Response.json(preview);
       }
@@ -359,15 +359,16 @@ try {
     }),
   }), 0);
   const identity = { path: "other:identity" };
-  assert.equal((await request("query", identity, signed, 200, "preview")).value, "verified");
+  assert.equal((await request("query", identity, signed, 200, "dev-preview")).value, "verified");
   // Check both inline and streamed replies on the authenticated path.
   for (const [path, repeats] of [["other:identity", 1], ["other:large", 5000]]) {
-    const response = await mf.dispatchFetch(api + "/v1/projects/preview/fn/query", {
+    const response = await mf.dispatchFetch(api + "/v1/projects/dev-preview/fn/query", {
       method: "POST", headers: { ...signed, origin: "https://frontend.example", "content-type": "application/json" },
       body: JSON.stringify({ path }),
     });
     assert.equal(response.headers.get("access-control-allow-origin"), "https://frontend.example");
     assert.equal(response.headers.get("cache-control"), "no-store");
+    assert.equal(response.headers.get("server-timing"), null);
     const data = await response.json();
     assert.equal(response.status, 200, data.message);
     assert.equal(data.value, "verified".repeat(repeats));
@@ -376,20 +377,51 @@ try {
   // authenticated caller metadata still has to fit the same byte budget.
   const padded = { ...calculation, padding: "" };
   padded.padding = "é".repeat(Math.floor((256 * 1024 - JSON.stringify(padded).length) / 2));
-  await request("compute", padded, signed, 413, "preview");
+  await request("compute", padded, signed, 413, "dev-preview");
   const warm = previewLookups;
   assert(warm > 0);
-  assert.equal((await request("query", { path: "other:count" }, auth, 200, "preview")).value, 0);
-  assert.deepEqual((await request("compute", calculation, signed, 200, "preview")).value, { user: "verified", total: 42 });
-  assert.equal((await request("compute", privateCall, auth, 200, "preview")).value, 9);
-  await request("compute", privateCall, signed, 404, "preview");
-  await request("query", identity, { ...pub, Authorization: "Bearer bad" }, 401, "preview");
+  assert.equal((await request("query", { path: "other:count" }, auth, 200, "dev-preview")).value, 0);
+  assert.deepEqual((await request("compute", calculation, signed, 200, "dev-preview")).value, { user: "verified", total: 42 });
+  assert.equal((await request("compute", privateCall, auth, 200, "dev-preview")).value, 9);
+  await request("compute", privateCall, signed, 404, "dev-preview");
+  await request("query", identity, { ...pub, Authorization: "Bearer bad" }, 401, "dev-preview");
   assert.equal(previewLookups, warm);
-  const previewUsage = await request("compute", { op: "usage" }, auth, 200, "preview");
+  const previewUsage = await request("compute", { op: "usage" }, auth, 200, "dev-preview");
   assert.equal(previewUsage.value.reservedCpuMs, 2010);
   assert.equal(previewUsage.value.attempts, 2);
   assert.equal(previewLookups, warm + 1);
-  await request("action", { path: "other:ping" }, auth, 200, "preview");
+  await request("action", { path: "other:ping" }, auth, 200, "dev-preview");
+  assert.equal(previewLookups, warm + 2);
+  const hints = await (await mf.getCaches()).open("preview-hubs-v1");
+  const hint = await hints.match("https://control.example/.well-known/preview-hub/dev-preview");
+  assert.equal(await hint?.text(), preview.id);
+  // Clear the router's memory without touching the verified global hub.
+  const invalidated = await mf.dispatchFetch(api + "/v1/internal/cache/invalidate", {
+    method: "POST", headers: { "x-control-plane-secret": "test-control" },
+    body: JSON.stringify({ slug: preview.slug }),
+  });
+  assert.equal(invalidated.status, 200);
+  const timed = async (kind, body, credentials) => mf.dispatchFetch(
+    api + "/v1/projects/dev-preview/fn/" + kind + "?timing=1", {
+      method: "POST", headers: { ...credentials, "content-type": "application/json" },
+      body: JSON.stringify(body),
+    });
+  const resumed = await timed("query", identity, signed);
+  assert.equal((await resumed.json()).value, "verified");
+  const previewTiming = resumed.headers.get("server-timing");
+  assert.match(previewTiming, /config;dur=\d+;desc="regional"/);
+  assert.match(previewTiming, /access;dur=\d+;desc="confirmed"/);
+  assert.match(previewTiming, /exec;dur=\d+/);
+  assert.equal(previewLookups, warm + 2);
+  const streamed = await timed("query", { path: "other:large" }, signed);
+  assert.equal((await streamed.json()).value.length, 40000);
+  assert.match(streamed.headers.get("server-timing"), /exec;dur=\d+/);
+  const denied = await timed("query", identity, { ...pub, Authorization: "Bearer bad" });
+  assert.equal(denied.status, 401);
+  assert.equal(denied.headers.get("server-timing"), null);
+  const resumedCompute = await timed("compute", privateCall, auth);
+  assert.equal((await resumedCompute.json()).value, 9);
+  assert.match(resumedCompute.headers.get("server-timing"), /config;dur=\d+;desc="memory"/);
   assert.equal(previewLookups, warm + 2);
   // Simulate a control notification arriving at a different isolate.
   // Without a slug the router cannot invalidate its own positive cache.
@@ -399,8 +431,14 @@ try {
     body: JSON.stringify({ projectId: preview.id, maxShards: 1, suspend: true }),
   });
   assert.equal(disconnect.status, 200);
-  await request("query", identity, signed, 403, "preview");
+  await request("query", identity, signed, 403, "dev-preview");
   assert.equal(previewLookups, warm + 3);
+  // The directory still knows the id. The invalidated hub cannot supply
+  // authority and a fresh lookup must observe the suspended project.
+  const revoked = await timed("query", identity, signed);
+  assert.equal(revoked.status, 403);
+  assert.equal(revoked.headers.get("server-timing"), null);
+  assert.equal(previewLookups, warm + 4);
   const usage = await server.fn.computeUsage();
   assert.equal(usage.reservedCpuMs, 6010);
   assert.equal(usage.attempts, 4);
