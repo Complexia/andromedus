@@ -60,8 +60,12 @@ For a separate managed test deployment of a private starter use
 `andromedus preview --private --ttl-hours 24`. The lifetime is 1–168 hours.
 Use `verify --private` to check it, `deploy --private` to update it and
 `logout --private` to forget the grant. Logging out leaves the preview in
-place until expiry. `preview --branch demo` instead creates a public guest
-preview. Only use synthetic data there.
+place until expiry. The owner approves access to the private backend.
+Anyone with the URL can download the static files. Keep secrets out of the build.
+
+For a [public guest preview](../sdk/README.md#manage-a-preview-link), run
+`andromedus preview --branch demo` with synthetic data. A saved login provides
+an account allowance. Guest access and the 72-hour expiry still apply.
 
 ## Verify and update
 

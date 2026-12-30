@@ -110,12 +110,14 @@ sessions before launch. Include the frontend URL, restart command, tests,
 skips and outstanding owner steps in the handoff. Never include claim links,
 raw errors, credentials or customer records.
 
-Publishing requires a separate decision. In a trusted 0.13+ private app, run
-`bunx andromedus launch --plan`. Once the owner requests hosting, follow
+When the owner asks for a public preview of a guest demo, run
+`bunx andromedus preview --branch demo` without asking again. The CLI can use an
+existing Andromedus or Durango Code CLI login. Return the verified URL and expiry.
+Repeat the command in the original checkout to update the link. Public previews
+expire after 72 hours unless claimed. See [preview limits and management](../sdk/README.md#manage-a-preview-link).
+
+For a private app, run `bunx andromedus launch --plan`. Follow
 [the launch guide](launch.md) for browser approval and production verification.
-Guest previews are public and
-expire after 72 hours if unclaimed. The owner uses the private claim flow and
-a new server key. See [deployment and recovery](../sdk/README.md#share-a-working-app).
 On a configured target, `logs --follow` and `trace --last-failure` help diagnose
 errors. Treat their output as sensitive.
 

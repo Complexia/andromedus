@@ -87,30 +87,42 @@ bunx andromedus preview --branch demo
 The demo is a shared, editable board. [Guest sessions](#andromedus-auth) start automatically. In an existing Vite, Next.js static export or prerendered
 TanStack Start project, run just the last command. The CLI reserves a URL before building,
 stages changed assets, deploys the schema and hosted functions, publishes the static release
-and checks the public release ID. Anonymous apps expire after 72 hours. Keep the private
+and checks the public release ID. Public previews expire after 72 hours unless claimed. Keep the private
 `.andromedus/` directory out of source control and backups shared with other users.
 
 ### Manage a preview link
 
 For a game export, run `andromedus preview --out dist --branch playtest`.
-A request for a public playtest needs no separate login or approval. Run the
-same command in the same directory to update it. A confirmed dashboard kill
-starts a fresh link on the next publish.
+A requested public playtest needs no further approval or login. Repeat the
+same command in the original checkout and branch to update the link without
+extending its expiry.
 
-The CLI uses your existing Andromedus login or the signed-in Durango Code CLI
-for a separate account allowance (12 new links per hour, 36 per day, 12 active).
-Set `ANDROMEDUS_NO_DURANGO=1` to disable Code detection. Signed-in previews appear in
-[Console → Previews](https://andromedus.dev/console/previews). Private previews already
-belong to the approving account. Check live status and expiry, open or copy a working
-link, or choose **Kill preview** to permanently remove the preview and its data.
-`--private` protects backend access. Anyone with the URL can still download the
-static frontend. Never put confidential data in a browser export.
+| Public preview allowance | New links per hour | New links per day | Active links |
+| --- | ---: | ---: | ---: |
+| Signed in, per account | 12 | 36 | 12 |
+| Signed out, per network | 3 | 6 | 3 |
 
-Account-free creation still works. Use `--no-dashboard` to skip automatic attachment. To add an existing anonymous preview, run
-`andromedus preview attach demo` in the original checkout,
-replacing `demo` with the branch name. Attachment keeps the same URL, sandbox
-restrictions and expiry. It does not claim the app. Never share the claim link.
-For a Metaloot CLI preview, use the Metaloot creator dashboard instead.
+The CLI uses a saved Andromedus login first, then checks for a signed-in Durango
+Code CLI. Set `ANDROMEDUS_NO_DURANGO=1` to disable Code detection or pass
+`--no-dashboard` when publishing to skip both. If your network reaches its
+limit, run `andromedus login` once and retry. At the account limit, update an
+existing link. Stopping a preview frees an active slot. It still counts toward
+the hourly and daily creation limits.
+
+Open [Console → Previews](https://andromedus.dev/console/previews) to see signed-in
+previews, check status and expiry or copy a live link. To add an existing public
+link after signing in, run `andromedus preview attach playtest` from the original
+checkout. Substitute your branch name for `playtest`. Attachment preserves guest
+access and expiry and leaves the app unclaimed. Manage Metaloot CLI previews in
+the [Metaloot creator dashboard](https://metaloot.app/create?tab=previews).
+
+**Kill preview** permanently removes the preview and its data. After the service
+confirms a public preview was killed or expired, running the same preview command
+creates a fresh link. Share the new URL.
+
+Use `--private` for a test with a protected backend. It requires a separate
+owner grant. Anyone with the URL can still download the static frontend.
+Never put confidential data in a browser export.
 
 Unclaimed releases run inside a warning page. Use synthetic data and avoid collecting
 sensitive information. The preview permits local scripts and connections to its own
@@ -659,6 +671,10 @@ bunx andromedus env get <KEY> [--preview <branch>] [--json]
 bunx andromedus env set <KEY> <VALUE> | <KEY=VALUE> [--preview <branch>] [--json]
 bunx andromedus env unset <KEY> [--preview <branch>] [--json]
 bunx andromedus export [--out snapshot.json] [--preview <branch>] [--json]
+bunx andromedus login [--device]
+bunx andromedus preview [--public] [--branch <branch>] [--out <dir>] [--no-dashboard] [--json]
+bunx andromedus preview status|attach|rollback [branch] [--json]
+bunx andromedus preview --private [--ttl-hours 1..168] [--device] [--json]
 bunx andromedus preview create [branch] [--cloud] [--json]
 bunx andromedus preview list [--json]
 bunx andromedus preview delete <branch> [--json]
@@ -786,7 +802,7 @@ The --auth flag requires CLI 0.7+. Before 0.12, managed sign-in alone generates 
 The CLI applies it when provisioning a new project. Configure existing projects in **Authentication**.
 Changing the local file does not update a deployed app or its project settings.
 
-A preview runs in an isolated frame with guest access only. Claiming rotates the project credentials.
+An unclaimed public preview runs in an isolated frame with guest access only. Claiming rotates the project credentials.
 Publish a fresh owner build with `andromedus deploy --app --claimed demo` to enable registered sign-in
 on a hosted app. The local SQLite emulator runs the starter offline without managed auth.
 Use `andromedus dev --cloud` with the Vite frontend at `http://localhost:5173` for a cloud guest sandbox.

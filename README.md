@@ -110,8 +110,13 @@ bun run preview
 ```
 
 Open the returned public link in two tabs and add a task. Both tabs update. The frontend,
-hosted functions and data survive closing your laptop. Anonymous previews last 72 hours.
-Anyone with the link can edit this demo. Keep credentials and claim URLs private.
+hosted functions and data survive closing your laptop. Anyone with the link can edit this
+demo. Use sample data and keep credentials and claim URLs private.
+
+Public previews work without an account. The CLI uses an existing Andromedus or
+Durango Code CLI login when available. Run the same command in the same checkout
+and branch to update the link. It expires 72 hours after creation unless claimed.
+Manage signed-in links in [Console → Previews](https://andromedus.dev/console/previews).
 
 This public starter gives each browser a guest identity. Run `bunx andromedus create taskboard --auth managed`
 to offer email codes after claiming and publishing, or `--auth none` for a public board without
@@ -239,6 +244,10 @@ bunx andromedus schema diff | check | push | status | history
 bunx andromedus logs [--errors] [--limit 50]    # View function execution logs
 bunx andromedus env set|get|list|unset          # Manage .andromedus/env.json & preview env
 bunx andromedus export [--out backup.json]      # Export tables, schema & KV snapshot
+bunx andromedus preview --branch demo          # Publish or update a public link
+bunx andromedus preview status demo            # Inspect a release
+bunx andromedus preview attach demo            # Add the link to the dashboard
+bunx andromedus preview --private              # Private backend, public static files
 bunx andromedus preview create|list|delete      # Isolated local or --cloud preview branches
 bunx andromedus deploy [--dry-run] [--preview <branch>] [--expected-version <n>] [--allow-breaking]
 bunx andromedus cdc sql [--outbox|--wal|--full] # Generate Postgres outbox triggers or WAL publication SQL
