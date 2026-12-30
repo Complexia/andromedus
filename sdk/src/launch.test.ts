@@ -256,6 +256,9 @@ test("managed preview validates TTL, remains isolated, and rejects alternate tar
     mode: "preview",
   });
   expect(f.request).toMatchObject({ intent: "preview", ttlHours: 8, access: "private" });
+  const first = f.request;
+  expect(await f.command("preview", { private: true })).toMatchObject({ ok: true, publicFrontend: true });
+  expect(f.request).toBe(first);
   expect((await f.command("deploy", { production: true })).code).toBe("UNLINKED");
   expect((await f.command("verify", { private: true })).ok).toBe(true);
 });

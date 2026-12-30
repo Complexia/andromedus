@@ -48,6 +48,8 @@ export async function provisionCloudSandbox(
   fetchFn: FetchLike,
   auth?: StarterAuth | "durango",
   origin?: string,
+  previewToken?: string,
+  fallbackPass?: () => string | undefined,
 ): Promise<CloudSandboxRecord> {
   type SandboxProvisionResponse = {
     project?: CloudSandboxProject;
@@ -60,6 +62,8 @@ export async function provisionCloudSandbox(
     message?: string;
   };
 
+  if (previewToken && controlUrl !== "https://andromedus.dev")
+    throw new Error("Preview credentials require the official Andromedus origin.");
   let powProof: { token: string; nonce: string } | undefined;
 
   for (let attempt = 0; attempt < 3; attempt += 1) {
@@ -70,6 +74,7 @@ export async function provisionCloudSandbox(
       headers: {
         "Content-Type": "application/json",
         Accept: "application/json",
+        ...(previewToken && { Authorization: "Bearer " + previewToken }),
       },
       body: JSON.stringify({
         name: sandboxName, pow: powProof, origin,
@@ -94,6 +99,12 @@ export async function provisionCloudSandbox(
       continue;
     }
 
+    // Expired developer sign-ins must not break the account-free flow.
+    // Never fall back on quota, network, policy or upload failures.
+    if (res.status === 401 && previewToken && attempt === 0) {
+      previewToken = fallbackPass?.();
+      continue;
+    }
     if (!res.ok || !parsed?.project || !parsed?.credentials || !parsed?.claim) {
       const detail = parsed?.message ?? parsed?.error ?? `HTTP ${res.status}`;
       throw new Error(`Failed to provision cloud sandbox at ${controlUrl}/api/live/sandbox: ${detail}`);

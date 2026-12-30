@@ -92,14 +92,22 @@ and checks the public release ID. Anonymous apps expire after 72 hours. Keep the
 
 ### Manage a preview link
 
-With an active `andromedus login`, the CLI adds new public previews to
+For a game export, run `andromedus preview --out dist --branch playtest`.
+A request for a public playtest needs no separate login or approval. Run the
+same command in the same directory to update it. A confirmed dashboard kill
+starts a fresh link on the next publish.
+
+The CLI uses your existing Andromedus login or the signed-in Durango Code CLI
+for a separate account allowance (12 new links per hour, 36 per day, 12 active).
+Set `ANDROMEDUS_NO_DURANGO=1` to disable Code detection. Signed-in previews appear in
 [Console → Previews](https://andromedus.dev/console/previews). Private previews already
 belong to the approving account. Check live status and expiry, open or copy a working
 link, or choose **Kill preview** to permanently remove the preview and its data.
-Sharing a private link still requires the recipient to sign in.
+`--private` protects backend access. Anyone with the URL can still download the
+static frontend. Never put confidential data in a browser export.
 
 Account-free creation still works. Use `--no-dashboard` to skip automatic attachment. To add an existing anonymous preview, run
-`andromedus login` and then `andromedus preview attach demo` in the original checkout,
+`andromedus preview attach demo` in the original checkout,
 replacing `demo` with the branch name. Attachment keeps the same URL, sandbox
 restrictions and expiry. It does not claim the app. Never share the claim link.
 For a Metaloot CLI preview, use the Metaloot creator dashboard instead.

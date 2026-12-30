@@ -124,6 +124,7 @@ const BOOLEAN_FLAGS = new Set([
   "deep",
   "production",
   "private",
+  "public",
   "plan",
   "status",
   "approval-only",
@@ -1131,7 +1132,7 @@ function printHelp(stdout: (line: string) => void): void {
       "  launch --approval-only | launch --status               Request or resume approval without publishing",
       "  login [--device] | whoami | logout [--private|--production]   Manage OS credentials",
       "  link <project-slug> [--device]                         Authorize an existing production project",
-      "  preview --private [--ttl-hours 1..168] [--device]      Publish an isolated private preview",
+      "  preview --private [--ttl-hours 1..168] [--device]      Protect backend access. Static files are public.",
       "  deploy [--production|--private]                        Deploy with a linked grant or ANDROMEDUS_DEPLOY_TOKEN",
       "  inspect | verify | doctor --production|--private        Inspect or verify a hosted application",
       "  diagnostics --production|--private                     Recent execution summaries, forecast and budget warnings",
@@ -1148,7 +1149,7 @@ function printHelp(stdout: (line: string) => void): void {
       "    [--auth guest|managed|none]                         Explicit guest/none selects public access by default.",
       "  templates                                             List local examples and access defaults",
       "  start [--port <backend>] [--frontend-port <n>] [--json]  Run the installed starter locally without an account",
-      "  preview [--branch <name>] [--no-dashboard] [--name <app>] [--out <dir>] [--seed <mutation>] [--from <branch>] Publish an isolated app",
+      "  preview [--public] [--branch <name>] [--no-dashboard] [--name <app>] [--out <dir>] [--seed <mutation>] [--from <branch>] Publish a public link for 72 hours",
       "  dev --share [--branch <name>]                         Rebuild and refresh a hosted preview on file changes",
       "  preview attach [branch]                               Add an existing link to the signed-in dashboard",
       "  preview status|rollback [branch]                      Inspect or roll back the frontend release",
@@ -2483,17 +2484,38 @@ async function forkData(source: AppTarget, fetchFn: FetchLike, destination: Andr
   if (statements.length) await destination.db.mutate(statements);
 }
 
-async function provisionPreview(branch: string, name: string, flags: Flags, io: CliIo) {
+// Only replace a saved project after the control plane confirms that it
+// ended. A bad key, a claimed app or an outage must never create a new site.
+async function endedPreview(record: CloudSandboxRecord, io: CliIo) {
+  if (record.controlUrl !== DEFAULT_CONTROL_URL) return false;
+  try {
+    const response = await (io.fetch ?? fetch)(DEFAULT_CONTROL_URL + "/api/live/sandbox/receipt", {
+      method: "POST", redirect: "error", signal: AbortSignal.timeout(5000),
+      headers: { Authorization: "Bearer " + record.claim.token, "Content-Type": "application/json" },
+      body: JSON.stringify({ projectId: record.project.id }),
+    });
+    if (!response.ok) return false;
+    const { status } = await response.json() as { status?: string };
+    return status === "killed" || status === "expired";
+  } catch { return false; }
+}
+
+async function provisionPreview(branch: string, name: string, flags: Flags, io: CliIo, replace?: CloudSandboxRecord) {
   const { dir } = previewDirPath(io.cwd, branch);
   const control = resolveControlUrl(flags, io);
   ensurePreviewMetadata(io.cwd, branch);
   const lock = join(dir, "provisioning.lock");
   writeFileSync(lock, String(process.pid), { flag: "wx" });
   try {
-    if (existsSync(join(dir, "cloud.json"))) throw new Error("Preview was just created. Retry.");
+    if (replace ? loadPreviewCloudSandbox(io.cwd, branch)?.project.id !== replace.project.id
+                : existsSync(join(dir, "cloud.json"))) throw new Error("Preview changed. Retry.");
     // Projects created before the auth option retain their hosted login.
     const auth = configuredAuth(io.cwd) ?? "durango";
-    const record = await provisionCloudSandbox(control, name.slice(0, 60), io.fetch ?? fetch, auth);
+    const login = control === DEFAULT_CONTROL_URL && !io.fetch && !flags["no-dashboard"]
+      ? await import("./launch-auth.js") : undefined;
+    const token = login?.previewCredential(io);
+    const record = await provisionCloudSandbox(control, name.slice(0, 60), io.fetch ?? fetch, auth, undefined,
+      token, token?.startsWith("and_cli_") ? () => login?.codePass(io) : undefined);
     ensurePreviewMetadata(io.cwd, branch, record);
     return record;
   } finally {
@@ -2523,7 +2545,8 @@ export function previewFingerprint(cwd: string, dir: string, env: string, inputs
   return hash.digest("hex");
 }
 
-async function deployApp(flags: Flags, io: CliIo, asJson: boolean, anonymous: boolean, cache?: PreviewBuild) {
+async function deployApp(flags: Flags, io: CliIo, asJson: boolean, anonymous: boolean, cache?: PreviewBuild,
+  replace?: CloudSandboxRecord): Promise<number> {
   const cfg = resolveRuntimeConfig(flags, io);
   const branch = anonymous ? flagString(flags, "branch") ?? defaultBranch(io) : flagString(flags, "preview");
   const input = flagString(flags, "out");
@@ -2537,11 +2560,15 @@ async function deployApp(flags: Flags, io: CliIo, asJson: boolean, anonymous: bo
   if (branch) {
     if (["project", "secret-key", "publishable-key", "secret", "url"].some(k => flags[k] !== undefined)) throw new Error("Preview targets cannot be overridden.");
     const {dir} = previewDirPath(io.cwd, branch);
-    if (existsSync(join(dir, "cloud.json")) || !anonymous) {
-      record = requirePreview(io.cwd, branch, flags);
+    if (!replace && (existsSync(join(dir, "cloud.json")) || !anonymous)) {
+      record = requirePreview(io.cwd, branch, flags, anonymous);
+      if (isTimestampExpired(record.project.expiresAt)) {
+        if (cache || !await endedPreview(record, io)) throw Error("Preview expired. Check claim status or choose a new branch.");
+        return deployApp(flags, io, asJson, anonymous, undefined, record);
+      }
     } else {
       const name = flagString(flags, "name") ?? basename(resolve(io.cwd));
-      record = await provisionPreview(branch, name, flags, io);
+      record = await provisionPreview(branch, name, flags, io, replace);
       fresh = true;
     }
   }
@@ -2552,7 +2579,14 @@ async function deployApp(flags: Flags, io: CliIo, asJson: boolean, anonymous: bo
   if (!target.project || !target.secretKey || !target.publishableKey) throw new Error("App deployment requires a project, secret key and publishable key.");
   const fetchFn = projectFetch(io.fetch ?? fetch, target.previewId);
   const server = createLiveServer({...target, fetch:fetchFn});
-  const initial = await callEdge<Release>(fetchFn, server.baseUrl, target.secretKey, "/hosting/reserve", {});
+  let initial: Release;
+  try {
+    initial = await callEdge<Release>(fetchFn, server.baseUrl, target.secretKey, "/hosting/reserve", {});
+  } catch (error) {
+    if (anonymous && !cache && record && !fresh && await endedPreview(record, io))
+      return deployApp(flags, io, asJson, anonymous, undefined, record);
+    throw error;
+  }
   if (!asJson) io.stderr("Preparing " + initial.url);
   const fnDir = resolveFunctionsDir(io.cwd, cfg.functionsDir);
   const paired = !record && fnDir && initial.pairedReleases === true;
@@ -2631,7 +2665,7 @@ async function deployApp(flags: Flags, io: CliIo, asJson: boolean, anonymous: bo
     const { attachPreview } = await import("./launch-auth.js");
     dashboard = await attachPreview(io, record, branch).catch(() => undefined);
   }
-  const output = {ok:true, ...result, branch, project:target.project, files:assets.files.length, fresh, dashboard};
+  const output = {ok:true, ...result, ...(record && { public: true }), branch, project:target.project, files:assets.files.length, fresh, dashboard};
   io.stdout(asJson ? JSON.stringify(output) : [
     "Published " + result.url, "  Project: " + target.project,
     ...(result.expiresAt ? ["  Expires: " + result.expiresAt] : []),
@@ -2716,6 +2750,7 @@ async function runPreviewCommand(
   io: CliIo,
   asJson: boolean,
 ): Promise<number> {
+  if (flags.public && sub) throw Error("Use --public with preview, without a subcommand.");
   if (!sub) return deployApp(flags, io, asJson, true);
   if (sub === "attach") {
     const branch = arg1 ?? defaultBranch(io);
@@ -3608,6 +3643,8 @@ export async function runCli(argv: readonly string[], customIo?: Partial<CliIo>)
         if (key !== "json" && !keys.includes(key)) throw new Error("Unexpected option --" + key);
       }
     };
+    if (cmd === "preview" && flags.public !== undefined && (flags.public !== true || flags.private))
+      throw Error("Use preview --public for a shareable link or preview --private for a restricted backend.");
     if (flags.deep && (cmd !== "verify" || !(flags.production || flags.private)))
       throw Error("Use verify --production or --private with --deep.");
     if (flags["allow-diagnostics"] && cmd !== "mcp") throw Error("Use mcp --allow-diagnostics.");

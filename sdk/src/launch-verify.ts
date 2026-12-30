@@ -35,6 +35,7 @@ export function safeSession(data: Session) {
     providers: data.providers,
     grantExpiresAt: data.expiresAt,
     previewExpiresAt: data.previewExpiresAt,
+    ...(data.mode === "preview" && { publicFrontend: true }),
     costs: costs && { plan: costs.plan, monthlyCents: costs.monthlyCents, monthlyEvents: costs.monthlyEvents },
   };
 }

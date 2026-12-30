@@ -245,7 +245,7 @@ export async function runLaunch(
       check(
         !flags["ttl-hours"] && !named && !flags.auth,
         "ALREADY_LINKED",
-        "This preview already exists. Log out of it before requesting a new lifetime.",
+        "Update the existing link with andromedus preview --private without creation options. Its expiry stays the same.",
       );
     if (cmd === "launch" && flags.status) only("status");
     if (cmd === "launch" && !flags.status)

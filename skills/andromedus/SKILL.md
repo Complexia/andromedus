@@ -74,6 +74,17 @@ Run `bunx andromedus codegen --check` and `bun run build` in the starter.
 Add a task in one tab, check it off in another and reload to verify persistence.
 Report the working URL, checks and restart command. Ctrl+C stops both servers.
 
+## Sharing a playtest
+
+When asked for a preview link, use `andromedus preview --branch playtest --out dist --json`
+for a standalone public game export with synthetic data. Use the same checkout
+and branch for updates. Return the verified URL and expiry. Durango Code or a
+saved Andromedus login can provide the account allowance automatically.
+No prior login, private project or production grant is required. If the network
+limit is reached without a session, sign in once and retry the same command.
+Never switch to `--private` to resolve a quota error. It protects backend data
+and requires a project grant. The frontend is still publicly downloadable.
+
 ## Publishing is separate
 
 Only publish on explicit request. Use `andromedus production-check` (0.12+)
@@ -81,7 +92,7 @@ and review actual sign-in, permissions and recovery before launch.
 
 For managed hosting with 0.13+, run `andromedus launch --plan --json` inside
 the installed app. Review access, providers and intended audience. For a
-temporary private deployment use `andromedus preview --private`. For a new
+temporary deployment with a private backend use `andromedus preview --private`. For a new
 production project use `andromedus launch`. Ask the owner to review the page
 on andromedus.dev and enter the CLI code personally. With --device the browser
 stays closed. The URL and code appear on stderr even with --json. Use

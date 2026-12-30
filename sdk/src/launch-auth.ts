@@ -5,6 +5,7 @@ import { dirname } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import type { CliIo } from "./cli.js";
 import { projectPath } from "./project.js";
+import { durangoPreviewPass } from "./preview-pass.js";
 import { systemVault, type Vault } from "./launch-vault.js";
 
 export type Mode = "production" | "preview";
@@ -22,6 +23,7 @@ export class LaunchError extends Error {
   constructor(
     readonly code: string,
     message: string,
+    readonly status?: number,
   ) {
     super(message);
   }
@@ -50,7 +52,7 @@ export interface Session {
 
 export async function control(
   io: CliIo,
-  action: "attach-preview" | "verification" | "diagnostics" | "start" | "poll" | "logout" | "session" | "complete",
+  action: "preview-identity" | "attach-preview" | "verification" | "diagnostics" | "start" | "poll" | "logout" | "session" | "complete",
   body: object,
   token?: string,
 ) {
@@ -64,10 +66,10 @@ export async function control(
       headers: { "content-type": "application/json", ...(token ? { authorization: "Bearer " + token } : {}) },
     });
     if (action === "logout" && (response.ok || response.status === 401)) return {};
-    check(
-      ![401, 403, 410].includes(response.status),
+    if ([401, 403, 410].includes(response.status)) throw new LaunchError(
       "AUTH_REQUIRED",
       "Authorization expired or denied. Run andromedus logout and sign in or link again.",
+      response.status,
     );
     check(
       response.ok,
@@ -160,11 +162,46 @@ export async function scopedSession(io: CliIo, mode: Mode, vault: Vault = system
   return { token, session: data };
 }
 
+// Scope the pass to this invocation. A new link and its subsequent
+// dashboard registration should use the same identity.
+const passes = new WeakMap<CliIo, { token?: string; until: number }>();
+export function codePass(io: CliIo) {
+  if (io.fetch) return;
+  const cached = passes.get(io);
+  if (cached && cached.until > Date.now()) return cached.token;
+  const token = durangoPreviewPass();
+  passes.set(io, { token, until: Date.now() + 90000 });
+  return token;
+}
+
+export function previewCredential(io: CliIo, vault: Vault = systemVault()) {
+  try {
+    const token = vault.get(account);
+    if (token && TOKEN.test(token)) return token;
+  } catch { /* No accessible keyring. */ }
+  return codePass(io);
+}
+
+// Only a rejected developer login can fall through to Code. Never retry
+// project authorization failures, registration conflicts or network errors.
+async function previewControl(io: CliIo, vault: Vault, action: "session" | "attach-preview", body: object) {
+  const token = previewCredential(io, vault);
+  check(token, "AUTH_REQUIRED", "Sign in to Durango Code or run andromedus login first.");
+  if (TOKEN.test(token)) {
+    try {
+      return await control(io, action, body, token);
+    } catch (error) {
+      if (!(error instanceof LaunchError && error.status === 401 && codePass(io))) throw error;
+    }
+  }
+  return control(io, action === "session" ? "preview-identity" : action, body, codePass(io));
+}
+
 export async function identity(io: CliIo, vault: Vault) {
-  const token = credential(vault, account);
-  check(token && TOKEN.test(token), "AUTH_REQUIRED", "Run andromedus login first.");
-  const user = await control(io, "session", {}, token);
+  const user = await previewControl(io, vault, "session", {});
   check(!user.project && typeof user.ownerId === "string", "AUTH_REQUIRED", "Sign in again.");
+  if (user.scope === "public-previews")
+    return { ownerId: user.ownerId, scope: user.scope, source: "durango-code" };
   return { ownerId: user.ownerId, expiresAt: user.expiresAt };
 }
 
@@ -359,11 +396,9 @@ export async function attachPreview(io: CliIo, record: import("./cli.js").CloudS
   check(record.controlUrl === CONTROL && ID.test(record.project.id) &&
     /^(?:and|dl)_claim_[a-f0-9]{48}$/.test(record.claim.token),
     "INVALID_PREVIEW", "Only an Andromedus cloud preview can be attached.");
-  const token = credential(vault, account);
-  check(token && TOKEN.test(token), "AUTH_REQUIRED", "Run andromedus login first.");
-  const response = await control(io, "attach-preview", {
+  const response = await previewControl(io, vault, "attach-preview", {
     projectId: record.project.id, claim: record.claim.token, branch,
-  }, token);
+  });
   check(response.attached === true, "CONTROL_ERROR", "Unable to attach this preview.");
   return CONTROL + "/console/previews";
 }

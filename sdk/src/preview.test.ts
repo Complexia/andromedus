@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { previewFingerprint, previewTreeChanged, runCli } from "./cli";
@@ -20,7 +20,7 @@ function fixture(mode?: "managed" | "guest" | "none") {
   const output: string[] = [];
   const calls: string[] = [];
   const env: Record<string, string> = { ANDROMEDUS_SECRET_KEY: "production-credential", ANDROMEDUS_PROJECT: "production" };
-  const state = { name: "", live: "first", deleted: false, claimed: false, pending: false };
+  const state = { ended: "", name: "", live: "first", deleted: false, claimed: false, pending: false };
   const app = "https://amd-example.durango.run";
   const projectId = "preview-project";
   const run = (...args: string[]) =>
@@ -34,7 +34,12 @@ function fixture(mode?: "managed" | "guest" | "none") {
         const headers = new Headers(init?.headers);
         const auth = headers.get("authorization");
         calls.push(url + "|" + auth);
+        if (url.endsWith("/api/live/sandbox/receipt")) {
+          expect(auth).toBe("Bearer claim-private");
+          return Response.json({ status: state.ended });
+        }
         if (url.endsWith("/api/live/sandbox")) {
+          state.ended = "";
           if (init?.method === "DELETE") {
             expect(auth).toBe("Bearer claim-private");
             return Response.json({}, { status: state.deleted ? 200 : 503 });
@@ -75,6 +80,8 @@ function fixture(mode?: "managed" | "guest" | "none") {
         }
         expect(auth).toBe(state.claimed ? "Bearer " + env.ANDROMEDUS_CLAIMED_KEY : "Bearer dl_sec_private");
         expect(headers.get("x-andromedus-preview")).toBe(state.claimed ? null : projectId);
+        if (url.endsWith("/hosting/reserve") && state.ended)
+          return Response.json({ error: "Not available" }, {status: 404});
         if (url.endsWith("/hosting/reserve")) return Response.json({ url: app, release: null });
         if (url.endsWith("/hosting/prepare")) return Response.json({ uploadId: "up", missing: [] });
         if (url.endsWith("/hosting/publish")) return Response.json({ url: app, release: "first" });
@@ -456,4 +463,106 @@ test("dashboard attachment uses a login only at the official origin and keeps th
   expect(calls).toBe(0);
   expect(await attachPreview(io, record, "feat/x", vault)).toBe("https://andromedus.dev/console/previews");
   expect(calls).toBe(1);
+});
+
+test("public links reuse the branch, replace confirmed kills and never replace an uncertain or claimed site", async () => {
+  const { run, state, calls, output } = fixture();
+  const publish = () => run("preview", "--public", "--branch", "feat/x", "--out", "dist");
+  expect(await publish()).toBe(0);
+  expect(JSON.parse(output.at(-1)!)).toMatchObject({ public: true, fresh: true });
+  expect(await publish()).toBe(0);
+  expect(JSON.parse(output.at(-1)!).fresh).toBe(false);
+  for (const status of ["unknown", "claimed", "suspended"]) {
+    state.ended = status;
+    expect(await publish()).toBe(1);
+  }
+  expect(calls.filter(c => c.includes("/sandbox|"))).toHaveLength(1);
+  state.ended = "killed";
+  expect(await publish()).toBe(0);
+  expect(JSON.parse(output.at(-1)!).fresh).toBe(true);
+  expect(calls.filter(c => c.includes("/sandbox|"))).toHaveLength(2);
+  expect(await run("preview", "--public", "--private")).toBe(1);
+  expect(calls.some(c => c.includes("/api/live/cli/start"))).toBe(false);
+});
+
+test("account proofs stay at the official sandbox endpoint and quotas never trigger anonymous retries", async () => {
+  const { provisionCloudSandbox } = await import("./sandbox");
+  const pass = "ap1:preview:pass:test";
+  let calls = 0;
+  const fake = async (_: unknown, init?: RequestInit) => {
+    calls++;
+    expect(new Headers(init?.headers).get("authorization")).toBe("Bearer " + pass);
+    expect(init?.redirect).toBe("error");
+    return Response.json({ error: "limit" }, { status: 429 });
+  };
+  const request = (site: string) => provisionCloudSandbox(site, "test", fake, "guest", undefined, pass);
+  await expect(request("https://example.org")).rejects.toThrow("official");
+  expect(calls).toBe(0);
+  await expect(request("https://andromedus.dev")).rejects.toThrow("limit");
+  expect(calls).toBe(1);
+});
+
+test.skipIf(process.platform === "win32")("Code preview detection skips package shims, honors opt-out and accepts a global install", async () => {
+  const { durangoPreviewPass } = await import("./preview-pass");
+  const { cwd } = fixture();
+  const shim = join(cwd, "node_modules/.bin");
+  const bin = join(cwd, "bin");
+  mkdirSync(shim, { recursive: true });
+  mkdirSync(bin);
+  const real = join(cwd, "node_modules/durango-code");
+  writeFileSync(real, '#!/bin/sh\n[ "$1" = whoami ] && [ "$2" = --andromedus-preview-pass ] && echo ap1:test:only:proof\n');
+  chmodSync(real, 0o755);
+  symlinkSync(real, join(bin, "durango-code"));
+  writeFileSync(join(shim, "durango-code"), "#!/bin/sh\necho ap1:local:package:shim\n", { mode: 0o755 });
+  const old = process.env.PATH;
+  const optOut = process.env.ANDROMEDUS_NO_DURANGO;
+  const tokens = [process.env.DURANGO_CODE_TOKEN, process.env.ORION_TOKEN];
+  try {
+    delete process.env.DURANGO_CODE_TOKEN;
+    delete process.env.ORION_TOKEN;
+    process.env.PATH = [shim, bin].join(":");
+    process.env.ANDROMEDUS_NO_DURANGO = "1";
+    expect(durangoPreviewPass()).toBeUndefined();
+    delete process.env.ANDROMEDUS_NO_DURANGO;
+    expect(durangoPreviewPass()).toBe("ap1:test:only:proof");
+  } finally {
+    process.env.PATH = old;
+    if (tokens[0]) process.env.DURANGO_CODE_TOKEN = tokens[0];
+    if (tokens[1]) process.env.ORION_TOKEN = tokens[1];
+    if (optOut === undefined) delete process.env.ANDROMEDUS_NO_DURANGO;
+    else process.env.ANDROMEDUS_NO_DURANGO = optOut;
+  }
+});
+
+test("a stale login can use a Code pass on the same public request", async () => {
+  const { provisionCloudSandbox } = await import("./sandbox");
+  const seen: (string | null)[] = [];
+  await provisionCloudSandbox("https://andromedus.dev", "test", async (_, init) => {
+    seen.push(new Headers(init?.headers).get("authorization"));
+    return seen.length === 1 ? Response.json({}, { status: 401 })
+      : Response.json({ project: {}, credentials: {}, claim: {} });
+  }, "guest", undefined, "old", () => "ap1:test:only:proof");
+  expect(seen).toEqual(["Bearer old", "Bearer ap1:test:only:proof"]);
+});
+
+test("Windows Code uses the bundled Node entry without executing a batch file", async () => {
+  const { durangoPreviewPass } = await import("./preview-pass");
+  const dir = mkdtempSync(join(tmpdir(), "Code with spaces & punctuation "));
+  const saved = { ...process.env };
+  try {
+    process.env.PATH = dir;
+    delete process.env.ANDROMEDUS_NO_DURANGO;
+    delete process.env.DURANGO_CODE_TOKEN;
+    delete process.env.ORION_TOKEN;
+    writeFileSync(join(dir, "durango-code.cmd"), "exit /b 1");
+    writeFileSync(join(dir, "durango-code.mjs"),
+      'if (process.argv.slice(2).join(" ") === "whoami --andromedus-preview-pass") console.log("ap1:windows:wrapper:test")');
+    expect(durangoPreviewPass(true)).toBe("ap1:windows:wrapper:test");
+  } finally {
+    for (const key of ["PATH", "ANDROMEDUS_NO_DURANGO", "DURANGO_CODE_TOKEN", "ORION_TOKEN"]) {
+      if (saved[key] === undefined) delete process.env[key];
+      else process.env[key] = saved[key];
+    }
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
