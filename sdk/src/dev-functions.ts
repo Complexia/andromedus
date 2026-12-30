@@ -211,6 +211,7 @@ export function normalizeFunctionError(err: unknown): NormalizedFunctionError {
 // ---------------------------------------------------------------------------
 
 export interface BackendLiveBridge {
+  runCompute?(path: string, args: unknown, userId: string | null, signal: AbortSignal): Promise<unknown>;
   publish(topic: string, input: PublishInput<any>, opts?: LiveRoutingOptions): Promise<PublishResult>;
   invalidate(topics: string | string[], opts?: LiveRoutingOptions): Promise<InvalidateResult>;
   presence(topic: string, opts?: LiveRoutingOptions): Promise<LivePresencePeer<any>[]>;
@@ -2493,7 +2494,7 @@ export class BackendRuntime {
     };
   }
 
-  private buildActionCtx(user: LiveUser | null): ActionCtx {
+  private buildActionCtx(user: LiveUser | null, runCompute?: ActionCtx["runCompute"]): Omit<ActionCtx, "runCompute"> {
     const fetchFn = this.fetchImpl as unknown as typeof fetch;
     return {
       auth: this.buildAuthCtx(user),
@@ -2507,6 +2508,7 @@ export class BackendRuntime {
       ai: { async generate() { throw new Error("No local AI provider configured."); } },
       email: { async send() { throw new Error("No local email provider configured."); } },
       fetch: fetchFn,
+      ...(runCompute && { runCompute }),
       runQuery: async (ref: FunctionReference<any, any, any, any>, args?: any) => {
         const path = getFunctionPath(ref);
         const res = await this.runQuery(path, args ?? {}, { user, allowInternal: true });
@@ -2519,7 +2521,7 @@ export class BackendRuntime {
       },
       runAction: async (ref: FunctionReference<any, any, any, any>, args?: any) => {
         const path = getFunctionPath(ref);
-        const res = await this.runAction(path, args ?? {}, { user, allowInternal: true });
+        const res = await this.invokeAction(path, args ?? {}, { user, allowInternal: true }, runCompute);
         return res.value as any;
       },
     };
@@ -2809,7 +2811,52 @@ export class BackendRuntime {
   async runAction<T = unknown>(
     path: string,
     rawArgs: unknown = {},
-    opts: FunctionCallOptions = {},
+    opts: FunctionCallOptions & { hub?: string } = {},
+  ): Promise<BackendActionResult<T>> {
+    // Nested actions share their original caller and invocation lifetime.
+    // Permission to look up an internal action is not server authentication.
+    const userId = opts.user?.id ?? null;
+    const targets = this.computeTargets;
+    const deadline = Date.now() + 5000;
+    let controller: AbortController | undefined;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let closed = false;
+    let calls = 0;
+    let pending = 0;
+    const runCompute: ActionCtx["runCompute"] = async (ref, ...args) => {
+      if (opts.hub && opts.hub !== "global") throw new AndromedusError("invalid", "Compute requires the global hub.");
+      if (!userId && !opts.allowInternal) throw new AndromedusError("unauthorized", "Sign in to use compute.");
+      if (!this.liveBridge.runCompute || closed || Date.now() >= deadline)
+        throw new AndromedusError("unavailable", "Compute unavailable or action closed.");
+      if (targets !== this.computeTargets) throw new AndromedusError("conflict", "Compute deployment changed.");
+      if (++calls > 8) throw new AndromedusError("limit_exceeded", "Too many compute calls.");
+      if (!controller) {
+        controller = new AbortController();
+        timer = setTimeout(() => controller?.abort(), deadline - Date.now());
+      }
+      pending++;
+      try {
+        return await this.liveBridge.runCompute(getFunctionPath(ref), args[0] ?? {}, userId, controller.signal) as any;
+      } finally {
+        pending--;
+      }
+    };
+    try {
+      const result = await this.invokeAction<T>(path, rawArgs, opts, runCompute);
+      if (pending) throw new AndromedusError("invalid", "Await compute calls before returning from an action.");
+      return result;
+    } finally {
+      closed = true;
+      clearTimeout(timer);
+      controller?.abort();
+    }
+  }
+
+  private async invokeAction<T = unknown>(
+    path: string,
+    rawArgs: unknown,
+    opts: FunctionCallOptions,
+    runCompute?: ActionCtx["runCompute"],
   ): Promise<BackendActionResult<T>> {
     const start = Date.now();
     const user = opts.user ?? null;
@@ -2818,7 +2865,7 @@ export class BackendRuntime {
     try {
       fn = this.lookupFunction(path, "action", opts.allowInternal ?? false);
       const args = await validateArgs(fn.argsValidator as any, rawArgs);
-      const ctx = this.buildActionCtx(user);
+      const ctx = this.buildActionCtx(user, runCompute);
 
       const rawResult = await fn.handler(ctx, args);
       const value = (await validateReturn(fn.returnsValidator as any, rawResult)) as T;

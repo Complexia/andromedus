@@ -47,3 +47,37 @@ writes scores. For ranked play, authenticate the player and repeat the check
 on the server before recording a finish. Bind the run to a server-selected
 course version and prevent duplicate submissions. Replays alone cannot
 prove that a human supplied the inputs.
+
+## Save a verified personal best from an action
+
+Use a build of the CLI and SDK with `ActionCtx.runCompute` and deploy to a
+matching runtime. Versions through 0.19.1 require a separate trusted caller.
+Rebuild the functions after upgrading. The example uses the global hub.
+
+With a signed-in client, try the following after importing the generated API.
+
+```js
+const inputs = "110002110010".repeat(403).slice(0, 4829);
+const { run } = await client.mutation(api.ranked.begin, {});
+const accepted = await client.action(api.ranked.submit, { run, inputs });
+const ticks = await client.query(api.ranked.best, {});
+console.log({ accepted, ticks }); // First accepted finish gives 4829 ticks.
+```
+
+[The ranked handlers](andromedus/ranked.mjs) keep one active run per player
+and course. Starting a run replaces the previous one. The browser sends only
+the run number and one command per tick. The action rejects malformed logs,
+old runs and lengths that cannot improve the player's best. It awaits
+`ctx.runCompute(internal.ranked.verify, { inputs })`. The internal mutation
+rechecks the authenticated player, run and course against the replay and
+stores the tick count only if it still wins. A failed check never records a
+score. A completed run cannot overwrite a later one.
+
+The fixture uses a 500 ms reservation to illustrate a heavier simulation.
+That allows at most 600 attempts on Free or 120 on an anonymous preview
+per UTC day if no other Compute runs. A failed replay consumes a reservation
+once dispatched. Simultaneous submissions can both consume CPU. Add
+per-player admission limits and restrict who can start a ranked run before
+opening a real competition. Remove the public timing probes in `race.mjs`
+when you no longer need them. Anyone with a session could otherwise use
+the public simulation to spend the same budget.

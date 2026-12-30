@@ -521,7 +521,8 @@ export interface FunctionTrace {
 }
 
 interface Isolate {
-  runCompute(input: {path:string;args:unknown;userId:string|null}, progress:(percent:number)=>Promise<void>): Promise<string>;
+  runCompute(input: { path: string; args: unknown; userId: string | null; allowInternal: boolean },
+    progress: (percent: number) => Promise<void>): Promise<string>;
   describe(): Promise<string>;
   plans?(): Promise<string>;
   run(
@@ -675,11 +676,11 @@ export class HostedFunctions {
     this.compute = new HostedCompute({
       sql: deps.sql, now: deps.now, context: deps.context, assertActive: deps.assertActive,
       checkStorage: deps.budget, syncAlarm: deps.syncAlarm, charge: () => deps.charge("attempts"),
-      resolve: (path, server) => {
+      resolve: (path, allowInternal) => {
         const entry = this.getActiveManifest()?.handlerMap.get("action\0" + path);
         const cpuMs = entry?.[3];
         const release = this.getActiveCode()?.release;
-        if (!entry || !cpuMs || (!server && entry[2] !== "public") || !release)
+        if (!entry || !cpuMs || (!allowInternal && entry[2] !== "public") || !release)
           throw new LiveError("not_found", "Compute handler not found.");
         if (!deps.sql.exec("SELECT 1 FROM _live_fn_history WHERE active=? AND anonymous=?",
           release, Number(deps.anonymous())).length)
@@ -687,7 +688,7 @@ export class HostedFunctions {
         return {
           cpuMs, release,
           run: (args, userId, progress) =>
-            this.isolate(release, undefined, cpuMs).runCompute({ path, args, userId }, progress),
+            this.isolate(release, undefined, cpuMs).runCompute({ path, args, userId, allowInternal }, progress),
         };
       },
     });
@@ -1393,6 +1394,8 @@ export class HostedFunctions {
           let active = true;
           let failed = false;
           let storageWrite = false;
+          let pendingCompute = 0;
+          let computeError: LiveError | undefined;
           let result: string;
           try {
             const isolate = this.isolate(current.release);
@@ -1427,6 +1430,26 @@ export class HostedFunctions {
                     const op = operation?.op;
                     if (op === "checkpoint" ? ++checkpoints > 65 : ++trace.storageCalls > 8)
                       throw new Error("Capability exhausted.");
+                    if (op === "compute") {
+                      if (kind !== "action") throw new Error("Denied.");
+                      // CPU reservations are irreversible. Never rerun this
+                      // action automatically after an optimistic read conflict.
+                      storageWrite = true;
+                      pendingCompute++;
+                      try {
+                        const value = await this.compute.run(operation.path, operation.args, user, server, true);
+                        if (!active || failed) throw new Error("Closed invocation.");
+                        check();
+                        const response = JSON.stringify(value);
+                        bounded(response, 384 * 1024, "compute response");
+                        return response;
+                      } catch (err) {
+                        if (err instanceof LiveError) computeError = err;
+                        throw err;
+                      } finally {
+                        pendingCompute--;
+                      }
+                    }
                     if (op === "ai" || op === "email") {
                       if (kind === "query" || kind === "mutation" || !this.deps.provider)
                         throw new Error("Denied.");
@@ -1508,10 +1531,12 @@ export class HostedFunctions {
                 },
               ),
             );
+            if (pendingCompute) throw new LiveError("invalid", "Await compute calls before returning from an action.");
             if (failed && !(kind === "workflow" && JSON.parse(result)?.value?.pending?.retry))
               throw new Error("Database operation failed.");
           } catch (err) {
             check();
+            if (computeError) throw computeError;
             if (err instanceof LiveError) throw err;
             // A conflicting write can change an intermediate read and cause the
             // application to throw before we reach the normal revision check.

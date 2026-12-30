@@ -3692,7 +3692,7 @@ test("stream room capacity frees on leave and presence cannot bypass admission",
 
 describe("isolated Compute", () => {
   type Run = (
-    input: { path: string; args: unknown; userId: string | null },
+    input: { path: string; args: unknown; userId: string | null; allowInternal: boolean },
     progress: (n: number) => Promise<void>,
   ) => Promise<string>;
   async function fixture(run: Run = async (input) => JSON.stringify({ value: input.userId })) {
@@ -3705,9 +3705,21 @@ describe("isolated Compute", () => {
           return {
             describe: async () =>
               JSON.stringify([
+                ["race:read", "query", "public"],
+                ["race:write", "mutation", "public"],
                 ["race:verify", "action", "public", 2000],
                 ["race:internal", "action", "internal", 1],
+                ["race:submit", "action", "public"],
               ]),
+            async run(input: { args: { detach?: boolean } }, _db: unknown, rpc: (op: string) => Promise<string>) {
+              const result = rpc(JSON.stringify({ op: "compute", path: "race:internal", args: input.args,
+                userId: "other", server: true, computeCpuMs: 30000 }));
+              if (input.args.detach) {
+                void result.catch(() => {});
+                return JSON.stringify({ value: "early" });
+              }
+              return JSON.stringify({ value: JSON.parse(await result) });
+            },
             runCompute: (...args: Parameters<Run>) => {
               invocations.push({ id, limit: options?.limits?.cpuMs, code });
               return run(...args);
@@ -3732,11 +3744,12 @@ describe("isolated Compute", () => {
         bundle: version,
         manifest: {
           version,
-          queries: [],
-          mutations: [],
+          queries: [{ kind: "query", visibility: "public", path: "race:read" }],
+          mutations: [{ kind: "mutation", visibility: "public", path: "race:write" }],
           actions: [
             { kind: "action", visibility: "public", path: "race:verify", computeCpuMs },
             { kind: "action", visibility: "internal", path: "race:internal", computeCpuMs: 1 },
+            { kind: "action", visibility: "public", path: "race:submit" },
           ],
         },
       });
@@ -3778,6 +3791,48 @@ describe("isolated Compute", () => {
     expect(invocations[0]!.code.env).toBeUndefined();
     h.advance(24 * 60 * 60 * 1000);
     expect(await value("usage", {}, "server")).toMatchObject({ attempts: 0, reservedCpuMs: 0, dailyCpuMs: 2001 });
+  });
+
+  test("only authenticated actions can dispatch internal compute with the caller and shared budget", async () => {
+    const { request, call, value, invocations } = await fixture(async input => JSON.stringify({ value: input }));
+    const user = { id: "driver" };
+    const submit = { call: { path: "race:submit", args: { ticks: 4 } }, user };
+    await value("configure", { dailyCpuMs: 1 }, "server");
+    expect((await call("run", { path: "race:internal", allowInternal: true, fromAction: true })).status).toBe(404);
+    expect((await request("query", { call: { path: "race:read" }, user })).status).toBe(400);
+    expect((await request("mutation", { call: { path: "race:write" }, user })).status).toBe(400);
+    expect((await request("action", { ...submit, user: null })).status).toBe(401);
+    expect(invocations).toHaveLength(0);
+    const res = await request("action", submit);
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({
+      value: { path: "race:internal", args: { ticks: 4 }, userId: "driver", allowInternal: true },
+    });
+    expect((await request("action", submit)).status).toBe(429);
+    expect(await value("usage", {}, "server")).toMatchObject({ attempts: 1, reservedCpuMs: 1 });
+    expect(invocations.map(i => i.limit)).toEqual([1]);
+    expect(invocations[0]!.id).toEndWith(":compute");
+  });
+
+  test("action compute shares synchronous slots, rejects detached calls and fences redeploys", async () => {
+    let release!: () => void, ready!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const waiting = new Promise<void>(resolve => { ready = resolve; });
+    const { request, deploy, call, invocations } = await fixture(async () => {
+      ready();
+      await gate;
+      return JSON.stringify({ value: "old" });
+    });
+    const submit = (detach: boolean) =>
+      request("action", { call: { path: "race:submit", args: { detach } }, user: { id: "driver" } });
+    const action = submit(false);
+    await waiting;
+    expect((await submit(true)).status).toBe(400);
+    expect((await call("run")).status).toBe(429);
+    expect((await deploy("v2")).status).toBe(200);
+    release();
+    expect((await action).status).toBe(409);
+    expect(invocations).toHaveLength(2);
   });
 
   test("deduplicates per owner, retries interruptions, fences a redeploy and expires results", async () => {

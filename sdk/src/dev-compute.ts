@@ -203,7 +203,7 @@ export function createDevCompute(backend: BackendRuntime, storage: DevStorage, p
       drain();
     },
 
-    async call(body: Record<string, unknown>, userId: string | null, server: boolean): Promise<unknown> {
+    async call(body: Record<string, unknown>, userId: string | null, server: boolean, signal?: AbortSignal): Promise<unknown> {
       const owner = server ? "server" : userId ? "user:" + userId : "local";
       const { op, path, id, idempotencyKey: key } = body;
       const args = body.args ?? {};
@@ -234,15 +234,21 @@ export function createDevCompute(backend: BackendRuntime, storage: DevStorage, p
           if (active.size >= MAX_PARALLEL) throw new AndromedusError("limit_exceeded", "Compute workers busy.");
           const run = randomUUID();
           const control = new AbortController();
+          const cancel = () => control.abort();
+          signal?.addEventListener("abort", cancel, { once: true });
           active.set(run, control);
           try {
             await storage.appRunRead(async () => {
-              if (closed) throw new AndromedusError("unavailable", "Compute closed.");
+              if (closed || signal?.aborted) throw new AndromedusError("unavailable", "Compute closed.");
               usage(target.cpuMs);
             });
-            if (closed) throw new AndromedusError("unavailable", "Compute closed.");
-            return await execute({ target, input, server, maxBytes }, control.signal, () => {});
+            if (closed || signal?.aborted) throw new AndromedusError("unavailable", "Compute closed.");
+            const value = await execute({ target, input, server, maxBytes }, control.signal, () => {});
+            if (backend.computeTarget(path, server)?.revision !== target.revision)
+              throw new AndromedusError("conflict", "Compute deployment changed.");
+            return value;
           } finally {
+            signal?.removeEventListener("abort", cancel);
             await settle(run, {});
           }
         }

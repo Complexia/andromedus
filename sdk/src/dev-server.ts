@@ -2219,6 +2219,17 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
   let pushWatchedQueriesFn: (changedTables: Set<string> | null) => Promise<void> = async () => {};
 
   const liveBridge: BackendLiveBridge = {
+    async runCompute(path, args, userId, signal) {
+      if (!compute) throw new DurangoLiveError("unavailable", "Compute unavailable.");
+      // Mirror the hosted action capability boundary, including serialization.
+      const request = JSON.stringify({ op: "compute", path, args });
+      if (Buffer.byteLength(request) > 384 * 1024)
+        throw new DurangoLiveError("payload_too_large", "Compute request exceeds action limit.");
+      const value = await compute.call({ op: "run", path, args: JSON.parse(request).args }, userId, true, signal);
+      if (Buffer.byteLength(JSON.stringify(value)) > 384 * 1024)
+        throw new DurangoLiveError("payload_too_large", "Compute response exceeds action limit.");
+      return value;
+    },
     async publish(topic, input, opts) {
       const hub = resolveRoutingHub(opts);
       const res = publishToHub(hub, topic, input.event, input.payload ?? null);
@@ -3141,7 +3152,7 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
         return;
       }
 
-      const result = await backend.runAction(path, args, { user, allowInternal: false });
+      const result = await backend.runAction(path, args, { user, allowInternal: false, hub: conn.hub });
       if (!connections.has(conn)) return;
       sendWs(conn.ws, {
         type: "rpc_res",
@@ -3987,7 +3998,12 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
           );
           return;
         }
-        const result = await backend.runAction(fnPath, fnArgs, { user, allowInternal });
+        const hub = resolveHubName({
+          hub: typeof body.hub === "string" ? body.hub : url.searchParams.get("hub"),
+          shardKey: typeof body.shardKey === "string" ? body.shardKey : url.searchParams.get("shardKey"),
+          maxShards: limits.maxShards,
+        });
+        const result = await backend.runAction(fnPath, fnArgs, { user, allowInternal, hub });
         sendJson(res, 200, { value: result.value }, cors);
         return;
       } catch (err) {

@@ -265,11 +265,13 @@ type Handler = RegisteredFunction | import("./functions.js").HttpRouter | import
 // action capabilities, the deployment environment or the raw RPC callback.
 export async function runCompute(
   handlers: ReadonlyMap<string, Handler>,
-  input: { path: string; args: unknown; userId: string | null },
+  input: { path: string; args: unknown; userId: string | null; allowInternal?: boolean },
   progress: (percent: number) => Promise<void>,
 ): Promise<string> {
   const fn = handlers.get(input.path);
-  if (fn?.kind !== "action" || fn.computeCpuMs === undefined || (fn.visibility !== "public" && input.userId !== null)) {
+  // Older hubs indicated server-key access with a null user ID.
+  const allowInternal = input.allowInternal ?? input.userId === null;
+  if (fn?.kind !== "action" || fn.computeCpuMs === undefined || (fn.visibility !== "public" && !allowInternal)) {
     throw new Error("Compute handler not found.");
   }
   const args = await validateArgs(fn.argsValidator as any, input.args);
@@ -327,6 +329,13 @@ export async function runHosted(
             runQuery: nested("query"),
             runMutation: nested("mutation"),
             runAction: nested("action"),
+            ...(kind === "action" && input.kind === "action" && {
+              async runCompute(ref: Parameters<typeof getFunctionPath>[0], args: unknown = {}) {
+                if (depth >= 8) throw new Error("Nested function limit exceeded.");
+                const path = getFunctionPath(ref);
+                return JSON.parse(await storage(JSON.stringify({ op: "compute", path, args })));
+              },
+            }),
             fetch: () => {
               throw new Error("Outbound fetch is disabled for hosted actions.");
             },

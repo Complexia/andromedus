@@ -15,7 +15,7 @@ async function execute({ target, input, server, maxBytes }: ComputeAttempt) {
   const start = threadCPU?.();
   let last = 0;
   let updates = 0;
-  const result = await runCompute(new Map([[input.path, fn]]), input, async (percent) => {
+  const result = await runCompute(new Map([[input.path, fn]]), { ...input, allowInternal: server }, async (percent) => {
     // Bound cross-thread traffic even when progress is reported every tick.
     if (++updates > 100) throw new Error("Too many progress updates.");
     if (percent > last) {

@@ -19,7 +19,7 @@ interface Dependencies {
   checkStorage(bytes: number): void;
   charge(): void;
   syncAlarm(): Promise<unknown>;
-  resolve(path: string, server: boolean): Target;
+  resolve(path: string, allowInternal: boolean): Target;
 }
 
 type Row = {
@@ -145,9 +145,34 @@ export class HostedCompute {
     return row;
   }
 
+  // Only the hub can grant internal visibility. An action retains its caller's
+  // identity and cannot use that grant to manage budgets or other users' jobs.
+  async run(path: unknown, args: unknown, user: LiveUser | null, server: boolean, fromAction = false) {
+    this.deps.assertActive();
+    if (this.deps.context().hub !== "global") throw new LiveError("invalid", "Compute requires the global hub.");
+    if (!server && !user?.id) throw new LiveError("unauthorized", "Sign in to use compute.");
+    if (typeof path !== "string" || !path || path.length > 256)
+      throw new LiveError("invalid", "Invalid compute path.");
+    bytes(JSON.stringify(args ?? {}), this.payloadLimit());
+    if (this.synchronous >= 2) throw new LiveError("limit_exceeded", "Compute slots busy.");
+    const allowInternal = server || fromAction;
+    const target = this.deps.resolve(path, allowInternal);
+    this.synchronous++;
+    try {
+      const value = await this.execute(target, args ?? {}, server ? null : user!.id);
+      if (this.deps.resolve(path, allowInternal).release !== target.release)
+        throw new LiveError("conflict", "Compute deployment changed.");
+      return value;
+    } finally {
+      this.synchronous--;
+    }
+  }
+
   async handle(body: Input, user: LiveUser | null, server: boolean) {
     const { sql, now } = this.deps;
     const ctx = this.deps.context();
+    if (body?.op === "run" && body.idempotencyKey === undefined)
+      return this.run(body.path, body.args, user, server);
     this.deps.assertActive();
     if (ctx.hub !== "global") throw new LiveError("invalid", "Compute requires the global hub.");
     if (!server && !user?.id) throw new LiveError("unauthorized", "Sign in to use compute.");
@@ -174,9 +199,9 @@ export class HostedCompute {
       }
       return view(this.get(id, owner));
     }
-    if ((op !== "run" && op !== "start") || typeof path !== "string" || !path || path.length > 256)
+    if (op !== "start" || typeof path !== "string" || !path || path.length > 256)
       throw new LiveError("invalid", "Invalid compute operation or path.");
-    if (key !== undefined && (op !== "start" || typeof key !== "string" || !key.trim() || key.length > 128))
+    if (key !== undefined && (typeof key !== "string" || !key.trim() || key.length > 128))
       throw new LiveError("invalid", "Invalid compute idempotency key.");
     const args = JSON.stringify(body.args ?? {});
     const size = bytes(args, this.payloadLimit());
@@ -184,19 +209,6 @@ export class HostedCompute {
     this.deps.assertActive();
     if (scope(ctx) !== scope(this.deps.context()) || ctx.configVersion !== this.deps.context().configVersion)
       throw new LiveError("conflict", "Project access changed.");
-    if (op === "run") {
-      if (this.synchronous >= 2) throw new LiveError("limit_exceeded", "Compute slots busy.");
-      const target = this.deps.resolve(path, server);
-      this.synchronous++;
-      try {
-        const value = await this.execute(target, body.args ?? {}, userId);
-        if (this.deps.resolve(path, server).release !== target.release)
-          throw new LiveError("conflict", "Compute deployment changed.");
-        return value;
-      } finally {
-        this.synchronous--;
-      }
-    }
     const ts = now();
     this.prune(ts);
     if (key) {

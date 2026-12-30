@@ -9,7 +9,7 @@ import { runCodegen } from "./codegen.js";
 import { stageAndLoadFunctions, type BackendManifest } from "./dev-functions.js";
 import { type ApiFromModules, type ComputeReference, type RegisteredFunction } from "./functions.js";
 import { runCompute, runHosted } from "./hosted.js";
-import { action, anyApi, compute, createLiveServer, internalCompute, v } from "./server.js";
+import { action, anyApi, compute, createLiveServer, internalCompute, mutation, query, v } from "./server.js";
 
 test("compute preserves argument types and validators, with no normal action capabilities", async () => {
   const check = compute({
@@ -54,6 +54,48 @@ test("compute preserves argument types and validators, with no normal action cap
     await expect(runHosted(handlers, null, {
       path, args: { lap: 2 }, user: null, kind: "action", server: true, env: {},
     }, deny, deny)).rejects.toThrow("Function not found");
+  }
+});
+
+test("only hosted actions may dispatch typed compute references through the hub", async () => {
+  const verify = internalCompute({
+    cpu: "500ms",
+    args: { ticks: v.number() },
+    handler: (ctx, { ticks }) => ({ driver: ctx.userId, score: ticks + 1 }),
+  });
+  const ordinary = action(() => null);
+  const internal = anyApi as ApiFromModules<{ race: { verify: typeof verify; ordinary: typeof ordinary } }>;
+  const submit = action(async ctx => {
+    if (false) {
+      // @ts-expect-error Compute requires a compute reference.
+      await ctx.runCompute(internal.race.ordinary);
+      // @ts-expect-error The required argument must be a number.
+      await ctx.runCompute(internal.race.verify, { ticks: "fake" });
+    }
+    const result = await ctx.runCompute(internal.race.verify, { ticks: 4 });
+    const score: number = result.score;
+    return { driver: result.driver, score };
+  });
+  const handlers = new Map<string, RegisteredFunction>([
+    ["race:verify", verify],
+    ["race:submit", submit],
+    ["race:read", query(ctx => "runCompute" in ctx)],
+    ["race:write", mutation(ctx => "runCompute" in ctx)],
+  ]);
+  const input = { path: "race:submit", args: {}, user: { id: "driver" }, server: false, env: {} };
+  const deny = async () => { throw Error("Unexpected RPC"); };
+  const result = await runHosted(handlers, null, { ...input, kind: "action" }, deny, async request => {
+    const op = JSON.parse(request);
+    expect(op).toEqual({ op: "compute", path: "race:verify", args: { ticks: 4 } });
+    const raw = await runCompute(handlers, {
+      path: op.path, args: op.args, userId: input.user.id, allowInternal: true,
+    }, deny);
+    return JSON.stringify(JSON.parse(raw).value);
+  });
+  expect(JSON.parse(result)).toEqual({ value: { driver: "driver", score: 5 } });
+  for (const [kind, path] of [["query", "race:read"], ["mutation", "race:write"]] as const) {
+    const raw = await runHosted(handlers, null, { ...input, kind, path }, deny, deny);
+    expect(JSON.parse(raw).value).toBe(false);
   }
 });
 

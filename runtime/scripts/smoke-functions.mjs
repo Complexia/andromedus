@@ -81,11 +81,16 @@ const mf = new Miniflare(
 try {
   const { functionsDir } = scaffoldBackendProject(cwd);
   const schemaFile = join(functionsDir, "schema.ts");
+  const replay = join(root, "../sdk/examples/lap-replay");
+  writeFileSync(join(cwd, "physics.mjs"), readFileSync(join(replay, "physics.mjs")));
+  writeFileSync(join(cwd, "lap-schema.mjs"), readFileSync(join(replay, "andromedus/schema.mjs")));
+  writeFileSync(join(functionsDir, "ranked.mjs"), readFileSync(join(replay, "andromedus/ranked.mjs")));
   writeFileSync(
     schemaFile,
-    readFileSync(schemaFile, "utf8").replace(
+    'import lapSchema from "../lap-schema.mjs";\n' + readFileSync(schemaFile, "utf8").replace(
       "  tasks: defineTable(",
       `
+  ...lapSchema.tables,
   docs: defineTable({
     title:v.string(), embedding:v.array(v.number())
   }).searchIndex("by_title",{searchField:"title"}).vectorIndex("by_embedding",{vectorField:"embedding",dimensions:3}),
@@ -303,7 +308,7 @@ try {
   );
   const schema = await (await mf.dispatchFetch(api + "/v1/projects/" + slug + "/schema", { headers: auth })).json();
   assert.equal(schema.version, 1);
-  assert.deepEqual(schema.tables.map((table) => table.name).sort(), ["docs", "tasks"]);
+  assert.deepEqual(schema.tables.map((table) => table.name).sort(), ["docs", "laps", "tasks"]);
   assert.deepEqual((await request("action", { path: "other:roundTrip" })).value, {
     text: "hello",
     size: 5,
@@ -349,6 +354,24 @@ try {
   const privateCall = { op: "run", path: "math:privateSum", args: {} };
   await request("compute", privateCall, signed, 404);
   assert.equal(await server.fn.compute("math:privateSum"), 9);
+  // An authenticated action verifies the lap privately and commits only
+  // a better time. The client can neither call the verifier nor set a time.
+  const inputs = "110002110010".repeat(403).slice(0, 4829);
+  const lap = await client.mutation(anyApi.ranked.begin, {});
+  await request("compute", { op: "run", path: "ranked:verify", args: { inputs }, allowInternal: true }, signed, 404);
+  await request("mutation", { path: "ranked:record", args: { run: lap.run, player: "verified", version: lap.course, ticks: 1 } }, signed, 404);
+  const submit = (run, log) => client.action(anyApi.ranked.submit, { run, inputs: log });
+  assert.equal(await submit(lap.run, inputs.slice(0, -1)), false);
+  assert.equal(await client.query(anyApi.ranked.best, {}), null);
+  assert.equal(await submit(lap.run, inputs), true);
+  assert.equal(await submit(lap.run, inputs), false);
+  const nextRun = await client.mutation(anyApi.ranked.begin, {});
+  assert.equal(await submit(nextRun.run, inputs + "0"), false);
+  assert.equal(await client.query(anyApi.ranked.best, {}), 4829);
+  // Removing the initial acceleration produces a valid, one-tick faster replay.
+  assert.equal(await submit(nextRun.run, inputs.slice(1)), true);
+  assert.equal(await client.query(anyApi.ranked.best, {}), 4828);
+  const lastRun = await client.mutation(anyApi.ranked.begin, {});
   // The same global hub must authorize a signed query and a Compute call
   // without another control-plane trip. Credentials remain per request.
   rmSync(join(functionsDir, "crons.ts"));
@@ -440,9 +463,10 @@ try {
   assert.equal(revoked.headers.get("server-timing"), null);
   assert.equal(previewLookups, warm + 4);
   const usage = await server.fn.computeUsage();
-  assert.equal(usage.reservedCpuMs, 6010);
-  assert.equal(usage.attempts, 4);
-  await server.fn.setComputeBudget(6010);
+  assert.equal(usage.reservedCpuMs, 7510);
+  assert.equal(usage.attempts, 7);
+  await server.fn.setComputeBudget(7510);
+  await request("action", { path: "ranked:submit", args: { run: lastRun.run, inputs: "11" } }, signed, 429);
   await request("compute", calculation, signed, 429);
   const queued = { path: "other:upload", expectedSubject: "verified", idempotencyKey: randomUUID() };
   await request("mutation", queued, pub, 401);

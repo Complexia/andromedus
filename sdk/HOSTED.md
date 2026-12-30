@@ -148,12 +148,40 @@ The hub retains up to 128 finished jobs for up to 24 hours. Idempotency keys
 are scoped to the submitter for that retention period. Use a string of 1–128
 characters and retry with identical JSON, including key order.
 
-For ranked play, export a server-only `internalCompute` instead. In a trusted
-server, authenticate the player and select the course and physics version.
-Use `await server.fn.compute(internal.race.simulate, { inputs })`, validate
-the result, then call an internal mutation that rechecks the course version,
-membership and run ID before recording it once. Never accept the browser's
-calculation as evidence. The CLI also supports `fn run` with `--kind compute`.
+### Verify a replay from a backend action
+
+With a CLI, SDK and runtime that support `ctx.runCompute`, an authenticated
+action can call a private calculation and then record the verified result.
+Rebuild and deploy the functions after upgrading. For SDKs through 0.19.1,
+keep using a trusted server with `server.fn.compute` and a server key.
+
+```ts
+// Inside an authenticated action, after checking the run and input bounds:
+const { player, finish } = await ctx.runCompute(internal.ranked.verify, { inputs });
+if (!finish) return false;
+return ctx.runMutation(internal.ranked.record, {
+  run, player, version: finish.course, ticks: finish.ticks,
+});
+```
+
+The [ranked example](examples/lap-replay/andromedus/ranked.mjs) checks
+the player, run and course version before saving a personal best. Keep
+the verifier private with `internalCompute`. Choose its reference in the
+action. Never take a handler path or a verified time from the browser.
+
+- A top-level action on the global hub needs a session or server key.
+  The calculation receives the caller's `ctx.userId` or null for a server
+  key. Await the result inside the action. This operation starts a direct
+  calculation. Use the jobs API for durable work.
+- The entire hosted action still has a five-second response deadline.
+  Leave time for other work and the return trip. Requests and results
+  must fit both the project payload limit and the action's 384 KiB
+  capability envelope with metadata. Calls share the usual direct slots
+  and CPU budget.
+- With a 500 ms limit, 300 seconds on Free can cover 600 attempts in a
+  UTC day if nothing else uses Compute. Reject input logs that cannot
+  beat an existing time before dispatch. Check again before committing.
+  Concurrent submissions may each spend a reservation.
 
 ### Limits and admission
 

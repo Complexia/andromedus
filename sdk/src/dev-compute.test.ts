@@ -27,9 +27,9 @@ const fixture = `
   export const ordinary = action({ args: {}, handler: () => null });
 `;
 
-async function connect(dev: LocalDevServer, id: string) {
+async function connect(dev: LocalDevServer, id: string, hub?: string) {
   const token = await createClientToken({ secret: dev.credentials.signingSecret, user: { id }, expiresInSeconds: 600 });
-  return createLiveClient({ url: dev.url, project: dev.project, publishableKey: dev.credentials.publishableKey, token });
+  return createLiveClient({ url: dev.url, project: dev.project, publishableKey: dev.credentials.publishableKey, token, hub });
 }
 
 async function until(client: Awaited<ReturnType<typeof connect>>, id: string, expected: "completed" | "failed" | "progress") {
@@ -104,6 +104,68 @@ for (const storageBackend of ["sqlite", "json"] as const) {
     }
   }, 15_000);
 }
+
+test("actions run private compute as the original caller, then persist the worker result", async () => {
+  const cwd = mkdtempSync(join(tmpdir(), "andromedus-action-compute-"));
+  const dir = join(cwd, "andromedus");
+  mkdirSync(dir);
+  writeFileSync(join(dir, "schema.ts"), `
+    import { defineSchema, defineTable } from "andromedus/server";
+    import { v } from "andromedus/values";
+    export default defineSchema({ scores: defineTable({ driver: v.string(), score: v.number() }) });
+  `);
+  writeFileSync(join(dir, "race.ts"), `
+    import { action, internalAction, internalCompute, internalMutation, query } from "./_generated/server";
+    import { internal } from "./_generated/api";
+    import { v } from "andromedus/values";
+    import { isMainThread } from "node:worker_threads";
+    const args = { ticks: v.number() };
+    export const verify = internalCompute({
+      cpu: "500ms", args,
+      handler: (ctx, { ticks }) => {
+        if (isMainThread || "db" in ctx || "env" in ctx || "runCompute" in ctx) throw Error("bad isolation");
+        return { driver: ctx.userId, score: ticks + 1 };
+      },
+    });
+    export const save = internalMutation({
+      args: { driver: v.string(), score: v.number() },
+      handler: async (ctx, result) => {
+        if (ctx.auth.requireUser().id !== result.driver) throw Error("wrong driver");
+        return ctx.db.insert("scores", result);
+      },
+    });
+    export const scores = query(ctx => ctx.db.query("scores").collect());
+    export const check = internalAction({ args, handler: (ctx, data) => ctx.runCompute(internal.race.verify, data) });
+    export const submit = action({ args, handler: async (ctx, data) => {
+      const verified = await ctx.runAction(internal.race.check, data);
+      return ctx.runMutation(internal.race.save, verified);
+    } });
+  `);
+  const dev = await startLocalDevServer({ cwd, project: "test", port: 0, tickIntervalMs: 0 });
+  const ada = await connect(dev, "ada");
+  const regional = await connect(dev, "ada", "east");
+  const open = createLiveClient({ url: dev.url, project: dev.project, publishableKey: dev.credentials.publishableKey });
+  const server = createLiveServer({ url: dev.url, project: dev.project, secretKey: dev.credentials.secretKey });
+  try {
+    expect(dev.backend?.getManifest().errors).toEqual([]);
+    const race = anyApi.race;
+    await server.fn.setComputeBudget(500);
+    await expect(regional.action(race.submit, { ticks: 10 })).rejects.toMatchObject({ code: "invalid" });
+    await expect(open.action(race.submit, { ticks: 10 })).rejects.toMatchObject({ code: "unauthorized" });
+    await expect(ada.compute(race.verify, { ticks: 20 })).rejects.toMatchObject({ code: "not_found" });
+    await expect(ada.mutation(race.save, { score: 99, driver: "ada" })).rejects.toMatchObject({ code: "forbidden" });
+    const id = await ada.action(race.submit, { ticks: 40 });
+    await expect(ada.action(race.submit, { ticks: 50 })).rejects.toMatchObject({ code: "limit_exceeded" });
+    expect(await ada.query(race.scores, {})).toMatchObject([{ _id: id, driver: "ada", score: 41 }]);
+    expect(await server.fn.computeUsage()).toMatchObject({ attempts: 1, reservedCpuMs: 500 });
+  } finally {
+    ada.dispose();
+    regional.dispose();
+    open.dispose();
+    await dev.close();
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
 
 test("a queued job cannot move to a changed shared module on restart", async () => {
   const cwd = mkdtempSync(join(tmpdir(), "andromedus-compute-fence-"));

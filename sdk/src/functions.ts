@@ -878,7 +878,7 @@ export interface MutationCtx<DM extends GenericDataModel = GenericDataModel>
   storage: FunctionStorageWriter;
 }
 
-export interface ActionCtx extends BaseFunctionCtx {
+interface SharedActionCtx extends BaseFunctionCtx {
   /** Requires an operator grant. Use a stable key across retries. */
   ai: { generate(input: { model: string; prompt: string; idempotencyKey: string }): Promise<string> };
   email: {
@@ -900,7 +900,15 @@ export interface ActionCtx extends BaseFunctionCtx {
   fetch: typeof fetch;
 }
 
-export interface HttpActionCtx extends ActionCtx {
+export interface ActionCtx extends SharedActionCtx {
+  /** Await an isolated calculation as the action's caller, including private handlers. */
+  runCompute<Ref extends ComputeReference<any, any, FunctionVisibility>>(
+    ref: Ref,
+    ...args: OptionalArgsTuple<FunctionArgs<Ref>>
+  ): Promise<FunctionReturnType<Ref>>;
+}
+
+export interface HttpActionCtx extends SharedActionCtx {
   params: Record<string, string>;
 }
 
@@ -975,7 +983,7 @@ export interface QueueDefinitionConfig<
   maxBatchSize?: number;
   backoff?: BackoffStrategy;
   deadLetterQueue?: string;
-  handler: (ctx: ActionCtx, message: QueueMessage<Body>) => Promise<void> | void;
+  handler: (ctx: SharedActionCtx, message: QueueMessage<Body>) => Promise<void> | void;
 }
 
 export interface RegisteredQueue<Body = any> {
@@ -990,7 +998,7 @@ export interface RegisteredQueue<Body = any> {
   readonly maxBatchSize?: number;
   readonly backoff?: BackoffStrategy;
   readonly deadLetterQueue?: string;
-  readonly handler: (ctx: ActionCtx, message: QueueMessage<Body>) => Promise<void> | void;
+  readonly handler: (ctx: SharedActionCtx, message: QueueMessage<Body>) => Promise<void> | void;
 }
 
 export interface WorkflowStepRetryOptions {
@@ -1016,7 +1024,7 @@ export interface WorkflowStepCtx {
   dispatchExternal<T = unknown>(name: string, options: WorkflowExternalStepOptions): Promise<T>;
 }
 
-export interface WorkflowRunCtx extends ActionCtx {
+export interface WorkflowRunCtx extends SharedActionCtx {
   instanceId: string;
   step: WorkflowStepCtx;
 }
@@ -1205,7 +1213,7 @@ function makeComputeBuilder<Visibility extends FunctionVisibility>(visibility: V
 
 /** An isolated calculation with an explicit, per-attempt CPU budget. */
 export const compute = makeComputeBuilder("public");
-/** An isolated calculation restricted to calls with a server key. */
+/** An isolated calculation callable by backend actions and server keys. */
 export const internalCompute = makeComputeBuilder("internal");
 
 export function httpAction(
