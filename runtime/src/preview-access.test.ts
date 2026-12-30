@@ -125,3 +125,83 @@ test("a slow control response cannot create an already expired check", async () 
     return project;
   })).rejects.toMatchObject({ status: 503 });
 });
+
+function burst() {
+  let time = 0, loads = 0, cancelled = 0;
+  const tasks: Promise<void>[] = [];
+  const timers: { run: () => void; at: number }[] = [];
+  const gate = new PreviewAccess(() => time, task => tasks.push(task), (run, delay) => {
+    timers.push({ run, at: time + delay });
+    return () => { cancelled++; };
+  });
+  return {
+    gate, timers, tasks, counts: () => ({ loads, cancelled }),
+    at: (now: number) => { time = now; },
+    read: () => gate.verify(project, async () => { loads++; return project; }),
+  };
+}
+
+test("a burst schedules one advance check and stops when traffic stops", async () => {
+  const b = burst();
+  await b.read();
+  expect(b.timers).toHaveLength(0);
+  b.at(100);
+  for (let i = 0; i < 10; i++) await b.read();
+  expect(b.timers).toHaveLength(1);
+  const timer = b.timers[0]!;
+  expect(timer.at).toBe(2350);
+  b.at(timer.at);
+  timer.run();
+  await Promise.all(b.tasks);
+  expect(b.timers).toHaveLength(1);
+  expect(b.counts().loads).toBe(2);
+  b.at(3500);
+  await b.read();
+  expect(b.counts().loads).toBe(2);
+  // Missed timer: the prior refresh's absolute deadline still applies.
+  b.at(timer.at + PREVIEW_CHECK_MS);
+  await b.read();
+  b.timers[1]!.run();
+  expect(b.counts()).toEqual({ loads: 3, cancelled: 1 });
+});
+
+test("disconnect cancels a queued timer even if its callback was already dispatched", async () => {
+  const b = burst();
+  await b.read();
+  await b.read();
+  b.gate.invalidate();
+  b.at(2250);
+  b.timers[0]!.run();
+  expect(b.counts()).toEqual({ loads: 1, cancelled: 1 });
+  await expect(b.gate.verify(project, async () => null)).rejects.toMatchObject({ status: 403 });
+});
+
+test("a failed advance check cannot extend the deadline or trigger polling", async () => {
+  const b = burst();
+  await b.read();
+  const offline = async () => { throw Error("offline"); };
+  await b.gate.verify(project, offline);
+  b.at(2250);
+  b.timers[0]!.run();
+  await Promise.all(b.tasks);
+  b.at(PREVIEW_CHECK_MS);
+  await expect(b.gate.verify(project, offline)).rejects.toMatchObject({ status: 503 });
+  expect(b.timers).toHaveLength(1);
+});
+
+test("foreground recheck supersedes a delayed timer and fences an in-flight revocation", async () => {
+  const b = burst();
+  await b.read();
+  b.at(1400);
+  await b.read();
+  let finish!: (current: LiveProjectConfig) => void;
+  b.at(2500);
+  const epoch = await b.gate.verify(project, () => new Promise(resolve => { finish = resolve; }));
+  expect(b.counts().cancelled).toBe(1);
+  b.gate.invalidate();
+  finish(project);
+  await Promise.all(b.tasks);
+  b.timers[0]!.run();
+  expect(() => b.gate.assertCurrent(epoch)).toThrow("access changed");
+  await expect(b.gate.verify(project, async () => null)).rejects.toMatchObject({ status: 403 });
+});

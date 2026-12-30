@@ -104,6 +104,7 @@ try {
     export const byId = query(async (ctx, args)=>ctx.db.get("tasks", args.id));
     export const owned = query(async ctx=>ctx.db.query("tasks").where({createdBy:ctx.auth.getUser()?.id}).collect());
     export const identity = query(async ctx=>ctx.auth.requireUser().id);
+    export const large = query(async ctx=>ctx.auth.requireUser().id.repeat(5000));
     export const doc = mutation(async ctx=>ctx.db.insert("docs",{title:"searchable",embedding:[1,0,0]}));
     export const search = query(async ctx=>ctx.db.query("docs").withSearchIndex("by_title",q=>q.search("title","searchable")).collect());
     export const vector = query(async ctx=>ctx.db.vectorSearch("docs","by_embedding",{vector:[1,0,0],limit:5}));
@@ -359,6 +360,23 @@ try {
   }), 0);
   const identity = { path: "other:identity" };
   assert.equal((await request("query", identity, signed, 200, "preview")).value, "verified");
+  // Check both inline and streamed replies on the authenticated path.
+  for (const [path, repeats] of [["other:identity", 1], ["other:large", 5000]]) {
+    const response = await mf.dispatchFetch(api + "/v1/projects/preview/fn/query", {
+      method: "POST", headers: { ...signed, origin: "https://frontend.example", "content-type": "application/json" },
+      body: JSON.stringify({ path }),
+    });
+    assert.equal(response.headers.get("access-control-allow-origin"), "https://frontend.example");
+    assert.equal(response.headers.get("cache-control"), "no-store");
+    const data = await response.json();
+    assert.equal(response.status, 200, data.message);
+    assert.equal(data.value, "verified".repeat(repeats));
+  }
+  // The outer call fits the router limit. The hub envelope including
+  // authenticated caller metadata still has to fit the same byte budget.
+  const padded = { ...calculation, padding: "" };
+  padded.padding = "é".repeat(Math.floor((256 * 1024 - JSON.stringify(padded).length) / 2));
+  await request("compute", padded, signed, 413, "preview");
   const warm = previewLookups;
   assert(warm > 0);
   assert.equal((await request("query", { path: "other:count" }, auth, 200, "preview")).value, 0);
@@ -367,7 +385,9 @@ try {
   await request("compute", privateCall, signed, 404, "preview");
   await request("query", identity, { ...pub, Authorization: "Bearer bad" }, 401, "preview");
   assert.equal(previewLookups, warm);
-  await request("compute", { op: "usage" }, auth, 200, "preview");
+  const previewUsage = await request("compute", { op: "usage" }, auth, 200, "preview");
+  assert.equal(previewUsage.value.reservedCpuMs, 2010);
+  assert.equal(previewUsage.value.attempts, 2);
   assert.equal(previewLookups, warm + 1);
   await request("action", { path: "other:ping" }, auth, 200, "preview");
   assert.equal(previewLookups, warm + 2);

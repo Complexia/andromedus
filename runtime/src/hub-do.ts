@@ -383,7 +383,10 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
     return updateBudget(this.payerSql, request, Date.now());
   }
 
-  private readonly previewAccess = new PreviewAccess(Date.now, task => this.ctx.waitUntil(task));
+  private readonly previewAccess = new PreviewAccess(Date.now, task => this.ctx.waitUntil(task), (run, ms) => {
+    const timer = setTimeout(run, ms);
+    return () => clearTimeout(timer);
+  });
 
   // A separate method prevents an older hub from silently ignoring an
   // authorization argument while rolling out a new router.
@@ -394,7 +397,8 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
     user: LiveUser | null,
     server: boolean,
     baseUrl: string,
-  ): Promise<Response> {
+    inlineJson = false,
+  ): Promise<Response | { status: number; json: string }> {
     try {
       const epoch = await this.previewAccess.verify(
         project,
@@ -403,22 +407,23 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
       );
       this.previewAccess.assertCurrent(epoch);
       const context = buildRuntimeContext(project, "global");
-      let response: Response;
-      if (kind === "query") {
-        const result = await this.fnInvokeRpc(context, kind, call, user, server, baseUrl);
-        response = new Response(result.json, { status: result.status, headers: { "content-type": "application/json" } });
-      } else {
-        response = await this.fetch(new Request("https://durango-live.internal/__live/fn/compute", {
-          method: "POST",
-          headers: { [INTERNAL_CONTEXT_HEADER]: JSON.stringify(context), "content-type": "application/json" },
-          body: JSON.stringify({ call, user, server }),
-        }));
+      // Neither path enters the edge result cache. Skip socket metadata
+      // collection and the internal HTTP conversion for Compute.
+      try {
+        const result = await this.measured(
+          context, { requests: 1, hubRequests: 1 }, kind === "query" ? 0 : 1,
+          () => kind === "query"
+            ? this.core.invokeHostedFunctionDirect(context, kind, call, user, server, baseUrl)
+            : this.core.invokeComputeDirect(context, call, user, server),
+        );
+        if (inlineJson && result.json.length <= 32 * 1024) return { status: result.status, json: result.json };
+        return new Response(result.json, { status: result.status, headers: { "content-type": "application/json" } });
+      } finally {
+        this.previewAccess.assertCurrent(epoch);
       }
-      this.previewAccess.assertCurrent(epoch);
-      return response;
     } catch (error) {
       if (!(error instanceof LiveError)) throw error;
-      return Response.json({ error: error.code, message: error.message }, { status: error.status });
+      return Response.json({ error: error.code, message: error.message, ...(error.details ?? {}) }, { status: error.status });
     }
   }
 

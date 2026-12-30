@@ -205,7 +205,8 @@ type HubRpcStub = DurableObjectStub & {
     user: LiveUser | null,
     server: boolean,
     baseUrl: string,
-  ) => Promise<Response>;
+    inlineJson: boolean,
+  ) => Promise<Response | { status: number; json: string }>;
   fnInvokeRpc?: (
     context: ReturnType<typeof buildRuntimeContext>,
     kind: "query" | "mutation" | "action",
@@ -2460,9 +2461,13 @@ export async function handleWorkerFetch(
         if (targetHub !== "global") throw new LiveError("invalid", "Preview requires the global hub.");
         const response = await previewHub.previewReadRpc!(
           project, route.subpath === "/fn/query" ? "query" : "compute",
-          body, user, Boolean(matchedServerKey), projectBaseUrl(url, route, project),
+          body, user, Boolean(matchedServerKey), projectBaseUrl(url, route, project), true,
         );
         if (response.status === 403) invalidateProjectConfig(route.slug);
+        // Older hubs and large replies still use a streaming Response.
+        if (!(response instanceof Response)) {
+          return buildFnJsonResponse(response.json, response.status, origin, allowedOrigins, corsHeaders);
+        }
         return attachCorsToResponse(response, corsHeaders);
       }
       if (route.subpath === "/fn/compute") {

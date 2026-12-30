@@ -12212,8 +12212,12 @@ export class StandaloneLiveHubCore {
     }
   }
 
+  private maxJsonBytes() {
+    return Math.min(4 * 1024 * 1024, Math.max(256 * 1024, this.context.limits.maxPayloadBytes * 4));
+  }
+
   private async readJsonBody<T>(request: Request, fallback?: T): Promise<T> {
-    const maxJsonBytes = Math.min(4 * 1024 * 1024, Math.max(256 * 1024, this.context.limits.maxPayloadBytes * 4));
+    const maxJsonBytes = this.maxJsonBytes();
     const bytes = await this.readBoundedBytes(request, maxJsonBytes);
     const text = bytes.byteLength > 0 ? textDecoder.decode(bytes) : "";
     if (!text.trim()) {
@@ -12224,6 +12228,38 @@ export class StandaloneLiveHubCore {
       return JSON.parse(text) as T;
     } catch {
       throw new LiveError("invalid", "Invalid JSON request body.");
+    }
+  }
+
+  private async prepareRpc() {
+    const access = this.context;
+    await this.ensureAnonymousExpiryAlarm();
+    if (this.alarmRepairPending && this.context.status === "active") await this.repairHostedAlarm();
+    return access;
+  }
+
+  private async runCompute(access: LiveHubRuntimeContext, call: Record<string, unknown>, user: LiveUser | null, server: boolean) {
+    this.consumeMonthlyEvents(1);
+    const value = await this.hosted.compute.handle(call, user, server === true);
+    this.assertSameAccess(access);
+    return { value };
+  }
+
+  async invokeComputeDirect(context: LiveHubRuntimeContext, call: Record<string, unknown>, user: LiveUser | null, server: boolean) {
+    this.applyRuntimeContextForRpc(context);
+    const access = await this.prepareRpc();
+    this.assertSameAccess(access);
+    // Match the transport limit including the caller metadata added by the router.
+    const max = this.maxJsonBytes();
+    const body = JSON.stringify({ call, user, server });
+    if (body.length * 3 > max && textEncoder.encode(body).length > max)
+      throw new LiveError("payload_too_large", "Compute request exceeds maximum allowed size.", 413);
+    try {
+      return { status: 200, json: JSON.stringify(await this.runCompute(access, call, user, server)) };
+    } catch (error) {
+      if (error instanceof LiveError) throw error;
+      // Keep the same error envelope as the HTTP Compute handler.
+      throw new LiveError("invalid", error instanceof Error ? error.message : "Durango Live error.", 400);
     }
   }
 
@@ -12244,9 +12280,7 @@ export class StandaloneLiveHubCore {
         }
         return jsonResponse({ ok: res.failedSockets === 0, ...res });
       }
-      const access = this.context;
-      await this.ensureAnonymousExpiryAlarm();
-      if (this.alarmRepairPending && this.context.status === "active") await this.repairHostedAlarm();
+      const access = await this.prepareRpc();
       this.assertSameAccess(access);
       if (pathname.startsWith("/__live/fn/")) {
         const kind = pathname.slice("/__live/fn/".length);
@@ -12254,10 +12288,7 @@ export class StandaloneLiveHubCore {
           const { call, user, server } = await this.readJsonBody<{
             call: Record<string, unknown>; user: LiveUser | null; server: boolean;
           }>(request);
-          this.consumeMonthlyEvents(1);
-          const value = await this.hosted.compute.handle(call, user, server === true);
-          this.assertSameAccess(access);
-          return jsonResponse({ value });
+          return jsonResponse(await this.runCompute(access, call, user, server));
         }
         if (request.method === "POST" && ["query", "mutation", "action", "httpRouter"].includes(kind)) {
           const { call, user, server, baseUrl } = await this.readJsonBody<{

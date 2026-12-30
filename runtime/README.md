@@ -117,8 +117,13 @@ requests authorized against an older configuration.
 Signed queries and Compute calls on versioned, single-hub anonymous previews
 can reuse the global hub's project check for up to three seconds from the
 start of the lookup. The router verifies each credential and skips its query
-result cache for those calls. An active preview refreshes on a request in
-the last 750 ms. After expiry callers wait for a valid check. Disconnect
+result cache for those calls. A repeat read can schedule one check 2.25
+seconds later to cover a short pause. This can cost one additional lookup
+after a burst. The timer never re-arms itself. A request in the last 750 ms
+can start that check immediately. Neither a pending timer nor a slow or
+failed lookup extends the deadline. After expiry callers wait for a valid
+check. A first request or a longer pause can still incur the full control
+plane round trip. Disconnect
 and purge invalidate the check and fence in-flight responses immediately
 at the hub. If notification is delayed, the old configuration can still
 authorize calls within that three-second window. Keep the strict disconnect
