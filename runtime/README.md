@@ -114,6 +114,17 @@ resuming access. A retry must be restricted to the same authenticated owner.
 Send a monotonically increasing ISO `updatedAt` on access changes. Hubs reject
 requests authorized against an older configuration.
 
+Signed queries and Compute calls on versioned, single-hub anonymous previews
+can reuse the global hub's project check for up to three seconds from the
+start of the lookup. The router verifies each credential and skips its query
+result cache for those calls. An active preview refreshes on a request in
+the last 750 ms. After expiry callers wait for a valid check. Disconnect
+and purge invalidate the check and fence in-flight responses immediately
+at the hub. If notification is delayed, the old configuration can still
+authorize calls within that three-second window. Keep the strict disconnect
+and purge acknowledgements above. Deploys, mutations, actions, budget
+administration and new socket handshakes still check independently.
+
 ## Development & Verification
 
 ```bash

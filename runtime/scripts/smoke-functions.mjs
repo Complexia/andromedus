@@ -40,6 +40,11 @@ const source = await build({
   external: ["cloudflare:workers"],
 });
 // A local operator grants exactly one handler permission on its current release.
+let previewLookups = 0;
+const preview = {
+  ...config, id: "project3", slug: "preview", webhookUrl: null, isAnonymous: true,
+  updatedAt: new Date().toISOString(), expiresAt: new Date(Date.now() + 600_000).toISOString(),
+};
 const effects = [];
 const handoffs=[];
 const mf = new Miniflare(
@@ -50,6 +55,10 @@ const mf = new Miniflare(
       dailyCents:2,subjectCents:2,maxCents:1,release:req.release
     }])})(sql,req,now,report)`),
     outboundService: async request => {
+      if (request.url === "https://control.example/api/live/internal/projects/preview") {
+        previewLookups++;
+        return Response.json(preview);
+      }
       if (request.url!=="https://trial.example/queue") return new Response(null,{status:403});
       handoffs.push(await request.json());
       return new Response(null,{status:204});
@@ -61,6 +70,8 @@ const mf = new Miniflare(
     } },
     compatibilityDate: "2026-08-01",
     bindings: {
+      DURANGO_CONTROL_PLANE_URL: "https://control.example",
+      DURANGO_LIVE_CONTROL_SECRET: "test-control",
       DURANGO_LIVE_STATIC_PROJECTS_JSON: JSON.stringify([config, { ...config, id: "project2", slug: "sibling" }]),
     },
     workerLoaders: { FUNCTION_LOADER: {} },
@@ -337,6 +348,39 @@ try {
   const privateCall = { op: "run", path: "math:privateSum", args: {} };
   await request("compute", privateCall, signed, 404);
   assert.equal(await server.fn.compute("math:privateSum"), 9);
+  // The same global hub must authorize a signed query and a Compute call
+  // without another control-plane trip. Credentials remain per request.
+  rmSync(join(functionsDir, "crons.ts"));
+  assert.equal(await runCli(["deploy", "--json"], {
+    ...io, env: { ...io.env, ANDROMEDUS_PROJECT: preview.slug },
+    fetch: (url, init) => mf.dispatchFetch(String(url), {
+      ...init, headers: Object.fromEntries(new Headers(init.headers)), signal: undefined,
+    }),
+  }), 0);
+  const identity = { path: "other:identity" };
+  assert.equal((await request("query", identity, signed, 200, "preview")).value, "verified");
+  const warm = previewLookups;
+  assert(warm > 0);
+  assert.equal((await request("query", { path: "other:count" }, auth, 200, "preview")).value, 0);
+  assert.deepEqual((await request("compute", calculation, signed, 200, "preview")).value, { user: "verified", total: 42 });
+  assert.equal((await request("compute", privateCall, auth, 200, "preview")).value, 9);
+  await request("compute", privateCall, signed, 404, "preview");
+  await request("query", identity, { ...pub, Authorization: "Bearer bad" }, 401, "preview");
+  assert.equal(previewLookups, warm);
+  await request("compute", { op: "usage" }, auth, 200, "preview");
+  assert.equal(previewLookups, warm + 1);
+  await request("action", { path: "other:ping" }, auth, 200, "preview");
+  assert.equal(previewLookups, warm + 2);
+  // Simulate a control notification arriving at a different isolate.
+  // Without a slug the router cannot invalidate its own positive cache.
+  preview.status = "suspended";
+  const disconnect = await mf.dispatchFetch(api + "/v1/internal/projects/disconnect", {
+    method: "POST", headers: { "x-control-plane-secret": "test-control" },
+    body: JSON.stringify({ projectId: preview.id, maxShards: 1, suspend: true }),
+  });
+  assert.equal(disconnect.status, 200);
+  await request("query", identity, signed, 403, "preview");
+  assert.equal(previewLookups, warm + 3);
   const usage = await server.fn.computeUsage();
   assert.equal(usage.reservedCpuMs, 6010);
   assert.equal(usage.attempts, 4);

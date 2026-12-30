@@ -6,6 +6,7 @@ import { ReadCheckpoint } from "./read-checkpoint";
 import { UsageBatch } from "./usage-batch";
 import { meter, type Counters, type MeterRequest, type Operation, type UsageAccount } from "./account-usage";
 import { DurableObject, env as currentEnv, withEnv } from "cloudflare:workers";
+import { PreviewAccess } from "./preview-access";
 import { buildRuntimeContext, getProjectConfig } from "./config-store";
 import {
   decodeWsFrame,
@@ -26,6 +27,7 @@ import {
   INTERNAL_SECRET_AUTHED_HEADER,
   INTERNAL_SUBPROTOCOL_HEADER,
   type LiveHubRuntimeContext,
+  type LiveProjectConfig,
   INTERNAL_USER_HEADER,
   LiveError,
   type LiveEnv,
@@ -381,6 +383,45 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
     return updateBudget(this.payerSql, request, Date.now());
   }
 
+  private readonly previewAccess = new PreviewAccess(Date.now, task => this.ctx.waitUntil(task));
+
+  // A separate method prevents an older hub from silently ignoring an
+  // authorization argument while rolling out a new router.
+  async previewReadRpc(
+    project: LiveProjectConfig,
+    kind: "query" | "compute",
+    call: Record<string, unknown>,
+    user: LiveUser | null,
+    server: boolean,
+    baseUrl: string,
+  ): Promise<Response> {
+    try {
+      const epoch = await this.previewAccess.verify(
+        project,
+        () => getProjectConfig(project.slug, this.env, { bypassCache: true }),
+        kind === "compute" && (call.op === "configure" || call.op === "usage"),
+      );
+      this.previewAccess.assertCurrent(epoch);
+      const context = buildRuntimeContext(project, "global");
+      let response: Response;
+      if (kind === "query") {
+        const result = await this.fnInvokeRpc(context, kind, call, user, server, baseUrl);
+        response = new Response(result.json, { status: result.status, headers: { "content-type": "application/json" } });
+      } else {
+        response = await this.fetch(new Request("https://durango-live.internal/__live/fn/compute", {
+          method: "POST",
+          headers: { [INTERNAL_CONTEXT_HEADER]: JSON.stringify(context), "content-type": "application/json" },
+          body: JSON.stringify({ call, user, server }),
+        }));
+      }
+      this.previewAccess.assertCurrent(epoch);
+      return response;
+    } catch (error) {
+      if (!(error instanceof LiveError)) throw error;
+      return Response.json({ error: error.code, message: error.message }, { status: error.status });
+    }
+  }
+
   async fnInvokeRpc(
     context: LiveHubRuntimeContext,
     kind: "query" | "mutation" | "action",
@@ -488,6 +529,9 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
 
   override async fetch(request: Request): Promise<Response> {
     const path = new URL(request.url).pathname;
+    if (path === "/__live/disconnect" || path === "/__live/purge") {
+      this.previewAccess.invalidate();
+    }
     if (isBackendRelease(request, path)) {
       // Scope the entire operation, including storage inventory at settlement.
       return this.releaseOperation(() => this.fetchHub(request, path, true));

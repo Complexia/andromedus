@@ -1,3 +1,4 @@
+import { singleHubPreview } from "./preview-access";
 import { applyGrant, closeScopedHubs, rememberRing, scopedHub, scopedTopics, socketHub } from "./managed-scopes";
 import { closeDocHubs, documentRequest, openDocument, refuseSocket } from "./docs-routes";
 import { DOC_CLOSE, DOC_MAX_MESSAGE_BYTES } from "./doc-engine";
@@ -197,6 +198,14 @@ interface FnInvokeRpcResult {
 }
 
 type HubRpcStub = DurableObjectStub & {
+  previewReadRpc?: (
+    project: LiveProjectConfig,
+    kind: "query" | "compute",
+    call: Record<string, unknown>,
+    user: LiveUser | null,
+    server: boolean,
+    baseUrl: string,
+  ) => Promise<Response>;
   fnInvokeRpc?: (
     context: ReturnType<typeof buildRuntimeContext>,
     kind: "query" | "mutation" | "action",
@@ -2347,11 +2356,18 @@ export async function handleWorkerFetch(
   if (previewId !== null && (!matchedServerKey || previewId !== project.id || !project.isAnonymous)) {
     return jsonWithCors({ error: "conflict", message: "Preview identity changed or project claimed." }, 409, corsHeaders);
   }
+  // Never serve these requests from the edge query cache. The one hub
+  // that accepts them is also the revocation point for the preview.
+  const previewHub = cachedSandbox && previewId === null && singleHubPreview(project) &&
+    request.method === "POST" && (route.subpath === "/fn/query" || route.subpath === "/fn/compute") &&
+    (matchedServerKey || bearerLooksLikeJwt)
+    ? getHubStub(env, project, "global") as HubRpcStub : undefined;
+  const hubChecksAccess = typeof previewHub?.previewReadRpc === "function";
   const verifyTarget =
     (deploymentGrant && (!hostingUpload || !matchedServerKey)) ||
     (matchedServerKey &&
     !hostingUpload &&
-    (cachedSandbox ||
+    ((cachedSandbox && !hubChecksAccess) ||
       previewId !== null ||
       hosting ||
       route.subpath === "/fn/deploy" ||
@@ -2426,7 +2442,7 @@ export async function handleWorkerFetch(
         if (token) {
           user = (await verifyJwt(token, { projectId: project.id, authConfig: project.authConfig, signingSecret: project.signingSecret, managedSigningSecret: project.managedSigningSecret, protectedApp: project.protectedApp },
             { nowSec: Math.floor(now() / 1000), fetchImpl })).user;
-          await verifySandboxSigner(project);
+          if (!hubChecksAccess) await verifySandboxSigner(project);
         } else if (project.authConfig.mode !== "open" && !project.authConfig.allowAnonymous) {
           throw new LiveError("unauthorized", "Authentication token required for this project.");
         }
@@ -2440,6 +2456,15 @@ export async function handleWorkerFetch(
         shardConfig: project.shardConfig,
         maxShards: project.limits.maxShards,
       });
+      if (hubChecksAccess && (user || matchedServerKey)) {
+        if (targetHub !== "global") throw new LiveError("invalid", "Preview requires the global hub.");
+        const response = await previewHub.previewReadRpc!(
+          project, route.subpath === "/fn/query" ? "query" : "compute",
+          body, user, Boolean(matchedServerKey), projectBaseUrl(url, route, project),
+        );
+        if (response.status === 403) invalidateProjectConfig(route.slug);
+        return attachCorsToResponse(response, corsHeaders);
+      }
       if (route.subpath === "/fn/compute") {
         if (targetHub !== "global") throw new LiveError("invalid", "Compute requires the global hub.");
         if (!user && !matchedServerKey) throw new LiveError("unauthorized", "Sign in to use compute.");
@@ -2488,6 +2513,7 @@ export async function handleWorkerFetch(
       if (typeof stub.fnInvokeRpc === "function") {
         const fnPath = typeof body.path === "string" ? body.path : "";
         const edgeCacheEligible =
+          !(project.isAnonymous && (user || isServer)) &&
           fnPath.length > 0 &&
           fnPath !== "@snapshot" &&
           body.expectedVersion === undefined &&
