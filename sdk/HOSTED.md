@@ -102,7 +102,7 @@ idempotent internal mutation. Show a pending score until it finishes.
 
 ## Compute
 
-Compute requires a matching runtime and SDK. Version 0.18.0 predates it.
+Use SDK and CLI 0.19.0 or later. Self-hosters should upgrade the runtime first.
 Start locally without an account. To try the [replay fixture](examples/lap-replay/README.md),
 copy its folder and add this export in `andromedus/race.mjs`, reusing the
 existing `v` and `replay` imports.

@@ -24,8 +24,23 @@ Use a client connected to the local backend, then a disposable hosted preview.
 Import `api` from `./andromedus/_generated/api` in your app and pass the same
 inputs to `client.query(api.race.check, { inputs })`. Compare the
 course, ticks and elapsed time. Repeat with the longest allowed input. Each
-hosted attempt gets 50 ms of CPU and a 5 second response deadline. Time the
+standard hosted query attempt gets 50 ms of CPU and a 5 second response deadline. Time the
 first and subsequent calls separately. A round trip includes network delay.
+
+For SDK 0.19.0 and later, compare the same replay on Compute. A hosted
+client needs a session. Use a different key for each distinct run.
+
+```js
+const direct = await client.compute(api.race.simulate, { inputs });
+const job = await client.jobs.start(api.race.simulate, { inputs }, {
+  idempotencyKey: "test-lap-1",
+});
+const stop = client.jobs.watch(job.id, j => console.log(j.status, j.result));
+```
+
+Both paths should return the same value as the query. Each attempt reserves
+100 ms of the daily Compute budget. Use a query for this small fixture in
+practice. Choose Compute when the worst case needs more than 50 ms.
 
 The public query is a timing probe. It accepts synthetic inputs and never
 writes scores. For ranked play, authenticate the player and repeat the check

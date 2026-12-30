@@ -55,7 +55,7 @@ per second per connection. A false return means the client skipped the
 update. A true return only means it accepted a sample for best-effort delivery.
 Changing accounts closes existing streams. Rejoin after authentication.
 The relay keeps the latest pending sample per sender and stores no replay.
-The 0.18.0 relay uses a 33 ms timer. This checkout sends complete batches
+The 0.18.0 relay used a 33 ms timer. The 0.19.0 relay sends complete batches
 immediately and uses shorter, room-size dependent timers for partial batches.
 Start at 10 Hz and interpolate between updates. Higher rates and shorter
 windows can increase downstream traffic. Validate peer data. Keep physics
@@ -88,7 +88,7 @@ call, or `client.jobs.start` and `useJob` for a durable calculation.
 With Bun and Node 22.13+ installed, run this in a trusted parent directory.
 
 ```sh
-bunx andromedus@0.18.0 create taskboard --start
+bunx andromedus@0.19.0 create taskboard --start
 ```
 
 Open the printed URL twice. Add a task in one tab, check it off in the other
@@ -112,7 +112,7 @@ and [access guide](https://github.com/Complexia/andromedus/blob/main/docs/access
 
 Install the optional [skill](https://github.com/Complexia/andromedus/blob/main/skills/andromedus/SKILL.md)
 for your chosen client or enable the [MCP tools](https://github.com/Complexia/andromedus/blob/main/sdk/MCP.md) with
-`bunx andromedus@0.18.0 mcp --allow-local` in a trusted folder.
+`bunx andromedus@0.19.0 mcp --allow-local` in a trusted folder.
 
 ```sh
 bunx skills add Complexia/andromedus --skill andromedus -a codex claude-code cursor
