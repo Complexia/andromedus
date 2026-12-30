@@ -2679,7 +2679,9 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
             moduleAliases: options.moduleAliases,
           });
 
-          if (loaded.errors.length === 0) {
+          // The startup fingerprint covers only functionsDir. Restage projects
+          // with shared imports so edits and dependency watches survive restarts.
+          if (loaded.errors.length === 0 && !loaded.sharedFiles.size) {
             const registration = buildInMemoryRegistrationFromLoaded(loaded);
             backend.registerModulesInMemory(registration);
             if (options.watchFunctions) {

@@ -73,6 +73,33 @@ in private project SQLite and are visible to all deployed application code.
 Asset scanning is best effort. Build only trusted code and never expose secrets
 through frontend variables.
 
+## How long can a hosted function run?
+
+Each attempt gets **50 ms of isolate CPU time** and a **5 second response
+deadline**. A one-second computation exceeds the CPU budget. Waiting for I/O
+uses part of the response deadline. The backend bundle is limited to 768 KiB.
+Local development does not enforce the hosted timing limits. Run
+`andromedus production-check --json` to see `hostedFunctionLimits` and the
+compiled size in a full app. Measure the first request after deploying a
+preview and repeat with the largest supported input. Network latency and
+queueing contribute to elapsed time.
+
+### Share physics with a game
+
+Use a relative import such as `import { replay } from "../src/physics.js"`
+in `andromedus/race.ts`. Local dev follows literal relative imports of
+`.js`, `.mjs`, `.ts` and `.tsx` modules within the project. Keep them in
+ordinary source directories outside hidden folders and avoid symlinks.
+Edits to imported files reload the backend. Only exports in the functions
+tree are discovered as endpoints. Keep the shared code portable and free
+of secrets, DOM access and Node APIs.
+
+See the [lap replay example](examples/lap-replay/README.md) for a fixed-step
+check with a precomputed course. If the worst case still exceeds the budget,
+store the input privately and use a trusted worker to verify it asynchronously.
+Check the player, run ID and course version before accepting the result in an
+idempotent internal mutation. Show a pending score until it finishes.
+
 ## Hosted handlers
 
 See [the runnable SaaS example](../runtime/scripts/smoke-functions.mjs) for a

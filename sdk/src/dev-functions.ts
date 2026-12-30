@@ -4,16 +4,18 @@
 import { createHash, randomUUID } from "node:crypto";
 import {
   existsSync,
+  lstatSync,
   mkdirSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   rmSync,
   watch,
   writeFileSync,
   type FSWatcher,
 } from "node:fs";
 import { createRequire } from "node:module";
-import { dirname, join, posix, resolve } from "node:path";
+import { dirname, isAbsolute, join, posix, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { discoverFunctionFiles, runCodegen, type DiscoveredFunctionFiles } from "./codegen.js";
 import {
@@ -383,6 +385,7 @@ export interface InMemoryBackendRegistration {
 
 export interface StageAndLoadResult {
   revDir: string;
+  sharedFiles: Set<string>;
   discovered: DiscoveredFunctionFiles;
   schema: SchemaDefinition<any> | null;
   httpRouter: HttpRouter | null;
@@ -533,8 +536,9 @@ export function collectAllStageFiles(functionsDir: string): string[] {
 
 function rewriteImportSpecifiers(
   code: string,
+  sourceRel: string,
   currentStagedRel: string,
-  stagedLookup: Map<string, string>,
+  resolveModule: (path: string) => string | undefined,
   aliases: Record<string, string>,
 ): string {
   const currentDir = posix.dirname(currentStagedRel);
@@ -547,31 +551,11 @@ function rewriteImportSpecifiers(
       return spec;
     }
 
-    const joined = posix.normalize(currentDir === "." ? spec : posix.join(currentDir, spec));
-    const candidates = [
-      joined,
-      stripExt(joined),
-      `${stripExt(joined)}.ts`,
-      `${stripExt(joined)}.tsx`,
-      `${stripExt(joined)}.js`,
-      `${stripExt(joined)}.mjs`,
-      posix.join(joined, "index"),
-      posix.join(joined, "index.ts"),
-      posix.join(joined, "index.js"),
-    ];
-
-    for (const cand of candidates) {
-      const targetStaged = stagedLookup.get(cand);
-      if (targetStaged) {
-        let rel = posix.relative(currentDir === "." ? "" : currentDir, targetStaged);
-        if (!rel.startsWith("./") && !rel.startsWith("../")) {
-          rel = `./${rel}`;
-        }
-        return rel;
-      }
-    }
-
-    return spec;
+    const joined = posix.join(posix.dirname(sourceRel), spec);
+    const target = resolveModule(joined);
+    if (!target) return spec;
+    const rel = posix.relative(currentDir, target);
+    return rel.startsWith("../") ? rel : `./${rel}`;
   };
 
   // 1. `from "..."` / `from '...'`
@@ -714,33 +698,85 @@ export async function stageAndLoadFunctions(options: {
   const transpiledEntries: Array<{ relPosix: string; stagedRel: string; code: string }> = [];
   const stagedLookup = new Map<string, string>();
 
-  // Pass 1: Transpile every source file and build lookup table
-  for (const relPosix of allRelFiles) {
-    const srcPath = join(functionsDir, ...relPosix.split("/"));
+  const sharedFiles = new Set<string>();
+  const stage = (relPosix: string, dest: string) => {
     try {
-      const raw = readFileSync(srcPath, "utf8");
+      const raw = readFileSync(resolve(functionsDir, relPosix), "utf8");
       const { code, outExt } = transformCached(raw, relPosix);
-      const base = stripExt(relPosix);
-      const stagedRel = `${base}${outExt}`;
+      const stagedRel = (dest === relPosix ? stripExt(dest) : dest) + outExt;
       transpiledEntries.push({ relPosix, stagedRel, code });
-
       stagedLookup.set(relPosix, stagedRel);
-      stagedLookup.set(base, stagedRel);
-      stagedLookup.set(`${base}.js`, stagedRel);
-      stagedLookup.set(`${base}.mjs`, stagedRel);
-      stagedLookup.set(`${base}.ts`, stagedRel);
-      stagedLookup.set(`${base}.tsx`, stagedRel);
+      return stagedRel;
     } catch (err) {
       errors.push({
         file: relPosix,
         message: err instanceof Error ? err.message : String(err),
       });
     }
-  }
+  };
+  for (const file of allRelFiles) stage(file, file);
 
-  // Pass 2: Rewrite imports and write staged files
+  // Resolve in the source tree. Never append a parent traversal to revDir.
+  // Only files in functionsDir participate in endpoint discovery.
+  const projectPath = (file: string) => {
+    const rel = relative(cwd, file);
+    if (isAbsolute(rel) || rel.split(sep).some(part => part.startsWith(".") || part === "node_modules")) return;
+    return rel.split(sep).join("/");
+  };
+  let realRoot: string | undefined;
+  const checkedDirs = new Set<string>();
+  const resolveModule = (path: string) => {
+    if (path === ".." || path.startsWith("../")) {
+      // A shared helper can import a module back inside functionsDir.
+      path = relative(functionsDir, resolve(functionsDir, path)).split(sep).join("/");
+    }
+    const base = stripExt(path);
+    const candidates = [
+      ...(base !== path ? [path] : []),
+      ...STAGED_SOURCE_EXTS.map(ext => base + ext),
+      ...STAGED_SOURCE_EXTS.map(ext => posix.join(path, "index" + ext)),
+    ];
+    if (path !== ".." && !path.startsWith("../")) {
+      for (const file of candidates) {
+        const staged = stagedLookup.get(file);
+        if (staged) return staged;
+      }
+      return;
+    }
+
+    for (const file of candidates) {
+      const staged = stagedLookup.get(file);
+      if (staged) return staged;
+      const src = resolve(functionsDir, file);
+      const rel = projectPath(src);
+      if (!rel || file.includes("\\") || /\.d\.ts$/.test(file)) continue;
+      realRoot ??= realpathSync(cwd);
+      const dir = dirname(src);
+      try {
+        if (!checkedDirs.has(dir)) {
+          if (realpathSync(dir) !== dirname(join(realRoot, rel))) continue;
+          checkedDirs.add(dir);
+        }
+        // Also watch missing candidates so a delete followed by a save recovers.
+        sharedFiles.add(src);
+        const info = lstatSync(src, { throwIfNoEntry: false });
+        if (info?.isSymbolicLink()) break;
+        if (!info?.isFile()) continue;
+      } catch {
+        // A candidate directory can be missing, including during an atomic edit.
+        continue;
+      }
+      return stage(file, ".shared/" + rel);
+    }
+    // Keep unresolved imports inside this revision even when the original
+    // specifier would reach outside the project from the build directory.
+    return ".shared/unresolved/" + path.replace(/[^a-z0-9_.-]/gi, "_");
+  };
+
+  // Staging a shared dependency appends it to this worklist. Recording it
+  // before visiting its imports makes cycles and multiple importers safe.
   for (const entry of transpiledEntries) {
-    const rewritten = rewriteImportSpecifiers(entry.code, entry.stagedRel, stagedLookup, aliases);
+    const rewritten = rewriteImportSpecifiers(entry.code, entry.relPosix, entry.stagedRel, resolveModule, aliases);
     const outPath = join(revDir, ...entry.stagedRel.split("/"));
     mkdirSync(dirname(outPath), { recursive: true });
     writeFileSync(outPath, rewritten, "utf8");
@@ -829,6 +865,7 @@ export async function stageAndLoadFunctions(options: {
 
   return {
     revDir,
+    sharedFiles,
     discovered,
     schema,
     httpRouter,
@@ -1861,6 +1898,8 @@ export class BackendRuntime {
   private logs: BackendExecutionLogEntry[] = [];
 
   private watcher: FSWatcher | null = null;
+  private sharedFiles = new Set<string>();
+  private sharedWatchers = new Map<string, FSWatcher>();
   private watchTimer: ReturnType<typeof setTimeout> | null = null;
   private pendingWatchFiles = new Set<string>();
   private reloadChain: Promise<void> = Promise.resolve();
@@ -1922,6 +1961,7 @@ export class BackendRuntime {
     const prevRevDir = this.activeRevDir;
     const nextRev = rev ?? ++this.revision;
     this.activeRevDir = loaded.revDir;
+    this.sharedFiles = loaded.sharedFiles;
 
     let tables: string[] = [];
     if (loaded.schema) {
@@ -1960,7 +2000,7 @@ export class BackendRuntime {
       }
     }
 
-    if (this.watchEnabled && !this.watcher && !this.closed) {
+    if ((this.watchEnabled || this.watcher) && !this.closed) {
       this.startWatching();
     }
 
@@ -3247,7 +3287,7 @@ export class BackendRuntime {
   // -------------------------------------------------------------------------
 
   startWatching(): void {
-    if (this.watcher || this.closed || !existsSync(this.functionsDir)) return;
+    if (this.closed || !existsSync(this.functionsDir)) return;
 
     const shouldIgnore = (filename: string | null): boolean => {
       if (!filename) return false;
@@ -3294,25 +3334,52 @@ export class BackendRuntime {
       this.reloadChain = this.reloadChain.then(task, task);
     };
 
-    try {
-      this.watcher = watch(this.functionsDir, { recursive: true }, (_eventType, filename) => {
-        const name = typeof filename === "string" ? filename : null;
-        if (shouldIgnore(name)) return;
-        if (name) {
-          this.pendingWatchFiles.add(name.replace(/\\/g, "/"));
-        }
-        if (this.watchTimer) clearTimeout(this.watchTimer);
-        this.watchTimer = setTimeout(flushReload, this.debounceMs);
-        this.watchTimer.unref?.();
-      });
-      this.watcher.unref?.();
-    } catch {
-      // Fall back gracefully if OS does not support recursive fs.watch
-      this.watcher = null;
+    const schedule = (name: string | null) => {
+      if (name) this.pendingWatchFiles.add(name.split(sep).join("/"));
+      if (this.watchTimer) clearTimeout(this.watchTimer);
+      this.watchTimer = setTimeout(flushReload, this.debounceMs);
+      this.watchTimer.unref?.();
+    };
+
+    if (!this.watcher) {
+      try {
+        this.watcher = watch(this.functionsDir, { recursive: true }, (_eventType, name) => {
+          if (!shouldIgnore(name)) schedule(name);
+        });
+        this.watcher.unref?.();
+      } catch {
+        // Fall back gracefully if OS does not support recursive fs.watch
+        this.watcher = null;
+      }
+    }
+
+    // Watch directories so atomic saves keep working, but only react to
+    // imported modules. Never recursively watch the entire application.
+    const dirs = new Set(Array.from(this.sharedFiles, file => dirname(file)));
+    for (const [dir, watcher] of this.sharedWatchers) {
+      if (dirs.has(dir)) continue;
+      watcher.close();
+      this.sharedWatchers.delete(dir);
+    }
+    for (const dir of dirs) {
+      if (this.sharedWatchers.has(dir)) continue;
+      try {
+        const watcher = watch(dir, (_eventType, name) => {
+          if (!name) return;
+          const file = join(dir, name);
+          if (this.sharedFiles.has(file)) schedule(relative(this.functionsDir, file));
+        });
+        watcher.unref?.();
+        this.sharedWatchers.set(dir, watcher);
+      } catch {
+        // A candidate index directory may not exist.
+      }
     }
   }
 
   stopWatching(): void {
+    for (const watcher of this.sharedWatchers.values()) watcher.close();
+    this.sharedWatchers.clear();
     if (this.watchTimer) {
       clearTimeout(this.watchTimer);
       this.watchTimer = null;

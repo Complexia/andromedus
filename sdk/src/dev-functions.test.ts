@@ -1,11 +1,12 @@
 import { describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runCodegen, scaffoldBackendProject } from "./codegen.js";
 import {
   createBackendRuntime,
+  stageAndLoadFunctions,
   normalizeFunctionError,
   type BackendLiveBridge,
   type BackendReloadInfo,
@@ -597,6 +598,65 @@ describe("BackendRuntime (transpilation, transactions, visibility, HTTP, crons, 
       }
     } finally {
       rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
+  test("stages only imported shared helpers, watches transitive edits and bundles the same graph", async () => {
+    const cwd = mkdtempSync(join(tmpdir(), "andromedus-shared-"));
+    const storage = await createDevStorage({ dbPath: ":memory:", backend: "sqlite" });
+    const { functionsDir } = scaffoldBackendProject(cwd);
+    const physics = join(cwd, "src", "physics");
+    mkdirSync(physics, { recursive: true });
+    writeFileSync(join(physics, "index.ts"), 'export { step } from "./step.js";');
+    writeFileSync(join(physics, "step.ts"), 'export const step = (x: number) => x + 1;');
+    writeFileSync(join(physics, "unused.ts"), 'throw new Error("unrelated");');
+    writeFileSync(join(functionsDir, "race.ts"), `
+      import { query } from "./_generated/server";
+      import { step } from "../src/physics";
+      export const check = query({ args: {}, handler: async () => step(1) });
+    `);
+    runCodegen(functionsDir);
+    const changed = new Set<string>();
+    const runtime = createBackendRuntime({
+      cwd, functionsDir, storage, liveBridge: createMockLiveBridge().bridge, watch: true,
+      onReload: info => info.changedFiles.forEach(file => changed.add(file)),
+    });
+    try {
+      const manifest = await runtime.load();
+      expect(manifest.errors).toEqual([]);
+      expect((await runtime.runQuery("race:check", {})).value).toBe(2);
+      const inputs = new Set<string>();
+      const { bundleFunctions } = await import("./bundle.js");
+      await bundleFunctions(functionsDir, manifest, inputs);
+      expect([...inputs].some(f => f.endsWith("step.ts"))).toBe(true);
+      expect([...inputs].some(f => f.endsWith("unused.ts"))).toBe(false);
+      await new Promise(resolve => setTimeout(resolve, 120));
+      writeFileSync(join(physics, "step.ts"), 'export const step = (x: number) => x + 2;');
+      await waitFor(() => changed.has("../src/physics/step.ts"), 15_000);
+      expect((await runtime.runQuery("race:check", {})).value).toBe(3);
+    } finally {
+      runtime.close();
+      storage.close();
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  }, 20_000);
+
+  test("rejects shared modules above the project and through directory symlinks", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "andromedus-outside-"));
+    try {
+      const cwd = join(dir, "project");
+      const functionsDir = join(cwd, "src", "backend");
+      mkdirSync(functionsDir, { recursive: true });
+      writeFileSync(join(dir, "outside.js"), 'export const value = 1;');
+      symlinkSync(dir, join(cwd, "linked"), "junction");
+      for (const path of ["../../../outside.js", "../../linked/outside.js"]) {
+        writeFileSync(join(functionsDir, "race.js"), `import "${path}";`);
+        const loaded = await stageAndLoadFunctions({ cwd, functionsDir, revision: 1 });
+        expect(loaded.errors.some(e => e.file === "race.js")).toBe(true);
+        expect(loaded.sharedFiles.size).toBe(0);
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 

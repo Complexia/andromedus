@@ -115,6 +115,10 @@ try {
         run(cwd, process.execPath, cli, "production-check", "--json"),
       );
       assert.equal(report.project.access, access);
+      if (!published || report.hostedFunctionLimits) {
+        assert.equal(report.hostedFunctionLimits.cpuMsPerAttempt, 50);
+        assert.equal(report.hostedFunctionLimits.responseDeadlineMs, 5000);
+      }
       assert(
         report.ok && report.functionBundleBytes > 0 && report.build.assets > 0,
       );

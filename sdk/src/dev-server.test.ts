@@ -2225,6 +2225,37 @@ export const getInfo = query({
     }
   });
 
+  test("a restart sees changed project imports even when functions are unchanged", async () => {
+    const cwd = mkdtempSync(join(tmpdir(), "andromedus-restart-"));
+    const dir = join(cwd, "andromedus");
+    try {
+      mkdirSync(dir);
+      writeFileSync(join(dir, "race.js"), `
+        import { query } from "./_generated/server";
+        import { version } from "../physics.js";
+        export const read = query({ args: {}, handler: () => version });
+      `);
+      for (const version of [1, 2, 3]) {
+        if (version === 3) clearDevStartupCache(dir);
+        writeFileSync(join(cwd, "physics.js"), `export const version = ${version};`);
+        const dev = await startLocalDevServer({ cwd, port: 0, project: "race", tickIntervalMs: 0 });
+        try {
+          const res = await fetch(`${dev.url}/v1/projects/race/fn/query`, {
+            method: "POST",
+            headers: { "content-type": "application/json", "x-andromedus-publishable-key": dev.credentials.publishableKey },
+            body: JSON.stringify({ path: "race:read", args: {} }),
+          });
+          expect(await res.json()).toMatchObject({ value: version });
+        } finally {
+          await dev.close();
+        }
+      }
+    } finally {
+      clearDevStartupCache(dir);
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
   test("caches function staging/codegen across restarts (memory + disk) and invalidates immediately on file edits", async () => {
     const dir = mkdtempSync(join(tmpdir(), "andromedus-fast-startup-"));
     try {

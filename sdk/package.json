@@ -25,6 +25,7 @@
     "examples/stream-rivals.mjs",
     "examples/stream-replays.mjs",
     "examples/stream-verify.mjs",
+    "examples/lap-replay",
     "examples/shared-game",
     "examples/scoped-postgres.mjs",
     "examples/external-directory.mjs",

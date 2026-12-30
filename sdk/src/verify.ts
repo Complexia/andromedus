@@ -358,7 +358,9 @@ export async function verifyProject(
         undefined,
         true,
       );
+    report.hostedFunctionLimits = { cpuMsPerAttempt: 50, responseDeadlineMs: 5000, bundleBytes: 768 * 1024 };
     report.manualReview = [
+      "Test cold hosted calls with realistic inputs. Each attempt gets 50 ms of CPU and a 5 second response deadline. Local dev does not enforce these limits.",
       "Confirm authorization and tested account isolation",
       "Confirm owner, allowed origins, identity providers and rotated secrets",
       "Confirm limits, costs, backups, data export and recovery",
