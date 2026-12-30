@@ -76,13 +76,16 @@ rooms with a burst of eight. Unsent samples may be replaced or dropped.
 No sequence cursor, replay or persistence applies. Standard message and
 connection metering still applies.
 
-In this source build a full batch leaves immediately. Partial batches use
+With the 0.19.0 relay a full batch leaves immediately. Partial batches use
 shared timers of 6 ms for 2–4 sockets, 12 ms for 5–8 and 16 ms for 9–32.
 These are scheduling targets. Timer delays, congestion and network transit
 can increase end-to-end latency. Receivers should interpolate absolute
 positions and tolerate gaps. The frame format is unchanged from 0.18.0.
 
 ### Measure stream performance
+
+See [hosted tests](hosted-benchmarks.md) for the measured trade-off between
+delivery, traffic and latency in an eight-player room.
 
 From the runtime directory, run `bun scripts/stream-benchmark.ts` for a
 ten-second simulation with aligned and staggered senders. For a live
