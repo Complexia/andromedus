@@ -1,6 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
 import { createHash, randomUUID } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { runCli, type CliIo } from "./cli.js";
 import { runLaunch, type Actions } from "./launch.js";
@@ -261,6 +261,56 @@ test("managed preview validates TTL, remains isolated, and rejects alternate tar
   expect(f.request).toBe(first);
   expect((await f.command("deploy", { production: true })).code).toBe("UNLINKED");
   expect((await f.command("verify", { private: true })).ok).toBe(true);
+});
+
+test("private deletion never selects a branch, production, or a CI token", async () => {
+  const f = fixture();
+  for (const args of [[], ["demo"], ["--production"], ["--local-only"], ["--branch", "demo"]]) {
+    expect(await runCli(["preview", "delete", "--private", "--json", ...args], f.io)).toBe(1);
+    expect(JSON.parse(f.out.at(-1)!).code).toBe(args.length ? "INVALID_ARGUMENT" : "UNLINKED");
+  }
+  f.io.env.ANDROMEDUS_DEPLOY_TOKEN = token;
+  expect((await f.command("preview", { private: true }, ["delete"])).code).toBe("INVALID_TARGET");
+  expect(f.calls).toHaveLength(0);
+});
+
+test("private deletion requires matching confirmation and only clears the preview grant", async () => {
+  const f = fixture();
+  expect((await f.command("launch", { device: true })).ok).toBe(true);
+  const production = join(f.cwd, ".andromedus/launch-production.json");
+  const before = readFileSync(production, "utf8");
+  f.session.mode = "preview";
+  f.session.projectId = randomUUID();
+  f.session.previewExpiresAt = f.expiresAt;
+  expect(await f.command("preview", { private: true, device: true })).toMatchObject({
+    ok: true, previewsUrl: CONTROL + "/console/previews",
+  });
+  const preview = join(f.cwd, ".andromedus/launch-preview.json");
+  const expected = JSON.parse(readFileSync(preview, "utf8"));
+  const remove = () => f.command("preview", { private: true }, ["delete"]);
+  const responses = [
+    new Response(null, { status: 401 }),
+    new Response(null, { status: 503 }),
+    Response.json({ ...expected, deleted: true, projectId: randomUUID() }),
+    Response.json({ ...expected, deleted: true }),
+  ];
+  f.io.fetch = async (url, init) => {
+    expect(String(url)).toBe(CONTROL + "/api/live/cli/delete-private-preview");
+    expect(init?.redirect).toBe("error");
+    expect(new Headers(init?.headers).get("authorization")).toBe("Bearer " + token);
+    expect(JSON.parse(String(init?.body))).toEqual(expected);
+    return responses.shift()!;
+  };
+  for (const code of ["DELETE_DENIED", "CONTROL_ERROR", "DELETE_UNCONFIRMED"]) {
+    expect((await remove()).code).toBe(code);
+    expect(existsSync(preview)).toBe(true);
+    expect(f.saved.size).toBe(2);
+  }
+  expect(await remove()).toEqual({ ok: true, deleted: true, ...expected });
+  expect(existsSync(preview)).toBe(false);
+  expect(f.saved.size).toBe(1);
+  expect(readFileSync(production, "utf8")).toBe(before);
+  expect((await remove()).code).toBe("UNLINKED");
 });
 
 test("CI token cannot override local binding, read private data, or be returned in an error", async () => {

@@ -52,7 +52,7 @@ export interface Session {
 
 export async function control(
   io: CliIo,
-  action: "preview-identity" | "attach-preview" | "verification" | "diagnostics" | "start" | "poll" | "logout" | "session" | "complete",
+  action: "delete-private-preview" | "preview-identity" | "attach-preview" | "verification" | "diagnostics" | "start" | "poll" | "logout" | "session" | "complete",
   body: object,
   token?: string,
 ) {
@@ -65,6 +65,8 @@ export async function control(
       signal: io.signal && AbortSignal.any ? AbortSignal.any([io.signal, timeout]) : timeout,
       headers: { "content-type": "application/json", ...(token ? { authorization: "Bearer " + token } : {}) },
     });
+    if (action === "delete-private-preview" && [401, 403, 404, 410].includes(response.status))
+      throw new LaunchError("DELETE_DENIED", "Check the linked preview and its permissions. Use Kill preview at " + CONTROL + "/console/previews for older approvals.");
     if (action === "logout" && (response.ok || response.status === 401)) return {};
     if ([401, 403, 410].includes(response.status)) throw new LaunchError(
       "AUTH_REQUIRED",
@@ -367,6 +369,30 @@ export async function approve(
   }
   if (step === "status") clearPending(io, vault, request);
   throw new LaunchError("EXPIRED", "Approval expired. Request a new one.");
+}
+
+export async function deletePrivatePreview(io: CliIo, vault: Vault) {
+  const fallback = "Use Kill preview at " + CONTROL + "/console/previews.";
+  check(io.env.ANDROMEDUS_DEPLOY_TOKEN === undefined, "INVALID_TARGET",
+    "Unset ANDROMEDUS_DEPLOY_TOKEN to delete the private preview linked to this checkout.");
+  const link = binding(io.cwd, "preview");
+  check(link, "UNLINKED", "No private preview linked to this checkout. " + fallback);
+  const { project, projectId } = link;
+  const key = slot(io.cwd, "preview", projectId);
+  const token = credential(vault, key);
+  check(token && TOKEN.test(token), "UNLINKED", "Missing private preview grant. " + fallback);
+  const result = await control(io, "delete-private-preview", { projectId, project }, token);
+  check(result.deleted === true && result.projectId === projectId && result.project === project,
+    "DELETE_UNCONFIRMED", "Deletion unconfirmed. Check the preview and retry. " + fallback);
+  const deleted = { project, projectId, deleted: true };
+  try {
+    // A different preview may have been linked while waiting for the server.
+    if (binding(io.cwd, "preview")?.projectId === projectId) unlinkSync(linkPath(io.cwd, "preview"));
+    vault.remove(key);
+  } catch {
+    return { ...deleted, warning: "Preview deleted. Could not finish local link or credential cleanup." };
+  }
+  return deleted;
 }
 
 export async function logout(io: CliIo, vault: Vault, only?: Mode) {

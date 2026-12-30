@@ -1157,6 +1157,7 @@ function printHelp(stdout: (line: string) => void): void {
       "  deploy --app [--claimed <branch>] [--out <dir>]         Publish an app. Set ANDROMEDUS_CLAIMED_KEY in the shell after claiming.",
       "  preview create [branch] [--cloud] [--control-url <url>] Create an isolated local or cloud preview branch",
       "  preview list                                           List preview environments",
+      "  preview delete --private [--json]                     Permanently remove this linked private preview and its data",
       "  preview delete <branch> [--local-only]                Remove a preview and its remote sandbox",
       "  deploy [--dir <dir>] [--preview <branch>] [--dry-run] [--expected-version <n>] [--allow-breaking]",
       "                                                         Validate, codegen, and deploy schema & manifest",

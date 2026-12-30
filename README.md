@@ -255,6 +255,7 @@ bunx andromedus preview --branch demo          # Publish or update a public link
 bunx andromedus preview status demo            # Inspect a release
 bunx andromedus preview attach demo            # Add the link to the dashboard
 bunx andromedus preview --private              # Private backend, public static files
+bunx andromedus preview delete --private       # Permanently delete the linked private preview and data
 bunx andromedus preview create|list|delete      # Isolated local or --cloud preview branches
 bunx andromedus deploy [--dry-run] [--preview <branch>] [--expected-version <n>] [--allow-breaking]
 bunx andromedus cdc sql [--outbox|--wal|--full] # Generate Postgres outbox triggers or WAL publication SQL

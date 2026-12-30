@@ -7,6 +7,7 @@ import {
   approve,
   check,
   control,
+  deletePrivatePreview,
   isBound,
   identity,
   logout,
@@ -155,6 +156,11 @@ export async function runLaunch(
       "Unexpected option for this launch command. Use andromedus help.",
     );
   try {
+    if (cmd === "preview" && flags.private === true && args[0] === "delete") {
+      only("private");
+      check(args.length === 1, "INVALID_ARGUMENT", "Usage: andromedus preview delete --private [--json]");
+      return show(await deletePrivatePreview(io, vault));
+    }
     check(
       !(flags.private && flags.production) && (!args.length || (cmd === "link" && args.length === 1)),
       "INVALID_ARGUMENT",

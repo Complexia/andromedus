@@ -63,6 +63,11 @@ Use `verify --private` to check it, `deploy --private` to update it and
 place until expiry. The owner approves access to the private backend.
 Anyone with the URL can download the static files. Keep secrets out of the build.
 
+To permanently remove this preview and its data before expiry, run
+`andromedus preview delete --private` in the original checkout. The owner
+can allow this during preview approval. For older grants, use **Kill preview**
+in [Console → Previews](https://andromedus.dev/console/previews).
+
 For a [public guest preview](../sdk/README.md#manage-a-preview-link), run
 `andromedus preview --branch demo` with synthetic data. A saved login provides
 an account allowance. Guest access and the 72-hour expiry still apply.

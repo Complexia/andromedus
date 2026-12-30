@@ -189,6 +189,14 @@ Use `--private` for a test with a protected backend. It requires a separate
 owner grant. Anyone with the URL can still download the static frontend.
 Never put confidential data in a browser export.
 
+To permanently remove the private preview and its data, run
+`andromedus preview delete --private` in the checkout that created it.
+This uses the permission granted during preview approval and clears the local
+preview link after confirmation. It accepts neither a branch nor a deploy token.
+For older approvals or missing credentials, use **Kill preview** in
+[Console → Previews](https://andromedus.dev/console/previews).
+`logout --private` only revokes CLI access.
+
 Unclaimed releases run inside a warning page. Use synthetic data and avoid collecting
 sensitive information. The preview permits local scripts and connections to its own
 Andromedus API. Native form submissions, third-party requests, popups and service
@@ -743,6 +751,7 @@ bunx andromedus preview --private [--ttl-hours 1..168] [--device] [--json]
 bunx andromedus preview create [branch] [--cloud] [--json]
 bunx andromedus preview list [--json]
 bunx andromedus preview delete <branch> [--json]
+bunx andromedus preview delete --private [--json]
 bunx andromedus deploy [--dir <dir>] [--preview <branch>] [--dry-run] [--expected-version <n>] [--allow-breaking] [--json]
 
 # Postgres hosted anywhere
