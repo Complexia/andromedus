@@ -55,7 +55,7 @@ Use text frames. A text ping gets a text pong.
    and back off on 1013 (busy). The one-batch native.mjs example handles a
    durable write. Use the universal client for full replica management.
 
-### Binary position streams (source preview)
+### Binary position streams (SDK 0.18.0 and later)
 
 Use the existing authenticated socket. Subscribe to `auth:stream:<room>`
 or `auth:stream:locked:<room>`. The second form requires the exact topic

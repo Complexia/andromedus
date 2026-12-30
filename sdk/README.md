@@ -20,8 +20,7 @@ The client examples work without a game SDK.
 
 ### Stream positions and save replays
 
-**Source preview.** Build the matching SDK and local server from this checkout.
-The 0.17.0 npm release predates streams. The client waits for the server to
+Use Andromedus 0.18.0 or newer. The client waits for the server to
 acknowledge stream support before sending binary frames.
 
 Use presence for a lobby roster and a stream for changing positions. For a
@@ -75,7 +74,7 @@ from the SDK directory for an offline test.
 With Bun and Node 22.13+ installed, run this in a trusted parent directory.
 
 ```sh
-bunx andromedus@0.17.0 create taskboard --start
+bunx andromedus@0.18.0 create taskboard --start
 ```
 
 Open the printed URL twice. Add a task in one tab, check it off in the other
@@ -99,7 +98,7 @@ and [access guide](https://github.com/Complexia/andromedus/blob/main/docs/access
 
 Install the optional [skill](https://github.com/Complexia/andromedus/blob/main/skills/andromedus/SKILL.md)
 for your chosen client or enable the [MCP tools](https://github.com/Complexia/andromedus/blob/main/sdk/MCP.md) with
-`bunx andromedus@0.17.0 mcp --allow-local` in a trusted folder.
+`bunx andromedus@0.18.0 mcp --allow-local` in a trusted folder.
 
 ```sh
 bunx skills add Complexia/andromedus --skill andromedus -a codex claude-code cursor
