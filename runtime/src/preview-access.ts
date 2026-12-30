@@ -6,6 +6,8 @@ import { LiveError, type LiveProjectConfig } from "./types";
 // from the start of the lookup even if a notification is delayed.
 export const PREVIEW_CHECK_MS = 3_000;
 const REFRESH_LEAD_MS = 750;
+const ADVANCE_MS = PREVIEW_CHECK_MS - REFRESH_LEAD_MS;
+const MAX_GAP_MS = 8_000;
 
 export function singleHubPreview(p: LiveProjectConfig): boolean {
   return p.isAnonymous === true && p.status === "active" && p.limits.maxShards === 1 &&
@@ -23,14 +25,16 @@ export class PreviewAccess {
 
   private generation = 0;
   private lastRead?: number;
+  private activeSince?: number;
+  private lastGap?: number;
   private nextBurst?: number;
-  private cancelRefresh?: () => void;
+  private timer?: { cancel: () => void; final: boolean };
   private checked?: { snapshot: string; until: number };
   private pending?: { result: Promise<LiveProjectConfig | null>; until: number };
 
   invalidate() {
     this.generation++;
-    this.lastRead = this.nextBurst = undefined;
+    this.lastRead = this.activeSince = this.lastGap = this.nextBurst = undefined;
     this.cancelTimer();
     this.checked = undefined;
     this.pending = undefined;
@@ -60,9 +64,20 @@ export class PreviewAccess {
       // Learn the interval between bursts, without retaining caller identity.
       // A blocking check alone never starts a timer.
       const gap = start - (this.lastRead ?? start);
-      if (gap >= 1000) this.nextBurst = gap >= 5000 && gap <= 8000 ? start + gap : undefined;
+      if (this.activeSince === undefined || gap > MAX_GAP_MS) {
+        this.activeSince = start;
+        this.lastGap = this.nextBurst = undefined;
+      } else if (gap >= 1000) {
+        // After sustained traffic or a short gap, wait for a second
+        // long gap before switching to a single later check.
+        const expectLong = this.lastGap === undefined
+          ? (this.lastRead ?? start) - this.activeSince < PREVIEW_CHECK_MS
+          : this.lastGap >= 5000;
+        this.nextBurst = gap >= 5000 && expectLong ? start + gap : undefined;
+        this.lastGap = gap;
+      }
       this.lastRead = start;
-      if (hit) this.refreshAhead(load, snapshot, generation, start, expires, checked.until);
+      if (hit && gap <= MAX_GAP_MS) this.refreshAhead(load, snapshot, generation, start, expires, checked.until);
     }
     return generation;
   }
@@ -76,36 +91,61 @@ export class PreviewAccess {
     return project.slug === slug && Date.parse(project.expiresAt!) > now ? project : null;
   }
 
+  // A regional router has only an ID. If this hub's last matching check
+  // lapsed, do the required control lookup here so the next call can reuse
+  // it. A routing request alone never counts as activity or arms timers.
+  async resolveRoute(slug: string, load: Load) {
+    const checked = this.checked;
+    if (!checked) return null;
+    const project = JSON.parse(checked.snapshot) as LiveProjectConfig;
+    const start = this.now();
+    if (project.slug !== slug || !(Date.parse(project.expiresAt!) > start)) return null;
+    if (start < checked.until) return { project, refreshed: false };
+    const generation = this.generation;
+    this.cancelTimer();
+    await this.refresh(load, checked.snapshot, start, generation, false);
+    this.assertCurrent(generation);
+    return this.confirmed(slug) ? { project, refreshed: true } : null;
+  }
+
   private cancelTimer() {
-    this.cancelRefresh?.();
-    this.cancelRefresh = undefined;
+    this.timer?.cancel();
+    this.timer = undefined;
   }
 
   private refreshAhead(load: Load, snapshot: string, generation: number, start: number, expires: number, until: number) {
     const waitUntil = this.waitUntil;
     if (!waitUntil) return;
+    if (this.timer?.final) this.cancelTimer();
     if (!this.pending && until - start <= REFRESH_LEAD_MS) {
       this.cancelTimer();
       waitUntil(this.refresh(load, snapshot, start, generation, false).catch(() => {}));
       return;
     }
-    // Only a repeat read arms one speculative check. Anchor it to demand,
-    // not the previous lookup, so sparse bursts don't turn into polling.
-    // A read in the gap after expiry always blocks and cancels this timer.
-    // For spaced bursts, move the same check nearer the next expected
-    // read. A bad prediction costs a miss, never a longer authorization.
-    const delay = Math.max(PREVIEW_CHECK_MS - REFRESH_LEAD_MS, (this.nextBurst ?? start) - start - PREVIEW_CHECK_MS / 2);
-    if (!this.schedule || this.cancelRefresh || expires <= start + delay + REFRESH_LEAD_MS) return;
-    const expected = this.pending?.until ?? until;
+    const delay = Math.max(ADVANCE_MS, (this.nextBurst ?? start) - start - PREVIEW_CHECK_MS / 2);
+    this.arm(load, snapshot, generation, expires, this.pending?.until ?? until, start + delay, false);
+  }
+
+  private arm(load: Load, snapshot: string, generation: number, expires: number, expected: number, at: number, tail: boolean) {
+    const waitUntil = this.waitUntil;
+    if (!waitUntil || !this.schedule || this.timer || expires <= at + REFRESH_LEAD_MS) return;
     const cancel = this.schedule(() => {
-      if (this.cancelRefresh !== cancel) return;
-      this.cancelRefresh = undefined;
+      if (this.timer?.cancel !== cancel) return;
+      this.timer = undefined;
       const now = this.now();
       if (generation !== this.generation || this.pending || this.checked?.until !== expected ||
-          this.checked.snapshot !== snapshot || now >= start + delay + REFRESH_LEAD_MS) return;
-      waitUntil(this.refresh(load, snapshot, now, generation, false).catch(() => {}));
-    }, delay);
-    this.cancelRefresh = cancel;
+          this.checked.snapshot !== snapshot || now >= at + REFRESH_LEAD_MS) return;
+      waitUntil(this.refresh(load, snapshot, now, generation, false).then(() => {
+        // Only established traffic gets one final check to bridge a change
+        // in cadence. New demand replaces it. No timer chain after that.
+        if (tail || generation !== this.generation || this.nextBurst !== undefined ||
+            this.lastRead === undefined || this.activeSince === undefined ||
+            this.lastRead - this.activeSince < PREVIEW_CHECK_MS) return;
+        this.arm(load, snapshot, generation, expires, now + PREVIEW_CHECK_MS,
+          this.lastRead + 2 * ADVANCE_MS, true);
+      }).catch(() => {}));
+    }, Math.max(0, at - this.now()));
+    this.timer = { cancel, final: tail };
   }
 
   private async refresh(load: Load, snapshot: string, start: number, generation: number, fresh: boolean) {

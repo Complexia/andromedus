@@ -31,12 +31,18 @@ export async function regionalPreview(env: LiveEnv, slug: string, now: () => num
     const id = await entry.text();
     const ns = env.LIVE_HUB;
     const hub = ns.get(ns.idFromName(projectHubObjectName(id, "global"))) as DurableObjectStub & {
-      previewConfigRpc(slug: string): Promise<LiveProjectConfig | null>;
+      previewConfigRpc(slug: string, withSource: true): Promise<
+        { project: LiveProjectConfig; refreshed: boolean } | LiveProjectConfig | null
+      >;
     };
-    const project = await hub.previewConfigRpc(slug);
-    if (!project || project.slug !== slug || project.id !== id || !singleHubPreview(project) ||
+    const result = await hub.previewConfigRpc(slug, true);
+    if (!result) return null;
+    // A hub on the previous revision ignores the flag.
+    const route = "project" in result ? result : { project: result, refreshed: false };
+    const { project } = route;
+    if (project.slug !== slug || project.id !== id || !singleHubPreview(project) ||
         project.unmetered || !(Date.parse(project.expiresAt!) > now())) return null;
-    return project;
+    return route;
   } catch {
     // Includes older hubs during rolling upgrades and self-hosts without Cache API.
     return null;

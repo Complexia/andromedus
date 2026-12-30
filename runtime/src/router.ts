@@ -2142,9 +2142,10 @@ export async function handleWorkerFetch(
 
     try {
       if (canRestore && mayRestorePreview(route.slug, env, nowMs)) {
-        project = await regionalPreview(env, route.slug, now);
-        if (project) {
-          source = "regional";
+        const restored = await regionalPreview(env, route.slug, now);
+        if (restored) {
+          project = restored.project;
+          source = restored.refreshed ? "regional-refresh" : "regional";
           cachedSandbox = true;
           rememberPreviewRoute(project, nowMs);
         }

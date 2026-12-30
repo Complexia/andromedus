@@ -117,21 +117,30 @@ requests authorized against an older configuration.
 Signed queries and Compute calls on versioned, single-hub anonymous previews
 can reuse the global hub's project check for up to three seconds from the
 start of the lookup. The router verifies each credential and skips its query
-result cache for those calls. A repeat read can schedule one advance check,
-normally 2.25 seconds later. After a gap of 5–8 seconds the hub can move
-that check closer to the next expected burst, up to 6.5 seconds after the
-read. This can keep a hub awake longer and cost one unused lookup per
-burst. Only requests schedule checks. A request in the last 750 ms can
-start a check immediately. A timer, a prediction or a pending lookup never
-extends the three-second deadline.
+result cache for those calls. A repeat read can schedule an advance check
+after 2.25 seconds. If reads span at least three seconds, one final check
+can cover a change in traffic cadence around 4.5 seconds after the last
+read. New demand replaces that final check. After repeated gaps of 5–8
+seconds the hub can instead schedule a single check closer to the next
+expected burst. An idle gap over eight seconds resets the prediction.
+
+A request in the last 750 ms of a valid check can start a refresh
+immediately. The hub can stay awake longer and make up to two unused
+scheduled lookups after activity stops. There is no recurring poll. Each
+check has its own fixed three-second deadline. A timer, a prediction or a
+pending lookup never extends it.
 
 For `dev-` previews, the regional Cache API stores only the project ID for
 60 seconds. On a local config miss a bearer-authenticated request can use
-the ID to ask the global hub for a current snapshot. The router keeps this
-routing information separate from the general project cache. Each request
-still passes credential checks and the hub compares the entire snapshot.
-If the directory or snapshot is unavailable the router uses the control
-plane. A first request or an unexpected pause can incur the full lookup.
+the ID to ask the global hub for a current snapshot. If the hub's matching
+check has expired, the hub can perform or join a fresh control-plane lookup
+and share that check with subsequent reads. This still costs a round trip
+on the first request. A routing lookup alone never schedules a refresh.
+
+The router keeps this routing information separate from the general project
+cache. Each request still passes credential checks and the hub compares the
+entire snapshot. If the directory or snapshot is unavailable the router
+uses the control plane.
 
 Disconnect and purge invalidate the check and fence in-flight responses
 immediately at the hub. A delayed notification can leave old authority
@@ -147,7 +156,7 @@ the same request credentials as usual. Never put tokens in the URL.
 
 | Metric | Elapsed milliseconds |
 | --- | --- |
-| `config` | Resolve the project via router memory, the regional directory or the control plane |
+| `config` | Resolve the project via router memory, a regional hit, a regional lookup requiring a fresh hub check (`regional-refresh`), or the control plane |
 | `auth` | Check origin, credentials and rate limit |
 | `route` | Read the body and select the hub |
 | `rpc` | Wait for the hub and prepare the reply |

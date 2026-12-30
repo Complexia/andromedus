@@ -256,3 +256,97 @@ test("an unexpected early return during a predicted pause must recheck access", 
   expect(b.tasks).toHaveLength(0);
   expect(b.gate.confirmed(project.slug)).toBeNull();
 });
+
+test("regional misses share one fresh check with concurrent and subsequent reads", async () => {
+  const b = burst();
+  await b.read();
+  b.at(PREVIEW_CHECK_MS);
+  let loads = 0;
+  const load = async () => { loads++; return project; };
+  expect(await b.gate.resolveRoute("another", load)).toBeNull();
+  expect(loads).toBe(0);
+  const routes = Array.from({ length: 8 }, () => b.gate.resolveRoute(project.slug, load));
+  const reader = b.gate.verify(project, load);
+  b.at(PREVIEW_CHECK_MS + 360);
+  await reader;
+  for (const route of routes) expect(await route).toEqual({ project, refreshed: true });
+  expect(b.timers).toHaveLength(0);
+  b.at(2 * PREVIEW_CHECK_MS - 1);
+  expect(await b.gate.resolveRoute(project.slug, load)).toEqual({ project, refreshed: false });
+  expect(loads).toBe(1);
+  b.at(2 * PREVIEW_CHECK_MS);
+  expect(b.gate.confirmed(project.slug)).toBeNull();
+  await b.gate.verify(project, load);
+  expect(loads).toBe(2);
+});
+
+test("regional revalidation fails closed on revocation, replacement, expiry and disconnect", async () => {
+  for (const replacement of [null, { ...project, id: "new" }, { ...project, apiKeys: [] },
+    { ...project, isAnonymous: false }, { ...project, signingSecret: "new" }]) {
+    const b = burst();
+    await b.read();
+    b.at(PREVIEW_CHECK_MS);
+    await expect(b.gate.resolveRoute(project.slug, async () => replacement)).rejects.toMatchObject({ status: 403 });
+    expect(b.gate.confirmed(project.slug)).toBeNull();
+  }
+  const b = burst();
+  await b.read();
+  b.at(PREVIEW_CHECK_MS);
+  await expect(b.gate.resolveRoute(project.slug, async () => { throw Error("offline"); }))
+    .rejects.toMatchObject({ status: 503 });
+  expect(b.gate.confirmed(project.slug)).toBeNull();
+  const pending = b.gate.resolveRoute(project.slug, async () => project);
+  b.gate.invalidate();
+  await expect(pending).rejects.toMatchObject({ status: 403 });
+  expect(await b.gate.resolveRoute(project.slug, async () => project)).toBeNull();
+  await b.read();
+  b.at(60000);
+  expect(await b.gate.resolveRoute(project.slug, async () => project)).toBeNull();
+});
+
+async function activeBurst() {
+  const b = burst();
+  await b.read();
+  b.at(100);
+  await b.read();
+  b.at(2350);
+  b.timers[0]!.run();
+  await Promise.all(b.tasks);
+  b.at(3500);
+  await b.read();
+  b.at(5750);
+  b.timers[1]!.run();
+  await Promise.all(b.tasks);
+  return b;
+}
+
+test("an established session covers a change in pause length then stops refreshing", async () => {
+  const b = await activeBurst();
+  expect(b.timers).toHaveLength(3);
+  const last = b.timers[2]!;
+  expect(last.at).toBe(8000);
+  b.at(last.at);
+  last.run();
+  await Promise.all(b.tasks);
+  b.at(3500 + 6100);
+  expect(b.gate.confirmed(project.slug)).toEqual(project);
+  b.at(last.at + PREVIEW_CHECK_MS);
+  expect(b.gate.confirmed(project.slug)).toBeNull();
+  expect(b.timers).toHaveLength(3);
+  expect(b.counts().loads).toBe(4);
+});
+
+test("new demand or revocation cancels the final speculative check", async () => {
+  for (const revoked of [false, true]) {
+    const b = await activeBurst();
+    b.at(6900);
+    if (revoked) b.gate.invalidate();
+    else await b.read();
+    expect(b.counts().cancelled).toBe(1);
+    b.at(8000);
+    b.timers[2]!.run();
+    expect(b.counts().loads).toBe(3);
+    if (revoked) expect(b.gate.confirmed(project.slug)).toBeNull();
+    else expect(b.timers[3]!.at).toBe(9150);
+  }
+});

@@ -389,8 +389,11 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
     return () => clearTimeout(timer);
   });
 
-  previewConfigRpc(slug: string) {
-    return this.previewAccess.confirmed(slug);
+  async previewConfigRpc(slug: string, withSource = false) {
+    const route = await this.previewAccess.resolveRoute(slug,
+      () => getProjectConfig(slug, this.env, { bypassCache: true }));
+    // Routers deployed before the source flag expect just the config.
+    return withSource ? route : route?.project ?? null;
   }
 
   // A separate method prevents an older hub from silently ignoring an
