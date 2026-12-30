@@ -150,7 +150,7 @@ characters and retry with identical JSON, including key order.
 
 ### Verify a replay from a backend action
 
-With a CLI, SDK and runtime that support `ctx.runCompute`, an authenticated
+With CLI and SDK 0.20.0 or later and a matching runtime, an authenticated
 action can call a private calculation and then record the verified result.
 Rebuild and deploy the functions after upgrading. For SDKs through 0.19.1,
 keep using a trusted server with `server.fn.compute` and a server key.

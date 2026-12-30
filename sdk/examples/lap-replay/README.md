@@ -50,7 +50,7 @@ prove that a human supplied the inputs.
 
 ## Save a verified personal best from an action
 
-Use a build of the CLI and SDK with `ActionCtx.runCompute` and deploy to a
+Use version 0.20.0 or later of the CLI and SDK and deploy to a
 matching runtime. Versions through 0.19.1 require a separate trusted caller.
 Rebuild the functions after upgrading. The example uses the global hub.
 
