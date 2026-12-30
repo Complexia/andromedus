@@ -42,7 +42,7 @@ Handlers can perform indexed queries, filtered reads, full-text and vector searc
 
 Use a high-entropy `idempotencyKey` on a mutation for a 24-hour receipt scoped to the verified caller and project. Retrying with different arguments or a different path returns HTTP 409. A queued mutation can include `expectedSubject` to reject playback under another identity. Restoring a data snapshot clears receipts.
 
-The runtime caps bundles at 768 KiB, variables at 64 KiB and concurrent calls at 16 per hub. Each attempt gets 50 ms of isolate CPU time and a five-second response deadline. Database access is limited to 100 calls, four searches and 4 MiB of aggregate RPC data per attempt. Project payload, storage and event quotas also apply. Paginate long queries with non-null scalar sort keys. Search and post-filter expressions cannot be combined with pagination.
+The runtime caps bundles at 768 KiB, variables at 64 KiB and concurrent calls at 16 per hub. Each standard attempt gets 50 ms of isolate CPU time and a five-second response deadline. Database access is limited to 100 calls, four searches and 4 MiB of aggregate RPC data per attempt. Project payload, storage and event quotas also apply. Paginate long queries with non-null scalar sort keys. Search and post-filter expressions cannot be combined with pagination.
 
 The guest receives no platform bindings and outbound networking is disabled. Use signed upload URLs for large files. Actions can also read, store or delete files directly up to 256 KiB per inline transfer. Storage writes occur separately from database commits, can survive a failed action, and disable automatic conflict retries. A call has at most eight shared storage, scheduling and integration operations. Raw SQL, multipart storage, hot state and custom realtime messages remain outside the hosted handler API.
 
@@ -203,3 +203,21 @@ each destination. Compare a WebSocket event with the receipt for its hello hub.
 The default aggregate `seqs[topic]` acknowledges delivery to the Worker and is
 the maximum across destination hubs. Only use the receiving socket's own cursor
 to resume replay. A single global hub already returns its exact `seqs`.
+
+## Compute operations
+
+Deploy the runtime before apps using [Compute](../sdk/HOSTED.md#compute).
+The existing Worker Loader binding runs a separate network-disabled isolate
+per project and backend release. A dynamic entrypoint enforces the declared
+CPU limit on each attempt. The global hub admits the call, records the
+reservation and stores leased jobs in its SQLite database. A release mismatch
+fails pending work. A claimed sandbox needs a fresh backend deployment.
+
+`POST /fn/compute` accepts `run` or `start` with a function path and JSON args,
+and `get` or `cancel` with a job ID. Specify the operation as `op`. Responses
+wrap the result in `value`. The server-only operations are `usage` and
+`configure` (dailyCpuMs). Use the existing hosted execution switch to pause
+execution. The Compute tail emits provider timing and outcome by project and
+release without guest logs or inputs. Treat these observations as diagnostic.
+Local workerd can report zero. Verify provider attribution, completeness and
+duplicates under load before introducing any CPU charge.

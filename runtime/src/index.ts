@@ -61,6 +61,17 @@ export class LiveHosting extends DurableObject<LiveEnv> {
   }
 }
 
+// Provider observations are for reconciliation only. Never log guest input,
+// return values, exceptions or user-controlled console output here.
+export class ComputeTail extends WorkerEntrypoint<LiveEnv, { project: string; release: string }> {
+  override tail(events: TraceItem[]) {
+    for (const event of events) {
+      console.log({ event: "compute.usage", ...this.ctx.props, cpuTime: event.cpuTime,
+        wallTime: event.wallTime, outcome: event.outcome });
+    }
+  }
+}
+
 export class HostingService extends WorkerEntrypoint<LiveEnv> {
   authenticate(request: Request): Promise<Response> {
     return hostedAuth(request, this.env);

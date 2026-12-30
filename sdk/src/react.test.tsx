@@ -12,6 +12,7 @@ import {
   DurangoLiveProvider,
   anyApi,
   makeFunctionReference,
+  useJob,
   useLiveAction,
   useLiveAuth,
   useLiveEvent,
@@ -2452,4 +2453,34 @@ for (const mode of ["external", "provider", "forwarded"]) test(`useLiveDoc never
     bob.client.dispose();
     await dev.close();
   }
+});
+
+test("useJob clears the previous result across account changes without a QueryClient", async () => {
+  const container = setupDom();
+  let requests = 0;
+  const client = new AndromedusClient({
+    url: "https://example.invalid", project: "demo", token: "alice",
+    fetch: async () => {
+      requests++;
+      if (requests > 1) return Response.json({ code: "not_found" }, { status: 404 });
+      return Response.json({ value: {
+        id: "demo", status: "completed", result: "private", attempts: 1, progress: 100, createdAt: 1, updatedAt: 2,
+      } });
+    },
+  });
+  function Result({ id }: { id: string | null }) {
+    const { job, isLoading, error } = useJob<string>(id, { client });
+    return <div>{job?.result ?? error?.code ?? (isLoading ? "loading" : "idle")}</div>;
+  }
+  expect(renderToStaticMarkup(<Result id="demo" />)).toContain("loading");
+  expect(requests).toBe(0);
+  activeRoot = createRoot(container);
+  await act(async () => { activeRoot!.render(<Result id="demo" />); });
+  expect(container.textContent).toBe("private");
+  await act(async () => { await client.setToken("bob"); });
+  expect(container.textContent).toBe("not_found");
+  await act(async () => { activeRoot!.render(<Result id={null} />); });
+  expect(container.textContent).toBe("idle");
+  expect(requests).toBe(2);
+  client.dispose();
 });

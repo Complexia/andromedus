@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, resolve } from "node:path";
 import { discoverFunctionFiles } from "./codegen.js";
@@ -2699,9 +2699,16 @@ export function isModuleDeterministic(
 }
 
 /** Build the hosted entrypoint in the user's project. No env values or source maps are embedded. */
-export async function bundleFunctions(functionsDir: string, manifest: BackendManifest, inputs?: Set<string>): Promise<string> {
+export async function bundleFunctions(
+  functionsDir: string, manifest: BackendManifest, inputs?: Set<string>, stagedFiles?: ReadonlySet<string>,
+): Promise<string> {
   const { build } = await loadEsbuild();
   const { modules, schemaFile, httpFile } = discoverFunctionFiles(functionsDir);
+  const hasCompute = manifest.actions.some(action => action.computeCpuMs !== undefined);
+  const wasm = new Map<string, string>();
+  // Only include WebAssembly modules that passed staging's project boundary checks.
+  // esbuild may canonicalize a temp directory alias, so normalize both sides.
+  const allowedWasm = new Set([...(stagedFiles ?? [])].filter(file => file.endsWith(".wasm")).map(file => realpathSync(file)));
   const entries = [
     ...manifest.queries,
     ...manifest.mutations,
@@ -2736,14 +2743,22 @@ export async function bundleFunctions(functionsDir: string, manifest: BackendMan
   const sdkFile = (file: string) => fileURLToPath(new URL("./" + file + extension, import.meta.url));
   const source = [
     'import { WorkerEntrypoint } from "cloudflare:workers";',
-    `import { runHosted } from ${quote(sdkFile("hosted"))};`,
+    `import { runHosted${hasCompute ? ", runCompute" : ""} } from ${quote(sdkFile("hosted"))};`,
     schemaFile ? `import schema from ${quote("./" + schemaFile)};` : "const schema = null;",
     ...imports,
     `const handlers = new Map([${registry.join(",")}]);`,
     `const deterministicQueries = new Set([${deterministicQueries.join(",")}]);`,
     `const fastPlans = ${quote(fastPlansJson)};`,
     "export default class extends WorkerEntrypoint {",
-    "  describe() { return JSON.stringify([...handlers].map(([path, fn]) => [path, fn.kind, fn.visibility])); }",
+    hasCompute
+      ? "  describe() { return JSON.stringify([...handlers].map(([path, fn]) => fn.computeCpuMs === undefined ? [path, fn.kind, fn.visibility] : [path, fn.kind, fn.visibility, fn.computeCpuMs])); }"
+      : "  describe() { return JSON.stringify([...handlers].map(([path, fn]) => [path, fn.kind, fn.visibility])); }",
+    ...(hasCompute ? [
+      "  async runCompute(input, progress) {",
+      "    try { return await runCompute(handlers, input, progress); }",
+      "    catch { return JSON.stringify({ error: 'invalid' }); }",
+      "  }",
+    ] : []),
     "  plans() { return fastPlans; }",
     "  run(input, database, storage) { return runHosted(handlers, schema, input, database, storage, deterministicQueries); }",
     "}",
@@ -2757,6 +2772,33 @@ export async function bundleFunctions(functionsDir: string, manifest: BackendMan
     platform: "browser",
     target: "es2022",
     external: ["cloudflare:workers"],
+    // Workers require precompiled modules. Keep the binary imports external
+    // and carry their bytes inside the size-limited deployment artifact.
+    plugins: hasCompute ? [{
+      name: "compute-wasm",
+      setup(plugin) {
+        let encodedSize = 0;
+        plugin.onResolve({ filter: /\.wasm$/ }, args => {
+          if (!/^\.\.?\//.test(args.path) || args.kind !== "import-statement") {
+            throw new Error("Use static relative imports for WebAssembly modules.");
+          }
+          const file = realpathSync(resolve(args.resolveDir, args.path));
+          if (!allowedWasm.has(file)) throw new Error("WebAssembly import was not staged inside this project.");
+          if (!wasm.has(file)) {
+            const info = statSync(file);
+            if (wasm.size >= 16 || !info.isFile() || info.size > 768 * 1024) throw new Error("Invalid WebAssembly module size or count.");
+            const bytes = readFileSync(file);
+            const encoded = bytes.toString("base64");
+            encodedSize += encoded.length;
+            if (encodedSize > 768 * 1024) throw new Error("Hosted function bundle exceeds 768 KiB.");
+            if (!WebAssembly.validate(bytes)) throw new Error("Invalid WebAssembly module.");
+            inputs?.add(file);
+            wasm.set(file, encoded);
+          }
+          return { path: "./compute-" + [...wasm.keys()].indexOf(file) + ".wasm", external: true };
+        });
+      },
+    }] : [],
     alias: {
       andromedus: sdkFile("index"),
       ...Object.fromEntries(
@@ -2773,6 +2815,7 @@ export async function bundleFunctions(functionsDir: string, manifest: BackendMan
     }
   }
   const output = result.outputFiles[0];
-  if (!output || output.contents.byteLength > 768 * 1024) throw new Error("Hosted function bundle exceeds 768 KiB.");
-  return output.text;
+  const header = wasm.size ? `/*andromedus-wasm-v1:${[...wasm.values()].join(",")}*/\n` : "";
+  if (!output || output.contents.byteLength + header.length > 768 * 1024) throw new Error("Hosted function bundle exceeds 768 KiB.");
+  return header + output.text;
 }

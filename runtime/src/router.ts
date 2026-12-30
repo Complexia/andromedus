@@ -2162,7 +2162,7 @@ export async function handleWorkerFetch(
   const runsCode =
     httpRoute ||
     (request.method === "POST" &&
-      ["/hosting/activate", "/hosting/revert", "/fn/deploy", "/fn/rollback", "/fn/query", "/fn/mutation", "/fn/action"].includes(route.subpath));
+      ["/hosting/activate", "/hosting/revert", "/fn/deploy", "/fn/rollback", "/fn/query", "/fn/mutation", "/fn/action", "/fn/compute"].includes(route.subpath));
   if ((runsCode && functionsDisabled(env)) || (previewsDisabled(env, project) &&
       (runsCode || (route.subpath.startsWith("/hosting/") && route.subpath !== "/hosting/delete")))) {
     return jsonWithCors({ error: "unavailable", message: "Hosting or execution temporarily disabled." }, 503, corsHeaders);
@@ -2415,7 +2415,7 @@ export async function handleWorkerFetch(
     }
     // Only the router decides caller identity and visibility. Do not forward
     // client-supplied identity headers or arbitrary routing fields to a hub.
-    if (request.method === "POST" && ["/fn/query", "/fn/mutation", "/fn/action"].includes(route.subpath)) {
+    if (request.method === "POST" && ["/fn/query", "/fn/mutation", "/fn/action", "/fn/compute"].includes(route.subpath)) {
       let user: LiveUser | null = null;
       if (!matchedServerKey) {
         const pk = request.headers.get("x-andromedus-publishable-key") ?? request.headers.get("x-durango-publishable-key");
@@ -2440,6 +2440,13 @@ export async function handleWorkerFetch(
         shardConfig: project.shardConfig,
         maxShards: project.limits.maxShards,
       });
+      if (route.subpath === "/fn/compute") {
+        if (targetHub !== "global") throw new LiveError("invalid", "Compute requires the global hub.");
+        if (!user && !matchedServerKey) throw new LiveError("unauthorized", "Sign in to use compute.");
+        return attachCorsToResponse(await forwardRpc(env, project, targetHub, "POST", "/__live/fn/compute", {
+          call: body, user, server: Boolean(matchedServerKey),
+        }), corsHeaders);
+      }
       if (targetHub !== "global") {
         await ensureShardSynced(env, project, targetHub, now());
       }

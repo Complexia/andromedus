@@ -1,3 +1,4 @@
+import { parseComputeJob, watchComputeJob, type ComputeJob, type ComputeJobId } from "./compute-jobs.js";
 import { streamSender } from "./stream-sender.js";
 import { readStreamBatch, STREAM_PREFIX, streamHeader, type StreamSample } from "./stream.js";
 import {
@@ -744,6 +745,15 @@ let nextCacheScope = 0;
 export class AndromedusClient {
   // Never place a credential (or even a hash of one) in a query key.
   private cacheScope = ++nextCacheScope;
+  private computeScope = 0;
+  private readonly jobWatches = new Set<() => void>();
+  readonly getComputeScope = () => this.computeScope;
+
+  private resetCompute(): void {
+    this.computeScope++;
+    for (const stop of this.jobWatches) stop();
+  }
+
   private readonly scopeListeners = new Set<() => void>();
   private tokenEpoch = 0;
   private pendingToken?: Promise<string | null>;
@@ -773,10 +783,13 @@ export class AndromedusClient {
       const sameSubject = subject === jwtPayload(prevToken)?.sub;
       const preserve = opts?.preserveCursors && prevToken && token && sameSubject;
       const changedAccount = !sameSubject || typeof subject !== "string" || !subject;
-      if (changedAccount) this.closeStreams();
+      if (changedAccount) {
+        this.resetCompute();
+        this.closeStreams();
+      }
       const closeDocs = this.docs.size > 0 && changedAccount;
       if (closeDocs) for (const doc of [...this.docs.values()]) doc.dispose();
-      if (preserve && !closeDocs) return;
+      if (preserve && !changedAccount) return;
       this.cacheScope = ++nextCacheScope;
       if (!preserve) {
         this.topicSeq.clear();
@@ -1114,11 +1127,12 @@ export class AndromedusClient {
       this.tokenEpoch++;
       this.pendingToken = undefined;
       this.getTokenFn = getToken;
+      this.resetCompute();
       if (this.docs.size) {
         for (const doc of [...this.docs.values()]) doc.dispose();
         this.cacheScope = ++nextCacheScope;
-        for (const listener of this.scopeListeners) listener();
       }
+      for (const listener of this.scopeListeners) listener();
     }
   }
 
@@ -1196,6 +1210,7 @@ export class AndromedusClient {
     this.rejectReadyWaiters(new AndromedusError("network", "WebSocket closed while waiting for RPC response."));
     this.setStatus("idle");
     if (options?.discardSession) {
+      this.resetCompute();
       this.closeStreams();
       for (const doc of [...this.docs.values()]) doc.dispose();
       this.tokenEpoch++;
@@ -1263,6 +1278,7 @@ export class AndromedusClient {
 
   /** Disconnect, abort any in-flight token fetch, and release all listeners and subscriptions. */
   dispose(): void {
+    this.resetCompute();
     this.disconnect();
     for (const doc of [...this.docs.values()]) doc.dispose();
     this.closeStreams();
@@ -1315,7 +1331,8 @@ export class AndromedusClient {
     const prevSub = jwtPayload(this.currentToken)?.sub;
     const nextSub = jwtPayload(token)?.sub;
     // An unresolved provider must not carry edits into an explicitly set session.
-    if (!this.hasResolvedToken && (this.docs.size || this.streams.size)) {
+    if (!this.hasResolvedToken && (this.docs.size || this.streams.size || this.jobWatches.size)) {
+      this.resetCompute();
       this.closeStreams();
       for (const doc of [...this.docs.values()]) doc.dispose();
       this.cacheScope = ++nextCacheScope;
@@ -1757,12 +1774,48 @@ export class AndromedusClient {
     return res.value;
   }
 
+  /** Run a CPU-bounded handler once on the global hub. No automatic replay. */
+  async compute<Ref extends FunctionReference<"action", "public", any, any>>(
+    ref: Ref,
+    ...args: OptionalArgsTuple<FunctionArgs<Ref>>
+  ): Promise<FunctionReturnType<Ref>> {
+    const response = await this.invokeFunction<FunctionReturnType<Ref>>("compute", ref, args[0], { op: "run" });
+    return response.value;
+  }
+
+  private async readJob<T>(op: "get" | "cancel", id: ComputeJobId<T>, signal?: AbortSignal): Promise<ComputeJob<T>> {
+    if (typeof id !== "string" || !id.trim()) throw new AndromedusError("invalid", "A job ID is required.");
+    const { value } = await this.invokeFunction("compute", id, undefined, { op, signal });
+    return parseComputeJob<T>(value, id);
+  }
+
+  readonly jobs = {
+    start: async <Ref extends FunctionReference<"action", "public", any, any>>(
+      ref: Ref,
+      ...args: [...OptionalArgsTuple<FunctionArgs<Ref>>, options?: { idempotencyKey?: string }]
+    ): Promise<ComputeJob<FunctionReturnType<Ref>>> => {
+      const key = args[1]?.idempotencyKey;
+      if (key !== undefined && (typeof key !== "string" || !key.trim() || key.length > 128)) {
+        throw new AndromedusError("invalid", "Use a non-empty idempotency key of at most 128 characters.");
+      }
+      const { value } = await this.invokeFunction("compute", ref, args[0], { op: "start", idempotencyKey: key });
+      return parseComputeJob<FunctionReturnType<Ref>>(value);
+    },
+    get: <T = unknown>(id: ComputeJobId<T>) => this.readJob("get", id),
+    cancel: <T = unknown>(id: ComputeJobId<T>) => this.readJob("cancel", id),
+    /** Poll until terminal state, unsubscribe, account change or an unrecoverable error. */
+    watch: <T = unknown>(id: ComputeJobId<T>, onJob: (job: ComputeJob<T>) => void, onError?: ErrorListener) =>
+      watchComputeJob<T>(this.jobWatches, signal => this.readJob("get", id, signal), onJob,
+        onError ?? (error => this.emitError(error))),
+  };
+
   private async invokeFunction<T>(
-    kind: "query" | "mutation" | "action",
+    kind: "query" | "mutation" | "action" | "compute",
     fnRefOrPath: FunctionReference<any, any, any, any> | string,
     args?: unknown,
     opts?: {
       signal?: AbortSignal;
+      op?: "run" | "start" | "get" | "cancel";
       subscription?: string;
       expectedScope?: number;
       idempotencyKey?: string;
@@ -1779,13 +1832,14 @@ export class AndromedusClient {
     reactivity?: QueryReactivitySpec;
   }> {
     const path = getFunctionPath(fnRefOrPath);
+    const computeScope = this.computeScope;
     const effectiveHub = opts?.hub?.trim() || this.hub;
     const effectiveShardKey = opts?.shardKey !== undefined ? opts.shardKey : this.shardKey;
     const hasRoutingOverride =
       effectiveHub !== this.hub || effectiveShardKey !== this.shardKey;
     const requiresHttp = Boolean(opts?.journal || opts?.subscription || hasRoutingOverride);
 
-    if (!requiresHttp) {
+    if (kind !== "compute" && !requiresHttp) {
       if (this.transport === "ws") {
         return this.invokeFunctionViaWs<T>(kind, path, args, opts);
       }
@@ -1853,8 +1907,12 @@ export class AndromedusClient {
       }
     }
 
-    let endpoint = this.fnEndpoints[kind];
-    if (hasRoutingOverride) {
+    if (kind === "compute" && computeScope !== this.computeScope) {
+      throw new AndromedusError("unauthorized", "Session changed during Compute request.");
+    }
+    if (kind === "compute" && opts?.signal?.aborted) throw new AndromedusError("timeout", "Request was aborted.");
+    let endpoint = kind === "compute" ? buildLiveHttpEndpoint(this.url, this.project, "/fn/compute") : this.fnEndpoints[kind];
+    if (kind !== "compute" && hasRoutingOverride) {
       const ep = new URL(buildLiveHttpEndpoint(this.url, this.project, `/fn/${kind}`));
       if (effectiveHub && effectiveHub !== DEFAULT_HUB) ep.searchParams.set("hub", effectiveHub);
       if (effectiveShardKey) ep.searchParams.set("shardKey", effectiveShardKey);
@@ -1864,17 +1922,21 @@ export class AndromedusClient {
       ? { ...this.baseHeaders, Authorization: `Bearer ${token}` }
       : this.baseHeaders;
 
-    const payload: Record<string, unknown> = {
+    const op = kind === "compute" ? opts?.op : undefined;
+    const payload: Record<string, unknown> = op === "get" || op === "cancel" ? {
+      op, id: path,
+    } : {
+      ...(op ? { op } : {}),
       path,
       args: args ?? {},
       ...(opts?.subscription ? { subscription: opts.subscription } : {}),
       ...(opts?.idempotencyKey ? { idempotencyKey: opts.idempotencyKey } : {}),
       ...(opts?.journal ? { expectedSubject: opts.journal.userId } : {}),
     };
-    if (effectiveHub && effectiveHub !== DEFAULT_HUB) {
+    if (kind !== "compute" && effectiveHub && effectiveHub !== DEFAULT_HUB) {
       payload.hub = effectiveHub;
     }
-    if (effectiveShardKey) {
+    if (kind !== "compute" && effectiveShardKey) {
       payload.shardKey = effectiveShardKey;
     }
 
@@ -1898,6 +1960,9 @@ export class AndromedusClient {
     }
 
     const rawText = await res.text();
+    if (kind === "compute" && computeScope !== this.computeScope) {
+      throw new AndromedusError("unauthorized", "Session changed during Compute request.");
+    }
     let parsed: unknown = {};
     if (rawText) {
       try {
@@ -1919,6 +1984,9 @@ export class AndromedusClient {
       parsed && typeof parsed === "object" && !Array.isArray(parsed)
         ? (parsed as Record<string, unknown>)
         : null;
+    if (kind === "compute" && (!obj || !("value" in obj))) {
+      throw new AndromedusError("invalid", "Invalid Compute response.");
+    }
     const value = (obj && "value" in obj ? obj.value : parsed) as T;
     const tables =
       obj && Array.isArray(obj.tables)

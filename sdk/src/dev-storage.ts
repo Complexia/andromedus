@@ -336,6 +336,9 @@ export interface DevStorage {
   logGet(hub: string, key: string, limit: number): StoredLogRow[];
 
   // Scheduled jobs
+  computeLoad(project: string): string[];
+  computeWrite(project: string, id: string, record: string | null): void;
+
   jobUpsert(job: StoredJobRow): StoredJobRow;
   jobGet(hub: string, id: string): StoredJobRow | null;
   jobList(hub: string, filter?: { status?: JobStatus; name?: string; limit?: number }): StoredJobRow[];
@@ -2341,6 +2344,13 @@ class SqliteDevStorage implements DevStorage {
       );
       CREATE INDEX IF NOT EXISTS dev_logs_hub_key_id ON dev_logs(hub, key, id);
 
+      CREATE TABLE IF NOT EXISTS dev_compute_jobs (
+        project TEXT NOT NULL,
+        id TEXT NOT NULL,
+        record TEXT NOT NULL,
+        PRIMARY KEY (project, id)
+      );
+
       CREATE TABLE IF NOT EXISTS dev_jobs (
         hub TEXT NOT NULL,
         id TEXT NOT NULL,
@@ -2807,6 +2817,15 @@ class SqliteDevStorage implements DevStorage {
       createdAt: Number(r.created_at),
       updatedAt: Number(r.updated_at),
     };
+  }
+
+  computeLoad(project: string): string[] {
+    return this.all<{ record: string }>("SELECT record FROM dev_compute_jobs WHERE project=?", project).map(row => row.record);
+  }
+
+  computeWrite(project: string, id: string, record: string | null): void {
+    if (record === null) this.run("DELETE FROM dev_compute_jobs WHERE project=? AND id=?", project, id);
+    else this.run("INSERT OR REPLACE INTO dev_compute_jobs(project,id,record) VALUES(?,?,?)", project, id, record);
   }
 
   jobUpsert(job: StoredJobRow): StoredJobRow {
@@ -5285,6 +5304,7 @@ interface JsonStorageSnapshot {
   events: StoredEventRow[];
   kv: StoredKvRow[];
   logs: StoredLogRow[];
+  computeJobs: Array<{ project: string; id: string; record: string }>;
   jobs: StoredJobRow[];
   queueMessages: StoredQueueMessageRow[];
   queueDlq: StoredDlqRow[];
@@ -5314,6 +5334,7 @@ function emptyJsonSnapshot(): JsonStorageSnapshot {
     events: [],
     kv: [],
     logs: [],
+    computeJobs: [],
     jobs: [],
     queueMessages: [],
     queueDlq: [],
@@ -5529,6 +5550,16 @@ class JsonDevStorage implements DevStorage {
   logGet(hub: string, key: string, limit: number): StoredLogRow[] {
     const matching = this.data.logs.filter((l) => l.hub === hub && l.key === key).sort((a, b) => a.id - b.id);
     return matching.slice(-limit).map((r) => ({ ...r }));
+  }
+
+  computeLoad(project: string): string[] {
+    return this.data.computeJobs.filter(row => row.project === project).map(row => row.record);
+  }
+
+  computeWrite(project: string, id: string, record: string | null): void {
+    this.data.computeJobs = this.data.computeJobs.filter(row => row.project !== project || row.id !== id);
+    if (record !== null) this.data.computeJobs.push({ project, id, record });
+    this.persist();
   }
 
   jobUpsert(job: StoredJobRow): StoredJobRow {

@@ -232,7 +232,7 @@ export function isBackendRelease(request: Request, path: string): boolean {
 }
 
 export function isInternalBookkeepingSql(query: string): boolean {
-  return /^\s*(?:SELECT\s+(?:(?!\bFROM\b)[\s\S])+\bFROM|INSERT\s+(?:OR\s+REPLACE\s+)?INTO|DELETE\s+FROM)\s+_live_(?:meta|exec_logs|function_hours|function_names|function_usage)\b/i.test(
+  return /^\s*UPDATE\s+_live_compute_jobs\b/i.test(query) || /^\s*(?:SELECT\s+(?:(?!\bFROM\b)[\s\S])+\bFROM|INSERT\s+(?:OR\s+REPLACE\s+)?INTO|DELETE\s+FROM)\s+_live_(?:meta|exec_logs|function_hours|function_names|function_usage|compute_jobs|compute_budget)\b/i.test(
     query,
   );
 }
@@ -1110,6 +1110,7 @@ export interface StandaloneHubCoreDeps {
   onFile?: (op: "read" | "write") => void;
   reserveFile?: (bytes: number) => Promise<() => void>;
   functionLoader?: WorkerLoader;
+  computeTail?: (release: string) => Fetcher | undefined;
   shard?: (
     project: LiveHubRuntimeContext,
     instance: string,
@@ -1608,6 +1609,8 @@ export class StandaloneLiveHubCore {
     this.hosted = new HostedFunctions({
       sql: this.sql,
       loader: deps.functionLoader,
+      computeTail: deps.computeTail,
+      context: () => this.context,
       anonymous: () => !!this.context.isAnonymous,
       provider: async (request, report) => {
         if (this.context.isAnonymous || !deps.provider) throw new LiveError("forbidden","No grant.");
@@ -1963,6 +1966,8 @@ export class StandaloneLiveHubCore {
         "live_workflow_events",
         "_live_app_schema",
         "_live_app_manifest",
+        "_live_compute_jobs",
+        "_live_compute_budget",
         "_live_fn_code",
         "_live_fn_spend",
         "_live_fn_history",
@@ -5079,6 +5084,8 @@ export class StandaloneLiveHubCore {
   async syncAlarm(existing?: number | null): Promise<number | null> {
     const candidates: number[] = [];
     if (this.recovery.due !== null) candidates.push(this.recovery.due);
+    const computeWake = this.hosted.compute.nextWake();
+    if (typeof computeWake === "number") candidates.push(computeWake);
 
     const lease = this.sql.exec<{ts:number}>(`SELECT MIN(ts) AS ts FROM (
       SELECT MIN(updated_at) AS ts FROM _live_jobs WHERE status='running'
@@ -5592,6 +5599,7 @@ export class StandaloneLiveHubCore {
     failed += workflowStats.failed;
 
     await this.pruneExpiredMultiparts();
+    if ((this.hosted.compute.nextWake() ?? Infinity) <= this.now()) await this.hosted.compute.drain();
 
     await this.syncAlarm();
     return { ran, succeeded, failed };
@@ -12242,6 +12250,15 @@ export class StandaloneLiveHubCore {
       this.assertSameAccess(access);
       if (pathname.startsWith("/__live/fn/")) {
         const kind = pathname.slice("/__live/fn/".length);
+        if (kind === "compute" && request.method === "POST") {
+          const { call, user, server } = await this.readJsonBody<{
+            call: Record<string, unknown>; user: LiveUser | null; server: boolean;
+          }>(request);
+          this.consumeMonthlyEvents(1);
+          const value = await this.hosted.compute.handle(call, user, server === true);
+          this.assertSameAccess(access);
+          return jsonResponse({ value });
+        }
         if (request.method === "POST" && ["query", "mutation", "action", "httpRouter"].includes(kind)) {
           const { call, user, server, baseUrl } = await this.readJsonBody<{
             call: Record<string, unknown>; user: LiveUser | null; server: boolean; baseUrl: string;

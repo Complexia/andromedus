@@ -12,6 +12,7 @@ import type { Duplex } from "node:stream";
 import { pathToFileURL } from "node:url";
 import { resolveFunctionsDir, runCodegen } from "./codegen.js";
 import { createDevDocs, type DocAdmission } from "./dev-docs.js";
+import { createDevCompute } from "./dev-compute.js";
 import { DOC_CLOSE, DOC_MAX_MESSAGE_BYTES, DOC_USER_SPACE, parseDocId } from "./doc-engine.js";
 import {
   createBackendRuntime,
@@ -2681,7 +2682,8 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
 
           // The startup fingerprint covers only functionsDir. Restage projects
           // with shared imports so edits and dependency watches survive restarts.
-          if (loaded.errors.length === 0 && !loaded.sharedFiles.size) {
+          // Compute workers import the exact staged modules in a fresh thread.
+          if (loaded.errors.length === 0 && !loaded.sharedFiles.size && !loaded.computeTargets.size) {
             const registration = buildInMemoryRegistrationFromLoaded(loaded);
             backend.registerModulesInMemory(registration);
             if (options.watchFunctions) {
@@ -2704,6 +2706,7 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
     }
   }
 
+  const compute = backend ? createDevCompute(backend, storage, credentials.project, Math.min(limits.maxPayloadBytes, 512 * 1024)) : null;
   const reactivity: ReactivityEngine = backend ? backend.reactivity : new ReactivityEngine();
 
   const effectiveUser = (conn: ConnectedSocket): { user: LiveUser | null; expired: boolean } => {
@@ -3867,7 +3870,8 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
       method === "POST" &&
       (route.subpath === "/fn/query" ||
         route.subpath === "/fn/mutation" ||
-        route.subpath === "/fn/action")
+        route.subpath === "/fn/action" ||
+        route.subpath === "/fn/compute")
     ) {
       const explicitSecretHdr =
         getHdr("x-andromedus-key") ?? getHdr("x-durango-live-key");
@@ -3935,6 +3939,11 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
       try {
         const maxBodyBytes = Math.max(limits.maxPayloadBytes * 2, 1024 * 1024);
         const body = parseJsonBodyText(await readText(), maxBodyBytes);
+        if (route.subpath === "/fn/compute" && compute) {
+          const value = await compute.call(body, allowInternal ? null : user?.id ?? null, allowInternal);
+          sendJson(res, 200, { value }, cors);
+          return;
+        }
         const fnPath =
           typeof body.path === "string"
             ? body.path
@@ -6101,6 +6110,7 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
     boundPort = await listenWithFallback(server, host, requestedPort, strictPort);
   }
 
+  compute?.recover();
   const tickIntervalMs = options.tickIntervalMs ?? 250;
   let tickTimer: ReturnType<typeof setInterval> | null = null;
   if (tickIntervalMs > 0 && Number.isFinite(tickIntervalMs)) {
@@ -6125,6 +6135,7 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
     }
     connections.clear();
     docs.close();
+    compute?.close();
     if (bunServer) {
       bunServer.stop(true);
     }

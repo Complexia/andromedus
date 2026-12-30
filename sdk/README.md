@@ -75,9 +75,13 @@ from the SDK directory for an offline test.
 ### Verify a lap on the server
 
 [Run the replay example](examples/lap-replay/README.md) to share a fixed-step
-simulation between a browser and a backend function. Each hosted attempt gets
+simulation between a browser and a backend function. Each standard hosted attempt gets
 [50 ms of CPU and a 5 second response deadline](HOSTED.md#how-long-can-a-hosted-function-run).
 Precompute course geometry and bound the number of ticks.
+
+For heavier workloads, [Compute](HOSTED.md#compute) runs pure TypeScript or
+WebAssembly with a separate CPU budget. Use `client.compute` for a direct
+call, or `client.jobs.start` and `useJob` for a durable calculation.
 
 ## Start a local app without an account
 

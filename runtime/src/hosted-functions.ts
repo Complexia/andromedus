@@ -1,3 +1,5 @@
+import { workerModules } from "./compute-wasm";
+import { HostedCompute } from "./compute";
 import type { CapabilityRequest } from "./capabilities";
 import { serializeCachePrincipal, sha256Hex } from "./auth";
 import { InvocationSlots } from "./invocation-slots";
@@ -11,7 +13,7 @@ import {
 import type { LiveSql } from "./hub-core";
 import { matchesReadDependency, type IndexRangeOp, type ReadDependency, type RowChange } from "./reactivity";
 import type { SchemaColumnSpec, SchemaSnapshot, SchemaTableSpec } from "./schema-sql";
-import { LiveError, type LiveErrorCode, type LiveUser } from "./types";
+import { LiveError, type LiveErrorCode, type LiveHubRuntimeContext, type LiveUser } from "./types";
 
 const sharedEncoder = new TextEncoder();
 const RECENT_CHANGES_LIMIT = 512;
@@ -496,7 +498,7 @@ export interface ReleaseFence {
   revert?: boolean;
   previousBackendRelease?: string;
 }
-type Handler = [string, string, string];
+type Handler = [string, string, string, number?];
 export interface FunctionTrace {
   traceId: string;
   release?: string;
@@ -519,6 +521,7 @@ export interface FunctionTrace {
 }
 
 interface Isolate {
+  runCompute(input: {path:string;args:unknown;userId:string|null}, progress:(percent:number)=>Promise<void>): Promise<string>;
   describe(): Promise<string>;
   plans?(): Promise<string>;
   run(
@@ -529,6 +532,8 @@ interface Isolate {
 }
 
 interface Dependencies {
+  context: () => LiveHubRuntimeContext;
+  computeTail?: (release: string) => Fetcher | undefined;
   onIsolate?: (release: string) => void;
   sql: LiveSql;
   storage: (request: Input, baseUrl: string, user: LiveUser | null) => Promise<unknown>;
@@ -589,7 +594,14 @@ function handlers(manifest: Input): Handler[] {
         throw new LiveError("invalid", "Invalid or duplicate function.");
       }
       paths.add(entry.path);
-      result.push([entry.path, kind, entry.visibility]);
+      const cpu = entry.computeCpuMs;
+      if (cpu !== undefined) {
+        if (kind !== "action" || !Number.isInteger(cpu) || cpu < 1 || cpu > 30_000)
+          throw new LiveError("invalid", "Invalid compute budget. Use 1 to 30000 ms.");
+        result.push([entry.path, kind, entry.visibility, cpu]);
+      } else {
+        result.push([entry.path, kind, entry.visibility]);
+      }
     }
   }
   for (const [key, kind] of [
@@ -657,7 +669,29 @@ export class HostedFunctions {
   private cachedPlans?: { release: string; plans: Map<string, FastPlan> };
   private plansLoading?: { release: string; promise: Promise<Map<string, FastPlan>> };
 
-  constructor(private readonly deps: Dependencies) {}
+  readonly compute: HostedCompute;
+
+  constructor(private readonly deps: Dependencies) {
+    this.compute = new HostedCompute({
+      sql: deps.sql, now: deps.now, context: deps.context, assertActive: deps.assertActive,
+      checkStorage: deps.budget, syncAlarm: deps.syncAlarm, charge: () => deps.charge("attempts"),
+      resolve: (path, server) => {
+        const entry = this.getActiveManifest()?.handlerMap.get("action\0" + path);
+        const cpuMs = entry?.[3];
+        const release = this.getActiveCode()?.release;
+        if (!entry || !cpuMs || (!server && entry[2] !== "public") || !release)
+          throw new LiveError("not_found", "Compute handler not found.");
+        if (!deps.sql.exec("SELECT 1 FROM _live_fn_history WHERE active=? AND anonymous=?",
+          release, Number(deps.anonymous())).length)
+          throw new LiveError("conflict", "Redeploy compute handlers after claiming the project.");
+        return {
+          cpuMs, release,
+          run: (args, userId, progress) =>
+            this.isolate(release, undefined, cpuMs).runCompute({ path, args, userId }, progress),
+        };
+      },
+    });
+  }
 
   invalidateMetadata() {
     this.cachedManifest = undefined;
@@ -790,6 +824,7 @@ export class HostedFunctions {
   }
 
   init() {
+    this.compute.init();
     this.deps.sql.exec(`CREATE TABLE IF NOT EXISTS _live_fn_history (
       id INTEGER PRIMARY KEY CHECK(id=1), active TEXT, anonymous INTEGER, previous TEXT, manifest TEXT, source TEXT, schema_json TEXT
     )`);
@@ -809,7 +844,7 @@ export class HostedFunctions {
     this.deps.sql.exec("CREATE INDEX IF NOT EXISTS _live_fn_expiry ON _live_fn_receipts(expires)");
   }
 
-  private isolate(release: string, source?: string): Isolate {
+  private isolate(release: string, source?: string, computeCpuMs?: number): Isolate {
     const { loader, sql } = this.deps;
     if (!loader || !sql.transactionSync) throw new LiveError("unavailable", "Hosted execution is unavailable.");
     // Cache identity is platform-issued, tenant-specific and independent of
@@ -817,21 +852,26 @@ export class HostedFunctions {
     // A supplied bundle is being validated during deploy or rollback.
     // It consumes a deploy quota, never a user function call.
     if (source === undefined) this.deps.onIsolate?.(release);
+    // Never share globals with transactional handlers. The loader caches
+    // by project and release. Each entrypoint enforces its own smaller cap.
+    const id = this.deps.projectId() + ":" + release + (computeCpuMs ? ":compute" : "");
     return loader
-      .get(this.deps.projectId() + ":" + release, () => {
+      .get(id, () => {
         const code =
           source ??
           sql.exec<{ source: string }>("SELECT source FROM _live_fn_code WHERE release = ?", release)[0]?.source;
         if (!code) throw new LiveError("conflict", "Deployment changed.");
+        const tail = computeCpuMs && this.deps.computeTail?.(release);
         return {
+          ...(tail && { tails: [tail] }),
           compatibilityDate: "2026-08-01",
-          limits: { cpuMs: 50, subRequests: 110 },
+          limits: { cpuMs: computeCpuMs ? 30_000 : 50, subRequests: 110 },
           mainModule: "handlers.js",
-          modules: { "handlers.js": code },
+          modules: workerModules(code),
           globalOutbound: null,
         };
       })
-      .getEntrypoint() as unknown as Isolate;
+      .getEntrypoint(undefined, computeCpuMs ? { limits: { cpuMs: computeCpuMs, subRequests: 110 } } : undefined) as unknown as Isolate;
   }
 
   private schema() {
@@ -883,7 +923,7 @@ export class HostedFunctions {
     const manifest = this.deps.manifest();
     const pair = history?.previous ? this.pair() : undefined;
     const describe = (m: Input | null) =>
-      m ? handlers(m).map(([path, kind, visibility]) => ({ path, kind, visibility })) : [];
+      m ? handlers(m).map(([path, kind, visibility, computeCpuMs]) => ({ path, kind, visibility, ...(computeCpuMs && {computeCpuMs}) })) : [];
     return {
       release: active?.release ?? null,
       version: manifest?.version ?? null,
@@ -1053,7 +1093,7 @@ export class HostedFunctions {
     if (body.expectedVersion !== undefined && body.expectedVersion !== manifest?.version)
       throw new LiveError("conflict", "Deployment changed. Reload functions.");
     const entry = activeManifest?.handlerMap.get(kind + "\0" + path);
-    if (!(kind === "query" && path === "@snapshot") && (!entry || (!server && entry[2] !== "public")))
+    if (!(kind === "query" && path === "@snapshot") && (!entry || entry[3] !== undefined || (!server && entry[2] !== "public")))
       throw new LiveError("not_found", "Function not found.");
     const current = this.getActiveCode();
     if (!current) throw new LiveError("not_found", "No executable deployment found.");

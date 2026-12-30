@@ -207,6 +207,23 @@ try {
     }});
   `,
   );
+  // A portable module exporting i32.add. Both local staging and the hosted
+  // loader must bind the same compiled module, including after rollback.
+  writeFileSync(join(cwd, "add.wasm"), Buffer.from("AGFzbQEAAAABBwFgAn9/AX8DAgEABwcBA2FkZAAACgkBBwAgACABags=", "base64"));
+  writeFileSync(join(functionsDir, "math.ts"), `
+    import { compute, internalCompute } from "./_generated/server";
+    import { v } from "andromedus/values";
+    import add from "../add.wasm";
+    export const privateSum = internalCompute({ cpu: "10ms", handler: () => 9 });
+    export const sum = compute({
+      cpu: "2s", args: { n: v.number() },
+      handler: async (ctx, {n}) => {
+        if (ctx.env || ctx.db || ctx.storage) throw Error("Unexpected capability");
+        await ctx.progress(50);
+        return { user: ctx.userId, total: new WebAssembly.Instance(add).exports.add(n, 2) };
+      }
+    });
+  `);
   const secret = randomUUID();
   let deployment;
   const io = {
@@ -303,6 +320,28 @@ try {
     getToken: async () => signed.Authorization.slice(7),
   });
   assert.equal(await client.query(anyApi.other.identity), "verified");
+  const calculation = { op: "run", path: "math:sum", args: { n: 40 } };
+  await request("compute", { ...calculation, user: {id: "spoofed"}, server: true }, pub, 401);
+  await request("action", calculation, signed, 404);
+  await request("compute", {op:"configure", dailyCpuMs:0}, signed, 403);
+  assert.deepEqual(await client.compute(anyApi.math.sum, { n: 40 }), { user: "verified", total: 42 });
+  assert.deepEqual(await server.fn.compute("math:sum", { n: 41 }), { user: null, total: 43 });
+  const job = await client.jobs.start(anyApi.math.sum, { n: 42 }, { idempotencyKey: "sum-42" });
+  assert.equal((await client.jobs.start(anyApi.math.sum, { n: 42 }, { idempotencyKey: "sum-42" })).id, job.id);
+  for (let i = 0; i < 100; i++) {
+    const current = await client.jobs.get(job.id);
+    if (current.status === "completed" || current.status === "failed") break;
+    await new Promise(resolve => setTimeout(resolve, 50));
+  }
+  assert.deepEqual((await client.jobs.get(job.id)).result, { user: "verified", total: 44 });
+  const privateCall = { op: "run", path: "math:privateSum", args: {} };
+  await request("compute", privateCall, signed, 404);
+  assert.equal(await server.fn.compute("math:privateSum"), 9);
+  const usage = await server.fn.computeUsage();
+  assert.equal(usage.reservedCpuMs, 6010);
+  assert.equal(usage.attempts, 4);
+  await server.fn.setComputeBudget(6010);
+  await request("compute", calculation, signed, 429);
   const queued = { path: "other:upload", expectedSubject: "verified", idempotencyKey: randomUUID() };
   await request("mutation", queued, pub, 401);
   await request("mutation", { ...queued, expectedSubject: "other-user" }, signed, 401);

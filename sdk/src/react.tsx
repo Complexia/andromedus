@@ -1,3 +1,6 @@
+import type { ComputeJob, ComputeJobId } from "./compute-jobs.js";
+export type { ComputeJob, ComputeJobId } from "./compute-jobs.js";
+export type { ComputeReference } from "./functions.js";
 import { AppAuthProvider } from "./managed-react.js";
 import type { AppAuthMode } from "./managed-auth.js";
 export { useUser, SignIn, UserButton } from "./managed-react.js";
@@ -597,6 +600,30 @@ function refreshHosted(
 
 function useCacheScope(client: DurangoLiveClient) {
   return useSyncExternalStore(client.onCacheScope, client.getCacheScope, client.getCacheScope);
+}
+
+/** Follow one job using status reads. Pass null to stop watching. */
+export function useJob<T = unknown>(
+  id: ComputeJobId<T> | null | undefined,
+  options?: Pick<LiveHookOptions, "client">,
+): { job: ComputeJob<T> | null; error: AndromedusError | null; isLoading: boolean } {
+  const client = useLiveClient(options);
+  const context = useContext(DurangoLiveContext);
+  const switching = !options?.client && context?.switchingToken;
+  const scope = useSyncExternalStore(client.onCacheScope, client.getComputeScope, client.getComputeScope);
+  const [state, setState] = useState<{
+    client: DurangoLiveClient; scope: number; id: string;
+    job: ComputeJob<T> | null; error: AndromedusError | null;
+  } | null>(null);
+  useEffect(() => {
+    if (!id || switching) return;
+    return client.jobs.watch<T>(id,
+      job => setState({ client, id, scope, job, error: null }),
+      error => setState({ client, id, scope, job: null, error }),
+    );
+  }, [client, id, scope, switching]);
+  const current = !switching && state?.client === client && state.id === id && state.scope === scope ? state : null;
+  return { job: current?.job ?? null, error: current?.error ?? null, isLoading: Boolean(id && !current) };
 }
 
 /** One request, read set, and cache entry for a coherent group of public queries. */

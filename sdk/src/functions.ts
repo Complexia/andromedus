@@ -240,7 +240,9 @@ export const anyApi: AnyApi = createApiProxy([]);
 
 export type RegisteredFunctionToReference<Fn> =
   Fn extends RegisteredFunction<infer Kind, infer Vis, infer Args, infer Return>
-    ? FunctionReference<Kind, Vis, Args, Return>
+    ? Fn extends { readonly computeCpuMs: number }
+      ? ComputeReference<Args, Return, Vis>
+      : FunctionReference<Kind, Vis, Args, Return>
     : never;
 
 type ModuleExportsToRefs<Mod> = {
@@ -902,6 +904,15 @@ export interface HttpActionCtx extends ActionCtx {
   params: Record<string, string>;
 }
 
+export interface ComputeCtx {
+  readonly userId: string | null;
+  /** Report integer completion percentages. The runtime marks final completion. */
+  progress(percent: number): Promise<void>;
+}
+
+export type ComputeReference<Args = any, Return = any, Visibility extends FunctionVisibility = "public"> =
+  FunctionReference<"action", Visibility, Args, Return> & { readonly _compute: true };
+
 // ---------------------------------------------------------------------------
 // Registered function, HTTP action, queue, and workflow artifacts
 // ---------------------------------------------------------------------------
@@ -915,6 +926,8 @@ export interface RegisteredFunction<
   readonly [REGISTERED_FN_SYMBOL]: true;
   readonly kind: Kind;
   readonly visibility: Visibility;
+  /** Present only for handlers that require the isolated compute executor. */
+  readonly computeCpuMs?: number;
   readonly argsValidator: ArgsValidator | undefined;
   readonly returnsValidator:
     | Validator<any, any>
@@ -1172,6 +1185,29 @@ function capitalize(str: string): string {
   return str.length > 0 ? str[0]!.toUpperCase() + str.slice(1) : str;
 }
 
+function makeComputeBuilder<Visibility extends FunctionVisibility>(visibility: Visibility) {
+  const register = makeFunctionBuilder<ComputeCtx, "action", Visibility>("action", visibility);
+  return function defineCompute<ArgsVal extends ArgsValidator = Record<string, never>, Output = unknown>(config: {
+    cpu: `${number}ms` | `${number}s`;
+    args?: ArgsVal;
+    returns?: Validator<Output, any> | StandardSchemaV1<any, Output>;
+    handler: (ctx: ComputeCtx, args: Infer<ArgsVal>) => Promise<Output> | Output;
+  }): RegisteredFunction<"action", Visibility, Infer<ArgsVal>, Awaited<Output>> & { readonly computeCpuMs: number } {
+    const match = typeof config?.cpu === "string" && /^([1-9]\d{0,4})(ms|s)$/.exec(config.cpu);
+    const computeCpuMs = match ? Number(match[1]) * (match[2] === "s" ? 1000 : 1) : 0;
+    if (!computeCpuMs || computeCpuMs > 30_000) {
+      throw new AndromedusError("invalid", 'compute() requires whole milliseconds or seconds from "1ms" to "30s".');
+    }
+    const registered = register<ArgsVal, Output>({ ...config, args: config.args as ArgsVal });
+    return Object.freeze({ ...registered, computeCpuMs });
+  };
+}
+
+/** An isolated calculation with an explicit, per-attempt CPU budget. */
+export const compute = makeComputeBuilder("public");
+/** An isolated calculation restricted to calls with a server key. */
+export const internalCompute = makeComputeBuilder("internal");
+
 export function httpAction(
   handlerOrConfig: HttpActionHandler | { handler: HttpActionHandler },
 ): RegisteredHttpAction {
@@ -1269,6 +1305,8 @@ export interface FunctionBuilders<DM extends GenericDataModel = GenericDataModel
   query: FunctionBuilder<QueryCtx<DM>, "query", "public">;
   mutation: FunctionBuilder<MutationCtx<DM>, "mutation", "public">;
   action: FunctionBuilder<ActionCtx, "action", "public">;
+  compute: typeof compute;
+  internalCompute: typeof internalCompute;
   httpAction: typeof httpAction;
   internalQuery: FunctionBuilder<QueryCtx<DM>, "query", "internal">;
   internalMutation: FunctionBuilder<MutationCtx<DM>, "mutation", "internal">;
@@ -1287,6 +1325,8 @@ export function createFunctionBuilders<
       "public",
     ),
     action: makeFunctionBuilder<ActionCtx, "action", "public">("action", "public"),
+    compute,
+    internalCompute,
     httpAction,
     internalQuery: makeFunctionBuilder<QueryCtx<DM>, "query", "internal">(
       "query",

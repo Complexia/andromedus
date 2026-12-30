@@ -1,3 +1,5 @@
+export type { ComputeJob, ComputeJobId } from "./compute-jobs.js";
+export type { ComputeReference } from "./functions.js";
 export type { StreamSample } from "./stream.js";
 export { signInWithDurango } from "./app-auth.js";
 export {

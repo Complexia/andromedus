@@ -7,7 +7,7 @@ import {
   KeyLockManager,
   type FunctionTrace,
 } from "./hosted-functions";
-import type { LiveSql } from "./hub-core";
+import { defaultRuntimeContext, type LiveSql } from "./hub-core";
 import type { RowChange } from "./reactivity";
 import type { SchemaSnapshot } from "./schema-sql";
 import { LiveError } from "./types";
@@ -107,6 +107,7 @@ function createHostedHarness(opts: {
 
   let hosted!: HostedFunctions;
   hosted = new HostedFunctions({
+    context: defaultRuntimeContext,
     sql,
     storage: async () => null,
     loader,

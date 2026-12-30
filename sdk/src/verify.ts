@@ -175,7 +175,7 @@ export async function verifyProject(
       try {
         const bundle = await (
           await import("./bundle.js")
-        ).bundleFunctions(dir, manifest);
+        ).bundleFunctions(dir, manifest, undefined, loaded.sharedFiles);
         report.functionBundleBytes = Buffer.byteLength(bundle);
         record("hostedFunctions", true);
       } catch {

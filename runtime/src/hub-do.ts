@@ -328,6 +328,10 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
       },
       storageBucket: env.STORAGE_BUCKET,
       functionLoader: env.FUNCTION_LOADER,
+      computeTail: release => {
+        const { ComputeTail } = (ctx.exports ?? {}) as { ComputeTail?: (options: { props: { project: string; release: string } }) => Fetcher };
+        return ComputeTail?.({ props: { project: this.core.getRuntimeContext().projectId, release } });
+      },
       provider: provider(env),
       shard: (project,...args) => enqueueShard(env,project.projectSlug,project.projectId,...args),
       disabled: project => functionsDisabled(env) || previewsDisabled(env,project),

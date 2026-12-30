@@ -364,6 +364,8 @@ export function generateCodegenFiles(
     `export const query = builders.query;`,
     `export const mutation = builders.mutation;`,
     `export const action = builders.action;`,
+    `export const compute = builders.compute;`,
+    `export const internalCompute = builders.internalCompute;`,
     `export const httpAction = builders.httpAction;`,
     `export const internalQuery = builders.internalQuery;`,
     `export const internalMutation = builders.internalMutation;`,

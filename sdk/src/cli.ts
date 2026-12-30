@@ -715,6 +715,7 @@ function buildManifestFromLoaded(functionsDir: string, loaded: StageAndLoadResul
       kind: fn.kind,
       visibility: fn.visibility,
       argsSchema: fn.argsSchemaJson,
+      ...(fn.computeCpuMs !== undefined ? { computeCpuMs: fn.computeCpuMs } : {}),
       ...(fn.returnsSchemaJson !== undefined ? { returnsSchema: fn.returnsSchemaJson } : {}),
     };
     if (fn.kind === "query") queries.push(entry);
@@ -1105,7 +1106,7 @@ function printHelp(stdout: (line: string) => void): void {
       "Backend-as-code (Phase 2):",
       "  codegen [--dir <dir>] [--check]                        Generate typed _generated/{api,dataModel,server}.ts",
       "  fn list [--dir <dir>]                                  List deployed or local queries, mutations, actions & routes",
-      "  fn run <path> [json-args] [--kind query|mutation|action]",
+      "  fn run <path> [json-args] [--kind query|mutation|action|compute]",
       "                                                         Invoke a backend function directly",
       "  schema diff [--dir <dir>] [--dialect sqlite|postgres]  Diff local schema.ts against target database",
       "  schema check [--dir <dir>]                             Validate forward schema compatibility (exits 1 if breaking)",
@@ -1806,7 +1807,9 @@ async function runFnCommand(
 
     pushSection("Queries", queries.map((q) => `${q.path}${q.visibility === "internal" ? " [internal]" : ""}`));
     pushSection("Mutations", mutations.map((m) => `${m.path}${m.visibility === "internal" ? " [internal]" : ""}`));
-    pushSection("Actions", actions.map((a) => `${a.path}${a.visibility === "internal" ? " [internal]" : ""}`));
+    pushSection("Actions", actions.filter(a => !a.computeCpuMs).map((a) => `${a.path}${a.visibility === "internal" ? " [internal]" : ""}`));
+    const computations = actions.filter(a => a.computeCpuMs);
+    if (computations.length) pushSection("Compute", computations.map(a => `${a.path} (${a.computeCpuMs} ms CPU)${a.visibility === "internal" ? " [internal]" : ""}`));
     pushSection(
       "HTTP Routes",
       httpRoutes.map((r) => `${r.method} ${r.path ?? `${r.pathPrefix ?? ""}*`}`),
@@ -1830,7 +1833,7 @@ async function runFnCommand(
 
   if (sub === "run") {
     if (!arg1) {
-      throw new Error("Usage: andromedus fn run <path> [json-args] [--kind query|mutation|action]");
+      throw new Error("Usage: andromedus fn run <path> [json-args] [--kind query|mutation|action|compute]");
     }
     const rawArgs = arg2 ?? flagString(flags, "args");
     const parsedArgs = rawArgs !== undefined ? parseJsonArg(rawArgs, "[json-args]") : {};
@@ -1840,9 +1843,9 @@ async function runFnCommand(
     const fnArgs = parsedArgs as Record<string, unknown>;
     const server = requireServerClient(flags, io);
 
-    let kind = flagString(flags, "kind") as "query" | "mutation" | "action" | undefined;
-    if (kind !== undefined && kind !== "query" && kind !== "mutation" && kind !== "action") {
-      throw new Error(`Invalid --kind ${JSON.stringify(kind)}. Expected "query", "mutation", or "action".`);
+    let kind = flagString(flags, "kind") as "query" | "mutation" | "action" | "compute" | undefined;
+    if (kind !== undefined && kind !== "query" && kind !== "mutation" && kind !== "action" && kind !== "compute") {
+      throw new Error(`Invalid --kind ${JSON.stringify(kind)}. Expected "query", "mutation", "action", or "compute".`);
     }
 
     let resolvedPath = arg1;
@@ -1874,7 +1877,9 @@ async function runFnCommand(
         kind = "mutation";
         resolvedPath = matchedM;
       } else if (matchedA) {
-        kind = "action";
+        kind = Array.isArray(manifest.actions) && manifest.actions.some(
+          a => a?.path === matchedA && a.computeCpuMs !== undefined,
+        ) ? "compute" : "action";
         resolvedPath = matchedA;
       } else if (Array.isArray(manifest.functions)) {
         for (const item of manifest.functions as Array<{ path?: string; kind?: string }>) {
@@ -1890,12 +1895,14 @@ async function runFnCommand(
 
       if (!kind) {
         throw new Error(
-          `Function ${JSON.stringify(arg1)} was not found in the server manifest. Pass --kind query|mutation|action to invoke explicitly.`,
+          `Function ${JSON.stringify(arg1)} was not found in the server manifest. Pass --kind query|mutation|action|compute to invoke explicitly.`,
         );
       }
     }
 
-    const value = await server.fn[kind](resolvedPath, fnArgs);
+    const value = kind === "compute"
+      ? await server.fn.compute(resolvedPath, fnArgs)
+      : await server.fn[kind](resolvedPath, fnArgs);
     if (asJson) {
       io.stdout(JSON.stringify({ ok: true, kind, path: resolvedPath, value }, null, 2));
     } else {
@@ -3050,7 +3057,9 @@ async function runDeployCommand(
   // Local-only `andromedus dev` loads functions from disk. Self-hosted / local workerd edge workers
   // and hosted projects must receive an executable function bundle.
   const localDev = !activate && !preview && (await isLocalDevServer(targetUrl, scopedFetch));
-  const bundle = localDev ? undefined : await (await import("./bundle.js")).bundleFunctions(fnDir, local.manifest, inputs);
+  const bundle = localDev ? undefined : await (await import("./bundle.js")).bundleFunctions(
+    fnDir, local.manifest, inputs, local.loaded.sharedFiles,
+  );
   const expectedVersion = parseExpectedVersionFlag(flags);
   const allowBreaking = flags["allow-breaking"] === true;
   const applyOpts: ApplySchemaOptions | undefined =

@@ -3689,3 +3689,162 @@ test("stream room capacity frees on leave and presence cannot bypass admission",
   await h.core.onMessage(last, join);
   expect(last.messages().at(-1)).toMatchObject({ type: "subscribed", streamVersion: 1 });
 });
+
+describe("isolated Compute", () => {
+  type Run = (
+    input: { path: string; args: unknown; userId: string | null },
+    progress: (n: number) => Promise<void>,
+  ) => Promise<string>;
+  async function fixture(run: Run = async (input) => JSON.stringify({ value: input.userId })) {
+    const sql = createSqliteBackend();
+    const invocations: { id: string; limit: number | undefined; code: WorkerLoaderWorkerCode }[] = [];
+    const loader = {
+      get: (id: string, load: () => WorkerLoaderWorkerCode) => ({
+        getEntrypoint(_name?: string, options?: WorkerStubEntrypointOptions) {
+          const code = load();
+          return {
+            describe: async () =>
+              JSON.stringify([
+                ["race:verify", "action", "public", 2000],
+                ["race:internal", "action", "internal", 1],
+              ]),
+            runCompute: (...args: Parameters<Run>) => {
+              invocations.push({ id, limit: options?.limits?.cpuMs, code });
+              return run(...args);
+            },
+          };
+        },
+      }),
+    } as unknown as WorkerLoader;
+    const h = createHarness({ sql, functionLoader: loader });
+    function request(route: string, body: unknown) {
+      return h.core.handleRpc(
+        new Request("https://test.invalid/__live/fn/" + route, {
+          method: "POST",
+          headers: { [INTERNAL_SECRET_AUTHED_HEADER]: "1" },
+          body: JSON.stringify(body),
+        }),
+      );
+    }
+    const deploy = (version: string, computeCpuMs = 2000) =>
+      request("deploy", {
+        version,
+        bundle: version,
+        manifest: {
+          version,
+          queries: [],
+          mutations: [],
+          actions: [
+            { kind: "action", visibility: "public", path: "race:verify", computeCpuMs },
+            { kind: "action", visibility: "internal", path: "race:internal", computeCpuMs: 1 },
+          ],
+        },
+      });
+    expect((await deploy("v1")).status).toBe(200);
+    const call = (op: string, extra: Record<string, unknown> = {}, as: string | null = "player") =>
+      request("compute", {
+        call: { op, path: "race:verify", ...extra },
+        user: as ? { id: as } : null,
+        server: as === "server",
+      });
+    const value = async (...args: Parameters<typeof call>) => {
+      const res = await call(...args);
+      const data = (await res.json()) as { value: any };
+      expect(res.status).toBe(200);
+      return data.value;
+    };
+    return { h, sql, request, deploy, call, value, invocations };
+  }
+
+  test("enforces identity, manifest limits, isolation, per-attempt reservations and server-only caps", async () => {
+    const { h, request, deploy, call, value, invocations } = await fixture();
+    expect((await deploy("bad", 30_001)).status).toBe(400);
+    expect((await deploy("bad", 0)).status).toBe(400);
+    expect((await call("run", { server: true }, null)).status).toBe(401);
+    expect((await call("start", { path: "race:internal", server: true })).status).toBe(404);
+    expect((await call("usage")).status).toBe(403);
+    expect((await call("configure", { dailyCpuMs: 0 })).status).toBe(403);
+    expect((await request("action", { call: { path: "race:verify" }, server: true })).status).toBe(404);
+    expect(await value("run", { path: "race:internal" }, "server")).toBeNull();
+    await value("configure", { dailyCpuMs: 2001 }, "server");
+    expect(await value("run", { computeCpuMs: 1, userId: "other" })).toBe("player");
+    expect((await call("run")).status).toBe(429);
+    expect((await call("start")).status).toBe(429);
+    expect(await value("usage", {}, "server")).toMatchObject({ attempts: 2, reservedCpuMs: 2001, dailyCpuMs: 2001 });
+    expect(invocations.map((i) => i.limit)).toEqual([1, 2000]);
+    expect(invocations[0]!.id).toBe(invocations[1]!.id);
+    expect(invocations[0]!.id.endsWith(":compute")).toBe(true);
+    expect(invocations[0]!.code.globalOutbound).toBeNull();
+    expect(invocations[0]!.code.env).toBeUndefined();
+    h.advance(24 * 60 * 60 * 1000);
+    expect(await value("usage", {}, "server")).toMatchObject({ attempts: 0, reservedCpuMs: 0, dailyCpuMs: 2001 });
+  });
+
+  test("deduplicates per owner, retries interruptions, fences a redeploy and expires results", async () => {
+    let runs = 0;
+    const { h, deploy, call, value } = await fixture(async ({ userId }) => {
+      if (!runs++) throw Error("private");
+      return JSON.stringify({ value: userId });
+    });
+    const body = { idempotencyKey: "run-1", args: { n: 1 } };
+    const { id } = await value("start", body);
+    expect((await value("start", body)).id).toBe(id);
+    expect((await call("start", { ...body, args: { n: 2 } })).status).toBe(409);
+    expect((await call("get", { id }, "other")).status).toBe(404);
+    expect((await call("cancel", { id }, "server")).status).toBe(404);
+    await h.core.runAlarm();
+    expect(await value("get", { id })).toMatchObject({
+      status: "queued",
+      attempts: 1,
+      error: "Compute execution interrupted.",
+    });
+    h.advance(1000);
+    await h.core.runAlarm();
+    expect(await value("get", { id })).toMatchObject({
+      status: "completed",
+      result: "player",
+      attempts: 2,
+      progress: 100,
+    });
+    expect((await value("usage", {}, "server")).reservedCpuMs).toBe(4000);
+    const next = await value("start");
+    expect((await deploy("v2")).status).toBe(200);
+    await h.core.runAlarm();
+    expect((await value("get", { id: next.id })).status).toBe("failed");
+    expect(runs).toBe(2);
+    h.advance(86400001);
+    await h.core.runAlarm();
+    expect((await call("get", { id })).status).toBe(404);
+  });
+
+  test("jobs expose progress, suppress late results after cancellation and recover leases", async () => {
+    let ready!: () => void, release!: () => void;
+    const waiting = new Promise<void>((resolve) => {
+      ready = resolve;
+    });
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const { h, sql, value } = await fixture(async (_, progress) => {
+      await progress(62);
+      await progress(20);
+      ready();
+      await gate;
+      return JSON.stringify({ value: "crossed" });
+    });
+    const { id } = await value("start");
+    const alarm = h.core.runAlarm();
+    await waiting;
+    expect(await value("get", { id })).toMatchObject({ status: "running", progress: 62 });
+    expect((await value("cancel", { id })).status).toBe("canceled");
+    release();
+    await alarm;
+    const canceled = await value("get", { id });
+    expect(canceled.status).toBe("canceled");
+    expect(canceled.result).toBeUndefined();
+    const stale = await value("start");
+    sql.exec("UPDATE _live_compute_jobs SET status='running', attempts=1 WHERE id=?", stale.id);
+    await h.core.runAlarm();
+    expect(await value("get", { id: stale.id })).toMatchObject({ status: "completed", attempts: 2 });
+  });
+});

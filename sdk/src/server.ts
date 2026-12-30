@@ -218,7 +218,24 @@ export interface FunctionLogEntry {
   [key: string]: unknown;
 }
 
+export interface ComputeUsage {
+  day: string;
+  dailyCpuMs: number;
+  reservedCpuMs: number;
+  attempts: number;
+  maximumDailyCpuMs: number;
+}
+
 export interface AndromedusFunctionsClient {
+  compute: {
+    <Ref extends FunctionReference<"action", any, any, any>>(
+      ref: Ref,
+      args?: FunctionArgs<Ref>,
+    ): Promise<FunctionReturnType<Ref>>;
+    <T = unknown>(path: string, args?: Record<string, unknown>): Promise<T>;
+  };
+  computeUsage(): Promise<ComputeUsage>;
+  setComputeBudget(dailyCpuMs: number): Promise<ComputeUsage>;
   query: {
     <Ref extends FunctionReference<"query", any, any, any>>(
       ref: Ref,
@@ -639,6 +656,7 @@ export class AndromedusServer {
   private readonly secretKey: string;
   private readonly fetchImpl: FetchLike;
   private readonly timeoutMs: number;
+  private readonly computeTimeoutMs: number;
 
   readonly state: AndromedusStateClient;
   readonly scheduler: AndromedusSchedulerClient;
@@ -671,6 +689,7 @@ export class AndromedusServer {
     }
     this.fetchImpl = resolvedFetch;
     this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+    this.computeTimeoutMs = options.timeoutMs ?? 60_000;
 
     this.state = {
       get: async <T = unknown>(key: string, opts?: LiveRoutingOptions) => {
@@ -1024,7 +1043,14 @@ export class AndromedusServer {
       return res as T;
     };
 
+    const computeRequest = async <T>(body: Record<string, unknown>) =>
+      (await this.request<{ value: T }>("POST", "/fn/compute", body)).value;
     this.fn = {
+      compute: ((ref: FunctionReference<"action", any> | string, args: unknown = {}) => computeRequest({
+        op: "run", path: getFunctionPath(ref), args,
+      })) as AndromedusFunctionsClient["compute"],
+      computeUsage: () => computeRequest<ComputeUsage>({ op: "usage" }),
+      setComputeBudget: (dailyCpuMs) => computeRequest<ComputeUsage>({ op: "configure", dailyCpuMs }),
       query: ((
         refOrPath: FunctionReference<"query", any, any, any> | string,
         args?: unknown,
@@ -1625,9 +1651,10 @@ export class AndromedusServer {
     body?: BodyInit,
   ): Promise<Response> {
     const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+    const timeoutMs = path === "/fn/compute" ? this.computeTimeoutMs : this.timeoutMs;
     const timer =
-      controller && this.timeoutMs > 0 && Number.isFinite(this.timeoutMs)
-        ? setTimeout(() => controller.abort(), this.timeoutMs)
+      controller && timeoutMs > 0 && Number.isFinite(timeoutMs)
+        ? setTimeout(() => controller.abort(), timeoutMs)
         : null;
 
     try {
@@ -1643,7 +1670,7 @@ export class AndromedusServer {
       throw new AndromedusError(
         isAbort ? "timeout" : "network",
         isAbort
-          ? `Andromedus request timed out after ${this.timeoutMs}ms (${method} ${path}).`
+          ? `Andromedus request timed out after ${timeoutMs}ms (${method} ${path}).`
           : `Andromedus network error: ${err instanceof Error ? err.message : String(err)}`,
         { cause: err },
       );
@@ -2132,6 +2159,7 @@ export {
   REGISTERED_FN_SYMBOL,
   action,
   anyApi,
+  compute,
   createFilterBuilder,
   createFunctionBuilders,
   createIndexRangeBuilder,
@@ -2143,6 +2171,7 @@ export {
   httpAction,
   httpRouter,
   internalAction,
+  internalCompute,
   internalMutation,
   internalQuery,
   isCronRegistry,
@@ -2160,6 +2189,8 @@ export {
   type AnyApi,
   type ApiFromModules,
   type BaseFunctionCtx,
+  type ComputeCtx,
+  type ComputeReference,
   type CronIntervalInput,
   type CronJobSpec,
   type CronRegistry,

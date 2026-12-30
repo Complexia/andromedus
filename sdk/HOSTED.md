@@ -75,7 +75,7 @@ through frontend variables.
 
 ## How long can a hosted function run?
 
-Each attempt gets **50 ms of isolate CPU time** and a **5 second response
+Each standard function attempt gets **50 ms of isolate CPU time** and a **5 second response
 deadline**. A one-second computation exceeds the CPU budget. Waiting for I/O
 uses part of the response deadline. The backend bundle is limited to 768 KiB.
 Local development does not enforce the hosted timing limits. Run
@@ -99,6 +99,90 @@ check with a precomputed course. If the worst case still exceeds the budget,
 store the input privately and use a trusted worker to verify it asynchronously.
 Check the player, run ID and course version before accepting the result in an
 idempotent internal mutation. Show a pending score until it finishes.
+
+## Compute
+
+Compute requires a matching runtime and SDK. Version 0.18.0 predates it.
+Start locally without an account. To try the [replay fixture](examples/lap-replay/README.md),
+copy its folder and add this export in `andromedus/race.mjs`, reusing the
+existing `v` and `replay` imports.
+
+```ts
+import { compute } from "./_generated/server";
+
+export const simulate = compute({
+  cpu: "2s",
+  args: { inputs: v.string() },
+  handler: async (ctx, { inputs }) => {
+    await ctx.progress(10);
+    return replay(inputs);
+  },
+});
+```
+
+Choose a direct or durable invocation. A hosted client needs a verified
+session, including a guest token where allowed. In open local dev, callers
+without a session share a single local identity. Run only trusted code locally.
+
+```ts
+const result = await client.compute(api.race.simulate, { inputs });
+
+// Alternatively persist the job ID and resume with client.jobs.get(id).
+const job = await client.jobs.start(api.race.simulate, { inputs }, {
+  idempotencyKey: runId,
+});
+const stop = client.jobs.watch(job.id, current => {
+  console.log(current.status, current.progress, current.result);
+});
+// stop() ends observation. await client.jobs.cancel(job.id) cancels the job.
+```
+
+In React, import `useJob` from `andromedus/react` under the provider.
+`const { job, isLoading, error } = useJob(id)` observes the job until it
+finishes. Pass null to pause. Status reads poll with backoff, count as
+requests and can skip progress updates. Job states are queued, running,
+completed, failed and canceled. Only the submitting identity can read or
+cancel a job. Cancellation discards a late result. An executing isolate can
+continue until it stops or reaches its limit. Keep durable results elsewhere.
+The hub retains up to 128 finished jobs for up to 24 hours. Idempotency keys
+are scoped to the submitter for that retention period. Use a string of 1–128
+characters and retry with identical JSON, including key order.
+
+For ranked play, export a server-only `internalCompute` instead. In a trusted
+server, authenticate the player and select the course and physics version.
+Use `await server.fn.compute(internal.race.simulate, { inputs })`, validate
+the result, then call an internal mutation that rechecks the course version,
+membership and run ID before recording it once. Never accept the browser's
+calculation as evidence. The CLI also supports `fn run` with `--kind compute`.
+
+### Limits and admission
+
+- The handler receives `ctx.userId` (null for a server call) and
+  `await ctx.progress(percent)`. Report at most 100 whole percentages from
+  0 to 100. Completion sets 100. Hosted execution has no database, storage,
+  secrets or outbound access. Avoid mutable globals in shared isolates.
+- Set a whole number of milliseconds or seconds, from `"1ms"` to `"30s"`.
+  The response deadline adds five seconds. Local workers enforce the wall
+  deadline and check CPU after execution when the runtime exposes thread CPU.
+- JSON inputs and results each fit the project's payload limit up to 512 KiB.
+  Import a local binary with `import mod from "../math.wasm"` and call
+  `new WebAssembly.Instance(mod)`. For TypeScript add
+  `declare module "*.wasm" { const mod: WebAssembly.Module; export default mod; }`
+  in a declaration file. Up to 16 static binaries count toward the 768 KiB
+  bundle limit after base64 encoding. Hosted isolates have 128 MB of memory.
+- Hosted admission is global per project, with two direct and two background
+  slots and 64 pending jobs. Work runs outside database transactions. A
+  background interruption or timeout gets one retry. A replaced release
+  cannot resume an old job. Local dev shares two slots.
+- Each attempt reserves its full CPU limit against the UTC day, including
+  retries, failures and canceled work already dispatched. The default daily
+  ceilings are 60 seconds for anonymous previews, 300 for Free, 3,600 for
+  pay as you go, 7,200 for Pro and 36,000 for Scale. Local dev starts at 300.
+  Use a server key with `await server.fn.computeUsage()` to inspect reservations
+  and `await server.fn.setComputeBudget(60000)` to set a persistent 60-second
+  cap. Pass zero to pause new attempts. Reservations guard capacity. There
+  is no additional CPU charge during this preview. Normal call, storage and
+  request accounting still applies.
 
 ## Hosted handlers
 

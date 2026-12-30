@@ -259,8 +259,35 @@ function storageContext(storage: Database, kind: FunctionKind) {
   };
 }
 
+type Handler = RegisteredFunction | import("./functions.js").HttpRouter | import("./functions.js").RegisteredWorkflow | import("./functions.js").RegisteredQueue;
+
+// Compute gets a fresh, narrowly scoped context. Do not forward normal
+// action capabilities, the deployment environment or the raw RPC callback.
+export async function runCompute(
+  handlers: ReadonlyMap<string, Handler>,
+  input: { path: string; args: unknown; userId: string | null },
+  progress: (percent: number) => Promise<void>,
+): Promise<string> {
+  const fn = handlers.get(input.path);
+  if (fn?.kind !== "action" || fn.computeCpuMs === undefined || (fn.visibility !== "public" && input.userId !== null)) {
+    throw new Error("Compute handler not found.");
+  }
+  const args = await validateArgs(fn.argsValidator as any, input.args);
+  const value = await fn.handler({
+    userId: input.userId,
+    async progress(percent: number) {
+      if (!Number.isInteger(percent) || percent < 0 || percent > 100) {
+        throw new Error("Expected a whole percentage from 0 to 100.");
+      }
+      await progress(percent);
+    },
+  }, args);
+  const checked = await validateReturn(fn.returnsValidator as any, value);
+  return JSON.stringify({ value: checked ?? null });
+}
+
 export async function runHosted(
-  handlers: Map<string, RegisteredFunction | import("./functions.js").HttpRouter | import("./functions.js").RegisteredWorkflow | import("./functions.js").RegisteredQueue>,
+  handlers: Map<string, Handler>,
   schema: SchemaDefinition<any> | null,
   input: {
     kind: FunctionKind | "httpRouter" | "queue" | "workflow";
@@ -279,7 +306,8 @@ export async function runHosted(
   async function execute(kind: typeof input.kind, path: string, args: unknown, depth: number): Promise<unknown> {
     if (depth > 8) throw new Error("Nested function limit exceeded.");
     const fn = handlers.get(path);
-    if (!fn || fn.kind !== kind || (depth === 0 && !input.server && fn.visibility !== "public")) {
+    if (!fn || fn.kind !== kind || (fn.kind === "action" && fn.computeCpuMs !== undefined) ||
+        (depth === 0 && !input.server && fn.visibility !== "public")) {
       throw new Error("Function not found.");
     }
     if (kind !== "query" || !deterministicQueries?.has(path)) {

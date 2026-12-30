@@ -237,6 +237,7 @@ export interface BackendLiveBridge {
 }
 
 export interface BackendFunctionManifestEntry {
+  computeCpuMs?: number;
   path: string;
   module: string;
   name: string;
@@ -383,7 +384,15 @@ export interface InMemoryBackendRegistration {
   modules?: Record<string, Record<string, unknown>>;
 }
 
+export interface ComputeTarget {
+  moduleUrl: string;
+  exportName: string;
+  cpuMs: number;
+  revision: string;
+}
+
 export interface StageAndLoadResult {
+  computeTargets: Map<string, ComputeTarget>;
   revDir: string;
   sharedFiles: Set<string>;
   discovered: DiscoveredFunctionFiles;
@@ -725,10 +734,40 @@ export async function stageAndLoadFunctions(options: {
   };
   let realRoot: string | undefined;
   const checkedDirs = new Set<string>();
+  let wasmCount = 0;
+  let wasmSize = 0;
   const resolveModule = (path: string) => {
     if (path === ".." || path.startsWith("../")) {
       // A shared helper can import a module back inside functionsDir.
       path = relative(functionsDir, resolve(functionsDir, path)).split(sep).join("/");
+    }
+    if (path.endsWith(".wasm")) {
+      const prior = stagedLookup.get(path);
+      if (prior) return prior;
+      const src = resolve(functionsDir, path);
+      const rel = projectPath(src);
+      try {
+        realRoot ??= realpathSync(cwd);
+        if (!rel || path.includes("\\") || realpathSync(src) !== join(realRoot, rel)) {
+          throw new Error("Use a regular WebAssembly file inside the project.");
+        }
+        const info = lstatSync(src);
+        wasmSize += 4 * Math.ceil(info.size / 3);
+        if (!info.isFile() || wasmCount >= 16 || wasmSize > 768 * 1024) {
+          throw new Error("Invalid WebAssembly module size or count.");
+        }
+        const stagedRel = `.wasm/${wasmCount++}.mjs`;
+        const encoded = readFileSync(src, "base64");
+        const code = `export default new WebAssembly.Module(Uint8Array.from(atob("${encoded}"), c => c.charCodeAt(0)));`;
+        // Include the binary in dependency watching and bypass the JS-only startup cache.
+        sharedFiles.add(src);
+        stagedLookup.set(path, stagedRel);
+        transpiledEntries.push({ relPosix: path, stagedRel, code });
+        return stagedRel;
+      } catch (err) {
+        errors.push({ file: path, message: err instanceof Error ? err.message : String(err) });
+        return ".wasm/missing.mjs";
+      }
     }
     const base = stripExt(path);
     const candidates = [
@@ -846,6 +885,8 @@ export async function stageAndLoadFunctions(options: {
   const queues = new Map<string, { path: string; name: string; def: RegisteredQueue<any> }>();
   const workflows = new Map<string, { path: string; name: string; def: RegisteredWorkflow<any, any> }>();
 
+  const computeTargets = new Map<string, ComputeTarget>();
+  let computeRevision: string | undefined;
   for (const modInfo of discovered.modules) {
     const mod = await importStaged(modInfo.relPath);
     if (!mod) continue;
@@ -853,6 +894,19 @@ export async function stageAndLoadFunctions(options: {
       const fnPath = `${modInfo.modulePath}:${exportName}`;
       if (isRegisteredFunction(exportedVal)) {
         functions.set(fnPath, exportedVal);
+        if (exportedVal.computeCpuMs !== undefined) {
+          // Persist a stable code fingerprint, never a staging path or a closure.
+          // Restarted jobs must not silently execute a newer ruleset.
+          if (!computeRevision) {
+            const hash = createHash("sha256");
+            for (const file of transpiledEntries) hash.update(file.relPosix).update("\0").update(file.code).update("\0");
+            computeRevision = hash.digest("hex");
+          }
+          computeTargets.set(fnPath, {
+            moduleUrl: pathToFileURL(join(revDir, stagedLookup.get(modInfo.relPath)!)).href,
+            exportName, cpuMs: exportedVal.computeCpuMs, revision: computeRevision,
+          });
+        }
       } else if (isRegisteredQueue(exportedVal)) {
         const qName = exportedVal.name ?? fnPath;
         queues.set(qName, { path: fnPath, name: qName, def: exportedVal });
@@ -865,6 +919,7 @@ export async function stageAndLoadFunctions(options: {
 
   return {
     revDir,
+    computeTargets,
     sharedFiles,
     discovered,
     schema,
@@ -1887,6 +1942,8 @@ export class BackendRuntime {
 
   private revision = 0;
   private activeRevDir: string | null = null;
+  private computeTargets = new Map<string, ComputeTarget>();
+
   private currentSchema: SchemaDefinition<any> | null = null;
   private currentHttpRouter: HttpRouter | null = null;
   private currentCrons: CronJobSpec[] = [];
@@ -1961,6 +2018,7 @@ export class BackendRuntime {
     const prevRevDir = this.activeRevDir;
     const nextRev = rev ?? ++this.revision;
     this.activeRevDir = loaded.revDir;
+    this.computeTargets = loaded.computeTargets;
     this.sharedFiles = loaded.sharedFiles;
 
     let tables: string[] = [];
@@ -2036,6 +2094,7 @@ export class BackendRuntime {
 
     this.currentHttpRouter = reg.http ?? null;
     this.functions = new Map();
+    this.computeTargets.clear();
     this.queues = new Map();
     this.workflows = new Map();
 
@@ -2107,6 +2166,7 @@ export class BackendRuntime {
         kind: fn.kind,
         visibility: fn.visibility,
         argsSchema: fn.argsSchemaJson,
+        ...(fn.computeCpuMs !== undefined ? { computeCpuMs: fn.computeCpuMs } : {}),
         ...(fn.returnsSchemaJson !== undefined ? { returnsSchema: fn.returnsSchemaJson } : {}),
       };
       if (fn.kind === "query") queries.push(entry);
@@ -2465,6 +2525,10 @@ export class BackendRuntime {
     };
   }
 
+  computeTarget(path: string, server: boolean): ComputeTarget | undefined {
+    return server || this.functions.get(path)?.visibility === "public" ? this.computeTargets.get(path) : undefined;
+  }
+
   private lookupFunction(
     path: string,
     expectedKind: FunctionKind,
@@ -2474,6 +2538,9 @@ export class BackendRuntime {
     const fn = this.functions.get(cleanPath);
     if (!fn) {
       throw new AndromedusError("not_found", `Function "${cleanPath}" not found.`, { status: 404 });
+    }
+    if (fn.computeCpuMs !== undefined) {
+      throw new AndromedusError("invalid", "Use compute() or jobs.start() for a compute function.");
     }
     if (fn.kind !== expectedKind) {
       throw new AndromedusError(
