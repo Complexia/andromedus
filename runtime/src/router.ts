@@ -1177,7 +1177,7 @@ async function readOptionalJsonObject(
   return parsed as Record<string, unknown>;
 }
 
-const PUBLIC_QUERY_CACHE_NAME = "andromedus-public-query-v1";
+const PUBLIC_QUERY_CACHE_NAME = "andromedus-public-query-v2";
 
 async function publicQueryCacheRequest(
   origin: string,
@@ -2747,11 +2747,18 @@ export async function handleWorkerFetch(
               serializedArgs!,
             );
             const regionalHit = await regionalCache.match(publicCacheReq);
-            if (regionalHit) {
+            // The provider can rewrite Cache-Control on retrieval. Only trust
+            // our own metadata and never restart the TTL on an edge hit.
+            const policy = regionalHit?.headers.get("x-query-policy");
+            const storedAt = Number(regionalHit?.headers.get("x-query-stored-at"));
+            const age = Math.floor((now() - storedAt) / 1000);
+            const ttl = Number(policy?.match(/^public, max-age=(\d+)(?:, stale-while-revalidate=\d+)?$/)?.[1]);
+            if (regionalHit && policy && storedAt > 0 && age >= 0 && age < ttl) {
               const hitBody = await regionalHit.text();
               const resHeaders = new Headers(corsHeaders);
               resHeaders.set("content-type", "application/json");
-              resHeaders.set("cache-control", regionalHit.headers.get("cache-control") ?? "public, max-age=1");
+              resHeaders.set("cache-control", policy);
+              resHeaders.set("age", String(age));
               resHeaders.set("x-andromedus-cache", "HIT");
               return new Response(hitBody, { status: 200, headers: resHeaders });
             }
@@ -2829,7 +2836,10 @@ export async function handleWorkerFetch(
                 publicCacheReq!,
                 new Response(rpc.json, {
                   status: 200,
-                  headers: { "content-type": "application/json", "cache-control": cc },
+                  headers: {
+                    "content-type": "application/json", "cache-control": cc,
+                    "x-query-policy": cc, "x-query-stored-at": String(doneNow),
+                  },
                 }),
               ),
             )

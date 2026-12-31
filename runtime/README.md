@@ -196,6 +196,18 @@ Busy hubs aggregate for up to 180 seconds, 2,048 events or $0.001. A short idle 
 
 Optional Worker settings apply outside shadow mode. Set `ANDROMEDUS_FREE_DAILY_CENTS` to an integer number of cents for a shared UTC daily Free operations budget. Zero pauses new Free admissions. A central object allocates slices to accounts, usually one cent at a time. Unused slices expire at midnight. This controls granted usage value. In-flight operations, storage, infrastructure and non-metered endpoints can still cost money. Set `ANDROMEDUS_IDLE_PAUSE=1` with alert delivery configured to warn after 60 idle days and pause Free accounts with stored data at 90 days. The control plane can restore access without data loss.
 
+Run `node scripts/player-load.mjs` after building the SDK to exercise
+100, 500 and 1,000 authenticated players over loopback WebSockets.
+Each run uses ten players per room, 16-byte updates at 10 Hz for ten seconds,
+and checks the final state for every peer. Compare the delivered and expected
+counts alongside p95 latency. The development server shares a machine with
+the clients, so this test excludes Internet transit and hosted metering.
+
+Cold hosted function queries still wait for account admission. When the hub
+queues a usage report durably, the response can leave while the account
+acknowledges it. A pending report blocks the next admission until the FIFO
+drains. This path adds no periodic wakeups.
+
 Run `bun scripts/benchmark-usage.ts` for simulated timing and ledger write counts. Run `node scripts/stress-usage.mjs` for local SQLite connection accounting at 10,000 and 50,000 sessions.
 
 The account object sends threshold notices and separately authorized top-up jobs through its alarm to the configured control plane. It uses the control secret, refuses redirects and retries with stable job identifiers for up to 20 hours. No payment credentials are needed by the runtime.

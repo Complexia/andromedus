@@ -165,7 +165,7 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
   private readonly checkpoint: ReadCheckpoint;
   private batch = new UsageBatch(
     async (account, source, op) => await meter(this.env, account, op, source) ?? {},
-    async (account, source, report) => { await this.settle(account, source, report); },
+    async (account, source, report, coldRead) => { await this.settle(account, source, report, coldRead); },
     // Let armReads() durable alarms settle idle windows so the DO can hibernate immediately ($0 idle GB-s).
     () => {},
     Date.now,
@@ -220,7 +220,7 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
     }
   }
 
-  private async settle(account: UsageAccount, source: string, op: Extract<Operation, { kind: "report" }>) {
+  private async settle(account: UsageAccount, source: string, op: Extract<Operation, { kind: "report" }>, coldRead = false) {
     if (account.mode === "shadow") return meter(this.env, account, op, source);
     // Unchanged reads can settle with the window itself as a one-use receipt.
     // Persist on failure only. A crash before delivery loses the unbilled tail.
@@ -243,7 +243,14 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
       if (op.window && op.releases?.length) this.checkpoint.discard(op.window);
     });
     this.pending = true;
-    await this.flush();
+    // The output gate commits the existing FIFO write before delivering the
+    // response. Keep the same send, retry alarm and next-admission barrier.
+    // Direct receipts above still wait for acknowledgement or durable fallback.
+    if (coldRead && !op.settled?.length && !op.units.rowsWritten && !op.units.fileWrites) {
+      this.ctx.waitUntil(this.flush().catch(() => { this.filesDirty = true; }));
+    } else {
+      await this.flush();
+    }
   }
   private releases = new Map<string, { day: number; id: string }>();
 
@@ -468,7 +475,7 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
         { requests: 1, hubRequests: 1 },
         growth,
         () => this.core.invokeHostedFunctionDirect(context, kind, call, user, server, baseUrl),
-        false,
+        false, kind === "query",
       );
       const wsActive = this.ctx
         .getWebSockets()
@@ -591,7 +598,7 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
   }
 
   protected async measured<T>(context: LiveHubRuntimeContext, units: Counters | null, growth: number,
-    run: () => Promise<T>, freeing = false): Promise<T> {
+    run: () => Promise<T>, freeing = false, query = false): Promise<T> {
     const { account, projectId, hub, unmetered } = context;
     if (!account || unmetered) {
       try {
@@ -649,7 +656,7 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
         // An accounting outage after a committed mutation must never cause the
         // caller to replay it. The next admission fails closed on an outage.
         const delta = { kind: "report" as const, units: measured, snapshot, releases, settled: units ? this.settled.splice(0) : [] };
-        const report = batch ? this.batch.finish(batch, delta) : this.settle(account, source, delta);
+        const report = batch ? this.batch.finish(batch, delta, query) : this.settle(account, source, delta);
         if (preview) {
           this.ctx.waitUntil(report);
           if (this.core.hasPendingDeferredFlush()) await this.armReads();
@@ -780,12 +787,13 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
         await this.core.onMessage(socket, message, decoded);
         return;
       }
+      const received = typeof message === "string" ? Date.now() : undefined;
       const context = await this.backgroundContext();
       const decoded = preDecoded ?? decodeWsFrame(message, context.limits.maxPayloadBytes);
       const growth = isWriteWsFrame(decoded) ? 1 : 0;
       await this.measured(context, { messages: 1 }, growth, async () => {
         this.core.assertSameAccess(context);
-        await this.core.onMessage(socket, message, decoded);
+        await this.core.onMessage(socket, message, decoded, received);
       });
     } catch {
       ws.close(1013, "Account unavailable or usage limit reached");

@@ -99,6 +99,7 @@ export interface LiveUser {
 }
 
 export interface LiveHubRuntimeContext {
+  locationHint?: LiveLocationHint;
   account?: import("./account-usage").UsageAccount;
   tier?: LiveTier;
   projectId: string;
@@ -291,6 +292,7 @@ export type ClientLiveMessage =
   | { type: "query_unsubscribe"; subId: string }
   | {
       type: "rpc_req";
+      timing?: boolean;
       id: string;
       kind: "query" | "mutation" | "action";
       path: string;

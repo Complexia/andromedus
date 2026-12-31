@@ -344,6 +344,7 @@ export function buildRuntimeContext(project: LiveProjectConfig, hub: string): Li
     projectId: project.id,
     ...(project.account && { account: project.account }),
     projectSlug: project.slug,
+    ...(project.shardConfig?.locationHint && { locationHint: project.shardConfig.locationHint }),
     tier: project.tier,
     hub,
     limits: project.limits,

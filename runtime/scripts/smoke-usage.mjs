@@ -23,6 +23,41 @@ const source = await build({
     import { DurangoLiveHub } from "./src/hub-do";
     import { defaultRuntimeContext } from "./src/hub-core";
     import { INTERNAL_CONTEXT_HEADER, INTERNAL_SECRET_AUTHED_HEADER } from "./src/types";
+    export class SettlementProbe extends DurangoLiveHub {
+      constructor(ctx, env) {
+        const reports = [];
+        let fail = true;
+        let unblock;
+        const hold = new Promise(resolve => { unblock = resolve; });
+        const meterRpc = async ({ op }) => {
+          if (op.kind === "report") {
+            reports.push(op.sequence);
+            if (reports.length === 1) await hold;
+            if (fail) return {ok:false, status:503, code:"unavailable"};
+          }
+          return {ok:true,value:{grant:1000000}};
+        };
+        super(ctx, { ...env, LIVE_USAGE: { idFromName: name => name, get: () => ({meterRpc}) } });
+        this.reports = reports;
+        this.unblock = unblock;
+        this.resume = () => { fail = false; };
+      }
+      async fetch() {
+        const context = { ...defaultRuntimeContext(), projectId: "test", hub: "global",
+          account: {owner:"cold",tier:"free",revision:1,mode:"enforce"} };
+        let calls = 0;
+        const read = () => this.measured(context, {requests:1}, 0, async () => ++calls, false, true);
+        const first = await read();
+        const pending = this.ctx.storage.kv.get("outbox").queue.length;
+        this.unblock();
+        let blocked = false;
+        try { await read(); } catch (e) { blocked = e.status === 503; }
+        this.resume();
+        const second = await read();
+        return Response.json({first, second, pending, blocked, reports:this.reports,
+          remaining:this.ctx.storage.kv.get("outbox").queue.length});
+      }
+    }
     export class ReleaseProbe extends DurangoLiveHub {
       async fetch() {
         const context = { ...defaultRuntimeContext(), account: { owner: "overlap", tier: "pro", mode: "enforce", revision: 1 },
@@ -63,6 +98,7 @@ const mf = new Miniflare(convertV4MiniflareOptions({
   bindings: { ANDROMEDUS_FREE_DAILY_CENTS: "505", DURANGO_CONTROL_PLANE_URL: "https://control.test", DURANGO_LIVE_STATIC_PROJECTS_JSON: JSON.stringify(projects), DURANGO_LIVE_CONTROL_SECRET: secret },
   r2Buckets: ["STORAGE_BUCKET"],
   durableObjects: {
+    SETTLEMENT_PROBE: { className: "SettlementProbe", useSQLite: true },
     RELEASE_PROBE: { className: "ReleaseProbe", useSQLite: true },
     LIVE_HUB: { className: "DurangoLiveHub", useSQLite: true },
     LIVE_HOSTING: { className: "LiveHosting", useSQLite: true },
@@ -80,6 +116,13 @@ async function post(path, body, token = secret, status = 200) {
 }
 const summary = () => post("internal/usage", { account, op: { kind: "summary" } });
 try {
+  const cold = await mf.getDurableObjectNamespace("SETTLEMENT_PROBE");
+  const result = await (await cold.get(cold.idFromName("retry")).fetch("https://probe.test")).json();
+  assert.deepEqual([result.first, result.pending, result.blocked, result.second, result.remaining], [1, 1, true, 2, 0]);
+  assert.ok(result.reports.length >= 2 && result.reports[0] > 0);
+  assert.equal(result.reports[1], result.reports[0]);
+  // Failed settlement marks files dirty, so the second read reports a fresh snapshot.
+  assert.ok(result.reports.at(-1) > result.reports[0]);
   const ns = await mf.getDurableObjectNamespace("RELEASE_PROBE");
   const response = await ns.get(ns.idFromName("probe")).fetch("https://probe.test");
   assert.deepEqual(await response.json(), { n: 2 });
@@ -119,8 +162,13 @@ try {
   for (let i = 0; i < 64; i++)
     await Promise.all(Array.from({length: 8}, () => post("projects/alpha/state/get", { key: "test" }, key)));
   // Let the hot read window close before spending the exact remaining budget.
-  await new Promise(resolve => setTimeout(resolve, 350));
-  const after = await summary();
+  // Account for the 15s maximum idle window and durable alarm scheduling.
+  const deadline = Date.now() + 18_000;
+  let after = await summary();
+  while ((after.units.requests ?? 0) < 516 && Date.now() < deadline) {
+    await new Promise(resolve => setTimeout(resolve, 250));
+    after = await summary();
+  }
   assert.equal(after.units.requests, 2 + 1 + 1 + 512);
   console.log("Concurrent reads settled", after.units.requests);
   assert.equal(after.fileBytes, 5);

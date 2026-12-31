@@ -1154,6 +1154,31 @@ Grant other documents with `docs`, `docsRead` or `docPrefixes` in
 [guide](https://github.com/Complexia/andromedus/blob/main/docs/live-documents.md)
 for conflicts, access, cost and limits.
 
+## Choosing a transport
+
+The default `transport: "auto"` starts with HTTP. When you repeat a small
+query with identical arguments within 250 ms of its HTTP response, the SDK
+keeps it on HTTP so the edge can serve a cached result. Public responses
+can extend this preference for up to 30 seconds based on their remaining
+freshness. Every call still goes to the server. A different call within 30
+seconds can warm a socket in the background. Use `"http"` for a public
+leaderboard that always benefits from regional caching, or `"ws"` for
+continuous interactive traffic. Compute stays on HTTP.
+
+To diagnose successful WebSocket calls, supply this client option.
+
+```ts
+onRpcTiming({ path, elapsedMs, socketWaitMs, hub, locationHint, admissionMs, executionMs }) {
+  console.log(path, elapsedMs, socketWaitMs, hub, locationHint, admissionMs, executionMs);
+}
+```
+
+Elapsed time includes socket readiness and token refresh. A supporting hub
+reports the logical shard, requested placement hint when configured, time
+from message arrival to invocation and function execution time. The hint
+cannot confirm physical location. These measurements omit request arguments
+and results. Leave the callback unset to omit timing fields on the wire.
+
 ## Realtime queries and offline use
 
 Pass `{ watch: true }` to a typed `useLiveQuery` to share a server-pushed

@@ -30,7 +30,7 @@ export class UsageBatch {
 
   constructor(
     private admit: (account: UsageAccount, source: string, op: Admission) => Promise<AdmissionResult>,
-    private send: (account: UsageAccount, source: string, report: Report) => Promise<void>,
+    private send: (account: UsageAccount, source: string, report: Report, coldRead?: boolean) => Promise<void>,
     private schedule: (callback: () => Promise<void>, delay: number) => void,
     private now = Date.now,
     private checkpoint?: (account: UsageAccount, source: string, report: Report) => boolean,
@@ -88,7 +88,7 @@ export class UsageBatch {
     return this.current !== undefined && !this.current.closed;
   }
 
-  private async close(batch: Window) {
+  private async close(batch: Window, coldRead = false) {
     if (this.current === batch) this.current = undefined;
     batch.closed = true;
     if (!batch.active && batch.count) {
@@ -96,7 +96,7 @@ export class UsageBatch {
       // Checkpointed reads observed an already-acknowledged size. A later
       // deletion can bypass admission. Never restore the old gauge on idle.
       const report = batch.checkpointed ? { ...batch.report, snapshot: undefined } : batch.report;
-      await this.send(batch.account, batch.source, report);
+      await this.send(batch.account, batch.source, report, coldRead);
     }
   }
 
@@ -165,7 +165,7 @@ export class UsageBatch {
     }
   }
 
-  async finish(batch: Window, delta: Report) {
+  async finish(batch: Window, delta: Report, query = false) {
     const { report } = batch;
     merge(report.units, delta.units);
     const changed = report.snapshot && report.snapshot.database !== delta.snapshot?.database;
@@ -181,7 +181,8 @@ export class UsageBatch {
     batch.checkpointed = false;
     if (batch.closed || batch.count >= maxEvents || batch.remaining <= 0 ||
         delta.settled?.length || changed || delta.snapshot?.files !== undefined || batch.deadline <= this.now()) {
-      await this.close(batch);
+      // Only a single, cold read may return once the outbox is durable.
+      await this.close(batch, query && batch.closed && batch.count === 1 && !batch.growth);
     } else if (report.releases?.length) {
       batch.checkpointed = !batch.growth && !!this.checkpoint?.(batch.account, batch.source, report);
       if (!batch.checkpointed && !(batch.growth && this.isReleaseAcknowledged?.(batch.account, batch.source, report))) {

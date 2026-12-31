@@ -34,7 +34,9 @@ describe("Phase 3: opt-in regional edge cache and DO locationHint", () => {
             return hit ? hit.clone() : undefined;
           },
           async put(req: Request, res: Response) {
-            store.set(req.url, res.clone());
+            const copy = res.clone();
+            copy.headers.set("cache-control", "public, max-age=14400");
+            store.set(req.url, copy);
           },
         };
       },
@@ -89,6 +91,8 @@ describe("Phase 3: opt-in regional edge cache and DO locationHint", () => {
       expect(sameIsolate.status).toBe(200);
       expect(sameIsolate.headers.get("x-andromedus-cache")).toBe("HIT");
       expect(sameIsolate.headers.get("cache-control")).toBe("public, max-age=5, stale-while-revalidate=30");
+      expect(sameIsolate.headers.get("age")).toBe("0");
+      expect(sameIsolate.headers.has("x-query-policy")).toBe(false);
       expect(await sameIsolate.json()).toEqual({ value: { rank: 1, server: false } });
       expect(fnInvokes).toBe(1);
 
@@ -117,6 +121,11 @@ describe("Phase 3: opt-in regional edge cache and DO locationHint", () => {
       expect(authed.headers.get("x-andromedus-cache")).toBeNull();
       expect(await authed.json()).toEqual({ value: { rank: 2, server: true } });
       expect(fnInvokes).toBe(2);
+
+      // Even a provider returning expired entries cannot extend the TTL.
+      for (const value of store.values()) value.headers.set("x-query-stored-at", String(Date.now() - 6000));
+      expect((await publicCall()).headers.get("x-andromedus-cache")).toBe("MISS");
+      expect(fnInvokes).toBe(3);
 
       // 5. Anonymous preview projects MUST NOT use the regional Cache API so previewHub remains the single revocation point
       invalidateProjectConfig();

@@ -149,6 +149,7 @@ export type ClientLiveMessage =
   | { type: "query_unsubscribe"; subId: string }
   | {
       type: "rpc_req";
+      timing?: boolean;
       id: string;
       kind: "query" | "mutation" | "action";
       path: string;
@@ -209,6 +210,7 @@ export type ServerLiveMessage =
   | { type: "query_error"; subId: string; code: string; message: string; status?: number; details?: unknown }
   | {
       type: "rpc_res";
+      timing?: { hub: string; locationHint?: string; admissionMs?: number; executionMs: number };
       id: string;
       ok: true;
       value: unknown;

@@ -181,11 +181,22 @@ export interface AndromedusClientOptions {
   fetch?: ClientFetchLike;
   /**
    * Transport used for function RPC (`query`, `mutation`, `action`):
-   * - `"auto"` (default): uses multiplexed WebSocket RPC when connected to a server that advertises `rpc: true` in `hello`, otherwise uses HTTP `fetch`.
+   * - `"auto"` (default): keeps quick identical HTTP reads on the edge and warms WebSocket RPC for varied calls.
    * - `"ws"`: connects and sends function calls over the persistent WebSocket via `rpc_req`.
    * - `"http"`: always uses HTTP `fetch`.
    */
   transport?: LiveFunctionTransport;
+  /** Opt in to successful WS RPC timings. locationHint is requested placement, not a physical location. */
+  onRpcTiming?: (timing: {
+    kind: "query" | "mutation" | "action";
+    path: string;
+    elapsedMs: number;
+    socketWaitMs: number;
+    hub?: string;
+    locationHint?: string;
+    admissionMs?: number;
+    executionMs?: number;
+  }) => void;
   /** Extra WebSocket upgrade headers (for runtimes supporting custom WS headers, e.g. React Native / Node / Bun). */
   headers?: Record<string, string>;
   /**
@@ -241,6 +252,7 @@ interface QuerySubRowEntry {
 }
 
 interface PendingRpcRequest {
+  timing?: { started: number; sent: number; kind: "query" | "mutation" | "action"; path: string };
   resolve: (res: {
     value: any;
     tables?: string[];
@@ -949,6 +961,8 @@ export class AndromedusClient {
   private pausedForOffline = false;
   private serverSupportsRpc = false;
   private wsRpcActivated = false;
+  private readonly onRpcTiming?: AndromedusClientOptions["onRpcTiming"];
+  private lastHttpRead?: { path: string; body: string; until: number };
   private lastAutoHttpFnAt = 0;
   private autoWsWarm = false;
   private lastSocketAuthError: { error: AndromedusError; emitted: boolean } | null = null;
@@ -1023,6 +1037,7 @@ export class AndromedusClient {
     this.hasResolvedToken = Boolean(options.token) || !options.getToken;
     this.authTransport = options.authTransport ?? (options.headers ? "header" : "subprotocol");
     this.tokenRotation = options.tokenRotation ?? "in-band";
+    this.onRpcTiming = options.onRpcTiming;
     this.transport = options.transport ?? "auto";
     this.tokenRefreshLeadMs = options.tokenRefreshLeadMs ?? DEFAULT_TOKEN_REFRESH_LEAD_MS;
     this.preserveCursorsOnReconnect = options.preserveCursorsOnReconnect ?? true;
@@ -1180,6 +1195,7 @@ export class AndromedusClient {
     this.explicitlyConnected = false;
     this.stoppedByClose = false;
     this.wsRpcActivated = false;
+    this.lastHttpRead = undefined;
     this.lastAutoHttpFnAt = 0;
     this.autoWsWarm = false;
     this.pausedForBackground = false;
@@ -1843,7 +1859,22 @@ export class AndromedusClient {
       effectiveHub !== this.hub || effectiveShardKey !== this.shardKey;
     const requiresHttp = Boolean(opts?.journal || opts?.subscription || hasRoutingOverride);
 
-    if (kind !== "compute" && !requiresHttp) {
+    // Prefer an existing edge cache opportunity over opening a socket.
+    // This hint only selects a transport. Never serve a value from it.
+    const autoRead = this.transport === "auto" && kind === "query" && !requiresHttp && !opts?.idempotencyKey;
+    const previous = this.lastHttpRead;
+    let candidateBody: string | undefined;
+    if (autoRead && previous?.path === path && previous.until > Date.now()) {
+      candidateBody = JSON.stringify({
+        path, args: args ?? {},
+        ...(effectiveHub && effectiveHub !== DEFAULT_HUB && { hub: effectiveHub }),
+        ...(effectiveShardKey && { shardKey: effectiveShardKey }),
+      });
+    }
+    const repeatRead = candidateBody !== undefined && candidateBody === previous?.body;
+    if (kind !== "query") this.lastHttpRead = undefined;
+
+    if (kind !== "compute" && !requiresHttp && !repeatRead) {
       if (this.transport === "ws") {
         return this.invokeFunctionViaWs<T>(kind, path, args, opts);
       }
@@ -1974,11 +2005,13 @@ export class AndromedusClient {
     }
 
     let res: Response;
+    let body: string;
     try {
+      body = candidateBody ?? JSON.stringify(payload);
       res = await fetchFn(endpoint, {
         method: "POST",
         headers,
-        body: JSON.stringify(payload),
+        body,
         signal: opts?.signal,
       });
     } catch (err) {
@@ -1993,6 +2026,11 @@ export class AndromedusClient {
     }
 
     const rawText = await res.text();
+    if (autoRead && res.ok && body.length <= 8192) {
+      const ttl = Number(res.headers?.get("cache-control")?.match(/^public, max-age=(\d+)/)?.[1] ?? 0);
+      const age = Number(res.headers?.get("age") ?? 0);
+      this.lastHttpRead = { body, path, until: Date.now() + Math.max(250, Math.min(30_000, (ttl - age) * 1000)) };
+    }
     if (kind === "compute" && computeScope !== this.computeScope) {
       throw new AndromedusError("unauthorized", "Session changed during Compute request.");
     }
@@ -2129,6 +2167,7 @@ export class AndromedusClient {
       this.wsRpcActivated = true;
     }
 
+    const started = this.onRpcTiming ? Date.now() : 0;
     const hasTimeout = this.rpcTimeoutMs > 0 && Number.isFinite(this.rpcTimeoutMs);
     const deadlineMs = hasTimeout ? Date.now() + this.rpcTimeoutMs : null;
     const remainingTimeoutMs = () =>
@@ -2208,6 +2247,7 @@ export class AndromedusClient {
 
     const rpcMsg: ClientLiveMessage = {
       type: "rpc_req",
+      ...(this.onRpcTiming && { timing: true }),
       id,
       kind,
       path,
@@ -2258,7 +2298,8 @@ export class AndromedusClient {
           }
         }, rpcRemainingMs);
       }
-      this.pendingRpcs.set(id, { resolve, reject, cleanup });
+      const timing = this.onRpcTiming ? { started, sent: Date.now(), kind, path } : undefined;
+      this.pendingRpcs.set(id, { resolve, reject, cleanup, timing });
       this.sendMessage(rpcMsg);
     });
   }
@@ -3791,6 +3832,14 @@ export class AndromedusClient {
         this.pendingRpcs.delete(msg.id);
         pending.cleanup();
         if (msg.ok) {
+          if (pending.timing && this.onRpcTiming) {
+            const { started, sent, kind, path } = pending.timing;
+            try {
+              this.onRpcTiming({ kind, path, elapsedMs: Date.now() - started, socketWaitMs: sent - started,
+                hub: msg.timing?.hub, locationHint: msg.timing?.locationHint,
+                admissionMs: msg.timing?.admissionMs, executionMs: msg.timing?.executionMs });
+            } catch { /* Diagnostics must never interfere with delivery. */ }
+          }
           pending.resolve({
             value: msg.value,
             ...(msg.tables !== undefined ? { tables: msg.tables } : {}),

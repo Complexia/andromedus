@@ -63,6 +63,7 @@ describe("Phase 3 SDK features", () => {
   test('transport: "auto" stays HTTP for a one-shot call and warms WebSocket RPC on repeat session calls', async () => {
     FakeWs.instances = [];
     const httpCalls: string[] = [];
+    const timings: unknown[] = [];
     const mockFetch: ClientFetchLike = async (_input, init) => {
       const body = JSON.parse(String(init?.body ?? "{}")) as { path: string };
       httpCalls.push(body.path);
@@ -76,6 +77,7 @@ describe("Phase 3 SDK features", () => {
       url: "https://api.andromedus.dev",
       project: "acme",
       WebSocket: FakeWs as any,
+      onRpcTiming: timing => { timings.push(timing); throw Error("listener"); },
       fetch: mockFetch,
       lifecycle: { subscribe: () => () => {} },
       pingIntervalMs: 0,
@@ -107,11 +109,31 @@ describe("Phase 3 SDK features", () => {
     await Promise.resolve();
     const req = JSON.parse(ws.sent[ws.sent.length - 1]!) as { id: string; type: string; kind: string; path: string };
     expect(req).toMatchObject({ type: "rpc_req", kind: "mutation", path: "tasks:add" });
-    ws.simulateServerMessage({ type: "rpc_res", id: req.id, ok: true, value: { via: "ws" } });
+    expect(req).toMatchObject({ timing: true });
+    ws.simulateServerMessage({ type: "rpc_res", id: req.id, ok: true, value: { via: "ws" },
+      timing: { hub: "shard-0", locationHint: "apac", admissionMs: 4, executionMs: 9 } });
     expect(await p3).toEqual({ via: "ws" });
+    expect(timings[0]).toMatchObject({ path: "tasks:add", kind: "mutation", hub: "shard-0",
+      locationHint: "apac", admissionMs: 4, executionMs: 9 });
     expect(httpCalls).toEqual(["tasks:list", "tasks:count"]);
 
     client.disconnect();
+  });
+
+  test("auto repeats HTTP reads without opening a socket or reusing results", async () => {
+    FakeWs.instances = [];
+    let calls = 0;
+    const client = createAndromedusClient({
+      url: "https://api.andromedus.dev", project: "acme", WebSocket: FakeWs as any,
+      fetch: async () => Response.json({ value: ++calls }),
+      lifecycle: { subscribe: () => () => {} },
+    });
+    expect(await client.query(anyApi.tasks.list, { room: "blue" })).toBe(1);
+    expect(await client.query(anyApi.tasks.list, { room: "blue" })).toBe(2);
+    expect(FakeWs.instances).toHaveLength(0);
+    expect(await client.query(anyApi.tasks.list, { room: "red" })).toBe(3);
+    expect(FakeWs.instances).toHaveLength(1);
+    client.dispose();
   });
 
   test('auto-warmed WebSocket closes on idle (with or without WS RPCs), closes when hello omits rpc, and skips warming when idleCloseMs <= 0', async () => {
@@ -132,7 +154,7 @@ describe("Phase 3 SDK features", () => {
       pingIntervalMs: 0,
       idleCloseMs: 25,
     });
-    await c1.query(anyApi.tasks.list, {});
+    await c1.query(anyApi.tasks.count, {});
     await c1.query(anyApi.tasks.list, {});
     expect(FakeWs.instances).toHaveLength(1);
     const ws1 = FakeWs.instances[0]!;
@@ -152,12 +174,12 @@ describe("Phase 3 SDK features", () => {
       pingIntervalMs: 0,
       idleCloseMs: 25,
     });
-    await c2.query(anyApi.tasks.list, {});
+    await c2.query(anyApi.tasks.count, {});
     await c2.query(anyApi.tasks.list, {});
     const ws2 = FakeWs.instances[0]!;
     ws2.simulateOpen();
     ws2.simulateServerMessage({ type: "hello", connId: "c2", project: "acme", hub: "global", user: null, expiresAt: null, rpc: true });
-    const p = c2.query(anyApi.tasks.list, {});
+    const p = c2.query(anyApi.tasks.count, {});
     await Promise.resolve();
     await Promise.resolve();
     const req = JSON.parse(ws2.sent[ws2.sent.length - 1]!) as { id: string };
@@ -177,7 +199,7 @@ describe("Phase 3 SDK features", () => {
       pingIntervalMs: 0,
       idleCloseMs: 500,
     });
-    await c3.query(anyApi.tasks.list, {});
+    await c3.query(anyApi.tasks.count, {});
     await c3.query(anyApi.tasks.list, {});
     const ws3 = FakeWs.instances[0]!;
     ws3.simulateOpen();
@@ -195,7 +217,7 @@ describe("Phase 3 SDK features", () => {
       pingIntervalMs: 0,
       idleCloseMs: 0,
     });
-    await c4.query(anyApi.tasks.list, {});
+    await c4.query(anyApi.tasks.count, {});
     await c4.query(anyApi.tasks.list, {});
     expect(FakeWs.instances).toHaveLength(0);
 
@@ -210,14 +232,14 @@ describe("Phase 3 SDK features", () => {
       pingIntervalMs: 0,
       idleCloseMs: 25,
     });
-    await c5.query(anyApi.tasks.list, {});
+    await c5.query(anyApi.tasks.count, {});
     await c5.query(anyApi.tasks.list, {});
     const ws5 = FakeWs.instances[0]!;
     ws5.simulateOpen();
     ws5.simulateServerMessage({ type: "hello", connId: "c5", project: "acme", hub: "global", user: null, expiresAt: null, rpc: true });
     const ac = new AbortController();
     ac.abort();
-    await expect(c5.queryWithMeta(anyApi.tasks.list, {}, { signal: ac.signal })).rejects.toThrow(/aborted/i);
+    await expect(c5.queryWithMeta(anyApi.tasks.count, {}, { signal: ac.signal })).rejects.toThrow(/aborted/i);
     await new Promise((r) => setTimeout(r, 60));
     expect(ws5.readyState).toBe(FakeWs.CLOSED);
 
@@ -241,7 +263,7 @@ describe("Phase 3 SDK features", () => {
         return null;
       },
     });
-    await c6.query(anyApi.tasks.list, {});
+    await c6.query(anyApi.tasks.count, {});
     await expect(c6.query(anyApi.tasks.list, {})).rejects.toThrow(/transient token failure/);
     await new Promise((r) => setTimeout(r, 60));
     expect(tokenCalls).toBe(2);

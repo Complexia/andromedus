@@ -22,6 +22,7 @@ const hash = (token) => createHash("sha256").update(token).digest("hex");
 const config = {
   id: "project1",
   limits: { maxShards: 4 },
+  shardConfig: { strategy: "manual", shardCount: 2, locationHint: "apac" },
   webhookUrl: "https://trial.example/queue",
   slug,
   allowedOrigins: ["https://frontend.example"],
@@ -331,6 +332,35 @@ try {
   const signed = { ...pub, Authorization: "Bearer " + header + "." + payload + "." + signature };
   assert.equal((await request("query", { path: "other:identity", user: { id: "spoofed" } }, signed)).value, "verified");
   await request("query", { path: "other:identity", user: { id: "spoofed" } }, pub, 401);
+  // Instrumentation must be opt-in and preserve the authenticated result.
+  const connection = await mf.dispatchFetch(api + "/v1/projects/" + slug + "/ws", {
+    headers: { ...signed, Upgrade: "websocket" },
+  });
+  assert.equal(connection.status, 101);
+  const ws = connection.webSocket;
+  ws.accept();
+  for (const timing of [false, true]) {
+    const result = new Promise((resolve, reject) => {
+      const timeout = setTimeout(() => reject(Error("No RPC response")), 5000);
+      function receive({ data }) {
+        const frame = JSON.parse(data);
+        if (frame.type !== "rpc_res") return;
+        clearTimeout(timeout);
+        ws.removeEventListener("message", receive);
+        resolve(frame);
+      }
+      ws.addEventListener("message", receive);
+    });
+    ws.send(JSON.stringify({ type: "rpc_req", id: "q" + Number(timing), kind: "query", path: "other:identity", args: {}, timing }));
+    const frame = await result;
+    assert.equal(frame.value, "verified");
+    if (timing) {
+      assert.equal(frame.timing.hub, "global");
+      assert.equal(frame.timing.locationHint, "apac");
+      assert(frame.timing.admissionMs >= 0 && frame.timing.executionMs >= 0);
+    } else assert.equal(frame.timing, undefined);
+  }
+  ws.close();
   const options = { url: api, project: slug, fetch: io.fetch };
   const server = createLiveServer({ ...options, secretKey: key });
   assert.equal(await server.fn.query("other:secret"), secret);

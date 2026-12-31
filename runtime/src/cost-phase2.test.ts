@@ -6,6 +6,24 @@ import { UsageBatch } from "./usage-batch";
 import type { LiveEnv } from "./types";
 
 describe("Phase 2 cost & scale optimizations", () => {
+  test("only solitary cold queries may overlap delivery with the durable report", async () => {
+    let now = 1_000_000;
+    const sends: boolean[] = [];
+    const batch = new UsageBatch(
+      async () => ({ grant: 1_000_000 }),
+      async (_account, _source, _report, cold) => { sends.push(!!cold); },
+      () => {}, () => now,
+    );
+    const account = { owner: "example", tier: "free", mode: "enforce", revision: 1 } as const;
+    for (const [gap, growth, query] of [[32000,0,true],[32000,1,false],[32000,0,false],[1000,0,true]] as const) {
+      now += gap;
+      const w = await batch.begin(account, "x", { requests: 1 }, growth);
+      await batch.finish(w, { kind: "report", units: {} }, query);
+    }
+    await batch.flushOpen();
+    expect(sends).toEqual([true, false, false, false]);
+  });
+
   test("UsageBatch keeps interactive 5-10s traffic in one coarse admission window and settles via alarm without timers", async () => {
     let nowMs = 1_000_000;
     let admissions = 0;

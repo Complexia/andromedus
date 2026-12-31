@@ -3383,6 +3383,7 @@ export class StandaloneLiveHubCore {
     ws: LiveSocketHandle,
     raw: string | ArrayBuffer,
     preDecoded?: DecodedWsFrame,
+    received?: number,
   ): Promise<void> {
     const att = ws.getAttachment();
     if (!att) return;
@@ -3977,6 +3978,7 @@ export class StandaloneLiveHubCore {
       if (msg.expectedVersion !== undefined) callBody.expectedVersion = msg.expectedVersion;
       if (msg.expectedSubject !== undefined) callBody.expectedSubject = msg.expectedSubject;
 
+      const started = msg.timing === true ? this.now() : undefined;
       try {
         const res = await this.invokeHostedFunctionDirect(
           this.context,
@@ -3987,10 +3989,15 @@ export class StandaloneLiveHubCore {
           att.baseUrl ?? "",
         );
         if (res.status === 200) {
+          const timing = started === undefined ? "" : `"timing":${JSON.stringify({
+            hub: this.context.hub, locationHint: this.context.locationHint,
+            admissionMs: received === undefined ? undefined : Math.max(0, started - received),
+            executionMs: Math.max(0, this.now() - started),
+          })},`;
           const frame =
             res.json.length > 2 && res.json.charCodeAt(0) === 123
-              ? `{"type":"rpc_res","id":${JSON.stringify(rawId)},"ok":true,${res.json.slice(1)}`
-              : `{"type":"rpc_res","id":${JSON.stringify(rawId)},"ok":true,"value":null}`;
+              ? `{"type":"rpc_res","id":${JSON.stringify(rawId)},"ok":true,${timing}${res.json.slice(1)}`
+              : `{"type":"rpc_res","id":${JSON.stringify(rawId)},"ok":true,${timing}"value":null}`;
           try {
             ws.send(frame);
           } catch {
