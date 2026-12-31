@@ -117,7 +117,7 @@ call, or `client.jobs.start` and `useJob` for a durable calculation.
 With Bun and Node 22.13+ installed, run this in a trusted parent directory.
 
 ```sh
-bunx andromedus@0.21.8 create taskboard --start
+bunx andromedus@0.21.9 create taskboard --start
 ```
 
 Open the printed URL twice. Add a task in one tab, check it off in the other
@@ -141,7 +141,7 @@ and [access guide](https://github.com/Complexia/andromedus/blob/main/docs/access
 
 Install the optional [skill](https://github.com/Complexia/andromedus/blob/main/skills/andromedus/SKILL.md)
 for your chosen client or enable the [MCP tools](https://github.com/Complexia/andromedus/blob/main/sdk/MCP.md) with
-`bunx andromedus@0.21.8 mcp --allow-local` in a trusted folder.
+`bunx andromedus@0.21.9 mcp --allow-local` in a trusted folder.
 
 ```sh
 bunx skills add Complexia/andromedus --skill andromedus -a codex claude-code cursor
