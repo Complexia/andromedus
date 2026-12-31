@@ -117,7 +117,7 @@ Repeat the command in the original checkout to update the link. Public previews
 expire after 72 hours unless claimed. See [preview limits and management](../sdk/README.md#manage-a-preview-link).
 
 For a private app, run `bunx andromedus launch --plan`. Follow
-[the launch guide](launch.md) for browser approval and production verification.
+[the launch guide](launch.md) for signed-in launch, browser fallback and production verification.
 On a configured target, `logs --follow` and `trace --last-failure` help diagnose
 errors. Treat their output as sensitive.
 

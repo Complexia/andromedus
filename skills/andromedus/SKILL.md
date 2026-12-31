@@ -96,9 +96,11 @@ and review actual sign-in, permissions and recovery before launch.
 For managed hosting with 0.13+, run `andromedus launch --plan --json` inside
 the installed app. Review access, providers and intended audience. For a
 temporary deployment with a private backend use `andromedus preview --private`. For a new
-production project use `andromedus launch`. Ask the owner to review the page
-on andromedus.dev and enter the CLI code personally. With --device the browser
-stays closed. The URL and code appear on stderr even with --json. Use
+production project use `andromedus launch`. A signed-in Durango Code CLI can
+authorize creation automatically. For remote setup without publishing, use
+`andromedus launch --approval-only --device --json` and check the status.
+Proceed on `approved`. Only ask the owner to enter a code if the CLI returns
+`pending` with a verification URL. The offline plan cannot check sign-in. Use
 `andromedus link <project-slug>` for an existing project. Check the linked
 project before an approved `andromedus deploy`. Local data stays local.
 

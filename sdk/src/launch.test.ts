@@ -1,6 +1,7 @@
 import { afterEach, expect, test } from "bun:test";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runCli, type CliIo } from "./cli.js";
 import { runLaunch, type Actions } from "./launch.js";
@@ -71,6 +72,8 @@ function fixture() {
     verifier = "";
   const options = {
     pending: false,
+    codeLaunch: false,
+    codeResult: "approved",
     denied: true,
     providers: true,
     pair: true,
@@ -95,10 +98,18 @@ function fixture() {
           Object.assign(request, body);
           return Response.json({
             id,
+            codeLaunch: options.codeLaunch,
             verificationUrl: CONTROL + "/launch/" + id,
             userCode: "ABCD-1234",
             expiresAt,
           });
+        }
+        if (url.endsWith("/code-launch")) {
+          expect(auth).toBe("Bearer al1:test:only:pass");
+          expect(body).toEqual({ id, code: "ABCD-1234", ...(options.login && { expectedOwnerId: "owner" }) });
+          if (options.codeResult === "denied") return new Response(null, { status: 403 });
+          if (options.codeResult === "lost") throw Error("lost response");
+          return Response.json({ status: options.codeResult });
         }
         if (url.endsWith("/poll")) {
           verifier = body.verifier;
@@ -225,6 +236,62 @@ test("browser approval binds the scoped token to this device, then preflight, de
   expect((await f.command("logout")).ok).toBe(true);
   expect(f.saved.size).toBe(0);
   expect(f.calls.at(-1)).toEndWith("/logout");
+});
+
+test.skipIf(process.platform === "win32")("signed-in launch exchanges a scoped pass without a prompt and can recover a lost response", async () => {
+  const bin = mkdtempSync(join(tmpdir(), "launch-bin-"));
+  dirs.push(bin);
+  const env = process.env, previous = globalThis.fetch;
+  try {
+    process.env = { ...env, PATH: bin };
+    delete process.env.DURANGO_CODE_TOKEN;
+    delete process.env.ORION_TOKEN;
+    delete process.env.ANDROMEDUS_NO_DURANGO;
+    writeFileSync(join(bin, "durango-code"), [
+      "#!/bin/sh",
+      '[ "$1" = whoami ] && [ "$2" = --andromedus-launch-pass ] && [ "${#3}" = 80 ] && echo al1:test:only:pass',
+    ].join("\n"), { mode: 0o755 });
+    for (const scenario of ["launch", "authorization", "lost", "denied", "account-mismatch", "opt-out"]) {
+      const f = fixture();
+      f.options.codeLaunch = true;
+      globalThis.fetch = f.io.fetch as typeof fetch;
+      delete f.io.fetch;
+      if (scenario === "account-mismatch") {
+        f.options.login = true;
+        await f.command("login", { device: true });
+        f.err.length = 0;
+      }
+      if (scenario === "opt-out") f.io.env.ANDROMEDUS_NO_DURANGO = "1";
+      if (["lost", "denied", "account-mismatch"].includes(scenario)) f.options.codeResult = scenario;
+      const result = await f.command("launch", { device: true, ...(scenario !== "launch" && { "approval-only": true }) });
+      expect(f.calls.includes(CONTROL + "/api/live/cli/code-launch")).toBe(scenario !== "opt-out");
+      expect(f.calls.includes("deploy")).toBe(scenario === "launch");
+      expect([...f.out, ...f.err].join(" ")).not.toContain("al1:");
+      if (scenario === "account-mismatch" || scenario === "opt-out") {
+        expect(result).toMatchObject({ status: "pending", userCode: "ABCD-1234" });
+        continue;
+      }
+      expect(f.err.join(" ")).not.toContain("ABCD-1234");
+      if (scenario === "denied") {
+        expect(result.code).toBe("LAUNCH_DENIED");
+        expect(f.saved.size).toBe(0);
+        expect(existsSync(join(f.cwd, ".andromedus/launch-pending.json"))).toBe(false);
+        continue;
+      }
+      if (scenario === "lost") {
+        expect(result.code).toBe("LAUNCH_UNCONFIRMED");
+        expect((await f.command("launch", { status: true })).status).toBe("approved");
+      } else {
+        expect(result).toMatchObject({ ok: true, project: "alpha" });
+        if (scenario === "authorization") expect(result.status).toBe("approved");
+      }
+      expect([...f.saved.values()]).toEqual([token]);
+      expect(existsSync(join(f.cwd, ".andromedus/launch-pending.json"))).toBe(false);
+    }
+  } finally {
+    process.env = env;
+    globalThis.fetch = previous;
+  }
 });
 
 test("resumable approval keeps verifier in the vault and remains separate from deploy", async () => {

@@ -307,7 +307,7 @@ export async function runLaunch(
       }
     }
     const { session, token } = await scopedSession(io, mode, vault);
-    if (cmd === "whoami" || cmd === "link" || cmd === "costs" || flags.status)
+    if (cmd === "whoami" || cmd === "link" || cmd === "costs" || flags.status || flags["approval-only"])
       return show({ status: "approved", ...safeSession(session) });
 
     let active: { release?: string; backendRelease?: string } | undefined;

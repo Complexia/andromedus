@@ -3,10 +3,18 @@ import { existsSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { delimiter, isAbsolute, join, sep } from "node:path";
 
-// Opt in only for a CLI creating a public preview at the official origin.
+// Request separate capabilities for public previews and first production launches.
 // Never read desktop credentials, start interactive login, or run a package
 // shim from the app being uploaded. Older Code versions simply return no pass.
 export function durangoPreviewPass(windows = process.platform === "win32"): string | undefined {
+  return codePass(windows);
+}
+
+export function durangoLaunchPass(binding: string) {
+  return codePass(process.platform === "win32", binding);
+}
+
+function codePass(windows: boolean, binding?: string): string | undefined {
   if (process.env.ANDROMEDUS_NO_DURANGO === "1" || process.env.DURANGO_CODE_TOKEN || process.env.ORION_TOKEN) return;
   const cwd = realpathSync(process.cwd());
   const local = (path: string) => path === cwd || path.startsWith(cwd + sep);
@@ -34,13 +42,18 @@ export function durangoPreviewPass(windows = process.platform === "win32"): stri
       seen.add(resolved);
     } catch { continue; }
     // Packaged launchers route known commands to the CLI and others to the GUI.
-    const args = [...(wrapper ? [file] : []), "whoami", "--andromedus-preview-pass"];
+    const flags = binding ? ["--andromedus-launch-pass", binding] : ["--andromedus-preview-pass"];
+    const args = [...(wrapper ? [file] : []), "whoami", ...flags];
     const result = spawnSync(wrapper ? process.execPath : file, args, {
       cwd: homedir(), timeout: 7500, windowsHide: true, encoding: "utf8",
       maxBuffer: 4096, stdio: ["ignore", "pipe", "ignore"],
       env,
     });
     const pass = result.stdout?.trim();
+    if (binding) {
+      // Never try a different installation/account after a production refusal.
+      return result.status === 0 && pass && /^al1:[\w-]+:[\w-]+:[\w-]+$/.test(pass) ? pass : undefined;
+    }
     if (result.status === 0 && pass && /^ap1:[\w-]+:[\w-]+:[\w-]+$/.test(pass)) return pass;
   }
 }

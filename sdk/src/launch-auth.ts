@@ -5,7 +5,7 @@ import { dirname } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import type { CliIo } from "./cli.js";
 import { projectPath } from "./project.js";
-import { durangoPreviewPass } from "./preview-pass.js";
+import { durangoLaunchPass, durangoPreviewPass } from "./preview-pass.js";
 import { systemVault, type Vault } from "./launch-vault.js";
 
 export type Mode = "production" | "preview";
@@ -52,7 +52,7 @@ export interface Session {
 
 export async function control(
   io: CliIo,
-  action: "delete-private-preview" | "preview-identity" | "attach-preview" | "verification" | "diagnostics" | "start" | "poll" | "logout" | "session" | "complete",
+  action: "code-launch" | "delete-private-preview" | "preview-identity" | "attach-preview" | "verification" | "diagnostics" | "start" | "poll" | "logout" | "session" | "complete",
   body: object,
   token?: string,
 ) {
@@ -65,6 +65,10 @@ export async function control(
       signal: io.signal && AbortSignal.any ? AbortSignal.any([io.signal, timeout]) : timeout,
       headers: { "content-type": "application/json", ...(token ? { authorization: "Bearer " + token } : {}) },
     });
+    if (action === "code-launch" && response.status >= 400 && response.status < 500)
+      throw new LaunchError("LAUNCH_DENIED",
+        `Project creation denied (${response.status}). Check hosting permissions and project limits before retrying.`,
+        response.status);
     if (action === "delete-private-preview" && [401, 403, 404, 410].includes(response.status))
       throw new LaunchError("DELETE_DENIED", "Check the linked preview and its permissions. Use Kill preview at " + CONTROL + "/console/previews for older approvals.");
     if (action === "logout" && (response.ok || response.status === 401)) return {};
@@ -265,6 +269,7 @@ export async function approve(
   const path = linkPath(io.cwd, mode);
   let verifier = randomBytes(32).toString("base64url");
   let request: Request;
+  let savedPending = step === "status";
   if (intent !== "login") {
     check(
       !isBound(io, mode),
@@ -297,22 +302,57 @@ export async function approve(
     if (intent === "login")
       check(!previous, "ALREADY_LINKED", "Run whoami or logout before changing accounts.");
     const challenge = createHash("sha256").update(verifier).digest("base64url");
-    request = validateRequest(
-      (await control(io, "start", { intent, ...options, challenge })) as unknown as Request,
-    );
-    if (step === "request") {
+    const started = await control(io, "start", { intent, ...options, challenge });
+    request = validateRequest(started as unknown as Request);
+    // Older control planes and signed-out machines keep the device flow.
+    let pass = !io.fetch && intent === "launch" && started.codeLaunch === true && io.env.ANDROMEDUS_NO_DURANGO !== "1"
+      ? durangoLaunchPass(request.id + "." + challenge) : undefined;
+    let expectedOwnerId: string | undefined;
+    if (pass) {
+      const login = credential(vault, account);
+      if (login) {
+        // Never silently switch an explicitly signed-in Andromedus account.
+        const session = await control(io, "session", {}, login).catch(() => null);
+        if (session && typeof session.ownerId === "string" && !session.project) expectedOwnerId = session.ownerId;
+        else pass = undefined;
+      }
+    }
+    // Persist recovery information before the first operation that can create
+    // a project, including when the server response might be lost.
+    if (step === "request" || pass) {
       const key = pendingKey(io.cwd, request.id);
       vault.put(key, verifier);
       try {
         writeFileSync(pending, JSON.stringify(request), { flag: "wx", mode: 0o600 });
+        savedPending = true;
       } catch (err) {
         vault.remove(key);
         throw err;
       }
     }
-    io.stderr("Open " + request.verificationUrl + " and enter the approval code " + request.userCode + ".");
-    if (!device) open(request.verificationUrl);
-    if (step === "request") return { status: "pending", ...request };
+    if (pass) {
+      const result = await control(io, "code-launch", {
+        id: request.id, code: request.userCode, expectedOwnerId,
+      }, pass).catch((error) => {
+        if (error instanceof LaunchError && error.code === "LAUNCH_DENIED") {
+          clearPending(io, vault, request);
+          throw error;
+        }
+        throw new LaunchError("LAUNCH_UNCONFIRMED",
+          "Check andromedus launch --status before retrying. Use logout --production to clear an unapproved request.");
+      });
+      if (result.status === "account-mismatch") {
+        io.stderr("Durango Code and Andromedus accounts differ. Choose the owner in the browser.");
+        pass = undefined;
+      } else {
+        check(result.status === "approved", "INVALID_APPROVAL", "Check andromedus launch --status.");
+      }
+    }
+    if (!pass) {
+      io.stderr("Open " + request.verificationUrl + " and enter the approval code " + request.userCode + ".");
+      if (!device) open(request.verificationUrl);
+      if (step === "request") return { status: "pending", ...request };
+    }
   }
   while (Date.now() < Date.parse(request.expiresAt)) {
     io.signal?.throwIfAborted();
@@ -364,10 +404,10 @@ export async function approve(
         "Could not save your grant. Check the OS credential store and local project directory.",
       );
     }
-    if (step === "status") clearPending(io, vault, request);
+    if (savedPending) clearPending(io, vault, request);
     return { status: "approved" };
   }
-  if (step === "status") clearPending(io, vault, request);
+  if (savedPending) clearPending(io, vault, request);
   throw new LaunchError("EXPIRED", "Approval expired. Request a new one.");
 }
 

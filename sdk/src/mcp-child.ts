@@ -5,6 +5,8 @@ import { runCli } from "./cli.js";
 
 // Bun may have loaded a project dotenv file after the parent scrubbed its environment.
 delete process.env.ANDROMEDUS_DEPLOY_TOKEN;
+// request_owner_approval explicitly promises the browser handoff.
+if (process.argv[2] === "launch") process.env.ANDROMEDUS_NO_DURANGO = "1";
 
 const local = process.argv.includes("--start") || process.argv[2] === "start";
 const controller = new AbortController();

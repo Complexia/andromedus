@@ -122,7 +122,9 @@ bunx skills add Complexia/andromedus --skill andromedus -a codex claude-code cur
 
 From an installed private starter, use `bunx andromedus launch --plan` to
 inspect access. When the owner requests publication, run `bunx andromedus launch`.
-The owner enters the CLI code in a browser, reviews access and approves hosting.
+A compatible signed-in Durango Code CLI can authorize a new project directly.
+Otherwise the owner reviews access and enters the CLI code in a browser.
+Set `ANDROMEDUS_NO_DURANGO=1` to use browser approval.
 The CLI publishes a paired frontend and backend. Local data and secrets stay
 local. Run `bunx andromedus verify --production`, then test real login and
 isolation with two accounts. For an expiring private test deployment, use

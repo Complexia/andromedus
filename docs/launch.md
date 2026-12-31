@@ -18,8 +18,16 @@ bunx andromedus launch
 
 The plan reads configuration without building or uploading. The launch runs
 local tests, codegen checks, a functions bundle and a static frontend build.
-The owner enters the CLI code on the page under `https://andromedus.dev/launch/`,
-reviews the requested access and approves the project. Use `--device` to print
+On a machine signed in to a compatible Durango Code CLI with hosting write
+access, `launch` uses that account to create the new project immediately.
+Protected projects start with owner-only access. A public guest launch allows
+guests. Check the plan before running either launch command. The offline
+plan's `approvalRequired` means the checkout needs a grant, which Code can
+supply automatically. Set `ANDROMEDUS_NO_DURANGO=1` for browser approval.
+
+Without a compatible sign-in or when accounts differ, the owner enters
+the CLI code under `https://andromedus.dev/launch/`, reviews the requested
+access and approves the project. Use `--device` to print
 the URL without opening a browser. Approval expires after ten minutes. When using
 `--json`, the URL and code appear on stderr and the final result goes to stdout.
 
@@ -102,9 +110,11 @@ again. A rollback preserves database contents. Maintain separate backups.
 - `login` and `whoami` identify a developer. Publishing requires a project
   grant. `logout` revokes local grants for this directory and the account
   login. `logout --production` leaves other grants intact.
-- For remote approval, run `launch --approval-only --device --json`, give the
-  owner the verification URL and code, then poll `launch --status --json` every
-  three seconds while pending. Once approved, explicitly run `deploy --production`.
+- For remote setup, run `launch --approval-only --device --json`. This can
+  create the project and return `approved` without publishing. Only if it
+  returns `pending`, give the owner the verification URL and code and poll
+  `launch --status --json` every three seconds. Once approved, explicitly run
+  `deploy --production` to publish.
 - Developer grants expire after seven days or at preview expiry, whichever
   comes first. To renew, sign out and link again. Revoke lost grants on the
   owner’s management page.
