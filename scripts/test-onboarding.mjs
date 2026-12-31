@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createInterface } from "node:readline";
@@ -90,8 +90,39 @@ async function verify({ ready, frontend, backend, database, accountRequired }) {
     assert(!(await fetch(frontend + "/" + file)).ok);
   }
 }
+
+// Keep the backend outside the installer tree. Bun's main thread can
+// resolve a cached package even when a fresh Compute worker cannot.
+function verifyExternalCompute() {
+  const backend = mkdtempSync(join(tmpdir(), "andromedus-external-"));
+  try {
+    cpSync(join(root, "node_modules/andromedus/examples/lap-replay"), backend, { recursive: true });
+    const script = join(root, "external.mjs");
+    writeFileSync(script, `
+      import assert from "node:assert/strict";
+      import { startLocalDevServer } from "andromedus/dev";
+      import { createLiveServer } from "andromedus/server";
+      const dev = await startLocalDevServer({ cwd: process.argv[2], port: 0, tickIntervalMs: 0 });
+      try {
+        const api = createLiveServer({ url: dev.url, project: dev.project, secretKey: dev.credentials.secretKey });
+        const inputs = "110002110010".repeat(403).slice(0, 4829);
+        assert.equal((await api.fn.compute("race:simulate", { inputs })).ticks, 4829);
+      } finally {
+        await dev.close();
+      }
+    `);
+    run(root, "bun", script, backend);
+    run(root, process.execPath, script, backend);
+    const report = JSON.parse(run(backend, "bun", cli, "init", "--detect", "--json"));
+    assert.equal(report.project.installed, false);
+  } finally {
+    rmSync(backend, { recursive: true, force: true });
+  }
+}
+
 try {
   install(root, { private: true, dependencies: {} });
+  if (!published) verifyExternalCompute();
   if (!published && process.argv[4] === "--templates") {
     const { templates } = JSON.parse(
       run(root, process.execPath, cli, "templates", "--json"),

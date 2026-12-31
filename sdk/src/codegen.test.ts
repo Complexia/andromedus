@@ -1,9 +1,10 @@
 import { describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   DEFAULT_FUNCTIONS_DIR,
+  canResolveProjectSdk,
   discoverFunctionFiles,
   generateCodegenFiles,
   resolveFunctionsDir,
@@ -21,6 +22,23 @@ function withTempDir<T>(fn: (dir: string) => T): T {
 }
 
 describe("andromedus codegen", () => {
+  test("SDK lookup follows hoisted workspace links and checks required exports", () => {
+    withTempDir((root) => {
+      const cwd = join(root, "apps", "game");
+      const sdk = join(root, "packages", "sdk");
+      mkdirSync(cwd, { recursive: true });
+      mkdirSync(sdk, { recursive: true });
+      mkdirSync(join(root, "node_modules"));
+      writeFileSync(join(sdk, "package.json"), JSON.stringify({
+        name: "andromedus", exports: { ".": "./index.js", "./values": "./index.js" },
+      }));
+      writeFileSync(join(sdk, "index.js"), "export {};");
+      symlinkSync(sdk, join(root, "node_modules", "andromedus"), "junction");
+      expect(canResolveProjectSdk(cwd, ["andromedus", "andromedus/values"])).toBe(true);
+      expect(canResolveProjectSdk(cwd, ["andromedus/values", "andromedus/server"])).toBe(false);
+    });
+  });
+
   test("resolveFunctionsDir auto-detects andromedus/, live/, and explicit configuredDir", () => {
     withTempDir((cwd) => {
       expect(DEFAULT_FUNCTIONS_DIR).toBe("andromedus");

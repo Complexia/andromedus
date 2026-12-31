@@ -15,10 +15,9 @@ import {
   isAbsolute,
   sep,
 } from "node:path";
-import { createRequire } from "node:module";
 import type { CliIo } from "./cli.js";
 import { starterTest } from "./starter.js";
-import { resolveFunctionsDir, scaffoldBackendProject } from "./codegen.js";
+import { canResolveProjectSdk, resolveFunctionsDir, scaffoldBackendProject } from "./codegen.js";
 
 const adapters = {
   next: "Next.js",
@@ -118,14 +117,7 @@ export function detectProject(cwd: string) {
     auth = identities.filter(has);
   const installed =
     existsSync(join(cwd, "node_modules/andromedus/package.json")) ||
-    (() => {
-      try {
-        createRequire(join(cwd, "package.json")).resolve("andromedus");
-        return true;
-      } catch {
-        return false;
-      }
-    })();
+    canResolveProjectSdk(cwd, ["andromedus"]);
   const backendDir = projectPath(cwd, functionsDir);
   const backend =
     lstatSync(backendDir, { throwIfNoEntry: false })?.isDirectory() ?? false;

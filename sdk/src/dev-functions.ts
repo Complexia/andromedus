@@ -17,7 +17,7 @@ import {
 import { createRequire } from "node:module";
 import { dirname, isAbsolute, join, posix, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { discoverFunctionFiles, runCodegen, type DiscoveredFunctionFiles } from "./codegen.js";
+import { canResolveProjectSdk, discoverFunctionFiles, runCodegen, type DiscoveredFunctionFiles } from "./codegen.js";
 import {
   compareSortValues,
   computeJsAggregate,
@@ -602,19 +602,7 @@ async function buildDefaultModuleAliases(
 ): Promise<Record<string, string>> {
   const aliases: Record<string, string> = {};
 
-  // Check if `<cwd>` already has `andromedus/schema` installed in node_modules
-  let hasInstalledPackage = false;
-  try {
-    const req = createRequire(join(resolve(cwd), "package.json"));
-    req.resolve("andromedus/schema");
-    req.resolve("andromedus/values");
-    req.resolve("andromedus/server");
-    hasInstalledPackage = true;
-  } catch {
-    hasInstalledPackage = false;
-  }
-
-  if (!hasInstalledPackage) {
+  if (!canResolveProjectSdk(cwd, ["andromedus/schema", "andromedus/values", "andromedus/server"])) {
     const thisFile = fileURLToPath(import.meta.url);
     const sdkDir = dirname(thisFile);
     const sdkExt = thisFile.endsWith(".ts") ? ".ts" : ".js";

@@ -1,6 +1,7 @@
 // Zero-dependency TypeScript codegen & project scaffolder for Andromedus backend functions.
 
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { isAbsolute, join, posix, resolve } from "node:path";
 import type { AccessMode } from "./access.js";
 
@@ -151,6 +152,23 @@ function directoryHasBackendSources(dir: string): boolean {
     discovered.cronsFile !== null ||
     discovered.modules.length > 0
   );
+}
+
+// Bun may resolve missing packages from its global cache, even when a
+// Compute worker cannot import them. Check the project's lookup paths first
+// so a hoisted or linked workspace install still takes precedence.
+export function canResolveProjectSdk(cwd: string, imports: readonly string[]): boolean {
+  try {
+    const req = createRequire(resolve(cwd, "package.json"));
+    if (process.versions.bun) {
+      const paths = req.resolve.paths("andromedus");
+      if (!paths?.some(dir => existsSync(join(dir, "andromedus", "package.json")))) return false;
+    }
+    for (const specifier of imports) req.resolve(specifier);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /**
