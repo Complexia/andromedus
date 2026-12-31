@@ -820,7 +820,7 @@ const MANAGED_ISSUER_SKEW_SEC = 30;
 export async function verifyJwt(
   token: string,
   config: { authConfig: LiveProjectAuthConfig; signingSecret: string; projectId?: string; protectedApp?: boolean; managedSigningSecret?: string },
-  opts?: { nowSec?: number; fetchImpl?: typeof fetch; clockSkewSec?: number; scopedRealtime?: boolean },
+  opts?: { nowSec?: number; fetchImpl?: typeof fetch; clockSkewSec?: number; scopedRealtime?: boolean; streamUpgrade?: boolean },
 ): Promise<VerifiedJwtResult> {
   if (typeof token !== "string" || token.trim().length === 0) {
     throw new LiveError("unauthorized", "Missing authentication token.");
@@ -901,7 +901,13 @@ export async function verifyJwt(
   }
 
   // A revocable realtime credential must never double as a regular session.
-  if ((payload.andromedusScoped === true) !== (opts?.scopedRealtime === true)) {
+  if (payload.andromedusStream !== undefined) {
+    const route = payload.andromedusStream as Partial<import("./stream-session").StreamRouteClaim> | null;
+    if (!opts?.streamUpgrade || opts.scopedRealtime || alg !== "HS256" || !config.projectId ||
+        payload.andromedusScoped !== true || route?.projectId !== config.projectId ||
+        typeof route.hub !== "string" || typeof payload.exp !== "number" || payload.exp > nowSec + 900)
+      throw new LiveError("unauthorized", "Invalid stream session or token purpose.");
+  } else if ((payload.andromedusScoped === true) !== (opts?.scopedRealtime === true)) {
     throw new LiveError("unauthorized", "Wrong token purpose.");
   }
 

@@ -90,3 +90,42 @@ export function streamTimer(
     };
   };
 }
+
+// Require an explicit project, hub and fixed UTC cutoff, even on cold start.
+// A forgotten diagnostic setting must not collect traffic from other games.
+export function scopedStreamTimer(
+  env: Pick<
+    import("./types").LiveEnv,
+    | "LIVE_STREAM_SAMPLE_EVERY"
+    | "LIVE_STREAM_SAMPLE_PROJECT_ID"
+    | "LIVE_STREAM_SAMPLE_HUB"
+    | "LIVE_STREAM_SAMPLE_UNTIL"
+  >,
+  now = Date.now,
+  random = Math.random,
+) {
+  const project = env.LIVE_STREAM_SAMPLE_PROJECT_ID;
+  const hub = env.LIVE_STREAM_SAMPLE_HUB;
+  const until = Date.parse(env.LIVE_STREAM_SAMPLE_UNTIL ?? "");
+  if (
+    !project ||
+    !hub ||
+    !env.LIVE_STREAM_SAMPLE_UNTIL?.endsWith("Z") ||
+    !(until > now())
+  )
+    return;
+  const timer = streamTimer(
+    env.LIVE_STREAM_SAMPLE_EVERY,
+    undefined,
+    undefined,
+    random,
+  );
+  if (!timer) return;
+  return (
+    socket: object,
+    attachment?: { projectId: string; hub: string } | null,
+  ) =>
+    attachment?.projectId === project && attachment.hub === hub && now() < until
+      ? timer(socket)
+      : undefined;
+}

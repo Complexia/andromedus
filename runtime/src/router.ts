@@ -1,6 +1,7 @@
 import { advertisePreview, regionalPreview } from "./regional-preview";
 import { PreviewTiming, type HubTiming, type PreviewSource } from "./preview-timing";
 import { localPreview, PREVIEW_HEADER } from "./preview-access";
+import { checkStreamRoute, issueStreamSession, type StreamRouteClaim } from "./stream-session";
 import { applyGrant, closeScopedHubs, rememberRing, scopedHub, scopedTopics, socketHub } from "./managed-scopes";
 import { closeDocHubs, documentRequest, openDocument, refuseSocket } from "./docs-routes";
 import { DOC_CLOSE, DOC_MAX_MESSAGE_BYTES } from "./doc-engine";
@@ -1208,13 +1209,12 @@ function formatEdgeCacheControl(edgeCache: { ttlSec: number; swrSec?: number }):
     : `public, max-age=${edgeCache.ttlSec}`;
 }
 
-function getHubStub(env: LiveEnv, project: LiveProjectConfig, hub: string): DurableObjectStub {
+function getHubStub(env: LiveEnv, project: LiveProjectConfig, hub: string, locationHint = project.shardConfig.locationHint): DurableObjectStub {
   if (!env.LIVE_HUB) {
     throw new LiveError("unavailable", "LIVE_HUB Durable Object binding is not configured.", 503);
   }
   const objectName = projectHubObjectName(project.id, hub);
   const id = env.LIVE_HUB.idFromName(objectName);
-  const locationHint = project.shardConfig.locationHint;
   return locationHint ? env.LIVE_HUB.get(id, { locationHint }) : env.LIVE_HUB.get(id);
 }
 
@@ -2422,7 +2422,7 @@ async function routeRequest(
         const verified = await verifyJwt(
           token,
           { projectId: project.id, authConfig: project.authConfig, signingSecret: project.signingSecret, managedSigningSecret: project.managedSigningSecret, protectedApp: project.protectedApp },
-          { nowSec: Math.floor(now() / 1000), fetchImpl, scopedRealtime: scoped },
+          { nowSec: Math.floor(now() / 1000), fetchImpl, scopedRealtime: scoped, streamUpgrade: !scoped && !document },
         );
         if (!local || document) await verifySandboxSigner(project);
         user = verified.user;
@@ -2448,8 +2448,14 @@ async function routeRequest(
       }
     }
 
+    const stream = user?.claims?.andromedusStream as StreamRouteClaim | undefined;
     let resolvedHub: string;
     try {
+      if (stream) {
+        checkStreamRoute(project, stream.hub, stream.locationHint);
+        if (stream.hub !== url.searchParams.get("hub") || url.searchParams.has("shardKey"))
+          return deny("forbidden", "Wrong stream hub.", 403);
+      }
       resolvedHub = scoped ? socketHub(project, user, expiresAt, now()) : resolveHubName({
         hub: url.searchParams.get("hub"),
         shardKey: url.searchParams.get("shardKey"),
@@ -2489,10 +2495,11 @@ async function routeRequest(
     try {
       invalidateEdgeCacheForHub(project.id, resolvedHub);
       setBoundedMapEntry(wsActiveUntil, edgeHubKey(project.id, resolvedHub), now() + EDGE_WS_SUPPRESS_MS, MAX_WS_ACTIVE_ENTRIES);
-      if (!scoped && resolvedHub !== "global") {
+      // These sockets cannot invoke functions. Avoid a cross-region deployment sync.
+      if (!scoped && !stream && resolvedHub !== "global") {
         await ensureShardSynced(env, project, resolvedHub, now());
       }
-      const stub = getHubStub(env, project, resolvedHub);
+      const stub = getHubStub(env, project, resolvedHub, stream?.locationHint);
       const forwardUrl = new URL("https://durango-live.internal/__live/ws");
       forwardUrl.search = url.search;
       const res = await stub.fetch(new Request(forwardUrl.toString(), { method: "GET", headers: forwardHeaders }));
@@ -3260,6 +3267,11 @@ async function routeRequest(
     if (documentAction && request.method === "POST") {
       const body = await readOptionalJsonObject(request, DOC_MAX_MESSAGE_BYTES);
       return attachCorsToResponse(await documentRequest(env, project, documentAction, body), corsHeaders);
+    }
+
+    if (route.subpath === "/stream-sessions" && request.method === "POST") {
+      const body = await readOptionalJsonObject(request, Math.min(maxJsonBytes, 4096));
+      return jsonWithCors(await issueStreamSession(project, body, now()), 200, corsHeaders);
     }
 
     // POST /tokens: short-lived client tokens granting topics (client-tokens.ts)

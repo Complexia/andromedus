@@ -6,6 +6,9 @@ across trials. Run from the runtime directory with Node 22.13 or later after
 building the [SDK](protocol.md#measure-stream-performance). Build it on both
 machines before distributing credentials.
 
+For location-sensitive matches, [choose a shared hub](stream-placement.md)
+before the trial and keep mixed-region cohorts separate.
+
 ## Two runners
 
 On a trusted controller, set `ANDROMEDUS_URL` to your HTTPS API origin and
@@ -159,8 +162,12 @@ sampling off, on, on and off. It uses generated keys and an unmetered
 project. It does not measure paid account admission. For an isolated
 instrumented Worker, operators can set `LIVE_STREAM_SAMPLE_EVERY` to a
 positive integer of at least 16. For example, 64 randomly samples about one
-binary message in 64. Omit the binding to disable timing. Use bounded
-experiments because logging has a cost.
+binary message in 64. Also set `LIVE_STREAM_SAMPLE_PROJECT_ID` to the test
+project ID, `LIVE_STREAM_SAMPLE_HUB` to its exact hub and
+`LIVE_STREAM_SAMPLE_UNTIL` to a future ISO UTC timestamp ending in Z.
+All four bindings are required. Use a dedicated test hub because every
+room there is eligible during the window. Sampling stops at the cutoff.
+Remove the bindings after the experiment. Logging has a cost.
 
 The sampler keeps transient per-socket timing for all binary events when
 enabled. Sampled `stream_timing` records omit identifiers and payloads.

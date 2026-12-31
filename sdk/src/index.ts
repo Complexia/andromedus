@@ -1,3 +1,5 @@
+export { measureStreamRoutes } from "./stream-probe.js";
+export { selectStreamRoute, type StreamRoute, type StreamSession, type StreamProbeTicket, type StreamMeasurement } from "./stream-placement.js";
 export type { ComputeJob, ComputeJobId } from "./compute-jobs.js";
 export type { ComputeReference } from "./functions.js";
 export type { StreamSample } from "./stream.js";

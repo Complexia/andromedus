@@ -1,3 +1,5 @@
+import type { StreamRoute, StreamSession, StreamProbeTicket } from "./stream-placement.js";
+export { selectStreamRoute, type StreamRoute, type StreamSession, type StreamProbeTicket, type StreamMeasurement } from "./stream-placement.js";
 import { createRealtimeGrants } from "./realtime.js";
 import {
   getFunctionPath,
@@ -652,6 +654,16 @@ function mapHttpErrorCode(status: number, bodyCode?: string): LiveErrorCode {
 }
 
 export class AndromedusServer {
+  streamProbe({ hub, locationHint }: StreamRoute) {
+    return this.request<StreamProbeTicket>("POST", "/stream-sessions", { hub, locationHint, probe: true });
+  }
+
+  streamSession({ hub, locationHint, userId, room, expiresInSeconds }: StreamRoute & {
+    userId: string; room: string; expiresInSeconds?: number;
+  }) {
+    return this.request<StreamSession>("POST", "/stream-sessions", { hub, locationHint, userId, room, expiresInSeconds });
+  }
+
   readonly baseUrl: string;
   private readonly secretKey: string;
   private readonly fetchImpl: FetchLike;

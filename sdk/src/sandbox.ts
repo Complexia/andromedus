@@ -1,3 +1,4 @@
+import { LIVE_LOCATION_HINTS, type LiveLocationHint } from "./location.js";
 import { createHash } from "node:crypto";
 import type { CloudSandboxProject, CloudSandboxCredentials, CloudSandboxClaim, CloudSandboxRecord } from "./cli.js";
 import type { StarterAuth } from "./starter.js";
@@ -42,8 +43,7 @@ export function solveSandboxPowChallenge(prefix: string, difficulty: number): st
   throw new Error(`Failed to solve sandbox proof-of-work challenge (difficulty ${difficulty}).`);
 }
 
-export const LIVE_LOCATION_HINTS = ["wnam", "enam", "sam", "weur", "eeur", "apac", "apac-ne", "apac-se", "oc", "afr", "me"] as const;
-export type LiveLocationHint = (typeof LIVE_LOCATION_HINTS)[number];
+export { LIVE_LOCATION_HINTS, type LiveLocationHint } from "./location.js";
 
 export function parseLocationHint(raw: unknown): LiveLocationHint | undefined {
   if (raw === undefined || raw === false || raw === null || raw === "") return undefined;

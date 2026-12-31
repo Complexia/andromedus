@@ -23,6 +23,10 @@ The client examples work without a game SDK.
 Use Andromedus 0.18.0 or newer. The client waits for the server to
 acknowledge stream support before sending binary frames.
 
+For regional matchmaking, see [choosing a stream hub](https://github.com/Complexia/andromedus/blob/main/docs/stream-placement.md).
+A compatible Worker can issue ping-only probes and short-lived restricted
+room sessions. Keep one hub for the entire match.
+
 Use presence for a lobby roster and a stream for changing positions. For a
 private race, admit the player on your server before minting a short-lived
 token with the exact topic. Derive the player ID from your verified session.

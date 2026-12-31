@@ -47,7 +47,12 @@ for (const enabled of [false, true, true, false]) {
       compatibilityDate: "2026-08-01",
       bindings: {
         DURANGO_LIVE_STATIC_PROJECTS_JSON: JSON.stringify([project]),
-        ...(sample ? { LIVE_STREAM_SAMPLE_EVERY: "64" } : {}),
+        ...(sample ? {
+          LIVE_STREAM_SAMPLE_EVERY: "64",
+          LIVE_STREAM_SAMPLE_PROJECT_ID: project.id,
+          LIVE_STREAM_SAMPLE_HUB: "global",
+          LIVE_STREAM_SAMPLE_UNTIL: new Date(Date.now() + 600_000).toISOString(),
+        } : {}),
       },
       durableObjects: {
         LIVE_HUB: { className: "DurangoLiveHub", useSQLite: true },

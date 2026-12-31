@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { streamTimer } from "./stream-timing";
+import { scopedStreamTimer, streamTimer } from "./stream-timing";
 import { StreamRelay } from "./stream-relay";
 import { streamHeader, streamUpdate } from "./stream";
 
@@ -214,4 +214,31 @@ test("rate rejections report the actual spacing of relay checks after asynchrono
       totalMs: 568,
     },
   ]);
+});
+
+test("operator timing requires matching project, shard and unexpired UTC window", () => {
+  let t = 10;
+  const env = {
+    LIVE_STREAM_SAMPLE_EVERY: "16",
+    LIVE_STREAM_SAMPLE_PROJECT_ID: "fixture",
+    LIVE_STREAM_SAMPLE_HUB: "shard-1",
+    LIVE_STREAM_SAMPLE_UNTIL: new Date(20).toISOString(),
+  };
+  for (const key of Object.keys(env))
+    expect(
+      scopedStreamTimer({ ...env, [key]: undefined }, () => t),
+    ).toBeUndefined();
+  const sample = scopedStreamTimer(
+    env,
+    () => t,
+    () => 0,
+  )!;
+  const att = { projectId: "fixture", hub: "shard-1" };
+  expect(sample({}, att)).toBeDefined();
+  expect(sample({}, { ...att, projectId: "elsewhere" })).toBeUndefined();
+  expect(sample({}, { ...att, hub: "global" })).toBeUndefined();
+  expect(sample({}, null)).toBeUndefined();
+  t = 20;
+  expect(sample({}, att)).toBeUndefined();
+  expect(scopedStreamTimer(env, () => t)).toBeUndefined();
 });

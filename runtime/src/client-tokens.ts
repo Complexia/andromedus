@@ -64,7 +64,7 @@ export async function mintClientToken(
   project: Pick<LiveProjectConfig, "authConfig" | "signingSecret">,
   body: Record<string, unknown>,
   nowMs: number,
-  scopedJti?: string,
+  scope?: string | import("./stream-session").StreamRouteClaim,
 ): Promise<ClientTokenResult> {
   const mode = project.authConfig.mode;
   if (mode !== "hs256" && mode !== "mixed" && mode !== "open") {
@@ -106,10 +106,13 @@ export async function mintClientToken(
 
   const iat = Math.floor(nowMs / 1000);
   const payload: Record<string, unknown> = { sub: id, iat, exp: iat + ttl };
-  if (scopedJti) {
+  if (scope) {
     if (ttl > 900 || topicPrefixes || docs || docsRead || docPrefixes) throw new LiveError("invalid", "Scoped tokens require exact topics and a lifetime of at most 900 seconds.");
     payload.andromedusScoped = true;
-    payload.jti = scopedJti;
+    // Old workers reject scoped credentials on normal routes and require
+    // a grant ID on tenant routes. Never give a stream ticket that ID.
+    if (typeof scope === "string") payload.jti = scope;
+    else payload.andromedusStream = scope;
   }
   if (name !== undefined) payload.name = name;
   if (email !== undefined) payload.email = email;

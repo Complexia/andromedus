@@ -2894,7 +2894,7 @@ export class StandaloneLiveHubCore {
       hub: att.hub,
       user: att.user,
       expiresAt: att.expiresAt,
-      rpc: true,
+      rpc: !att.user?.claims?.andromedusStream,
     } as ServerLiveMessage);
     this.broadcastConsoleObs("__internal:obs:ops", "ops.updated", () => ({ kind: "socket.connect" }));
   }
@@ -3534,6 +3534,14 @@ export class StandaloneLiveHubCore {
 
     if (msg.type === "ping") {
       this.send(ws, { type: "pong", ts: this.now() });
+      return;
+    }
+
+    // Binary frames separately require a current, authorized subscription.
+    const stream = att.user?.claims?.andromedusStream as import("./stream-session").StreamRouteClaim | undefined;
+    if (stream && (!stream.topic || (msg.type !== "subscribe" && msg.type !== "unsubscribe") ||
+        msg.topic !== stream.topic)) {
+      this.send(ws, { type: "error", code: "forbidden", message: "Outside this stream session." });
       return;
     }
 

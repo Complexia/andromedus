@@ -4600,3 +4600,60 @@ describe("key creation with a warm edge cache", () => {
     expect(h.calls()).toBe(2);
   });
 });
+
+test("server-issued stream sessions are pinned to one configured hub, project and purpose", async () => {
+  const acme = await makeProjectConfig({
+    shardConfig: { strategy: "manual", shardCount: 2, locationHint: "oc" },
+    limits: resolveProjectLimits("free", { maxShards: 4, maxConnectionsPerProject: 1 }),
+  });
+  const mock = createMockLiveHubNamespace();
+  const hints: unknown[] = [];
+  const env: LiveEnv = {
+    DURANGO_LIVE_STATIC_PROJECTS_JSON: JSON.stringify([acme.config]),
+    LIVE_HUB: {
+      ...mock.namespace,
+      get(id: DurableObjectId, opts?: {locationHint?: string}) {
+        hints.push(opts?.locationHint);
+        return mock.namespace.get(id);
+      },
+    } as DurableObjectNamespace,
+  };
+  const base = "https://live.durango.sh/v1/projects/acme";
+  const issue = (overrides = {}, key = acme.serverKey) => handleWorkerFetch(new Request(base + "/stream-sessions", {
+    method: "POST",
+    headers: { authorization: "Bearer " + key, "content-type": "application/json" },
+    body: JSON.stringify({ hub: "shard-1", locationHint: "wnam", room: "r", userId: "alice", ...overrides }),
+  }), env);
+  expect((await issue({}, acme.pubKey)).status).toBe(401);
+  for (const overrides of [{hub:"shard-2"},{hub:"shard-01"},{hub:"global"},{locationHint:"moon"},
+    {userId:"amu_fake"},{room:"r:other"},{expiresInSeconds:901}])
+    expect((await issue(overrides)).status).toBe(400);
+  const response = await issue({topics:["other"],user:{id:"bob"}});
+  expect(response.status).toBe(200);
+  const {token, expiresAt} = await response.json() as {token:string;expiresAt:number};
+  const config = {...acme.config, projectId: acme.config.id};
+  for (const opts of [{},{scopedRealtime:true},{streamUpgrade:true,scopedRealtime:true}])
+    await expect(verifyJwt(token,config,opts)).rejects.toThrow();
+  await expect(verifyJwt(token,{...config,projectId:"elsewhere"},{streamUpgrade:true})).rejects.toThrow();
+  await expect(verifyJwt(token,config,{streamUpgrade:true,nowSec:expiresAt/1000})).rejects.toThrow();
+  const upgrade = (hub: string) => handleWorkerFetch(new Request(base+"/ws?hub="+hub,{
+    headers: {upgrade:"websocket",origin:"https://app.acme.io",
+      "sec-websocket-protocol":`${WS_SUBPROTOCOL_V1}, ${WS_SUBPROTOCOL_PK_PREFIX}${acme.pubKey}, ${WS_SUBPROTOCOL_AUTH_PREFIX}${token}`},
+  }),env);
+  expect((await upgrade("shard-0")).status).toBe(403);
+  expect((await upgrade("shard-1")).status).toBe(200);
+  expect(hints).toEqual(["wnam"]);
+  expect((await upgrade("shard-1")).status).toBe(429);
+  const inst = [...mock.instances.values()][0]!;
+  const ws = inst.sockets[0]!;
+  expect(ws.getAttachment()?.user).toMatchObject({id:"alice",claims:{topics:["auth:stream:locked:r"]}});
+  for (const msg of [
+    {type:"auth",token}, {type:"subscribe",topic:"public"},{type:"subscribe",topic:"auth:stream:locked:other"},
+    {type:"presence",topic:"auth:stream:locked:r",data:{}},
+  ]) {
+    await inst.core.onMessage(ws,JSON.stringify(msg));
+    expect(JSON.parse(ws.sent.at(-1)!)).toMatchObject({type:"error",code:"forbidden"});
+  }
+  await inst.core.onMessage(ws,JSON.stringify({type:"subscribe",topic:"auth:stream:locked:r"}));
+  expect(ws.getAttachment()?.topics).toEqual(["auth:stream:locked:r"]);
+});
