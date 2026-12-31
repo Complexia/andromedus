@@ -5,12 +5,13 @@ import { STREAM_FRAME, STREAM_MAX, STREAM_ROOM, streamTopic } from "./stream.js"
 const encode = new TextEncoder();
 const decode = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 type Update = { userId: string; data: Uint8Array; id: Uint8Array };
-type Room<S> = {
+type Room<S extends object> = {
   members: Set<S>;
   topic: string;
   header: Uint8Array;
   updates: Map<S, Update>;
   queued: boolean;
+  lastArrival?: WeakMap<S, number>;
 };
 interface Options<S> {
   now(): number;
@@ -28,7 +29,7 @@ export class StreamRelay<S extends object> {
 
   constructor(private options: Options<S>) {}
 
-  accept(source: S, bytes: Uint8Array): "invalid" | "forbidden" | "limit_exceeded" | "close" | undefined {
+  accept(source: S, bytes: Uint8Array, arrival?: number): "invalid" | "forbidden" | "limit_exceeded" | "close" | undefined {
     const now = this.options.now();
     let rate = this.rates.get(source);
     if (!rate) {
@@ -65,6 +66,13 @@ export class StreamRelay<S extends object> {
     if (!room) {
       room = { members, topic, header: encode.encode(topic), updates: new Map(), queued: false };
       this.rooms.set(members, room);
+    }
+    // Account and configuration checks may finish out of order. Never
+    // overwrite a newer position, even if its batch has already drained.
+    if (arrival !== undefined) {
+      const last = room.lastArrival ??= new WeakMap<S, number>();
+      if ((last.get(source) ?? -1) >= arrival) return;
+      last.set(source, arrival);
     }
     room.updates.set(source, { userId, id: rate.id, data: bytes.subarray(start) });
     // Waiting cannot improve a complete batch. Leave the existing timer

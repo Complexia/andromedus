@@ -117,3 +117,27 @@ test("a delayed 30 Hz update drains before the next position arrives", () => {
   timer.shift()!.run();
   expect(samples).toEqual(Array.from({length: 180}, (_, i) => i));
 });
+
+test("a delayed admission cannot move a peer backwards across batches", () => {
+  const a = {}, b = {};
+  const rooms = [new Set([a,b]), new Set([a,b])];
+  const timers: (() => void)[] = [];
+  const samples: number[] = [];
+  const relay = new StreamRelay<object>({
+    now: () => 0, identity: () => "a", charge: () => {},
+    members: (_, topic) => rooms[topic.endsWith("a") ? 0 : 1],
+    schedule: fn => timers.push(fn),
+    deliver: (peer, data) => {
+      if (peer === b) samples.push(readStreamBatch(data)!.samples[0]!.data[0]!);
+    },
+  });
+  const send = (n: number, room = "a") =>
+    relay.accept(a, streamUpdate(streamHeader("auth:stream:" + room), Uint8Array.of(n)), n);
+  send(4);
+  send(3);
+  timers.shift()!();
+  send(1);
+  send(2, "b");
+  timers.shift()!();
+  expect(samples).toEqual([4, 2]);
+});

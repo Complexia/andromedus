@@ -1,4 +1,4 @@
-import { canResumeConfig, REFRESH_MS } from "./socket-refresh";
+import { canResumeConfig, REFRESH_MS, SocketRefresh } from "./socket-refresh";
 import { hubMetrics, type HubTiming } from "./preview-timing";
 import { payerName, updateBudget, type Reservation } from "./payer-budget";
 import { enqueueShard } from "./workflow-shard";
@@ -101,6 +101,7 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
   }
   private activeSince = 0;
   private refreshedAt = 0;
+  private readonly socketRefresh = new SocketRefresh<LiveProjectConfig | null>();
   private calls = 0;
   private fileReads = 0;
   private fileWrites = 0;
@@ -172,6 +173,10 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
     Date.now,
     (account, source, report) => !this.pending && this.checkpoint.save(account, source, report, this.reportedDatabase),
     (account, source, report) => !this.pending && this.checkpoint.isAcknowledged(account, source, report),
+    {
+      park: read => !this.pending && this.checkpoint.park(read, this.reportedDatabase),
+      consume: read => this.checkpoint.consume(read),
+    },
   );
 
   // One FIFO per hub. Keep a report until the account acknowledges its
@@ -367,7 +372,8 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
           ![...ctx.storage.kv.list({ limit: 1 })].length && !ctx.getWebSockets().length &&
           await ctx.storage.getAlarm() === null) return;
       const core = this.core;
-      this.ctx.storage.transactionSync(() => this.checkpoint.recover());
+      this.ctx.storage.transactionSync(() => this.checkpoint.recover(read => this.batch.resume(read)));
+      if (this.batch.hasOpen()) await this.armReads();
       const kv = this.ctx.storage.kv;
       this.socketCheck = kv.get<SocketCheck>("socketCheck");
       if (this.socketCheck) {
@@ -631,7 +637,7 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
   }
 
   protected async measured<T>(context: LiveHubRuntimeContext, units: Counters | null, growth: number,
-    run: () => Promise<T>, freeing = false, query = false): Promise<T> {
+    run: () => Promise<T>, freeing = false, query = false, socketRead?: string): Promise<T> {
     const { account, projectId, hub, unmetered } = context;
     if (!account || unmetered) {
       try {
@@ -650,7 +656,7 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
     const preview = account.mode === "shadow";
     // Releases still require admission, storage capacity and a fresh size
     // snapshot. They neither start a billable interval nor drain other calls.
-    const batch = freeing ? undefined : await this.batch.begin(account, source, units ?? {}, growth);
+    const batch = freeing ? undefined : await this.batch.begin(account, source, units ?? {}, growth, socketRead);
     // Cursor totals belong to the hub. Drain once across interleaved requests,
     // counting overlapping active time just once.
     if (units && !this.active++) this.activeSince = Date.now();
@@ -689,7 +695,7 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
         // An accounting outage after a committed mutation must never cause the
         // caller to replay it. The next admission fails closed on an outage.
         const delta = { kind: "report" as const, units: measured, snapshot, releases, settled: units ? this.settled.splice(0) : [] };
-        const report = batch ? this.batch.finish(batch, delta, query) : this.settle(account, source, delta);
+        const report = batch ? this.batch.finish(batch, delta, query, socketRead) : this.settle(account, source, delta);
         if (preview) {
           this.ctx.waitUntil(report);
           if (this.core.hasPendingDeferredFlush()) await this.armReads();
@@ -806,6 +812,8 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
     await this.dispatchWebSocketMessage(ws, message);
   }
 
+  private binaryArrival = 0;
+
   protected async dispatchWebSocketMessage(
     ws: WebSocket,
     message: string | ArrayBuffer,
@@ -821,13 +829,18 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
         return;
       }
       const received = typeof message === "string" ? Date.now() : undefined;
+      const arrival = typeof message === "string" ? undefined : ++this.binaryArrival;
       const context = await this.backgroundContext(socket, attachment);
       const decoded = preDecoded ?? decodeWsFrame(message, context.limits.maxPayloadBytes);
       const growth = isWriteWsFrame(decoded) ? 1 : 0;
+      const current = socket.getAttachment();
+      const socketRead = decoded.ok && decoded.kind === "json" && decoded.msg.type === "rpc_req" &&
+        decoded.msg.kind === "query" && current && canResumeConfig(context, current, Date.now())
+        ? current.connId + ":" + context.configVersion : undefined;
       await this.measured(context, { messages: 1 }, growth, async () => {
         this.core.assertSameAccess(context);
-        await this.core.onMessage(socket, message, decoded, received);
-      });
+        await this.core.onMessage(socket, message, decoded, received, arrival);
+      }, false, false, socketRead);
     } catch {
       ws.close(1013, "Account unavailable or usage limit reached");
     }
@@ -851,6 +864,7 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
     if (attachment && !attachment.consoleObserver && context.account && !context.unmetered) {
       const scope = attachment.projectId + ":ws:" + encodeURIComponent(context.hub);
       try {
+        await this.batch.closeSocket(attachment.connId + ":" + context.configVersion);
         await meter(this.env, context.account, { kind: "report", units: {}, snapshot: { sockets: 0 } },
           scope + ":" + attachment.connId);
         // If no non-observer sockets remain open, cancel the idle socketCheck alarm so the hub stays hibernated.
@@ -882,7 +896,8 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
     // socket or the isolate-wide clock. Admission and user expiry still run.
     if (attachment?.configCheck && canResumeConfig(prior, attachment, now)) return prior;
     if (!this.env.DURANGO_CONTROL_PLANE_URL && !this.env.DURANGO_LIVE_STATIC_PROJECTS_JSON) return prior;
-    const project = await getProjectConfig(prior.projectSlug, this.env, { bypassCache: true });
+    const project = await this.socketRefresh.get(prior, () =>
+      getProjectConfig(prior.projectSlug, this.env, { bypassCache: true }));
     if (!project || project.id !== prior.projectId || project.status !== "active")
       throw new LiveError("project_suspended", "Inactive project.");
     if (prior === this.core.getRuntimeContext()) {

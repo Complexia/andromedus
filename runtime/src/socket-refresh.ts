@@ -15,3 +15,18 @@ export function canResumeConfig(
     ctx.configVersion === stamp.version && ctx.account.revision === stamp.revision &&
     now >= stamp.at && now - stamp.at < REFRESH_MS);
 }
+
+// A busy room can receive hundreds of frames while the first fresh lookup
+// is in flight. Share it only inside this hub and only for the same context.
+export class SocketRefresh<T> {
+  private pending?: { context: LiveHubRuntimeContext; result: Promise<T> };
+
+  get(context: LiveHubRuntimeContext, lookup: () => Promise<T>) {
+    if (this.pending?.context === context) return this.pending.result;
+    const result = lookup().finally(() => {
+      if (this.pending?.result === result) this.pending = undefined;
+    });
+    this.pending = { context, result };
+    return result;
+  }
+}

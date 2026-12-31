@@ -1,6 +1,10 @@
 import type { MeterRequest, Operation, UsageAccount } from "./account-usage";
 
 type Report = Extract<Operation, { kind: "report" }>;
+export type WakeRead = {
+  socket: string; until: number; remaining: number;
+  account: UsageAccount; source: string; op: Report;
+};
 const prefix = "readWindow:";
 
 // Repeated reads of an already settled release can share a budget grant.
@@ -51,6 +55,23 @@ export class ReadCheckpoint {
     return true;
   }
 
+  // Only a settled database gauge can be omitted on crash recovery. Keep
+  // the same one-use account receipt as a conventional read checkpoint.
+  park(read: WakeRead, database?: number) {
+    const { op, account, source } = read;
+    if (!op.window || !op.permit || !this.stamp(account, source, op) ||
+        account.mode === "shadow" || op.units.rowsWritten || op.units.fileWrites ||
+        op.settled?.length || op.snapshot?.files !== undefined ||
+        database === undefined || op.snapshot?.database !== database) return false;
+    this.kv.put(prefix + op.window, { ...read, op: { ...op, direct: true, snapshot: undefined } });
+    return true;
+  }
+
+  consume(read: WakeRead) {
+    const { account, source, op } = read;
+    this.kv.put(prefix + op.window, { account, source, op: { ...op, direct: true, snapshot: undefined } });
+  }
+
   // Called in the same storage transaction as enqueueing the final report.
   discard(window: string) {
     if (this.lastWindow === window) {
@@ -61,8 +82,9 @@ export class ReadCheckpoint {
   }
 
   // Only at activation, before any new admissions. Never drain a live window.
-  recover() {
+  recover(resume?: (read: WakeRead) => boolean) {
     for (const [key, item] of this.kv.list<MeterRequest>({ prefix })) {
+      if ("socket" in item && resume?.(item as WakeRead)) continue;
       this.kv.put("usage:" + key, item);
       this.kv.delete(key);
     }

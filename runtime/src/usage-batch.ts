@@ -1,3 +1,4 @@
+import type { WakeRead } from "./read-checkpoint";
 import { price, type AdmissionResult, type Counters, type Operation, type UsageAccount } from "./account-usage";
 
 type Report = Extract<Operation, { kind: "report" }>;
@@ -14,6 +15,7 @@ const MIN_IDLE_MS = 1_500;
 const MAX_IDLE_MS = 15_000;
 type Window = {
   account: UsageAccount; source: string; report: Report; deadline: number; checkpointed?: boolean;
+  wake?: WakeRead;
   last: number; idle: number; remaining: number; count: number; active: number; closed: boolean; growth: number;
 };
 
@@ -39,7 +41,28 @@ export class UsageBatch {
     private now = Date.now,
     private checkpoint?: (account: UsageAccount, source: string, report: Report) => boolean,
     private isReleaseAcknowledged?: (account: UsageAccount, source: string, report: Report) => boolean,
+    private wake?: {
+      park(read: WakeRead): boolean;
+      consume(read: WakeRead): void;
+    },
   ) {}
+
+  // One follow-up read may spend the unused portion of the original
+  // reservation. The durable alarm settles the first call if nobody returns.
+  resume(read: WakeRead): boolean {
+    const now = this.now();
+    if (this.current || !this.wake || now >= read.until || read.until - now > 45_000) return false;
+    const { account, source, op, remaining } = read;
+    this.current = { account, source, report: op, remaining, deadline: read.until,
+      last: now, idle: read.until - now, active: 0, count: 1, growth: 0,
+      closed: false, checkpointed: true, wake: read };
+    return true;
+  }
+
+  async closeSocket(socket: string) {
+    const batch = this.current;
+    if (batch?.wake?.socket === socket) await this.close(batch);
+  }
 
   // Only one short idle check per open window. Never pin an idle isolate for
   // the full lease. Steady traffic refreshes the deadline without a write.
@@ -104,7 +127,7 @@ export class UsageBatch {
     }
   }
 
-  async begin(account: UsageAccount, source: string, units: Counters, growth: number): Promise<Window> {
+  async begin(account: UsageAccount, source: string, units: Counters, growth: number, socket?: string): Promise<Window> {
     const base = price(units);
     const nowMs = this.now();
     const gap = nowMs - this.last;
@@ -123,12 +146,19 @@ export class UsageBatch {
       }
       const batch = this.current;
       if (batch) {
-        if (batch.source !== source || batch.account.owner !== account.owner ||
+        if ((batch.wake && batch.wake.socket !== socket) || batch.source !== source || batch.account.owner !== account.owner ||
             batch.account.mode !== account.mode || batch.account.revision !== account.revision ||
             batch.deadline <= this.now() || batch.remaining < base || batch.count >= maxEvents ||
             batch.active >= maxInFlight || (growth && !batch.growth)) {
           await this.close(batch);
           continue;
+        }
+        if (batch.wake) {
+          // Retire the resume right before any await or application work.
+          this.wake!.consume(batch.wake);
+          this.current = undefined;
+          batch.closed = true;
+          batch.wake = undefined;
         }
         batch.idle = Math.min(MAX_IDLE_MS, Math.max(batch.idle, gap * 1.5));
         batch.last = this.now();
@@ -169,7 +199,7 @@ export class UsageBatch {
     }
   }
 
-  async finish(batch: Window, delta: Report, query = false) {
+  async finish(batch: Window, delta: Report, query = false, socket?: string) {
     const { report } = batch;
     merge(report.units, delta.units);
     const changed = report.snapshot && report.snapshot.database !== delta.snapshot?.database;
@@ -183,6 +213,20 @@ export class UsageBatch {
     batch.remaining -= price(delta.units);
     batch.active--;
     batch.checkpointed = false;
+    if (socket && this.wake && this.current === batch && !batch.active && batch.count === 1 &&
+        !batch.growth && batch.remaining > 0 && batch.deadline > this.now() &&
+        !this.isReleaseAcknowledged?.(batch.account, batch.source, report)) {
+      const until = Math.min(batch.deadline, this.now() + 45_000);
+      const read = { account: batch.account, source: batch.source, op: report,
+        socket, until, remaining: batch.remaining };
+      if (this.wake.park(read)) {
+        batch.wake = read;
+        batch.checkpointed = true;
+        batch.deadline = until;
+        batch.idle = until - batch.last;
+        return;
+      }
+    }
     if (batch.closed || batch.count >= maxEvents || batch.remaining <= 0 ||
         delta.settled?.length || changed || delta.snapshot?.files !== undefined || batch.deadline <= this.now()) {
       // Only a single, cold read may return once the outbox is durable.

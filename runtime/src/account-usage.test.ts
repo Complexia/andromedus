@@ -1101,3 +1101,64 @@ test("single-project usage returns the exact project and its billing window", ()
   expect(result.items[0]).toMatchObject({ id: "demo" });
   expect(run({ kind: "projects", project: "absent" }, "control", start + day)).toMatchObject({ items: [] });
 });
+
+test("one socket query can resume on its remaining grant after eviction, then settles both reads once", async () => {
+  for (const variant of ["resume", "expire", "different", "revision", "write", "disconnect", "crash", "no-room"]) {
+    const { kv, account, run, summary } = ledger();
+    const source = "first:global";
+    let now = start, admissions = 0, reports = 0;
+    const create = () => {
+      const cp = new ReadCheckpoint(kv);
+      const batch = new UsageBatch(async (_, src, op) => {
+        admissions++;
+        return run(op, src, now) as AdmissionResult;
+      }, async (_, src, op) => {
+        run({...op, sequence: ++reports}, src, now);
+        if (op.window) cp.discard(op.window);
+      }, () => {}, () => now, undefined, undefined, {
+        park: read => cp.park(read, 100), consume: read => cp.consume(read),
+      });
+      cp.recover(read => batch.resume(read));
+      return batch;
+    };
+    let batch = create();
+    // Connect, then send a query on the newly opened socket.
+    const open = await batch.begin(account, source, {requests:1}, 0);
+    await batch.finish(open, {kind:"report", units:{}, snapshot:{database:100}});
+    const socket = "connection:1";
+    const first = await batch.begin(account, source, {messages:1}, 0, socket);
+    const result = {kind:"report", units:{calls:1}, releases:[{day:1,id:"v1"}], snapshot:{database:100}} as const;
+    await batch.finish(first, {...result, releases:[...result.releases]}, false, socket);
+    expect(admissions).toBe(2);
+    expect(reports).toBe(1);
+    expect(batch.nextFlushAt()).toBe(start+45000);
+    now += 31500;
+    batch = create();
+    if (variant === "disconnect" || variant === "expire") {
+      if (variant === "expire") {
+        now += 13500;
+        expect(await batch.flushIfDue()).toBeTrue();
+      } else await batch.closeSocket(socket);
+      expect(summary(now).units?.messages).toBe(1);
+      expect(batch.hasOpen()).toBeFalse();
+      continue;
+    }
+    const conn = variant === "different" ? "other" : socket;
+    const next = await batch.begin(variant === "revision" ? {...account, revision:2} : account,
+      source, {messages: variant === "no-room" ? 100000 : 1}, variant === "write" ? 1 : 0, conn);
+    if (variant === "crash") {
+      expect(create().hasOpen()).toBeFalse();
+      const pending = [...kv.list<{op:Operation}>({prefix:"usage:readWindow:"})];
+      expect(pending).toHaveLength(1);
+      run(pending[0]![1].op, source, now);
+      run(pending[0]![1].op, source, now);
+      expect(summary(now).units?.messages).toBe(1);
+      continue;
+    }
+    expect(admissions).toBe(variant === "resume" ? 2 : 3);
+    await batch.finish(next, {...result, releases:[...result.releases]}, false, conn);
+    await batch.flushOpen();
+    expect(kv.list({prefix:"readWindow:"})).toHaveLength(0);
+    expect(summary(now).units).toMatchObject({calls:2, messages:variant === "no-room" ? 100001 : 2, releases:1});
+  }
+});

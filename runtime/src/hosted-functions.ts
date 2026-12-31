@@ -753,7 +753,9 @@ export class HostedFunctions {
     const promise = (async () => {
       const map = new Map<string, FastPlan>();
       try {
-        const isolate = this.isolate(release);
+        // Loading plan metadata is part of this request. The selected
+        // fast path or handler below counts the actual call.
+        const isolate = this.loadIsolate(release);
         if (typeof isolate.plans === "function") {
           const raw = await deadline(isolate.plans());
           if (typeof raw === "string" && raw.length <= 256 * 1024) {
@@ -897,13 +899,17 @@ export class HostedFunctions {
   }
 
   private isolate(release: string, source?: string, computeCpuMs?: number): Isolate {
+    if (source === undefined) this.deps.onIsolate?.(release);
+    return this.loadIsolate(release, source, computeCpuMs);
+  }
+
+  private loadIsolate(release: string, source?: string, computeCpuMs?: number): Isolate {
     const { loader, sql } = this.deps;
     if (!loader || !sql.transactionSync) throw new LiveError("unavailable", "Hosted execution is unavailable.");
     // Cache identity is platform-issued, tenant-specific and independent of
     // the display version. Even the same app version gets a new isolate on redeploy.
     // A supplied bundle is being validated during deploy or rollback.
     // It consumes a deploy quota, never a user function call.
-    if (source === undefined) this.deps.onIsolate?.(release);
     // Never share globals with transactional handlers. The loader caches
     // by project and release. Each entrypoint enforces its own smaller cap.
     const id = this.deps.projectId() + ":" + release + (computeCpuMs ? ":compute" : "");

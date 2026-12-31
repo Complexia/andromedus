@@ -2398,6 +2398,7 @@ export class StandaloneLiveHubCore {
         this.sql.exec(`ALTER TABLE ${table} ADD COLUMN hosted TEXT`);
     }
     initFunctionAnalytics(this.sql, this.now());
+    this.analytics.recover();
     this.hosted.init();
     this.hadExistingSchemaAtBoot =
       this.sql.exec<{ c: number }>(`SELECT COUNT(*) AS c FROM _live_app_schema`)[0]!.c > 0 ||
@@ -3385,6 +3386,7 @@ export class StandaloneLiveHubCore {
     raw: string | ArrayBuffer,
     preDecoded?: DecodedWsFrame,
     received?: number,
+    arrival?: number,
   ): Promise<void> {
     const att = ws.getAttachment();
     if (!att) return;
@@ -3424,7 +3426,7 @@ export class StandaloneLiveHubCore {
 
     if (decoded.ok && decoded.kind === "stream") {
       try {
-        const error = this.streams.accept(ws, decoded.bytes);
+        const error = this.streams.accept(ws, decoded.bytes, arrival);
         if (error === "close") ws.close(1008, "Stream rate exceeded");
         else if (error) this.send(ws, { type: "error", code: error, message: "Stream update rejected: " + error });
       } catch (error) {

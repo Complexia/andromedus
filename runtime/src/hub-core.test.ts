@@ -116,6 +116,7 @@ class MockSocket implements LiveSocketHandle {
 }
 
 function createHarness(opts?: {
+  deferObservability?: boolean;
   functionLoader?: WorkerLoader;
   refreshContext?: (prior: LiveHubRuntimeContext) => Promise<LiveHubRuntimeContext | null>;
   limits?: Partial<LiveHubRuntimeContext["limits"]>;
@@ -164,6 +165,7 @@ function createHarness(opts?: {
   };
 
   const core = new StandaloneLiveHubCore({
+    deferObservability: opts?.deferObservability,
     sql: opts?.sql ?? createSqliteBackend(),
     functionLoader: opts?.functionLoader,
     refreshContext: opts?.refreshContext,
@@ -1969,6 +1971,38 @@ test("preview snapshots preserve SQL row values and oversized vector searches fa
 
 describe("project function analytics", () => {
   const hour = 3_600_000;
+
+  test("compact checkpoints recover only the last durable group and roll up exactly once", () => {
+    const sql = createSqliteBackend();
+    const opts = { sql, deferObservability: true };
+    const h = createHarness(opts);
+    const entry = { kind: "query", durationMs: 2, ok: true, detail: {rowsRead: 3, rowsWritten: 0} };
+    for (let i = 0; i < 131; i++) h.core.recordExecLog({...entry, target: i % 2 ? "a" : "b"});
+    expect(sql.exec("SELECT * FROM _live_function_names")).toHaveLength(0);
+    const resumed = createHarness(opts);
+    expect(resumed.core.getObsAnalytics().buckets.at(-1)?.queries).toBe(128);
+    for (let i = 0; i < 640; i++) resumed.core.recordExecLog({...entry, target:"a"});
+    resumed.advance(hour);
+    resumed.core.recordExecLog({...entry, target:"a"});
+    resumed.core.flushDeferredObservability();
+    const final = createHarness({...opts, nowStart: resumed.getNow()}).core.getObsAnalytics();
+    expect(final.functions[0]!.rows).toMatchObject([
+      {target:"a", calls:705, measured:705, rowsRead:2115}, {target:"b", calls:64, measured:64}
+    ]);
+    expect(final.buckets.at(-2)?.queries).toBe(768);
+    expect(final.buckets.at(-1)?.queries).toBe(1);
+  });
+
+  test("a failed rollup leaves the checkpoint retryable", () => {
+    const sql = createSqliteBackend();
+    const opts = {sql, deferObservability:true};
+    const h = createHarness(opts);
+    for (let i=0; i<64; i++) h.core.recordExecLog({kind:"query", target:"a", durationMs:1, ok:true, detail:{rowsRead:1, rowsWritten:0}});
+    sql.exec("CREATE TRIGGER stop_flush BEFORE INSERT ON _live_function_names BEGIN SELECT RAISE(ABORT,'rollback'); END");
+    expect(() => h.core.flushDeferredObservability()).toThrow("rollback");
+    sql.exec("DROP TRIGGER stop_flush");
+    expect(createHarness(opts).core.getObsAnalytics().buckets.at(-1)?.queries).toBe(64);
+  });
 
   test("hourly counters survive log eviction and hibernation and expire without new traffic", () => {
     const sql = createSqliteBackend();

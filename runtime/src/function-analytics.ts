@@ -7,6 +7,7 @@ const HOUR = 3_600_000;
 const NAMED_SINCE = "function_names_since";
 const MAX_NAMES = 128;
 type FunctionCount = { measured?: number; rowsRead?: number; rowsWritten?: number; target: string; calls: number; failures: number; durationMs: number };
+const CHECKPOINT = "function_analytics_pending_v1";
 const SINCE = "function_analytics_since";
 
 type Hour = {
@@ -65,6 +66,7 @@ export class FunctionAnalytics {
   private lastPruneHour?: number;
   private pending = new Map<number, Hour>();
   private pendingCount = 0;
+  private checkpointed = false;
   private named = new Map<number, Map<string, FunctionCount>>();
   private knownHour?: number;
   private knownNames = new Set<string>();
@@ -75,6 +77,7 @@ export class FunctionAnalytics {
     if (kind !== "query" && kind !== "mutation" && kind !== "action") return;
     const hour = ts - ts % HOUR;
     if (hour !== this.knownHour) {
+      if (this.pending.size) this.flush();
       const names = this.sql.exec<{target: string}>("SELECT target FROM _live_function_names WHERE ts = ?", hour);
       this.knownNames = new Set(names.map(row => row.target).filter(Boolean));
       this.knownHour = hour;
@@ -121,7 +124,25 @@ export class FunctionAnalytics {
     bucket.durationMs += durationMs;
     if (authenticated) bucket.authenticatedCalls++;
     this.pendingCount++;
-    if (this.pendingCount >= 64) this.flush();
+    // Keep the 64-call recovery boundary. For hot, low-cardinality workloads
+    // one cumulative row replaces repeated upserts to all three rollups.
+    if (this.pendingCount % 64 !== 0) return;
+    if (!this.sql.transactionSync || names.size > 16 || this.pendingCount >= 512 ||
+        (names.size === 1 && !item.measured)) return this.flush();
+    this.sql.exec(`INSERT INTO _live_meta (key, value) VALUES (?, ?)
+      ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+      CHECKPOINT, JSON.stringify([bucket, [...names.values()]]));
+    this.checkpointed = true;
+  }
+
+  recover() {
+    const row = this.sql.exec<{value:string}>("SELECT value FROM _live_meta WHERE key = ?", CHECKPOINT)[0];
+    if (!row) return;
+    const [bucket, counts]: [Hour, FunctionCount[]] = JSON.parse(row.value);
+    this.pending.set(bucket.ts, bucket);
+    this.named.set(bucket.ts, new Map(counts.map(item => [item.target, item])));
+    this.checkpointed = true;
+    this.flush();
   }
 
   private writeBucket(b: Hour) {
@@ -144,7 +165,7 @@ export class FunctionAnalytics {
           rowsRead = rowsRead + excluded.rowsRead, rowsWritten = rowsWritten + excluded.rowsWritten`,
         b.ts, item.target, item.measured, item.rowsRead, item.rowsWritten);
     }
-    this.named.delete(b.ts);
+    if (!this.deferred) this.named.delete(b.ts);
     if (b.ts !== this.lastPruneHour) {
       this.sql.exec("DELETE FROM _live_function_usage WHERE ts < ?", startOfWindow(b.ts));
       this.sql.exec("DELETE FROM _live_function_names WHERE ts < ?", startOfWindow(b.ts));
@@ -155,13 +176,20 @@ export class FunctionAnalytics {
 
   flush() {
     if (!this.pending.size) return;
-    const entries = [...this.pending.values()];
+    const write = () => {
+      for (const b of this.pending.values()) this.writeBucket(b);
+      if (this.checkpointed) this.sql.exec("DELETE FROM _live_meta WHERE key = ?", CHECKPOINT);
+    };
+    if (this.sql.transactionSync) this.sql.transactionSync(write);
+    else write();
+    this.named.clear();
+    this.checkpointed = false;
     this.pending.clear();
     this.pendingCount = 0;
-    for (const b of entries) this.writeBucket(b);
   }
 
   clearPending() {
+    this.checkpointed = false;
     this.named.clear();
     this.knownHour = undefined;
     this.knownNames.clear();
