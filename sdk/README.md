@@ -1180,6 +1180,13 @@ seconds can warm a socket in the background. Use `"http"` for a public
 leaderboard that always benefits from regional caching, or `"ws"` for
 continuous interactive traffic. Compute stays on HTTP.
 
+After a successful RPC on an automatically warmed browser socket, the
+client keeps that socket available for 45 seconds of inactivity. During
+this window the SDK skips pings and closes the socket if proactive token
+refresh comes due. An open socket still occupies a connection slot.
+Set `idleCloseMs: 2000` to use the shorter default for other sockets, or
+`0` to disable automatic warming. A one-off request opens no socket.
+
 Consecutive identical `client.query()` calls started together, for example
 in `Promise.all`, can share one HTTP request in auto mode. Each caller gets
 a separate parsed value. Sharing ends at the next microtask and excludes
@@ -1199,6 +1206,16 @@ reports the logical shard, requested placement hint when configured, time
 from message arrival to invocation and function execution time. The hint
 cannot confirm physical location. These measurements omit request arguments
 and results. Leave the callback unset to omit timing fields on the wire.
+
+For HTTP diagnostics on registered projects, append `?timing=1` to a
+function POST authenticated with a user token or server key. Successful
+responses report `Server-Timing` durations in milliseconds for configuration
+lookup (`config`), authentication (`auth`), request parsing and routing
+(`route`), dispatch through response creation (`rpc`) and the total
+(`edge`). The config description distinguishes memory from a control
+plane lookup. The dispatch phase can include a cache hit or shard setup.
+Network time between the caller and the edge is outside these durations.
+Keep server keys on the server.
 
 ## Realtime queries and offline use
 

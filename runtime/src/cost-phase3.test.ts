@@ -72,9 +72,9 @@ describe("Phase 3: opt-in regional edge cache and DO locationHint", () => {
     } as unknown as LiveEnv;
 
     try {
-      const publicCall = () =>
+      const publicCall = (suffix = "") =>
         handleWorkerFetch(
-          new Request("https://api.andromedus.dev/v1/projects/p3cache/fn/query?hub=shard-1", {
+          new Request("https://api.andromedus.dev/v1/projects/p3cache/fn/query?hub=shard-1" + suffix, {
             method: "POST",
             headers: {
               "content-type": "application/json",
@@ -86,7 +86,8 @@ describe("Phase 3: opt-in regional edge cache and DO locationHint", () => {
         );
 
       // 1. First public call misses regional cache, hits DO once, and caches with Cache-Control
-      const first = await publicCall();
+      const first = await publicCall("&timing=1");
+      expect(first.headers.has("server-timing")).toBe(false);
       expect(first.status).toBe(200);
       expect(first.headers.get("x-andromedus-cache")).toBe("MISS");
       expect(first.headers.get("cache-control")).toBe("public, max-age=5, stale-while-revalidate=30");
@@ -134,6 +135,23 @@ describe("Phase 3: opt-in regional edge cache and DO locationHint", () => {
       for (const value of store.values()) value.headers.set("x-query-stored-at", String(Date.now() - 6000));
       expect((await publicCall()).headers.get("x-andromedus-cache")).toBe("MISS");
       expect(fnInvokes).toBe(3);
+
+      // Timing belongs to the individual authenticated response, including
+      // cache hits and mutations. It must never propagate via cached JSON.
+      const timed = (kind: string, key = secretKey, optIn = true) => handleWorkerFetch(
+        new Request(`https://api.andromedus.dev/v1/projects/p3cache/fn/${kind}?hub=shard-1${optIn ? "&timing=1" : ""}`, {
+          method: "POST", headers: { authorization: `Bearer ${key}`, "content-type": "application/json" },
+          body: JSON.stringify({ path: "tasks:test", args: {} }),
+        }), env);
+      for (const kind of ["query", "query", "mutation"]) {
+        const response = await timed(kind);
+        expect(response.status).toBe(200);
+        expect(response.headers.get("server-timing")).toMatch(/config;.*auth;.*route;.*rpc;.*edge;/);
+      }
+      expect((await timed("query", secretKey, false)).headers.has("server-timing")).toBe(false);
+      const denied = await timed("query", "and_sk_unknown");
+      expect(denied.ok).toBe(false);
+      expect(denied.headers.has("server-timing")).toBe(false);
 
       // 5. Anonymous preview projects MUST NOT use the regional Cache API so previewHub remains the single revocation point
       invalidateProjectConfig();

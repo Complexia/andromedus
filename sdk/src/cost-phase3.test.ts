@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, setSystemTime, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -187,6 +187,59 @@ describe("Phase 3 SDK features", () => {
     expect(await client.query(anyApi.tasks.list, { room: "red" })).toBe(3);
     expect(FakeWs.instances).toHaveLength(1);
     client.dispose();
+  });
+
+  test("browser auto RPC survives a quiet gap without pings and respects the deadline even in a suspended tab", async () => {
+    FakeWs.instances = [];
+    const descriptors = ["window", "document"].map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)] as const);
+    const start = Date.now();
+    setSystemTime(start);
+    let http = 0;
+    const client = (() => {
+      try {
+        for (const [key, original] of descriptors) {
+          if (!original) Object.defineProperty(globalThis, key, { value: {}, configurable: true });
+        }
+        return createAndromedusClient({
+          url: "https://api.andromedus.dev", project: "acme", WebSocket: FakeWs as any,
+          fetch: async () => Response.json({ value: ++http }),
+          lifecycle: { subscribe: () => () => {} }, pingIntervalMs: 10,
+        });
+      } finally {
+        for (const [key, original] of descriptors) if (!original) Reflect.deleteProperty(globalThis, key);
+      }
+    })();
+    try {
+      await client.query(anyApi.tasks.list, {});
+      await client.query(anyApi.tasks.count, {});
+      const ws = FakeWs.instances[0]!;
+      ws.simulateOpen();
+      ws.simulateServerMessage({ type: "hello", connId: "c", project: "acme", hub: "global", user: null, expiresAt: null, rpc: true });
+      const write = async () => {
+        const response = client.mutation(anyApi.tasks.add, {});
+        await Promise.resolve();
+        await Promise.resolve();
+        const frame = JSON.parse(ws.sent.at(-1)!);
+        expect(frame.type).toBe("rpc_req");
+        ws.simulateServerMessage({ type: "rpc_res", id: frame.id, ok: true, value: "saved" });
+        expect(await response).toBe("saved");
+      };
+      await write();
+      const count = ws.sent.length;
+      await Bun.sleep(35);
+      expect(ws.sent).toHaveLength(count);
+      setSystemTime(start + 31_500);
+      await write();
+      expect(http).toBe(2);
+      expect(FakeWs.instances).toHaveLength(1);
+      setSystemTime(start + 77_000);
+      expect(await client.mutation(anyApi.tasks.add, {})).toBe(3);
+      expect(ws.readyState).toBe(FakeWs.CLOSED);
+      expect(FakeWs.instances).toHaveLength(1);
+    } finally {
+      client.disconnect();
+      setSystemTime();
+    }
   });
 
   test('auto-warmed WebSocket closes on idle (with or without WS RPCs), closes when hello omits rpc, and skips warming when idleCloseMs <= 0', async () => {

@@ -2583,7 +2583,9 @@ export async function handleWorkerFetch(
       }
       const limited = !verifyTarget && enforceProjectRateLimit(project, now(), corsHeaders);
       if (limited) return limited;
-      const trace = timing && (matchedServerKey || user) && local ? timing : undefined;
+      // Registered callers may opt in after authentication. Public cache
+      // entries must never contain caller-specific diagnostics.
+      const trace = timing && (matchedServerKey || user) && (local || !project.isAnonymous) ? timing : undefined;
       trace?.authDone();
       const body = await readOptionalJsonObject(request, maxJsonBytesForProject(project));
       const targetHub = resolveHubName({
@@ -2644,6 +2646,7 @@ export async function handleWorkerFetch(
       if (targetHub !== "global" && (kind !== "query" || typeof stub.fnInvokeRpc !== "function")) {
         await maybePreSyncShard(env, project, targetHub, now());
       }
+      const finish = (out: Response) => trace ? trace.finish(out, source) : out;
       const invokeViaFetch = async () => {
         const send = () => forwardRpc(env, project, targetHub, "POST", "/__live" + route.subpath, {
           call: body, user, server: isServer, baseUrl,
@@ -2653,7 +2656,7 @@ export async function handleWorkerFetch(
           await ensureShardSynced(env, project, targetHub, now(), true);
           res = await send();
         }
-        return attachCorsToResponse(res, corsHeaders);
+        return finish(attachCorsToResponse(res, corsHeaders));
       };
 
       if (kind !== "query") {
@@ -2686,7 +2689,7 @@ export async function handleWorkerFetch(
               );
             }
             if (rpc.status === 200) rememberShardRelease(project.id, targetHub, rpc.release, now());
-            return buildFnJsonResponse(rpc.json, rpc.status, origin, allowedOrigins, corsHeaders);
+            return finish(buildFnJsonResponse(rpc.json, rpc.status, origin, allowedOrigins, corsHeaders));
           }
           return await invokeViaFetch();
         } finally {
@@ -2725,7 +2728,7 @@ export async function handleWorkerFetch(
           const hit = edgeQueryCache.get(cacheKey, queryNow);
           if (hit && !hit.wsActive) {
             recordPendingEdgeHit(env, project, targetHub, queryNow, ctx);
-            return buildFnJsonResponse(hit.json, hit.status, origin, allowedOrigins, corsHeaders);
+            return finish(buildFnJsonResponse(hit.json, hit.status, origin, allowedOrigins, corsHeaders));
           }
         }
 
@@ -2865,7 +2868,7 @@ export async function handleWorkerFetch(
         }
 
         const out = buildFnJsonResponse(rpc.json, rpc.status, origin, allowedOrigins, corsHeaders);
-        return trace ? trace.finish(out, source) : out;
+        return finish(out);
       }
 
       return await invokeViaFetch();

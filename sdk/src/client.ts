@@ -40,6 +40,7 @@ const WS_CLOSED = 3;
 const DEFAULT_HUB = "global";
 const DEFAULT_PING_INTERVAL_MS = 25_000;
 const DEFAULT_IDLE_CLOSE_MS = 2_000;
+const BROWSER_RPC_IDLE_MS = 45_000;
 const DEFAULT_BASE_BACKOFF_MS = 500;
 const DEFAULT_MAX_BACKOFF_MS = 30_000;
 const DEFAULT_TOKEN_REFRESH_LEAD_MS = 60_000;
@@ -209,7 +210,7 @@ export interface AndromedusClientOptions {
   authTransport?: LiveAuthTransport;
   /** Pluggable online/foreground lifecycle adapter (auto-detects browser globals if omitted). */
   lifecycle?: LiveLifecycleAdapter;
-  /** Close idle socket after all subscribers leave (ms, default `2_000`, set `0` for immediate, `Infinity` to disable). */
+  /** Close idle socket after all subscribers leave (ms, default `2_000`, or `45_000` after successful auto-warmed browser RPCs, set `0` for immediate, `Infinity` to disable). */
   idleCloseMs?: number;
   /** Keepalive `"ping"` interval in ms (default `25_000`, set `0` to disable). */
   pingIntervalMs?: number;
@@ -923,6 +924,8 @@ export class AndromedusClient {
   private readonly stableResetMs: number;
   private readonly disconnectOnOffline: boolean;
   private readonly idleCloseMs: number;
+  private readonly allowQuietIdle: boolean;
+  private quietIdleUntil = 0;
   private readonly pingIntervalMs: number;
   private readonly baseBackoffMs: number;
   private readonly maxBackoffMs: number;
@@ -1055,6 +1058,9 @@ export class AndromedusClient {
     this.stableResetMs = options.stableResetMs ?? 0;
     this.disconnectOnOffline = options.disconnectOnOffline ?? false;
     this.idleCloseMs = options.idleCloseMs ?? DEFAULT_IDLE_CLOSE_MS;
+    // A socket must never extend the lifetime of a CLI or server process.
+    this.allowQuietIdle = options.idleCloseMs === undefined &&
+      typeof window !== "undefined" && typeof document !== "undefined";
     this.pingIntervalMs = options.pingIntervalMs ?? DEFAULT_PING_INTERVAL_MS;
     this.baseBackoffMs = options.baseBackoffMs ?? DEFAULT_BASE_BACKOFF_MS;
     this.maxBackoffMs = options.maxBackoffMs ?? DEFAULT_MAX_BACKOFF_MS;
@@ -1856,6 +1862,10 @@ export class AndromedusClient {
     invalidatedTables?: string[];
     reactivity?: QueryReactivitySpec;
   }> {
+    // A suspended tab may resume before its idle timer gets a chance to run.
+    if (this.quietIdleUntil && Date.now() >= this.quietIdleUntil && !this.hasActiveWork()) {
+      this.disconnect();
+    }
     const path = getFunctionPath(fnRefOrPath);
     const computeScope = this.computeScope;
     const effectiveHub = opts?.hub?.trim() || this.hub;
@@ -2447,6 +2457,7 @@ export class AndromedusClient {
   }
 
   private sendPingWithWatchdog(): void {
+    if (this.quietIdleUntil) return;
     if (!this.ws || this.ws.readyState !== WS_OPEN) return;
     const targetWs = this.ws;
     targetWs.send("ping");
@@ -2518,7 +2529,7 @@ export class AndromedusClient {
     }
   }
 
-  private maybeScheduleIdleClose(): void {
+  private maybeScheduleIdleClose(successfulRpc = false): void {
     if (this.explicitlyConnected || this.hasActiveWork()) return;
     if (!Number.isFinite(this.idleCloseMs)) return;
     if (this.idleCloseTimer) return;
@@ -2531,7 +2542,14 @@ export class AndromedusClient {
       closeNow();
       return;
     }
-    this.idleCloseTimer = setTimeout(closeNow, this.idleCloseMs);
+    // Only retain a proven socket. A speculative handshake or a subscription
+    // ending on its own keeps the short close delay.
+    const quiet = successfulRpc && this.autoWsWarm && this.allowQuietIdle && this.ws?.readyState === WS_OPEN;
+    if (quiet) {
+      this.clearPongTimer();
+      this.quietIdleUntil = Date.now() + BROWSER_RPC_IDLE_MS;
+    }
+    this.idleCloseTimer = setTimeout(closeNow, quiet ? BROWSER_RPC_IDLE_MS : this.idleCloseMs);
   }
 
   private reconnectNow(closeError?: AndromedusError): void {
@@ -2809,6 +2827,10 @@ export class AndromedusClient {
 
     this.tokenRefreshTimer = setTimeout(() => {
       this.tokenRefreshTimer = null;
+      if (this.quietIdleUntil) {
+        this.disconnect();
+        return;
+      }
       if (!this.ws || this.ws.readyState !== WS_OPEN) return;
       void this.refreshAuth().catch((err) => {
         const liveErr =
@@ -2900,6 +2922,7 @@ export class AndromedusClient {
     sentUpgradeToken: string | null,
   ): void {
     if (this.ws !== ws) return;
+    this.clearIdleCloseTimer();
     const socketAuthErr = this.lastSocketAuthError;
     this.ws = null;
     // Reconnect owns replay after primary loss. A late rotation ACK must not
@@ -3875,7 +3898,7 @@ export class AndromedusClient {
           pending.reject(normalizeWireError(msg, msg.message || "RPC failed."));
         }
         if (this.pendingRpcs.size === 0 && !this.explicitlyConnected && this.transport !== "ws") {
-          this.maybeScheduleIdleClose();
+          this.maybeScheduleIdleClose(msg.ok);
         }
         break;
       }
@@ -3956,6 +3979,7 @@ export class AndromedusClient {
   }
 
   private clearIdleCloseTimer(): void {
+    this.quietIdleUntil = 0;
     if (this.idleCloseTimer) {
       clearTimeout(this.idleCloseTimer);
       this.idleCloseTimer = null;
