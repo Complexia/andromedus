@@ -4510,3 +4510,93 @@ test("recovery routes require a current server key even for open projects", asyn
   expect((await call(deploy)).status).toBe(401);
   expect(await (await call(serverKey)).json()).toMatchObject({project:"acme",schedule:null,history:[]});
 });
+
+describe("key creation with a warm edge cache", () => {
+  const secret = () => "and_sec_" + crypto.randomUUID().replaceAll("-", "");
+  const publishable = () => "and_pub_" + crypto.randomUUID().replaceAll("-", "");
+
+  async function warm() {
+    resetProjectRateLimits();
+    const { config, serverKey } = await makeProjectConfig();
+    const env: LiveEnv = {
+      LIVE_HUB: createMockLiveHubNamespace().namespace,
+      DURANGO_CONTROL_PLANE_URL: "https://andromedus.dev",
+      DURANGO_LIVE_CONTROL_SECRET: "control",
+    };
+    let calls = 0;
+    let offline = false;
+    const deps = { fetchImpl: (async () => {
+      calls++;
+      return offline ? new Response(null, {status:503}) : Response.json(config);
+    }) as unknown as typeof fetch };
+    const send = (path: string, init: RequestInit) =>
+      handleWorkerFetch(new Request("https://example.org/v1/projects/acme/" + path, init), env, deps);
+    const token = (key: string) => send("tokens", {
+      method:"POST", headers:{authorization:"Bearer " + key, "content-type":"application/json"},
+      body: JSON.stringify({user:{id:"demo"}}),
+    });
+    const add = async (key: string, role: "server" | "publishable") => {
+      config.apiKeys.push({id:crypto.randomUUID(), role, keyHash:await sha256Hex(key)});
+    };
+    expect((await token(serverKey)).status).toBe(200);
+    expect(calls).toBe(1);
+    return { token, send, add, config, calls: () => calls, offline: () => { offline = true; } };
+  }
+
+  test("new server key works on first use and only the miss makes a lookup", async () => {
+    const h = await warm();
+    const key = secret();
+    await h.add(key, "server");
+    expect((await h.token(key)).status).toBe(200);
+    expect((await h.token(key)).status).toBe(200);
+    expect(h.calls()).toBe(2);
+  });
+
+  test("publishable key rotation covers socket protocols and HTTP without conferring server privileges", async () => {
+    const h = await warm();
+    h.config.authConfig.allowAnonymous = true;
+    const pk = publishable();
+    await h.add(pk, "publishable");
+    const ws = await h.send("ws", {headers:{upgrade:"websocket",
+      "sec-websocket-protocol": WS_SUBPROTOCOL_V1 + ", " + WS_SUBPROTOCOL_PK_PREFIX + pk}});
+    expect(ws.status).toBe(200);
+    expect((await h.token(pk)).status).toBe(401);
+    const next = publishable();
+    await h.add(next, "publishable");
+    const res = await h.send("fn/query", {method:"POST",headers:{"x-andromedus-publishable-key":next},
+      body:JSON.stringify({path:"board:get",args:{}})});
+    expect(res.status).not.toBe(401);
+    expect(h.calls()).toBe(3);
+  });
+
+  test("fresh status, project and origin checks precede dispatch", async () => {
+    for (const change of ["status", "id", "origin"]) {
+      invalidateProjectConfig();
+      const h = await warm();
+      const key = secret();
+      await h.add(key, "server");
+      if (change === "status") h.config.status = "suspended";
+      if (change === "id") h.config.id = "different";
+      if (change === "origin") h.config.allowedOrigins = ["https://other.example.org"];
+      const r = await h.send("tokens", { method:"POST",headers:{authorization:"Bearer "+key,
+        origin:"https://app.acme.io"},body:JSON.stringify({user:{id:"demo"}})});
+      expect(r.status).toBe(change === "id" ? 401 : 403);
+    }
+  });
+
+  test("malformed credentials stay local and refresh traffic is bounded", async () => {
+    const h = await warm();
+    expect((await h.token("not-a-key")).status).toBe(401);
+    expect(h.calls()).toBe(1);
+    for (let i=0; i<25; i++) expect((await h.token(secret())).status).toBe(401);
+    expect(h.calls()).toBe(13);
+    resetProjectRateLimits();
+  });
+
+  test("failed refresh is unavailable and never authorizes the missing key", async () => {
+    const h = await warm();
+    h.offline();
+    expect((await h.token(secret())).status).toBe(503);
+    expect(h.calls()).toBe(2);
+  });
+});

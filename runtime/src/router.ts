@@ -168,6 +168,7 @@ const DEFAULT_MAX_JSON_BODY_BYTES = 1024 * 1024;
 const MAX_JSON_BODY_CEILING_BYTES = 4 * 1024 * 1024;
 const MAX_SINGLE_UPLOAD_BYTES = 50 * 1024 * 1024;
 const projectRateWindows = new Map<string, { windowStart: number; count: number }>();
+const keyRefreshWindows = new Map<string, { windowStart: number; count: number }>();
 const unknownSlugRateWindows = new Map<string, { windowStart: number; count: number }>();
 const publicDownloadRateWindows = new Map<string, { windowStart: number; count: number }>();
 const publicDownloadProjectWindows = new Map<string, { windowStart: number; count: number }>();
@@ -183,6 +184,7 @@ const PUBLIC_DOWNLOAD_PROJECT_LIMITS_PER_MIN: Record<string, number> = {
 export function resetProjectRateLimits(): void {
   projectRateWindows.clear();
   unknownSlugRateWindows.clear();
+  keyRefreshWindows.clear();
   publicDownloadRateWindows.clear();
   publicDownloadProjectWindows.clear();
   resetRouterEdgeState();
@@ -1918,11 +1920,35 @@ async function handleInternalProjectProxy(
   }
 }
 
+// Invalidation reaches only the receiving isolate. Bound cache repairs
+// independently of normal traffic, including across projects from one IP.
+function allowKeyRefresh(project: string, client: string, now: number) {
+  for (const [key, maximum] of [[`project:${project}`, 12], [`client:${client}`, 24]] as const) {
+    const window = keyRefreshWindows.get(key);
+    if (!window || now - window.windowStart >= RATE_LIMIT_WINDOW_MS) {
+      evictRateWindowMap(keyRefreshWindows, key, now);
+      keyRefreshWindows.set(key, { windowStart: now, count: 1 });
+    } else if (window.count >= maximum) return false;
+    else window.count++;
+  }
+  return true;
+}
+
 export async function handleWorkerFetch(
   request: Request,
   env: LiveEnv,
   deps?: WorkerDeps,
   ctx?: ExecutionContext,
+): Promise<Response> {
+  return routeRequest(request, env, deps, ctx);
+}
+
+async function routeRequest(
+  request: Request,
+  env: LiveEnv,
+  deps?: WorkerDeps,
+  ctx?: ExecutionContext,
+  refreshed?: LiveProjectConfig,
 ): Promise<Response> {
   const url = new URL(request.url);
   const now = deps?.now ?? (() => Date.now());
@@ -2212,7 +2238,7 @@ export async function handleWorkerFetch(
   const getClientIp = () => (cachedClientIp ??= extractEdgeClientIp(request));
   const nowMs = now();
   // Check positive config cache BEFORE unknown-slug rate limit so shared-NAT/IPv6-subnet scans never block known cached projects
-  let project: LiveProjectConfig | null = getCachedProjectConfig(route.slug, nowMs);
+  let project: LiveProjectConfig | null = refreshed ?? getCachedProjectConfig(route.slug, nowMs);
   const previewCall = request.method === "POST" &&
     ["/fn/query", "/fn/compute", "/fn/action", "/fn/mutation"].includes(route.subpath) &&
     !request.headers.has("x-andromedus-preview");
@@ -2319,6 +2345,25 @@ export async function handleWorkerFetch(
     return jsonWithCors({ error: "forbidden", message: "Origin not allowed." }, 403);
   }
 
+  // Only retry before reading the body or dispatching any work. Re-enter
+  // routing with the full fresh policy so origin, expiry, roles and status
+  // are checked together. Never retry with another tenant or a preview.
+  const initialEnv = env;
+  const cached = project;
+  const repairKeyMiss = async (): Promise<Response | undefined> => {
+    if (refreshed || source !== "memory" || cached.isAnonymous ||
+        !initialEnv.DURANGO_CONTROL_PLANE_URL || !allowKeyRefresh(cached.id, getClientIp(), now())) return;
+    let current: LiveProjectConfig | null;
+    try {
+      current = await getProjectConfig(cached.slug, initialEnv, { fetchImpl, now, bypassCache: true });
+    } catch {
+      return jsonWithCors({ error: "unavailable", message: "Unable to refresh project keys." }, 503, corsHeaders);
+    }
+    if (!current || current.id !== cached.id || current.slug !== cached.slug || current.isAnonymous)
+      return jsonWithCors({ error: "unauthorized", message: "Invalid project credentials." }, 401, corsHeaders);
+    return routeRequest(request, initialEnv, deps, ctx, current);
+  };
+
   if (scoped) {
     if (!env.LIVE_SCOPED_HUB) return jsonWithCors({ error: "unavailable" }, 503, corsHeaders);
     if (project.isAnonymous) return jsonWithCors({ error: "forbidden", message: "Claim the project first." }, 403, corsHeaders);
@@ -2361,7 +2406,13 @@ export async function handleWorkerFetch(
     const hasPublishableKeys = project.apiKeys.some((k) => k.role === "publishable");
     if (hasPublishableKeys || publishableKey) {
       const matchedKey = await verifyApiKey(publishableKey, project.apiKeys, ["publishable"]);
-      if (!matchedKey) return deny("unauthorized", "Missing or invalid publishable key.");
+      if (!matchedKey) {
+        if (publishableKey && /^and_pub_[a-f0-9]{32}$/.test(publishableKey)) {
+          const retry = await repairKeyMiss();
+          if (retry) return retry;
+        }
+        return deny("unauthorized", "Missing or invalid publishable key.");
+      }
     }
 
     let user: LiveUser | null = null;
@@ -2486,6 +2537,10 @@ export async function handleWorkerFetch(
         (target.deployKeys ?? []).filter(key => Date.parse(key.expiresAt) > now()), ["deploy"])
     : await verifyApiKey(serverKey, target.apiKeys, ["server", "admin"]);
   let matchedServerKey = await verifyServer(project);
+  if (!httpRoute && !matchedServerKey && serverKey && /^and_sec_[a-f0-9]{32}$/.test(serverKey)) {
+    const retry = await repairKeyMiss();
+    if (retry) return retry;
+  }
   const previewId = request.headers.get("x-andromedus-preview");
   const hosting = route.subpath.startsWith("/hosting/");
   const hostingUpload = hosting && route.subpath.startsWith("/hosting/upload/") && request.method === "PUT";
@@ -2516,7 +2571,7 @@ export async function handleWorkerFetch(
     const limited = enforceProjectRateLimit(project, now(), corsHeaders);
     if (limited) return limited;
     try {
-      const current = await getProjectConfig(route.slug, env, { fetchImpl, now, bypassCache: true });
+      const current = refreshed ?? await getProjectConfig(route.slug, env, { fetchImpl, now, bypassCache: true });
       if (!current || current.id !== project.id || ((cachedSandbox || previewId !== null) && !current.isAnonymous)) {
         return jsonWithCors({ error: "conflict", message: "Project identity changed or preview claimed." }, 409, corsHeaders);
       }
@@ -2574,6 +2629,10 @@ export async function handleWorkerFetch(
       if (!matchedServerKey) {
         const pk = request.headers.get("x-andromedus-publishable-key") ?? request.headers.get("x-durango-publishable-key");
         if (!(await verifyApiKey(pk, project.apiKeys, ["publishable"]))) {
+          if (pk && /^and_pub_[a-f0-9]{32}$/.test(pk.trim())) {
+            const retry = await repairKeyMiss();
+            if (retry) return retry;
+          }
           throw new LiveError("unauthorized", "Missing or invalid publishable key.");
         }
         const token = extractBearerToken(request);
