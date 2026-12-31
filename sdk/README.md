@@ -67,6 +67,29 @@ Start at 10 Hz and interpolate between updates. Higher rates and shorter
 windows can increase downstream traffic. Validate peer data. Keep physics
 local and validate important outcomes on a trusted server.
 
+The current client negotiates compact sender slots with supporting servers.
+Your callback still gets the full user ID. Pass `compactStreams: false` to
+the client constructor to compare against the original wire format.
+
+For visual motion, use two validated samples on the same clock. Interpolate
+at a slightly delayed render time or allow a short prediction window.
+When an authoritative update arrives, store the difference between the old
+drawn position and the corrected position. Decay that error while drawing.
+
+```ts
+import { sampleStreamValue, decayStreamCorrection } from "andromedus";
+
+const a = { timeMs: 100, value: 10 };
+const b = { timeMs: 140, value: 14 };
+sampleStreamValue(a, b, 120);     // 12
+sampleStreamValue(a, b, 200);     // 14, prediction is off by default
+sampleStreamValue(a, b, 200, 20); // 16, predict at most 20 ms
+const drawnX = b.value + decayStreamCorrection(2, 50, 50); // 15
+```
+
+Apply this per axis. Keep corrections out of authoritative physics. Record
+purchases and pickups through reliable mutations with idempotency keys.
+
 [Rivals](https://github.com/Complexia/andromedus/blob/main/sdk/examples/stream-rivals.mjs)
 and [replays](https://github.com/Complexia/andromedus/blob/main/sdk/examples/stream-replays.mjs)
 show 16-byte positions, interpolation, idle throttling and a 96 KB replay.

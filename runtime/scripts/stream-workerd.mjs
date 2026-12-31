@@ -32,7 +32,10 @@ const source = await build({
   write: false,
   bundle: true,
 });
-for (const sample of [false, true, true, false]) {
+const compareSlots = process.argv.includes("--slots");
+for (const enabled of [false, true, true, false]) {
+  const sample = !compareSlots && enabled;
+  const compactStreams = !compareSlots || enabled;
   const mf = new Miniflare(
     convertV4MiniflareOptions({
       modules: true,
@@ -71,10 +74,12 @@ for (const sample of [false, true, true, false]) {
         ).token,
       );
     const row = await trial(
-      { url, project: project.slug, publishableKey: pk, tokens },
+      { url, project: project.slug, publishableKey: pk, tokens, compactStreams },
       { room: "p1a", start: Date.now() + 3000, n: 32, hz: 30, seconds: 8 },
     );
-    console.log(JSON.stringify({ sample, ...row }));
+    console.log(JSON.stringify({ sample, compactStreams, ...row }));
+    assert.equal(row.compactFrames > 0, compactStreams);
+    assert.equal(row.bindingFrames > 0, compactStreams);
     assert.equal(row.final, 992);
     assert.equal(row.invalid + row.stale + row.duplicate, 0);
     assert.deepEqual(row.errors, {});

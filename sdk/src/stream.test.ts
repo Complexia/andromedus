@@ -1,3 +1,4 @@
+import { sampleStreamValue, decayStreamCorrection } from "./stream-motion.js";
 import { test, expect } from "bun:test";
 import { AndromedusClient } from "./client.js";
 import { startLocalDevServer } from "./dev-server.js";
@@ -82,4 +83,86 @@ test("a queued frame cannot cross a socket, credential or backpressure boundary"
   expect(frames.map(f => f.at(-1))).toEqual([1, 2, 3]);
   expect(sender.send(bytes)).toBe(false);
   sender.clear();
+});
+
+test("visual interpolation, bounded prediction and frame-independent reconciliation", () => {
+  const a = { timeMs: 100, value: 8 },
+    b = { timeMs: 140, value: 4 };
+  expect(sampleStreamValue(a, b, 20)).toBe(8);
+  expect(sampleStreamValue(a, b, 120)).toBe(6);
+  expect(sampleStreamValue(a, b, 200)).toBe(4);
+  expect(sampleStreamValue(a, b, 200, 20)).toBe(2);
+  expect(sampleStreamValue(a, b, 10000, 20)).toBe(2);
+  expect(sampleStreamValue(a, a, 120, 20)).toBe(8);
+  expect(decayStreamCorrection(-8, 50, 50)).toBe(-4);
+  expect(
+    decayStreamCorrection(decayStreamCorrection(8, 20, 50), 30, 50),
+  ).toBeCloseTo(4);
+  expect(decayStreamCorrection(8, 20, 0)).toBe(0);
+});
+
+test("mixed stream clients receive full sender identities across a subscription reset", async () => {
+  const dev = await startLocalDevServer({
+    port: 0,
+    dbPath: ":memory:",
+    functionsDir: false,
+    project: "mixed",
+  });
+  const clients: AndromedusClient[] = [];
+  try {
+    const server = createLiveServer({
+      url: dev.url,
+      project: "mixed",
+      secretKey: dev.credentials.secretKey,
+    });
+    const seen: string[] = [];
+    let ready = 0;
+    const wait = async (test: () => boolean) => {
+      for (let i = 0; i < 150 && !test(); i++) await Bun.sleep(10);
+      expect(test()).toBe(true);
+    };
+    const subscribe = (client: AndromedusClient, id: string) =>
+      client.stream("race", {
+        hz: 30,
+        onBatch(batch) {
+          for (const s of batch)
+            seen.push(id + "/" + s.userId + "/" + s.data[0]);
+        },
+      });
+    for (const id of ["driver", "modern", "legacy"]) {
+      const { token } = await server.tokens.create({ user: { id } });
+      clients.push(
+        new AndromedusClient({
+          url: dev.url,
+          project: "mixed",
+          publishableKey: dev.credentials.publishableKey,
+          token,
+          compactStreams: id !== "legacy",
+          onSubscribed: () => {
+            ready++;
+          },
+        }),
+      );
+    }
+    const driver = subscribe(clients[0]!, "driver");
+    const modern = subscribe(clients[1]!, "modern");
+    subscribe(clients[2]!, "legacy");
+    await wait(() => ready === 3);
+    for (let i = 0; i < 4; i++) {
+      if (i === 2) {
+        modern.close();
+        subscribe(clients[1]!, "modern");
+        await wait(() => ready === 4);
+      }
+      expect(driver.send(Uint8Array.of(i))).toBe(true);
+      await wait(() => seen.length === 2 * (i + 1));
+      expect(seen.slice(-2).sort()).toEqual([
+        "legacy/driver/" + i,
+        "modern/driver/" + i,
+      ]);
+    }
+  } finally {
+    for (const c of clients) c.dispose();
+    await dev.close();
+  }
 });

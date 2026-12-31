@@ -50,7 +50,7 @@ for (let t = 0; t < 1350; t++)
     });
   }
 events.sort((a, b) => a.at - b.at);
-function run(Relay) {
+function run(Relay, compact = false) {
   let now = 0,
     timer,
     charged = 0,
@@ -71,6 +71,9 @@ function run(Relay) {
       frames++;
     },
   });
+  if (compact)
+    for (const member of members)
+      relay.negotiate(member, "auth:stream:race", 2);
   function drain(to) {
     while (timer && timer.at <= to) {
       now = timer.at;
@@ -90,19 +93,24 @@ function run(Relay) {
   const cpu = process.cpuUsage(begin);
   return { charged, frames, bytes, timers, ms: (cpu.user + cpu.system) / 1000 };
 }
-const sets = [[], []];
+const sets = [[], [], []];
+let compactBytes;
 let expected;
 for (let k = 0; k < 52; k++)
-  for (let i of k % 2 ? [1, 0] : [0, 1]) {
-    const { ms, ...counts } = run(i ? newer : old);
+  for (let i of k % 2 ? [2, 1, 0] : [0, 1, 2]) {
+    const { ms, ...counts } = run(i ? newer : old, i === 2);
     expected ??= counts;
-    deepStrictEqual(counts, expected);
+    if (i === 2) {
+      compactBytes ??= counts.bytes;
+      deepStrictEqual(counts, { ...expected, bytes: compactBytes });
+    } else deepStrictEqual(counts, expected);
     if (k >= 10) sets[i].push(ms);
   }
 console.log(
   JSON.stringify({
     counts: expected,
+    compactBytes,
     cpuMs: sets.map((s) => s.sort((a, b) => a - b)),
-    order: ["baseline", "disabled"],
+    order: ["baseline", "legacy", "compact"],
   }),
 );

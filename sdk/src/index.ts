@@ -1,6 +1,7 @@
 export type { ComputeJob, ComputeJobId } from "./compute-jobs.js";
 export type { ComputeReference } from "./functions.js";
 export type { StreamSample } from "./stream.js";
+export { sampleStreamValue, decayStreamCorrection, type StreamPoint } from "./stream-motion.js";
 export { signInWithDurango } from "./app-auth.js";
 export {
   AndromedusClient,

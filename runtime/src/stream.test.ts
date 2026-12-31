@@ -340,3 +340,139 @@ test("32 players at 30 Hz recover jittered updates within the existing fanout bu
   expect(deliveries / charges).toBeGreaterThan(0.97);
   expect(frames / seconds).toBeLessThanOrEqual(77);
 });
+
+test("compact and legacy readers share a relay across drops, churn and reauthentication", () => {
+  const a = { id: "player-one" },
+    b = { id: "player-two" },
+    legacy = { id: "player-three" };
+  const topic = "auth:stream:race";
+  const members = new Set([a, b, legacy]);
+  const timers: Array<() => void> = [],
+    frames: Uint8Array[] = [];
+  let drop = true,
+    time = 0;
+  const relay = new StreamRelay<typeof a>({
+    now: () => time,
+    members: () => members,
+    identity: (s) => s.id,
+    charge() {},
+    schedule: (run) => timers.push(run),
+    deliver(s, bytes) {
+      if (s === legacy)
+        expect(readStreamBatch(bytes)?.samples[0]?.userId).toBe(a.id);
+      if (s === b) {
+        if (drop) {
+          drop = false;
+          return false;
+        }
+        frames.push(bytes);
+      }
+    },
+  });
+  const dictionary = { epoch: 0, ids: [] as string[] };
+  const read = (bytes: Uint8Array) =>
+    readStreamBatch(bytes, () => dictionary)?.samples[0]?.userId;
+  const send = () => {
+    time += 40;
+    relay.accept(a, streamUpdate(streamHeader(topic), Uint8Array.of(10)));
+    timers.shift()!();
+  };
+  expect(relay.negotiate(b, topic, 2)).toBe(2);
+  expect(relay.negotiate(legacy, topic)).toBe(1);
+  send();
+  send();
+  const bind = frames.pop()!;
+  expect(read(bind.subarray(0, -1))).toBeUndefined();
+  expect(dictionary.epoch).toBe(0);
+  expect(read(bind)).toBe(a.id);
+  send();
+  const short = frames.pop()!;
+  expect(short.length).toBeLessThan(bind.length);
+  expect(readStreamBatch(short)).toBeUndefined();
+  expect(read(short)).toBe(a.id);
+  relay.reset(b, members, false);
+  send();
+  expect(frames.pop()![0]).toBe(0xa4);
+  a.id = "changed-principal";
+  send();
+  expect(read(frames.pop()!)).toBe(a.id);
+  send();
+  expect(read(frames.pop()!)).toBe(a.id);
+  expect(read(short)).toBeUndefined();
+  expect(read(bind)).toBeUndefined();
+  relay.reset(a, members, true);
+  members.delete(a);
+  a.id = "new-player";
+  members.add(a);
+  send();
+  expect(read(frames.pop()!)).toBe(a.id);
+  relay.reset(b, members, true);
+  expect(relay.negotiate(b, topic, 2)).toBe(2);
+  send();
+  expect(read(frames.pop()!)).toBe(a.id);
+});
+
+test("the entire 32-slot dictionary fits with maximum identities and payloads", () => {
+  const topic = "auth:stream:locked:" + "x".repeat(64);
+  const peers = Array.from({ length: 32 }, (_, i) => ({
+    id: String(i).padStart(255, "y"),
+  }));
+  const members = new Set(peers);
+  const frames: Uint8Array[] = [];
+  const relay = new StreamRelay<(typeof peers)[number]>({
+    now: () => 0,
+    members: () => members,
+    identity: (s) => s.id,
+    charge() {},
+    schedule() {},
+    deliver(s, bytes) {
+      if (s === peers[0]) frames.push(bytes);
+    },
+  });
+  const dictionary = { epoch: 0, ids: [] as string[] };
+  const frame = streamUpdate(streamHeader(topic), new Uint8Array(512));
+  for (const peer of peers) relay.negotiate(peer, topic, 2);
+  for (let i = 0; i < 2; i++)
+    for (const peer of peers) relay.accept(peer, frame);
+  expect(frames.map((f) => f[0])).toEqual([0xa4, 0xa3]);
+  for (const bytes of frames) {
+    expect(
+      readStreamBatch(bytes, () => dictionary)?.samples.map((s) => s.userId),
+    ).toEqual(peers.map((p) => p.id));
+  }
+});
+
+test("ordered delivery after a long stall can hit burst protection even below 30 Hz", () => {
+  const a = {},
+    b = {};
+  const peers = new Set([a, b]);
+  const frame = streamUpdate(
+    streamHeader("auth:stream:burst"),
+    Uint8Array.of(1),
+  );
+  for (const hz of [29, 30]) {
+    let now = 0;
+    const relay = new StreamRelay<object>({
+      now: () => now,
+      members: () => peers,
+      identity: (p) => (p === a ? "a" : "b"),
+      charge() {},
+      schedule() {},
+      deliver() {},
+    });
+    for (let i = 0; i < hz; i++) {
+      now = (1000 * i) / hz;
+      expect(relay.accept(a, frame)).toBeUndefined();
+    }
+    now = 1700;
+    const burst = Array.from({ length: Math.floor(hz * 0.7) }, () =>
+      relay.accept(a, frame),
+    );
+    expect(burst.filter((code) => !code)).toHaveLength(16);
+    expect(burst.slice(16).every((code) => code === "limit_exceeded")).toBe(
+      true,
+    );
+    now += 34;
+    expect(relay.accept(a, frame)).toBeUndefined();
+  }
+});

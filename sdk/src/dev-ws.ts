@@ -215,10 +215,10 @@ export class DevWebSocket {
     };
   }
 
-  send(data: string | Uint8Array): void {
-    if (this.state !== WS_READY_STATE_OPEN) return;
+  send(data: string | Uint8Array): void | false {
+    if (this.state !== WS_READY_STATE_OPEN) return false;
     const isText = typeof data === "string";
-    if (!isText && this.socket.writableLength > 65536) return;
+    if (!isText && this.socket.writableLength > 65536) return false;
     const payload = isText ? Buffer.from(data, "utf8") : Buffer.from(data.buffer, data.byteOffset, data.byteLength);
     const frame = encodeWebSocketFrame(isText ? OPCODE_TEXT : OPCODE_BINARY, payload, true);
     this.safeWrite(frame);

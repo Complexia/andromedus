@@ -3157,6 +3157,7 @@ export class StandaloneLiveHubCore {
     if (!this.topicIndexesHydrated) return;
     const set = this.topicSockets.get(topic);
     if (!set) return;
+    if (topic.startsWith(STREAM_PREFIX)) this.streams.reset(ws, set, true);
     set.delete(ws);
     if (set.size === 0) this.topicSockets.delete(topic);
   }
@@ -3606,6 +3607,9 @@ export class StandaloneLiveHubCore {
           }
         }
 
+        for (const topic of keptTopics) {
+          if (topic.startsWith(STREAM_PREFIX)) this.streams.reset(ws, this.topicSockets.get(topic), false);
+        }
         this.send(ws, {
           type: "auth_ok",
           user: verified.user,
@@ -3759,7 +3763,7 @@ export class StandaloneLiveHubCore {
       }
       // Acknowledging latest before replay makes clients discard every replayed event.
       this.send(ws, { type: "subscribed", topic, seq: latest, peers: this.peersForTopic(topic),
-        ...(topic.startsWith(STREAM_PREFIX) ? { streamVersion: 1 as const } : {}) });
+        ...(topic.startsWith(STREAM_PREFIX) ? { streamVersion: this.streams.negotiate(ws, topic, msg.streamVersion) } : {}) });
       return;
     }
 

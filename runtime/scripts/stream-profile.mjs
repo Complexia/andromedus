@@ -5,6 +5,7 @@ import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { setTimeout as wait } from "node:timers/promises";
 import { createLiveServer } from "../../sdk/dist/server.js";
+import { JoinError } from "./stream-join.mjs";
 import { matrix, trial, compare } from "./stream-trial.mjs";
 
 const [action, file, mode, when] = process.argv.slice(2);
@@ -100,7 +101,24 @@ if (action === "prepare") {
   const { config, plan } = JSON.parse(readFileSync(file, "utf8"));
   for (const p of plan) {
     await wait(Math.max(0, p.start - Date.now() - 21000));
-    const row = await trial(config, p);
+    let row;
+    try {
+      row = await trial(config, p);
+    } catch (error) {
+      if (!(error instanceof JoinError)) throw error;
+      // Keep the paired runners aligned. Do not pass off incomplete cohorts
+      // as lower delivery or silently drop their failed attempts.
+      console.log(
+        JSON.stringify({
+          ...p,
+          index: config.index,
+          joinFailure: error.report,
+        }),
+      );
+      process.exitCode = 1;
+      if (error.report.terminal) break;
+      continue;
+    }
     console.log(JSON.stringify(row));
     if (
       row.duplicate ||
@@ -120,8 +138,19 @@ if (action === "prepare") {
   const a = load(file),
     b = load(mode);
   if (a.length !== b.length) throw Error("Incomplete pair");
-  for (let i = 0; i < a.length; i++)
-    console.log(JSON.stringify(compare(a[i], b[i])));
+  for (let i = 0; i < a.length; i++) {
+    if (a[i].joinFailure || b[i].joinFailure) {
+      console.log(
+        JSON.stringify({
+          start: [a[i].start, b[i].start],
+          joinFailure: [a[i].joinFailure, b[i].joinFailure],
+        }),
+      );
+      process.exitCode = 1;
+    } else {
+      console.log(JSON.stringify(compare(a[i], b[i])));
+    }
+  }
 } else
   throw Error(
     "Expected prepare DIRECTORY matrix|pair|control UTC_START, run FILE or compare LOG0 LOG1",

@@ -60,16 +60,42 @@ Use text frames. A text ping gets a text pong.
 Use the existing authenticated socket. Subscribe to `auth:stream:<room>`
 or `auth:stream:locked:<room>`. The second form requires the exact topic
 in the signed `topics` array. Project topic restrictions also apply. Wait
-for `subscribed` with `streamVersion: 1` before sending. Recheck this on
+for `subscribed` with `streamVersion: 1` or the negotiated version 2 before sending. Recheck this on
 reconnection. Room names match `[A-Za-z0-9_-]{1,64}`.
 
 * Client frames start with byte `0xa1`, a one-byte topic length, the
   ASCII topic and 1–512 bytes of absolute state.
-* Server frames start with byte `0xa2`, a one-byte topic length and the
+* Version 1 server frames start with byte `0xa2`, a one-byte topic length and the
   ASCII topic. Each following record contains a one-byte user ID length,
   a server-assigned UTF-8 user ID, a two-byte big-endian sample length
   and the sample. Lengths count bytes. Read up to 32 records to end of
   frame. A shared batch may include your own sample.
+
+### Compact downstream batches
+
+A reader can include `streamVersion: 2` in `subscribe`. Enable compact
+decoding only after a matching acknowledgement. Version 2 readers must also
+accept version 1 frames, including after server hibernation or when IDs
+are very short. Older clients continue to receive version 1. The universal
+client negotiates automatically. Set `compactStreams: false` on the client
+to opt out. Client-to-server frames always use the original format.
+
+- After the discriminator and length-prefixed topic, both compact formats
+  include a four-byte big-endian unsigned dictionary epoch. Each record
+  starts with a one-byte server-assigned sender slot in the range 0–31.
+- A binding batch (`0xa4`) follows each slot with the original version 1
+  record, including its identity. A short batch (`0xa3`) follows the slot
+  directly with the sample length and data. Bindings include only senders
+  with authorized updates. A late joiner learns each mapping on first use.
+- Track slots separately per socket and topic. Start empty on subscribe,
+  reconnect and successful reauthentication. Install only complete, valid
+  binding batches. A newer epoch replaces the old dictionary. Reject stale
+  epochs, unknown references, duplicate slots and conflicting bindings.
+  The relay rotates the epoch when a sender leaves or changes identity.
+  It retries a dropped binding on the next relevant update. A slot must
+  never be used as a persistent player ID or as an authorization grant.
+
+### Stream scheduling
 
 The relay allows 32 sockets per room and 30 samples/s per socket across
 rooms. Connections start with eight tokens and refill at 30 per second up
@@ -94,7 +120,8 @@ Recovering more samples can increase payload bytes even with fewer frames.
 
 These are scheduling targets. Timer delays, congestion and network transit
 can increase end-to-end latency. Receivers should interpolate absolute
-positions and tolerate gaps. The frame format is unchanged from 0.18.0.
+positions and tolerate gaps. A burst that exceeds available tokens can hit
+`limit_exceeded` even if the average sending rate stays below 30 Hz.
 
 ### Measure stream performance
 

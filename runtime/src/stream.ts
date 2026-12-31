@@ -33,23 +33,61 @@ export function streamUpdate(header: Uint8Array, data: Uint8Array) {
 
 export type StreamSample = { userId: string; data: Uint8Array };
 
-export function readStreamBatch(bytes: Uint8Array) {
-  if (bytes[0] !== BATCH || bytes.length > 25000) return;
+export const SLOT_BATCH = 0xa3;
+export const SLOT_BIND = 0xa4;
+export type StreamDictionary = { epoch: number; ids: string[] };
+
+// Bindings travel with the first batch that needs them, on the same ordered
+// socket. Validate the entire batch before installing any new identities.
+export function readStreamBatch(bytes: Uint8Array, lookup?: (topic: string) => StreamDictionary | undefined) {
+  const kind = bytes[0];
+  if ((kind !== BATCH && kind !== SLOT_BATCH && kind !== SLOT_BIND) || bytes.length > 25000) return;
   let at = 2 + bytes[1]!;
   const samples: StreamSample[] = [];
   try {
     const topic = decoder.decode(bytes.subarray(2, at));
     if (!streamTopic.test(topic)) return;
+    let dict: StreamDictionary | undefined, epoch = 0, ids: string[] | undefined, seen = 0;
+    if (kind !== BATCH) {
+      dict = lookup?.(topic);
+      if (!dict) return;
+      epoch = new DataView(bytes.buffer, bytes.byteOffset + at, 4).getUint32(0);
+      at += 4;
+      if (!epoch || epoch < dict.epoch || (kind === SLOT_BATCH && epoch !== dict.epoch)) return;
+      ids = kind === SLOT_BATCH ? dict.ids : epoch === dict.epoch ? dict.ids.slice() : [];
+    }
     while (at < bytes.length) {
-      const length = bytes[at++]!;
-      if (!length || at + length + 2 > bytes.length || samples.length >= STREAM_ROOM) return;
-      const userId = decoder.decode(bytes.subarray(at, at + length));
-      at += length;
+      if (samples.length >= STREAM_ROOM) return;
+      let slot = -1;
+      if (ids) {
+        slot = bytes[at++]!;
+        if (slot >= STREAM_ROOM || (seen & (1 << slot))) return;
+        seen |= 1 << slot;
+      }
+      let userId: string | undefined;
+      if (kind === SLOT_BATCH) {
+        userId = ids![slot];
+        if (!userId) return;
+      } else {
+        const length = bytes[at++]!;
+        if (!length || at + length + 2 > bytes.length) return;
+        userId = decoder.decode(bytes.subarray(at, at + length));
+        at += length;
+        if (ids) {
+          if (ids[slot] && ids[slot] !== userId) return;
+          ids[slot] = userId;
+        }
+      }
       const size = bytes[at++]! * 256 + bytes[at++]!;
       if (!size || size > STREAM_MAX || at + size > bytes.length) return;
       samples.push({ userId, data: bytes.subarray(at, at + size) });
       at += size;
     }
-    if (samples.length) return { topic, samples };
+    if (!samples.length) return;
+    if (dict && kind === SLOT_BIND) {
+      dict.epoch = epoch;
+      dict.ids = ids!;
+    }
+    return { topic, samples };
   } catch { return; }
 }

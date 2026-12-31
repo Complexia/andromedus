@@ -1,6 +1,8 @@
 // Usable from Node, a browser worker or a page. Each runner gets only its own
 // short-lived client tokens. The controller assigns a common UTC start.
 
+import { trackJoins } from "./stream-join.mjs";
+
 const sleep = (ms) =>
   new Promise((resolve) => setTimeout(resolve, Math.max(0, Math.round(ms))));
 const now = () => performance.timeOrigin + performance.now();
@@ -60,7 +62,7 @@ export async function trial(
   } = config;
   if (
     ![2, 8, 32].includes(n) ||
-    ![10, 20, 30].includes(hz) ||
+    ![10, 20, 29, 30].includes(hz) ||
     !Number.isInteger(seconds) ||
     seconds < 3 ||
     seconds > 180 ||
@@ -73,7 +75,7 @@ export async function trial(
   )
     throw Error("Invalid trial");
   const peers = [],
-    ready = new Set(),
+    joins = trackJoins(n / runners, now),
     errors = {};
   const ticks = seconds * hz,
     dt = 1000 / hz;
@@ -96,9 +98,12 @@ export async function trial(
     duplicate = 0,
     stale = 0,
     held = 0,
+    relayLimits = 0,
+    compactFrames = 0,
+    bindingFrames = 0,
     late = 0,
     invalid = 0;
-  let pingTimer;
+  let pingTimer, probeSocket;
   let active = true,
     paint = false;
   const begin = now();
@@ -141,9 +146,13 @@ export async function trial(
     constructor(...args) {
       super(...args);
       // Probe just one socket per runner. The hub answers without JS dispatch.
+      this.addEventListener("open", () => {
+        if (probeSocket?.readyState !== WebSocket.OPEN) probeSocket = this;
+      });
       if (!pingTimer)
         pingTimer = setInterval(() => {
-          if (now() >= start && now() < start + seconds * 1000) this.ping();
+          if (now() >= start && now() < start + seconds * 1000)
+            probeSocket?.ping();
         }, 1000);
       this.addEventListener("message", ({ data }) => {
         if (data === "pong" && this.pingAt !== undefined) {
@@ -151,6 +160,9 @@ export async function trial(
           this.pingAt = undefined;
         }
         if (typeof data !== "string" && now() >= start) {
+          const kind = new Uint8Array(data.buffer ?? data, data.byteOffset ?? 0, 1)[0];
+          if (kind === 0xa3) compactFrames++;
+          if (kind === 0xa4) bindingFrames++;
           bytes += data.byteLength;
           frames++;
         }
@@ -191,6 +203,12 @@ export async function trial(
     crossGaps = [];
   try {
     for (let i = index; i < n; i += runners) {
+      while (joins.full) {
+        joins.check(start - 400);
+        await sleep(20);
+      }
+      joins.check(start - 400);
+      const join = joins.peer();
       if (!tokens[i]) throw Error("Missing player token");
       const client = new AndromedusClient({
         url,
@@ -198,14 +216,20 @@ export async function trial(
         publishableKey,
         hub,
         token: tokens[i],
+        compactStreams: config.compactStreams,
         WebSocket: Socket,
-        onSubscribed: () => ready.add(i),
+        ...join.options,
       });
       const last = new Map(),
         seen = new Uint8Array(ticks * n);
       const peer = { i, client, last };
       peers.push(peer);
+      client.onStatus(join.status);
       client.onError((e) => {
+        if (now() < start) join.error(e.code);
+        // Only count known relay rejections. Never include error text in logs.
+        if (e.code === "limit_exceeded" && e.message === "Stream update rejected: limit_exceeded")
+          relayLimits++;
         errors[e.code] = (errors[e.code] || 0) + 1;
       });
       peer.stream = client.stream(room, {
@@ -280,16 +304,7 @@ export async function trial(
         },
       });
     }
-    while (ready.size < peers.length && now() < start - 400) await sleep(20);
-    if (ready.size !== peers.length)
-      throw Error(
-        "Join failed " +
-          ready.size +
-          "/" +
-          peers.length +
-          " " +
-          JSON.stringify(errors),
-      );
+    while (!joins.check(start - 400)) await sleep(20);
     const joinMs = round(now() - begin);
     // Calibration uses the actual relay, including the return peer and batching.
     if (index === 0)
@@ -298,7 +313,11 @@ export async function trial(
         await sleep(start - lead - now());
         peers[0].stream.send(packet(REQUEST, now()));
       }
+    // Both runners must still have the full cohort after calibration.
+    if (now() < start - 50) await sleep(start - 50 - now());
+    joins.check(now());
     if (now() >= start) throw Error("Missed shared start");
+    const join = joins.report();
     await Promise.all(
       peers.map(async ({ i, stream }) => {
         for (let tick = 0; tick < ticks; tick++) {
@@ -325,10 +344,14 @@ export async function trial(
       runners,
       start,
       joinMs,
+      join,
       scheduled,
       accepted,
       writes,
       held,
+      relayLimits,
+      compactFrames,
+      bindingFrames,
       rejected: scheduled - accepted,
       unsent: accepted - writes,
       sdkWrites,

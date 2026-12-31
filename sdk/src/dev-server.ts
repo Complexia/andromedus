@@ -3180,6 +3180,7 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
   function leaveRoom(conn: ConnectedSocket, topic: string) {
     const key = roomKey(conn, topic);
     const members = rooms.get(key);
+    if (members) streams.reset(conn, members, true);
     if (members?.delete(conn) && members.size === 0) rooms.delete(key);
   }
   const streams = new StreamRelay<ConnectedSocket>({
@@ -3267,6 +3268,9 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
           broadcastPresence(conn.hub, topic);
         }
 
+        for (const topic of keptTopics) {
+          if (topic.startsWith(STREAM_PREFIX)) streams.reset(conn, rooms.get(roomKey(conn, topic)), false);
+        }
         sendWs(conn.ws, {
           type: "auth_ok",
           user: verified.user,
@@ -3363,7 +3367,7 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
 
       sendWs(conn.ws, {
         type: "subscribed",
-        ...(topic.startsWith(STREAM_PREFIX) ? { streamVersion: 1 as const } : {}),
+        ...(topic.startsWith(STREAM_PREFIX) ? { streamVersion: streams.negotiate(conn, topic, msg.streamVersion) } : {}),
         topic,
         seq: latest,
         peers: peersForTopic(conn.hub, topic),
@@ -6000,8 +6004,8 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
                 const registered = registerConnection(
                   {
                     send: (data) => {
-                      if (typeof data !== "string" && (bws.getBufferedAmount?.() ?? 0) > 65536) return;
-                      bws.send(data);
+                      if (typeof data !== "string" && (bws.getBufferedAmount?.() ?? 0) > 65536) return false;
+                      return bws.send(data);
                     },
                     close: (code, reason) => bws.close(code, reason),
                   },

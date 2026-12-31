@@ -49,7 +49,7 @@ function wrapWebSocket(ws: WebSocket): LiveSocketHandle {
   if (handle) return handle;
   handle = {
     send: (data) => {
-      if (typeof data !== "string" && ws.bufferedAmount > 65536) return;
+      if (typeof data !== "string" && ws.bufferedAmount > 65536) return false;
       ws.send(data);
     },
     close: (code, reason) => ws.close(code, reason),

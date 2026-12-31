@@ -1,6 +1,6 @@
 import { parseComputeJob, watchComputeJob, type ComputeJob, type ComputeJobId } from "./compute-jobs.js";
 import { streamSender } from "./stream-sender.js";
-import { readStreamBatch, STREAM_PREFIX, streamHeader, type StreamSample } from "./stream.js";
+import { readStreamBatch, STREAM_PREFIX, streamHeader, type StreamSample, type StreamDictionary } from "./stream.js";
 import {
   getFunctionPath, snapshotQuery, type SnapshotRefs, type SnapshotArgs, type SnapshotResult,
   type FunctionArgs,
@@ -214,6 +214,8 @@ export interface AndromedusClientOptions {
   idleCloseMs?: number;
   /** Keepalive `"ping"` interval in ms (default `25_000`, set `0` to disable). */
   pingIntervalMs?: number;
+  /** Negotiate compact server-assigned sender slots. Defaults to true. */
+  compactStreams?: boolean;
   /** Initial reconnect backoff in ms (default `500`). */
   baseBackoffMs?: number;
   /** Maximum reconnect backoff in ms (default `30_000`). */
@@ -926,6 +928,7 @@ export class AndromedusClient {
   private readonly idleCloseMs: number;
   private readonly allowQuietIdle: boolean;
   private quietIdleUntil = 0;
+  private readonly compactStreams: boolean;
   private readonly pingIntervalMs: number;
   private readonly baseBackoffMs: number;
   private readonly maxBackoffMs: number;
@@ -1061,6 +1064,7 @@ export class AndromedusClient {
     // A socket must never extend the lifetime of a CLI or server process.
     this.allowQuietIdle = options.idleCloseMs === undefined &&
       typeof window !== "undefined" && typeof document !== "undefined";
+    this.compactStreams = options.compactStreams !== false;
     this.pingIntervalMs = options.pingIntervalMs ?? DEFAULT_PING_INTERVAL_MS;
     this.baseBackoffMs = options.baseBackoffMs ?? DEFAULT_BASE_BACKOFF_MS;
     this.maxBackoffMs = options.maxBackoffMs ?? DEFAULT_MAX_BACKOFF_MS;
@@ -1446,7 +1450,7 @@ export class AndromedusClient {
   // Subscriptions & presence
   // -------------------------------------------------------------------------
 
-  private readonly streams = new Map<string, { readyOn?: WebSocketLike | null; receive: (samples: readonly StreamSample[]) => void; close(): void }>();
+  private readonly streams = new Map<string, { dictionary?: StreamDictionary; readyOn?: WebSocketLike | null; receive: (samples: readonly StreamSample[]) => void; close(): void }>();
 
   private closeStreams() {
     for (const stream of this.streams.values()) stream.close();
@@ -1492,11 +1496,16 @@ export class AndromedusClient {
     return { send: sender.send, close };
   }
 
+  private subscription(topic: string, since?: number) {
+    return { type: "subscribe" as const, topic, ...(since !== undefined ? { since } : {}),
+      ...(this.compactStreams && topic.startsWith(STREAM_PREFIX) ? { streamVersion: 2 as const } : {}) };
+  }
+
   private receiveStream(raw: unknown) {
     if (!this.streams.size || !this.streamSessionReady()) return;
     const bytes = raw instanceof ArrayBuffer ? new Uint8Array(raw) : raw instanceof Uint8Array ? raw : undefined;
     if (!bytes) return;
-    const batch = readStreamBatch(bytes);
+    const batch = readStreamBatch(bytes, topic => this.streams.get(topic)?.dictionary);
     if (!batch) return;
     const stream = this.streams.get(batch.topic);
     if (stream?.readyOn && stream.readyOn === this.ws) stream.receive(batch.samples);
@@ -1545,7 +1554,7 @@ export class AndromedusClient {
       !this.awaitingHello
     ) {
       const since = this.topicSeq.get(topic);
-      this.sendMessage({ type: "subscribe", topic, ...(since !== undefined ? { since } : {}) });
+      this.sendMessage(this.subscription(topic, since));
       const presenceData = this.localPresence.get(topic);
       if (presenceData) {
         this.sendMessage({ type: "presence", topic, data: presenceData });
@@ -1612,7 +1621,7 @@ export class AndromedusClient {
     if (this.ws?.readyState === WS_OPEN && !this.awaitingInitialMessageAuth && !this.awaitingHello) {
       if (!wasActive) {
         const since = this.topicSeq.get(topic);
-        this.sendMessage({ type: "subscribe", topic, ...(since !== undefined ? { since } : {}) });
+        this.sendMessage(this.subscription(topic, since));
       }
       this.sendMessage({ type: "presence", topic, data: initialData });
     }
@@ -2596,7 +2605,7 @@ export class AndromedusClient {
       if (since !== undefined) {
         this.handshakeRequestedSince.set(topic, since);
       }
-      this.sendMessage({ type: "subscribe", topic, ...(since !== undefined ? { since } : {}) });
+      this.sendMessage(this.subscription(topic, since));
       const presenceData = this.localPresence.get(topic);
       if (presenceData) {
         this.sendMessage({ type: "presence", topic, data: presenceData });
@@ -3084,6 +3093,8 @@ export class AndromedusClient {
           if (since !== undefined) {
             overlapRequestedSince.set(topic, since);
           }
+          // Overlap sockets discard binary data until swap. Use independent
+          // v1 frames here so a skipped binding cannot strand the receiver.
           nextWs.send(JSON.stringify({ type: "subscribe", topic, ...(since !== undefined ? { since } : {}) }));
           const presenceData = this.localPresence.get(topic);
           if (presenceData) {
@@ -3131,7 +3142,7 @@ export class AndromedusClient {
         for (const topic of this.activeTopics()) {
           if (!expectedTopics.has(topic)) {
             const since = this.topicSeq.get(topic);
-            this.sendMessage({ type: "subscribe", topic, ...(since !== undefined ? { since } : {}) });
+            this.sendMessage(this.subscription(topic, since));
             const presenceData = this.localPresence.get(topic);
             if (presenceData) {
               this.sendMessage({ type: "presence", topic, data: presenceData });
@@ -3642,6 +3653,9 @@ export class AndromedusClient {
       }
 
       case "auth_ok": {
+        for (const stream of this.streams.values()) {
+          if (stream.dictionary) stream.dictionary = { epoch: 0, ids: [] };
+        }
         this.lastSocketAuthError = null;
         const expiresAt = this.resolveTokenExpiresAt(msg.expiresAt, this.currentToken);
         const nextAuth: LiveAuthState = {
@@ -3684,7 +3698,8 @@ export class AndromedusClient {
       case "subscribed": {
         const stream = this.streams.get(msg.topic);
         if (stream) {
-          stream.readyOn = msg.streamVersion === 1 ? this.ws : null;
+          stream.dictionary = msg.streamVersion === 2 ? { epoch: 0, ids: [] } : undefined;
+          stream.readyOn = msg.streamVersion === 1 || msg.streamVersion === 2 ? this.ws : null;
           if (!stream.readyOn) this.emitError(new AndromedusError("invalid", "This server does not support binary streams.", { topic: msg.topic }));
         }
         const prior = this.topicSeq.get(msg.topic);

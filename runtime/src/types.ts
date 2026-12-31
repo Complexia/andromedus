@@ -238,7 +238,7 @@ export type ServerLiveMessage =
     }
   | { type: "auth_ok"; user: LiveUser; expiresAt: number | null }
   | { type: "auth_error"; code: string; message: string }
-  | { type: "subscribed"; streamVersion?: 1; topic: string; seq: number; peers: PresencePeer[] }
+  | { type: "subscribed"; streamVersion?: 1 | 2; topic: string; seq: number; peers: PresencePeer[] }
   | { type: "unsubscribed"; topic: string; reason?: string }
   | {
       type: "event";
@@ -286,7 +286,7 @@ export type ServerLiveMessage =
 
 export type ClientLiveMessage =
   | { type: "auth"; token: string }
-  | { type: "subscribe"; topic: string; since?: number }
+  | { type: "subscribe"; topic: string; since?: number; streamVersion?: 2 }
   | { type: "unsubscribe"; topic: string }
   | { type: "presence"; topic: string; data: Record<string, unknown> }
   | { type: "query_subscribe"; subId: string; path: string; args?: Record<string, unknown> }

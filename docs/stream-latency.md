@@ -43,6 +43,18 @@ Delete the temporary credentials and retire the test fixture when finished.
 A join failure invalidates that pair. Keep failed attempts in the experiment
 log and use a fresh start for retries.
 
+Each runner starts setup 21 seconds early. It admits new peers while fewer
+than six are waiting for a socket, server hello or subscription confirmation.
+The SDK retries stalled handshakes after a five-second timeout with backoff.
+The runner checks the full group again after calibration. Inspect `join` for
+maximum time to open (including retry backoff), maximum time from open to
+confirmation, close codes and timeout counts. `ackTimeouts` counts the subset
+that timed out after opening. A missed join produces a `joinFailure` row with
+queued, connecting and unconfirmed counts. Both timeout recovery and failed
+joins leave a nonzero runner exit status. Transient join failures preserve
+later scheduled trials. Credential, protocol or rate errors during setup
+stop the runner.
+
 - `pair` schedules 32 peers at 30 Hz for 45 seconds. `control` schedules
   the same workload on one runner. Each schedules 43,200 positions.
 - `matrix` runs 18 eight-second cases at 2, 8 and 32 peers, 10, 20 and
@@ -132,9 +144,10 @@ From the runtime directory, pass a trusted copy of the baseline
 `stream-relay.ts` to `node scripts/stream-overhead.mjs /path/to/stream-relay.ts`.
 Both versions use the same codec and compiler. The script replays 43,200
 deterministically jittered updates against each version, alternating order.
-It discards ten warm-up pairs and reports 42 sorted process CPU measurements
-per version. Compare the two medians and repeat to check noise. The run
-fails if charges, frames, bytes or timer counts differ. This isolates relay
+It discards ten warm-up rounds and reports 42 sorted process CPU measurements
+each for baseline, legacy and compact. Compare medians and repeat to check
+noise. The run checks charges, frames and timer counts across all three
+and tracks compact bytes separately. This isolates relay
 code and excludes sockets, account checks and Worker dispatch.
 
 ## Example interpretation
@@ -151,3 +164,27 @@ arrived, but both distant runs reported rate-limit errors. Include failures
 and gaps when comparing placements. The runs did not measure a distributed
 player population or low-end phones. Server sampling was off, so the
 post-write interval cannot be attributed to the relay alone.
+
+## Measuring compact slots
+
+From the runtime directory run `bun scripts/stream-slots.ts` for deterministic
+jitter, mixed readers, eight simulated replacements and 64-byte IDs.
+Run `node scripts/stream-workerd.mjs --slots` for a local Worker comparison
+with negotiation off/on/on/off. The startup binding is included in byte
+counts. `bindingFrames` and `compactFrames` count the two new frame types.
+`relayLimits` counts explicit stream rejections separately from other SDK
+errors. A rate of 29 Hz is also accepted for diagnostic trials.
+
+In a 45-second synthetic replay of 32 senders at 30 Hz with 16-byte
+positions, compact batches reduced downstream bytes from 38,695,264 to
+28,639,424 (26%). A half-upgraded room used 33,667,344 bytes. Delivery
+remained 98.60%, with identical timer and frame counts. With eight sender
+replacements and 64-byte IDs, savings reached 74%. Simulated p95 age
+through relay dispatch was unchanged at 53.1 ms. This excludes downstream
+transport and rendering. It does not establish a hosted latency improvement.
+
+An experimental shorter deadline for carried samples raised delivery to
+99.27% but increased frames by 28% and widened p95 update gaps from 60.8
+to 65.1 ms. It remains a benchmark-only variant. On the synthetic sine
+trajectory, capped prediction reduced p95 absolute error at the next sample
+from 0.665 to 0.044 units. Measure with your own motion and corrections.
