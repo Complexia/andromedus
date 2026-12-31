@@ -1,7 +1,6 @@
-import { registered, validRoute } from "./registered-policy";
-import { advertisePreview, regionalPreview, routeKey } from "./regional-preview";
+import { advertisePreview, regionalPreview } from "./regional-preview";
 import { PreviewTiming, type HubTiming, type PreviewSource } from "./preview-timing";
-import { localPreview, PREVIEW_HEADER, singleHubPreview } from "./preview-access";
+import { localPreview, PREVIEW_HEADER } from "./preview-access";
 import { applyGrant, closeScopedHubs, rememberRing, scopedHub, scopedTopics, socketHub } from "./managed-scopes";
 import { closeDocHubs, documentRequest, openDocument, refuseSocket } from "./docs-routes";
 import { DOC_CLOSE, DOC_MAX_MESSAGE_BYTES } from "./doc-engine";
@@ -216,7 +215,6 @@ type PreviewRpc<Kind extends string> = (
 
 type HubRpcStub = DurableObjectStub & {
   previewInvokeRpc?: PreviewRpc<"query" | "compute" | "mutation" | "action">;
-  previewReadRpc?: PreviewRpc<"query" | "compute">;
   fnInvokeRpc?: (
     context: ReturnType<typeof buildRuntimeContext>,
     kind: "query" | "mutation" | "action",
@@ -1140,22 +1138,6 @@ function getHubStub(env: LiveEnv, project: LiveProjectConfig, hub: string): Dura
   return env.LIVE_HUB.get(id);
 }
 
-const preparing = new WeakSet<LiveProjectConfig>();
-function prepareRoute(env: LiveEnv, project: LiveProjectConfig, ctx?: ExecutionContext) {
-  if (!ctx || !registered(project, Date.now()) || preparing.has(project)) return;
-  if (project.routeUntil) {
-    advertisePreview(env, project, ctx);
-    return;
-  }
-  preparing.add(project);
-  ctx.waitUntil((async () => {
-    const stub = getHubStub(env, project, "global") as DurableObjectStub & {
-      prepareRouteRpc(id: string, slug: string): Promise<boolean>;
-    };
-    if (await stub.prepareRouteRpc(project.id, project.slug)) advertisePreview(env, project, ctx);
-  })().catch(() => { preparing.delete(project); }));
-}
-
 const runtimeContextCache = new WeakMap<LiveProjectConfig, Map<string, ReturnType<typeof buildRuntimeContext>>>();
 const serializedContextCache = new WeakMap<LiveProjectConfig, Map<string, string>>();
 
@@ -2000,7 +1982,6 @@ export async function handleWorkerFetch(
           }
         }
       }
-      if (slug && env.STORAGE_BUCKET) await env.STORAGE_BUCKET.delete(routeKey(slug));
       closedSockets += await closeScopedHubs(env, projectId);
       closedSockets += await closeDocHubs(env, projectId);
       return jsonWithCors(
@@ -2018,8 +1999,7 @@ export async function handleWorkerFetch(
 
   // 2a-bis. Internal project WebSocket disconnect (used on project suspension)
   const retirePreview = url.pathname === "/v1/internal/projects/retire-preview";
-  const retireRoutes = url.pathname === "/v1/internal/projects/retire-routes";
-  if ((retireRoutes || retirePreview || url.pathname === "/v1/internal/projects/disconnect") && request.method === "POST") {
+  if ((retirePreview || url.pathname === "/v1/internal/projects/disconnect") && request.method === "POST") {
     const secret = getControlPlaneSecret(env);
     if (!secret) {
       return jsonWithCors(
@@ -2033,29 +2013,17 @@ export async function handleWorkerFetch(
     }
     try {
       const body = await readOptionalJsonObject(request);
-      if (retireRoutes) {
-        if (!Array.isArray(body.projectIds) || !body.projectIds.length || body.projectIds.length > 32)
-          throw new LiveError("invalid", "Expected 1 to 32 project IDs.");
-        const projectIds = body.projectIds.map(id => validateProjectId(typeof id === "string" ? id : ""));
-        const ns = env.LIVE_HUB;
-        const results = await Promise.all(projectIds.map(id => {
-          const hub = ns.get(ns.idFromName(projectHubObjectName(id, "global"))) as DurableObjectStub & {
-            retireRouteRpc(): Promise<boolean>;
-          };
-          return hub.retireRouteRpc();
-        }));
-        const retired = results.every(value => value === true);
-        return jsonWithCors({ retired, projectIds }, retired ? 200 : 503);
-      }
       const projectId = validateProjectId(typeof body.projectId === "string" ? body.projectId.trim() : "");
       if (retirePreview) {
         // Never call back into control here. A project transition may be
         // waiting for this acknowledgement before it can commit.
+        invalidateEdgeCacheForHub(projectId, "global");
         const ns = env.LIVE_HUB;
         const hub = ns.get(ns.idFromName(projectHubObjectName(projectId, "global"))) as DurableObjectStub & {
           retirePreviewRpc(): Promise<boolean>;
         };
         const retired = await hub.retirePreviewRpc();
+        invalidateEdgeCacheForHub(projectId, "global");
         return jsonWithCors({ retired, projectId }, retired === true ? 200 : 503);
       }
       const slug = typeof body.slug === "string" && body.slug.trim() ? body.slug.trim().toLowerCase() : undefined;
@@ -2163,19 +2131,17 @@ export async function handleWorkerFetch(
   const nowMs = now();
   // Check positive config cache BEFORE unknown-slug rate limit so shared-NAT/IPv6-subnet scans never block known cached projects
   let project: LiveProjectConfig | null = getCachedProjectConfig(route.slug, nowMs);
-  const previewRead = request.method === "POST" && (route.subpath === "/fn/query" || route.subpath === "/fn/compute") &&
+  const previewCall = request.method === "POST" &&
+    ["/fn/query", "/fn/compute", "/fn/action", "/fn/mutation"].includes(route.subpath) &&
     !request.headers.has("x-andromedus-preview");
-  const previewCall = previewRead || (request.method === "POST" &&
-    (route.subpath === "/fn/action" || route.subpath === "/fn/mutation") && !request.headers.has("x-andromedus-preview"));
   const previewSocket = request.method === "GET" && route.subpath === "/ws";
   const timing = previewCall && url.searchParams.get("timing") === "1" ? new PreviewTiming(nowMs, now) : undefined;
   let source: PreviewSource = "memory";
   let cachedSandbox = project?.isAnonymous === true;
-  const canRestore = !project && !scoped && (previewCall || previewSocket);
-  const allowLegacyRoute = previewRead && !!extractBearerToken(request);
+  const canRestore = !project && !scoped && (previewCall || previewSocket) && route.slug.startsWith("dev-");
   if (canRestore) {
     const candidate = cachedPreviewRoute(route.slug, nowMs);
-    if (candidate && (allowLegacyRoute || localPreview(candidate) || validRoute(candidate, nowMs))) project = candidate;
+    if (candidate && localPreview(candidate)) project = candidate;
     cachedSandbox = project?.isAnonymous === true;
   }
   if (!project) {
@@ -2195,10 +2161,10 @@ export async function handleWorkerFetch(
     try {
       if (canRestore && mayRestorePreview(route.slug, env, nowMs)) {
         const restored = await regionalPreview(env, route.slug, now);
-        if (restored && (allowLegacyRoute || localPreview(restored.project) || validRoute(restored.project, now()))) {
-          project = restored.project;
-          source = restored.durable ? "directory" : restored.refreshed ? "regional-refresh" : "regional";
-          cachedSandbox = project.isAnonymous === true;
+        if (restored && localPreview(restored)) {
+          project = restored;
+          source = "regional";
+          cachedSandbox = true;
           rememberPreviewRoute(project, nowMs);
         }
       }
@@ -2397,7 +2363,6 @@ export async function handleWorkerFetch(
       const forwardUrl = new URL("https://durango-live.internal/__live/ws");
       forwardUrl.search = url.search;
       const res = await stub.fetch(new Request(forwardUrl.toString(), { method: "GET", headers: forwardHeaders }));
-      if (!scoped && res.status === 101) prepareRoute(env, project, ctx);
       if (local && res.status === 403) invalidateProjectConfig(route.slug);
       if (local && res.status === 101) {
         if (source === "control") rememberPreviewRoute(project, nowMs);
@@ -2449,12 +2414,11 @@ export async function handleWorkerFetch(
   if (previewId !== null && (!matchedServerKey || previewId !== project.id || !project.isAnonymous)) {
     return jsonWithCors({ error: "conflict", message: "Preview identity changed or project claimed." }, 409, corsHeaders);
   }
-  // Never serve these requests from the edge query cache. The one hub
-  // that accepts them is also the revocation point for the preview.
-  const previewHub = (local && previewCall) || (cachedSandbox && previewRead && singleHubPreview(project) &&
-    (matchedServerKey || bearerLooksLikeJwt))
+  // Never serve authenticated preview requests from the edge query cache.
+  // The global hub is the single revocation point for local previews.
+  const previewHub = local && previewCall
     ? getHubStub(env, project, "global") as HubRpcStub : undefined;
-  const hubChecksAccess = local ? !!previewHub : typeof previewHub?.previewReadRpc === "function";
+  const hubChecksAccess = !!previewHub;
   const verifyTarget =
     (deploymentGrant && (!hostingUpload || !matchedServerKey)) ||
     (matchedServerKey &&
@@ -2541,19 +2505,9 @@ export async function handleWorkerFetch(
       }
       const limited = !verifyTarget && enforceProjectRateLimit(project, now(), corsHeaders);
       if (limited) return limited;
-      const trace = timing && (matchedServerKey || user) && singleHubPreview(project) ? timing : undefined;
+      const trace = timing && (matchedServerKey || user) && local ? timing : undefined;
       trace?.authDone();
       const body = await readOptionalJsonObject(request, maxJsonBytesForProject(project));
-      if (project.registeredRoute && route.subpath === "/fn/compute" &&
-          (body.op === "usage" || body.op === "configure")) {
-        const fresh = await getProjectConfig(route.slug, env, { fetchImpl, now, bypassCache: true });
-        if (!matchedServerKey || !fresh || fresh.id !== project.id || fresh.status !== "active" ||
-            fresh.isAnonymous || !(await verifyServer(fresh)))
-          throw new LiveError("forbidden", "Project access changed.");
-        project = fresh;
-      } else {
-        prepareRoute(env, project, ctx);
-      }
       const targetHub = resolveHubName({
         hub: typeof body.hub === "string" ? body.hub : url.searchParams.get("hub"),
         shardKey: typeof body.shardKey === "string" ? body.shardKey : url.searchParams.get("shardKey"),
@@ -2561,18 +2515,28 @@ export async function handleWorkerFetch(
         maxShards: project.limits.maxShards,
       });
       trace?.dispatch();
-      if (hubChecksAccess && previewHub && (local || user || matchedServerKey)) {
+      // Let unauthenticated public preview queries use the edge L1 read cache.
+      if (hubChecksAccess && previewHub && (user || matchedServerKey || route.subpath !== "/fn/query")) {
         if (route.subpath === "/fn/compute" && !user && !matchedServerKey)
           throw new LiveError("unauthorized", "Sign in to use compute.");
         if (targetHub !== "global") throw new LiveError("invalid", "Preview requires the global hub.");
         const kind = route.subpath.slice(4) as "query" | "compute" | "mutation" | "action";
-        const args = [body, user, Boolean(matchedServerKey), projectBaseUrl(url, route, project), true, !!trace] as const;
-        const response = local
-          ? await previewHub.previewInvokeRpc!(project, kind, ...args)
-          : await previewHub.previewReadRpc!(project, kind === "query" ? "query" : "compute", ...args);
+        const mutating = kind === "mutation" || kind === "action";
+        if (mutating) {
+          invalidateEdgeCacheForHub(project.id, targetHub);
+          await flushEdgeHitsForHub(env, project.id, targetHub, false);
+        }
+        let response: Response | { status: number; json: string; timing?: HubTiming };
+        try {
+          response = await previewHub.previewInvokeRpc!(
+            project, kind, body, user, Boolean(matchedServerKey), projectBaseUrl(url, route, project), true, !!trace,
+          );
+        } finally {
+          if (mutating) invalidateEdgeCacheForHub(project.id, targetHub);
+        }
         if (response.status === 403) invalidateProjectConfig(route.slug);
         if (response.status === 200) {
-          if (local && source === "control") rememberPreviewRoute(project, nowMs);
+          if (source === "control") rememberPreviewRoute(project, nowMs);
           advertisePreview(env, project, ctx);
         }
         // Older hubs and large replies still use a streaming Response.
@@ -2632,7 +2596,7 @@ export async function handleWorkerFetch(
       if (typeof stub.fnInvokeRpc === "function") {
         const fnPath = typeof body.path === "string" ? body.path : "";
         const edgeCacheEligible =
-          !local && !(project.isAnonymous && (user || isServer)) &&
+          !(project.isAnonymous && (user || isServer)) &&
           fnPath.length > 0 &&
           fnPath !== "@snapshot" &&
           body.expectedVersion === undefined &&

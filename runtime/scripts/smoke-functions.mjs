@@ -43,13 +43,8 @@ const source = await build({
 let previewLookups = 0;
 let controlOffline = false;
 const preview = {
-  ...config, id: "project3", slug: "dev-preview", webhookUrl: null, isAnonymous: true,
+  ...config, id: "project3", slug: "dev-preview", webhookUrl: null, isAnonymous: true, localPreview: true,
   updatedAt: new Date().toISOString(), expiresAt: new Date(Date.now() + 600_000).toISOString(),
-};
-let routeReads = 0;
-const registered = {
-  ...config, id: "project4", slug: "registered", webhookUrl: null, ownerId: "owner4",
-  registeredRoute: true, usageMode: "enforce", updatedAt: new Date().toISOString(),
 };
 const effects = [];
 const handoffs=[];
@@ -61,11 +56,6 @@ const mf = new Miniflare(
       dailyCents:2,subjectCents:2,maxCents:1,release:req.release
     }])})(sql,req,now,report)`),
     outboundService: async request => {
-      if (request.url.startsWith("https://control.example/api/live/internal/projects/registered")) {
-        routeReads++;
-        if (controlOffline) return new Response(null, { status: 503 });
-        return Response.json({ ...registered, ...(request.url.endsWith("?route=1") && {routeUntil: Date.now()+600_000}) });
-      }
       if (request.url === "https://control.example/api/live/internal/projects/dev-preview") {
         previewLookups++;
         if (controlOffline) return new Response(null, { status: 503 });
@@ -427,28 +417,31 @@ try {
   assert.equal(previewUsage.value.attempts, 2);
   assert.equal(previewLookups, warm + 1);
   await request("action", { path: "other:ping" }, auth, 200, "dev-preview");
-  assert.equal(previewLookups, warm + 2);
+  assert.equal(previewLookups, warm + 1);
   const hints = await (await mf.getCaches()).open("preview-hubs-v1");
   const hint = await hints.match("https://control.example/.well-known/preview-hub/dev-preview");
   assert.equal(await hint?.text(), preview.id);
+  const bucket = await mf.getR2Bucket("STORAGE_BUCKET");
+  assert.equal(await bucket.get("routing/v1/dev-preview"), null);
   // Clear the router's memory without touching the verified global hub.
-  const invalidated = await mf.dispatchFetch(api + "/v1/internal/cache/invalidate", {
+  const invalidate = () => mf.dispatchFetch(api + "/v1/internal/cache/invalidate", {
     method: "POST", headers: { "x-control-plane-secret": "test-control" },
     body: JSON.stringify({ slug: preview.slug }),
   });
-  assert.equal(invalidated.status, 200);
+  assert.equal((await invalidate()).status, 200);
   const timed = async (kind, body, credentials) => mf.dispatchFetch(
     api + "/v1/projects/dev-preview/fn/" + kind + "?timing=1", {
       method: "POST", headers: { ...credentials, "content-type": "application/json" },
       body: JSON.stringify(body),
     });
+  controlOffline = true;
   const resumed = await timed("query", identity, signed);
   assert.equal((await resumed.json()).value, "verified");
   const previewTiming = resumed.headers.get("server-timing");
   assert.match(previewTiming, /config;dur=\d+;desc="regional"/);
-  assert.match(previewTiming, /access;dur=\d+;desc="confirmed"/);
+  assert.match(previewTiming, /access;dur=\d+;desc="local"/);
   assert.match(previewTiming, /exec;dur=\d+/);
-  assert.equal(previewLookups, warm + 2);
+  assert.equal(previewLookups, warm + 1);
   const streamed = await timed("query", { path: "other:large" }, signed);
   assert.equal((await streamed.json()).value.length, 40000);
   assert.match(streamed.headers.get("server-timing"), /exec;dur=\d+/);
@@ -458,40 +451,13 @@ try {
   const resumedCompute = await timed("compute", privateCall, auth);
   assert.equal((await resumedCompute.json()).value, 9);
   assert.match(resumedCompute.headers.get("server-timing"), /config;dur=\d+;desc="memory"/);
-  assert.equal(previewLookups, warm + 2);
-  // Upgrade an existing preview, then lose both router memory and control.
-  const invalidate = () => mf.dispatchFetch(api + "/v1/internal/cache/invalidate", {
-    method: "POST", headers: { "x-control-plane-secret": "test-control" },
-    body: JSON.stringify({ slug: preview.slug }),
-  });
-  preview.localPreview = true;
-  preview.updatedAt = new Date().toISOString();
-  await invalidate();
-  await hints.delete("https://control.example/.well-known/preview-hub/dev-preview");
-  await request("query", identity, signed, 200, "dev-preview");
-  const bucket = await mf.getR2Bucket("STORAGE_BUCKET");
-  const waitForId = async project => {
-    for (let i=0; i<100; i++) {
-      if (await (await bucket.get("routing/v1/" + project.slug))?.text() === project.id) return;
-      await new Promise(resolve => setTimeout(resolve, 10));
-    }
-    assert.fail("No durable route for " + project.slug);
-  };
-  await waitForId(preview);
-  await hints.delete("https://control.example/.well-known/preview-hub/dev-preview");
-  const beforeOutage = previewLookups;
-  await invalidate();
-  controlOffline = true;
-  const recovered = await timed("query", identity, signed);
-  assert.equal((await recovered.json()).value, "verified");
-  assert.match(recovered.headers.get("server-timing"), /config;dur=\d+;desc="directory"/);
-  assert.match(recovered.headers.get("server-timing"), /access;dur=\d+;desc="local"/);
-  await request("action", { path: "other:ping" }, auth, 200, "dev-preview");
+  // Unauthenticated public preview queries use the edge L1 read cache and stay linearizable after mutations.
+  assert.equal((await request("query", { path: "other:count" }, pub, 200, "dev-preview")).value, 0);
+  assert.equal((await request("query", { path: "other:count" }, pub, 200, "dev-preview")).value, 0);
   await request("mutation", { path: "other:insertAndCheck" }, signed, 200, "dev-preview");
   assert.equal((await request("query", { path: "other:count" }, pub, 200, "dev-preview")).value, 1);
   await request("compute", calculation, signed, 200, "dev-preview");
   await request("compute", calculation, pub, 401, "dev-preview");
-  await request("query", identity, { ...pub, Authorization: "Bearer bad" }, 401, "dev-preview");
   const connect = () => mf.dispatchFetch(api + "/v1/projects/dev-preview/ws", {
     headers: { ...signed, Upgrade: "websocket", "x-durango-live-preview-policy": "spoof" },
   });
@@ -499,7 +465,7 @@ try {
   assert.equal(socket.status, 101);
   socket.webSocket.accept();
   socket.webSocket.close();
-  assert.equal(previewLookups, beforeOutage);
+  assert.equal(previewLookups, warm + 1);
   await request("compute", { op: "usage" }, auth, 503, "dev-preview");
   const retire = token => mf.dispatchFetch(api + "/v1/internal/projects/retire-preview", {
     method: "POST", headers: { "x-control-plane-secret": token },
@@ -524,49 +490,6 @@ try {
   const revoked = await timed("query", identity, signed);
   assert.equal(revoked.status, 403);
   assert.equal(revoked.headers.get("server-timing"), null);
-  // One registered policy supplies the global hub and two independent shards.
-  assert.equal(await runCli(["deploy", "--json"], {
-    ...io, env: { ...io.env, ANDROMEDUS_PROJECT: registered.slug },
-    fetch: (url, init) => mf.dispatchFetch(String(url), {
-      ...init, headers: Object.fromEntries(new Headers(init.headers)), signal: undefined,
-    }),
-  }), 0);
-  await request("query", identity, signed, 200, registered.slug);
-  await waitForId(registered);
-  const clearRoute = async () => {
-    await hints.delete("https://control.example/.well-known/preview-hub/registered");
-    await mf.dispatchFetch(api + "/v1/internal/cache/invalidate", {
-      method: "POST", headers: { "x-control-plane-secret": "test-control" },
-      body: JSON.stringify({ slug: registered.slug }),
-    });
-  };
-  await clearRoute();
-  const provisioned = routeReads;
-  controlOffline = true;
-  for (const hub of ["shard-0", "shard-1", "global"]) {
-    const value = await request("query", { ...identity, hub }, signed, 200, registered.slug);
-    assert.equal(value.value, "verified");
-  }
-  await request("mutation", { path:"other:insertAndCheck", hub:"shard-1" }, signed, 200, registered.slug);
-  for (const hub of ["shard-0", "shard-1"]) {
-    const count = await request("query", { path:"other:count", hub }, signed, 200, registered.slug);
-    assert.equal(count.value, hub === "shard-1" ? 1 : 0);
-  }
-  await request("action", { path:"other:ping" }, auth, 200, registered.slug);
-  await request("compute", calculation, signed, 200, registered.slug);
-  assert.equal(routeReads, provisioned);
-  await request("compute", { op:"usage" }, auth, 503, registered.slug);
-  const revokeRoutes = token => mf.dispatchFetch(api + "/v1/internal/projects/retire-routes", {
-    method: "POST", headers: { "x-control-plane-secret": token },
-    body: JSON.stringify({ projectIds: [registered.id] }),
-  });
-  assert.equal((await revokeRoutes("invalid")).status, 401);
-  assert.deepEqual(await (await revokeRoutes("test-control")).json(), { retired:true, projectIds:[registered.id] });
-  await clearRoute();
-  await request("query", identity, signed, 503, registered.slug);
-  controlOffline = false;
-  registered.status = "suspended";
-  await request("query", identity, signed, 403, registered.slug);
   const usage = await server.fn.computeUsage();
   assert.equal(usage.reservedCpuMs, 7510);
   assert.equal(usage.attempts, 7);

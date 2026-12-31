@@ -1,4 +1,3 @@
-import { validRoute } from "./registered-policy";
 import { isValidTier, resolveProjectLimits, SANDBOX_MAX_STORAGE_BYTES } from "./limits";
 import {
   LiveError,
@@ -112,8 +111,7 @@ export function rememberPreviewRoute(project: LiveProjectConfig, now: number) {
 
 export function cachedPreviewRoute(slug: string, now: number) {
   const entry = previewRouting.get(slug);
-  return entry && now - entry.fetchedAt < entry.ttlMs &&
-    (!entry.config.registeredRoute || validRoute(entry.config, now)) ? entry.config : null;
+  return entry && now - entry.fetchedAt < entry.ttlMs ? entry.config : null;
 }
 
 export function invalidateProjectConfig(slug?: string): void {
@@ -291,10 +289,6 @@ function normalizeProjectConfig(
     webhookUrl: typeof raw.webhookUrl === "string" && raw.webhookUrl.trim() ? raw.webhookUrl.trim() : null,
     hostedLabel: typeof raw.hostedLabel === "string" && /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(raw.hostedLabel)
       ? raw.hostedLabel : null,
-    ...(!isAnonymous && !opts?.allowUnmetered && raw.registeredRoute === true && {
-      registeredRoute: true,
-      ...(typeof raw.routeUntil === "number" && { routeUntil: raw.routeUntil }),
-    }),
     ...(isAnonymous && !opts?.allowUnmetered && raw.localPreview === true && { localPreview: true }),
     configVersion: typeof raw.updatedAt === "string" ? Date.parse(raw.updatedAt) || undefined : undefined,
     isAnonymous: typeof raw.isAnonymous === "boolean" ? raw.isAnonymous : false,
@@ -363,7 +357,7 @@ type ControlPlaneEnv = Pick<
 >;
 
 /** Requests one project from the control plane. Returns null when no control plane is configured. */
-async function requestProject(slug: string, env: ControlPlaneEnv, fetchImpl: typeof fetch, route = false): Promise<Response | null> {
+async function requestProject(slug: string, env: ControlPlaneEnv, fetchImpl: typeof fetch): Promise<Response | null> {
   const baseUrl = env.DURANGO_CONTROL_PLANE_URL?.trim().replace(/\/+$/, "");
   if (!baseUrl) return null;
 
@@ -375,7 +369,7 @@ async function requestProject(slug: string, env: ControlPlaneEnv, fetchImpl: typ
   }
 
   try {
-    return await fetchImpl(`${baseUrl}/api/live/internal/projects/${encodeURIComponent(slug)}${route ? "?route=1" : ""}`, {
+    return await fetchImpl(`${baseUrl}/api/live/internal/projects/${encodeURIComponent(slug)}`, {
       method: "GET",
       headers,
       redirect: "manual",
@@ -431,7 +425,7 @@ async function runProbe(env: ControlPlaneEnv, fetchImpl: typeof fetch): Promise<
 export async function getProjectConfig(
   slug: string,
   env: ControlPlaneEnv & Pick<LiveEnv, "DURANGO_LIVE_STATIC_PROJECTS_JSON">,
-  opts?: { fetchImpl?: typeof fetch; now?: () => number; ttlMs?: number; bypassCache?: boolean; route?: boolean },
+  opts?: { fetchImpl?: typeof fetch; now?: () => number; ttlMs?: number; bypassCache?: boolean },
 ): Promise<LiveProjectConfig | null> {
   const normalizedSlug = slug.trim().toLowerCase();
   if (!normalizedSlug) return null;
@@ -457,11 +451,11 @@ export async function getProjectConfig(
     return staticProject;
   }
 
-  const res = await requestProject(normalizedSlug, env, opts?.fetchImpl ?? fetch, opts?.route);
+  const res = await requestProject(normalizedSlug, env, opts?.fetchImpl ?? fetch);
   if (!res) return null;
 
   if (res.status === 404) {
-    if (!opts?.route) setNegativeConfigCacheEntry(normalizedSlug, nowMs, Math.min(ttlMs, DEFAULT_NEGATIVE_CACHE_TTL_MS));
+    setNegativeConfigCacheEntry(normalizedSlug, nowMs, Math.min(ttlMs, DEFAULT_NEGATIVE_CACHE_TTL_MS));
     return null;
   }
   if (!res.ok) {
@@ -481,6 +475,6 @@ export async function getProjectConfig(
       : (data as Record<string, unknown>);
 
   const config = normalizeProjectConfig(rawProject);
-  if (!opts?.route) setPositiveConfigCacheEntry(normalizedSlug, config, nowMs, ttlMs);
+  setPositiveConfigCacheEntry(normalizedSlug, config, nowMs, ttlMs);
   return config;
 }

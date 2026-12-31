@@ -16,7 +16,7 @@ Supports both path routing (`/v1/projects/:slug/...`) and subdomain routing (`<s
 - `GET  /healthz` (the Worker is running)
 - `GET  /readyz` (the Worker can also look up projects at the control plane; 503 when it cannot, answers shared for 10 seconds per isolate)
 - `POST /v1/internal/cache/invalidate` (requires `DURANGO_LIVE_CONTROL_SECRET`)
-- `POST /v1/internal/projects/retire-preview` and `POST /v1/internal/projects/retire-routes` (control service only, see [preview authorization](#local-authorization-for-anonymous-previews) and [registered project routes](#durable-routes-for-registered-projects))
+- `POST /v1/internal/projects/retire-preview` (control service only, see [preview authorization](#local-authorization-for-anonymous-previews))
 - `GET  /v1/projects/:slug/ws` (WebSocket upgrade; accepts publishable key & JWT via query params, `Authorization: Bearer`, or `Sec-WebSocket-Protocol`: `durango-live.v1`, `durango-live.pk.<key>`, `durango-live.auth.<jwt>`)
 - Server HTTP API (requires `server` or `admin` API key via `Authorization: Bearer <key>`):
   - `POST /v1/projects/:slug/publish`
@@ -120,18 +120,18 @@ requests authorized against an older configuration.
 The control service can set `localPreview: true` for active, versioned,
 fixed-lifetime anonymous projects with a single global hub and local signing
 keys. The router still verifies credentials, origin and expiry on each call.
-For queries, mutations, actions, Compute runs and ordinary WebSocket opens,
-the hub independently fetches and compares the complete normalized project
-configuration on first use. It persists the matching policy in private hub
-storage. Later calls compare against that policy, including after hibernation.
-There is no refresh timer, cached user or shared query result on this path.
-Deployment, Compute budget administration and document sockets retain their
-own checks. Registered projects use a [separate protocol](#durable-routes-for-registered-projects).
-Protected, multi-shard and static projects cannot use `localPreview`.
+For authenticated queries, mutations, actions, Compute runs and ordinary
+WebSocket opens, the hub independently fetches and compares the complete
+normalized project configuration on first use. It persists the matching policy
+in private hub storage. Later calls compare against that policy, including
+after hibernation. Unauthenticated public preview queries continue using the
+edge read cache. Deployment, Compute budget administration and document
+sockets retain their own checks. Registered, protected, multi-shard and static
+projects do not use `localPreview`.
 
 For eligible `dev-` previews, the regional Cache API stores only the project
-ID for up to three days. See [cold routing](#cold-routing) for recovery
-after eviction or a request from a new region.
+ID for up to three days so a cold isolate in the same region can recover the
+verified policy from the hub without calling the control plane.
 
 Deploy the runtime before enabling the flag. **Before committing** a claim,
 deletion, suspension, key change or other access change, send an authenticated
@@ -140,15 +140,7 @@ Require HTTP success, `retired: true` and the matching ID. On failure abort
 the change and retry. The hub durably records retirement and fences pending
 checks. A retired preview requires fresh lookups, even if the transaction
 rolls back. Complete socket disconnect and storage cleanup as usual.
-Expiry is enforced locally. Keep retirement support when rolling back control
-until every opted-in preview has expired or been retired.
-
-Without this contract, signed queries and Compute calls on single-hub
-anonymous previews can reuse a matching check for at most three seconds
-from the start of the lookup. Repeated reads can schedule up to two advance
-checks after activity stops. Regional hints last 60 seconds. Disconnect and
-purge invalidate pending checks. A delayed notification can leave old
-authority valid within that three-second window.
+Expiry is enforced locally.
 
 ### Trace a preview request
 
@@ -158,12 +150,12 @@ the same request credentials as usual. Never put tokens in the URL.
 
 | Metric | Elapsed milliseconds |
 | --- | --- |
-| `config` | Resolve the project via router memory, a regional hit, a bucket hint (`directory`), a regional lookup requiring a fresh hub check (`regional-refresh`), or the control plane |
+| `config` | Resolve the project via router memory, a regional hint (`regional`), or the control plane (`control`) |
 | `auth` | Check origin, credentials and rate limit |
 | `route` | Read the body and select the hub |
 | `rpc` | Wait for the hub and prepare the reply |
 | `edge` | Total of the four phases above |
-| `access` | Hub check within `rpc`, marked `local`, `confirmed`, `coalesced` or `lookup` |
+| `access` | Hub check within `rpc`, marked `local`, `coalesced` or `lookup` |
 | `exec` | Work within `rpc` after the check, including admission and execution |
 
 A direct control lookup or an older hub can omit the nested metrics.
@@ -171,75 +163,6 @@ Subtract `edge` from client elapsed time to estimate transport and client
 overhead. The difference includes response transfer. Worker clocks can
 report zero between I/O events. These values are elapsed times and cannot
 measure billable CPU.
-
-## Cold routing
-
-The router keeps project configuration in memory for up to 30 seconds.
-After a miss it can use a regional hint to find the project's global hub.
-With the optional `STORAGE_BUCKET` binding, the router can also recover
-the project ID from a slug when that region has no hint. The directory
-stores only the slug-to-ID mapping. Keep the bucket private.
-
-The hub must return a valid policy for the same slug and project ID. The
-router still checks each caller's credentials. A cold request can therefore
-include a bucket read and a hub round trip. If the route or policy cannot
-be recovered, the runtime needs the control service. A stale mapping
-cannot grant access or renew a policy.
-
-## Durable routes for registered projects
-
-The control service can opt eligible managed projects into durable routing
-with `ANDROMEDUS_DURABLE_ROUTES=enabled`. The global hub holds one verified
-project policy for function calls and ordinary WebSocket connections across
-all shards. The selected shard still owns its data. Account admission,
-usage reporting, administration, deployment and Compute budget changes
-keep their own checks.
-
-Set `registeredRoute: true` only on active, versioned projects with a
-metered account in `enforce` or `prepaid` mode. Exclude protected projects,
-projects with an expiry, static configuration and projects that verify
-tokens using inline or remote JWKS. Skip past-due projects. The router's
-30-second cache remains in effect.
-
-### Read and retire a registered policy
-
-Only the global hub can obtain a fresh snapshot for durable use. Authenticate
-`GET /api/live/internal/projects/<slug>?route=1` with the control secret.
-Bypass caches. In the control service, lock the project row with
-`SELECT ... FOR SHARE` and hold that lock until the transaction has read
-the complete snapshot, including credentials and billing state. Return
-`routeUntil` as a Unix timestamp in milliseconds, at most 24 hours ahead
-and no later than the billing period end. The hub excludes deployment
-grants from its saved policy.
-
-For each change to access, keys or billing, follow this order.
-
-1. In the database transaction, lock every affected project row for update.
-   Use the canonical project IDs returned by the database. For an account
-   change include every affected project.
-2. While holding those locks, send `POST /v1/internal/projects/retire-routes`
-   to the runtime with `Authorization: Bearer <DURANGO_LIVE_CONTROL_SECRET>`
-   and a JSON body such as `{"projectIds":["<id>"]}`. Retirement must
-   complete without a callback to the locked control service.
-3. Require HTTP success and a response of the form
-   `{"retired":true,"projectIds":["<id>"]}` covering exactly the requested
-   IDs in order. Send at most 32 IDs per batch. Abort the transaction on a timeout, missing ID or failed
-   acknowledgement. Retry the whole operation.
-4. Commit only after all retirements succeed. A concurrent snapshot read
-   waiting on those locks then sees the committed state. Keep the existing
-   cache invalidation and socket disconnect steps where applicable.
-
-### Rollout and rollback
-
-Deploy the runtime first. Set `ANDROMEDUS_DURABLE_ROUTES=drain` on every
-control service instance and every writer of project, credential and billing
-state. Wait for all older processes to stop before switching to `enabled`. Verify that a failed retirement prevents the change from committing.
-
-To roll back, set `ANDROMEDUS_DURABLE_ROUTES=drain` on the control service.
-Keep all retirement paths active. Drain stops renewal of durable snapshots.
-Wait **24 hours plus 30 seconds** after the last instance enters drain before
-downgrading either side. Anonymous previews have a separate lifetime and
-still require the [preview retirement protocol](#local-authorization-for-anonymous-previews).
 
 ## Development & Verification
 
