@@ -244,8 +244,7 @@ const EDGE_CACHE_MAX_ENTRIES = 512;
 const EDGE_CACHE_MAX_BYTES = 2 * 1024 * 1024;
 const EDGE_CACHE_MAX_ENTRY_BYTES = 256 * 1024;
 const EDGE_CACHE_TTL_MS = 250;
-const EDGE_HITS_FLUSH_THRESHOLD = 256;
-const EDGE_HITS_DEBOUNCE_MS = 25;
+const EDGE_HITS_FLUSH_THRESHOLD = 1_024;
 const EDGE_WS_SUPPRESS_MS = 2_000;
 const RECENT_BILLED_HUB_TTL_MS = 5_000;
 const MAX_RECENT_BILLED_HUBS = 64;
@@ -358,8 +357,6 @@ const edgeQueryCache = new EdgeQueryCache();
 const hubGeneration = new Map<string, number>();
 const wsActiveUntil = new Map<string, number>();
 const pendingEdgeHits = new Map<string, PendingEdgeHits>();
-const pendingEdgeHitTimers = new Set<string>();
-let edgeStateEpoch = 0;
 const recentlyBilledEdgeHubs = new Map<
   string,
   { project: LiveProjectConfig; hub: string; at: number }
@@ -384,12 +381,10 @@ function setBoundedMapEntry<V>(map: Map<string, V>, key: string, value: V, maxEn
 }
 
 export function resetRouterEdgeState(): void {
-  edgeStateEpoch++;
   edgeQueryCache.clear();
   hubGeneration.clear();
   wsActiveUntil.clear();
   pendingEdgeHits.clear();
-  pendingEdgeHitTimers.clear();
   recentlyBilledEdgeHubs.clear();
   projectGlobalRelease.clear();
   projectGlobalDeployment.clear();
@@ -464,32 +459,15 @@ function recordPendingEdgeHit(
   }
   entry.project = project;
   entry.count += 1;
+  // Flush edge cache hits only at high-volume thresholds or on explicit write/usage flushes.
+  // Never spawn short debounce timers that wake idle Durable Objects for tiny hit counts.
   if (entry.count >= EDGE_HITS_FLUSH_THRESHOLD) {
-    pendingEdgeHitTimers.delete(hubKey);
     const flushPromise = flushEdgeHitsForKey(env, hubKey, false);
     if (ctx && typeof ctx.waitUntil === "function") {
       ctx.waitUntil(flushPromise);
     } else {
       void flushPromise;
     }
-  } else if (ctx && typeof ctx.waitUntil === "function" && !pendingEdgeHitTimers.has(hubKey)) {
-    pendingEdgeHitTimers.add(hubKey);
-    const epoch = edgeStateEpoch;
-    const wait =
-      typeof scheduler !== "undefined" && typeof scheduler.wait === "function"
-        ? scheduler.wait(EDGE_HITS_DEBOUNCE_MS)
-        : new Promise<void>((resolve) => setTimeout(resolve, EDGE_HITS_DEBOUNCE_MS));
-    ctx.waitUntil(
-      wait
-        .then(() => {
-          pendingEdgeHitTimers.delete(hubKey);
-          if (epoch !== edgeStateEpoch) return;
-          return flushEdgeHitsForKey(env, hubKey, false);
-        })
-        .catch(() => {
-          pendingEdgeHitTimers.delete(hubKey);
-        }),
-    );
   }
 }
 

@@ -12,7 +12,8 @@ import {
   type LiveTier,
 } from "./types";
 
-export const DEFAULT_CONFIG_CACHE_TTL_MS = 30_000;
+export const DEFAULT_CONFIG_CACHE_TTL_MS = 300_000;
+export const PREVIEW_CONFIG_CACHE_TTL_MS = 30_000;
 export const DEFAULT_NEGATIVE_CACHE_TTL_MS = 30_000;
 const MAX_POSITIVE_CONFIG_CACHE_ENTRIES = 5_000;
 const MAX_NEGATIVE_CONFIG_CACHE_ENTRIES = 5_000;
@@ -106,7 +107,7 @@ export function mayRestorePreview(slug: string, env: LiveEnv, now: number) {
 
 export function rememberPreviewRoute(project: LiveProjectConfig, now: number) {
   setBoundedCacheEntry(previewRouting, MAX_POSITIVE_CONFIG_CACHE_ENTRIES, project.slug,
-    { config: project, fetchedAt: now, ttlMs: DEFAULT_CONFIG_CACHE_TTL_MS }, now);
+    { config: project, fetchedAt: now, ttlMs: PREVIEW_CONFIG_CACHE_TTL_MS }, now);
 }
 
 export function cachedPreviewRoute(slug: string, now: number) {
@@ -475,6 +476,8 @@ export async function getProjectConfig(
       : (data as Record<string, unknown>);
 
   const config = normalizeProjectConfig(rawProject);
-  setPositiveConfigCacheEntry(normalizedSlug, config, nowMs, ttlMs);
+  const effectiveTtlMs =
+    opts?.ttlMs ?? (config.isAnonymous ? PREVIEW_CONFIG_CACHE_TTL_MS : DEFAULT_CONFIG_CACHE_TTL_MS);
+  setPositiveConfigCacheEntry(normalizedSlug, config, nowMs, effectiveTtlMs);
   return config;
 }

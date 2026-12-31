@@ -1525,14 +1525,18 @@ export class StandaloneLiveHubCore {
   private readonly hubBudget?: BufferedHubBudget;
   private hasDirtyHubBudget = false;
   private readonly deferObservability: boolean;
+  private readonly execLogRing: Array<ExecLogEntry & { persisted: boolean }> = [];
+  private nextExecLogId = 0;
+  private execLogIdLoaded = false;
   private readonly pendingExecLogs: Array<{
+    id: number;
     ts: number;
     kind: string;
     target: string;
     durationMs: number;
     ok: number;
     status: number;
-    detail: unknown;
+    detailJson: string | null;
     userId: string | null;
     impersonated: number;
   }> = [];
@@ -1876,6 +1880,9 @@ export class StandaloneLiveHubCore {
     this.topicPresence.clear();
     this.topicIndexesHydrated = false;
     this.pendingCommitChanges.clear();
+    this.execLogRing.length = 0;
+    this.nextExecLogId = 0;
+    this.execLogIdLoaded = false;
     this.pendingExecLogs.length = 0;
     this.analytics.clearPending();
     this.hubBudget?.reset();
@@ -2433,6 +2440,32 @@ export class StandaloneLiveHubCore {
     );
   }
 
+  private allocateExecLogId(): number {
+    if (!this.execLogIdLoaded) {
+      const row = this.sql.exec<{ max_id: number | null }>(
+        `SELECT MAX(id) AS max_id FROM _live_exec_logs`,
+      )[0];
+      this.nextExecLogId = typeof row?.max_id === "number" && Number.isFinite(row.max_id) ? row.max_id : 0;
+      this.execLogIdLoaded = true;
+    }
+    this.nextExecLogId += 1;
+    return this.nextExecLogId;
+  }
+
+  private serializeExecLogDetail(detail: unknown): { detail: unknown; detailJson: string | null } {
+    if (detail === undefined) return { detail: null, detailJson: null };
+    try {
+      const raw = JSON.stringify(detail);
+      if (raw.length > 4096) {
+        const truncated = { truncated: true, preview: raw.slice(0, 4000) };
+        return { detail: truncated, detailJson: JSON.stringify(truncated) };
+      }
+      return { detail: safeParseJson<unknown>(raw, null), detailJson: raw };
+    } catch {
+      return { detail: null, detailJson: null };
+    }
+  }
+
   recordExecLog(entry: {
     kind: string;
     target: string;
@@ -2459,52 +2492,6 @@ export class StandaloneLiveHubCore {
           : entry.ok
             ? 200
             : 500;
-      if (this.deferObservability) {
-        const userId =
-          entry.userId !== undefined ? entry.userId : (this.activeLogMeta?.userId ?? null);
-        const impersonated =
-          (entry.impersonated !== undefined
-            ? entry.impersonated
-            : Boolean(this.activeLogMeta?.impersonated))
-            ? 1
-            : 0;
-        this.pendingExecLogs.push({
-          ts,
-          kind,
-          target,
-          durationMs,
-          ok,
-          status,
-          detail: entry.detail,
-          userId,
-          impersonated,
-        });
-        if (this.pendingExecLogs.length >= 64) {
-          this.flushPendingExecLogs();
-        }
-        this.analytics.record(ts, kind, durationMs, entry.ok, Boolean(userId), target, entry.detail);
-        const notified = this.broadcastConsoleObs("__internal:obs:logs", "logs.updated", () => ({
-          count: 1,
-          latestTs: ts,
-        }));
-        if (notified > 0) {
-          this.unnotifiedExecLogCount = 0;
-        } else {
-          this.unnotifiedExecLogCount += 1;
-        }
-        return;
-      }
-
-      let detailJson: string | null = null;
-      if (entry.detail !== undefined) {
-        try {
-          const raw = JSON.stringify(entry.detail);
-          detailJson =
-            raw.length > 4096 ? JSON.stringify({ truncated: true, preview: raw.slice(0, 4000) }) : raw;
-        } catch {
-          detailJson = null;
-        }
-      }
       const userId =
         entry.userId !== undefined ? entry.userId : (this.activeLogMeta?.userId ?? null);
       const impersonated =
@@ -2514,6 +2501,65 @@ export class StandaloneLiveHubCore {
           ? 1
           : 0;
 
+      if (this.deferObservability) {
+        const id = this.allocateExecLogId();
+        const { detail, detailJson } = this.serializeExecLogDetail(entry.detail);
+        // Keep ordinary fast successes in memory only (0 DO SQLite writes).
+        // Persist errors, slow calls (>=100ms), and durable lifecycle events.
+        const persist =
+          !entry.ok ||
+          durationMs >= 100 ||
+          kind === "workflow" ||
+          kind === "queue" ||
+          kind === "httpRouter" ||
+          kind === "schema_apply";
+        this.execLogRing.push({
+          id,
+          ts,
+          kind,
+          target,
+          durationMs,
+          ok: entry.ok,
+          status,
+          detail,
+          userId,
+          impersonated: impersonated === 1,
+          persisted: persist,
+        });
+        if (this.execLogRing.length > MAX_EXEC_LOG_ROWS) {
+          this.execLogRing.splice(0, this.execLogRing.length - MAX_EXEC_LOG_ROWS);
+        }
+        if (persist) {
+          this.pendingExecLogs.push({
+            id,
+            ts,
+            kind,
+            target,
+            durationMs,
+            ok,
+            status,
+            detailJson,
+            userId,
+            impersonated,
+          });
+          if (this.pendingExecLogs.length >= 64) {
+            this.flushPendingExecLogs();
+          }
+        }
+        this.analytics.record(ts, kind, durationMs, entry.ok, Boolean(userId), target, entry.detail);
+        const notified = this.broadcastConsoleObs("__internal:obs:logs", "logs.updated", () => ({
+          count: 1,
+          latestTs: ts,
+        }));
+        if (notified > 0) {
+          this.unnotifiedExecLogCount = 0;
+        } else if (persist) {
+          this.unnotifiedExecLogCount += 1;
+        }
+        return;
+      }
+
+      const { detailJson } = this.serializeExecLogDetail(entry.detail);
       this.sql.exec(
         `INSERT INTO _live_exec_logs
           (ts, kind, target, duration_ms, ok, status, detail_json, user_id, impersonated)
@@ -2551,33 +2597,24 @@ export class StandaloneLiveHubCore {
     const write = () => {
       for (let i = 0; i < batch.length; i++) {
         const row = batch[i]!;
-        let detailJson: string | null = null;
-        if (row.detail !== undefined) {
-          try {
-            const raw = JSON.stringify(row.detail);
-            detailJson =
-              raw.length > 4096 ? JSON.stringify({ truncated: true, preview: raw.slice(0, 4000) }) : raw;
-          } catch {
-            detailJson = null;
-          }
-        }
         this.sql.exec(
-          `INSERT INTO _live_exec_logs
-            (ts, kind, target, duration_ms, ok, status, detail_json, user_id, impersonated)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          `INSERT OR REPLACE INTO _live_exec_logs
+            (id, ts, kind, target, duration_ms, ok, status, detail_json, user_id, impersonated)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          row.id,
           row.ts,
           row.kind,
           row.target,
           row.durationMs,
           row.ok,
           row.status,
-          detailJson,
+          row.detailJson,
           row.userId,
           row.impersonated,
         );
       }
       this.sql.exec(
-        `DELETE FROM _live_exec_logs WHERE id <= (SELECT MAX(id) FROM _live_exec_logs) - ?`,
+        `DELETE FROM _live_exec_logs WHERE id NOT IN (SELECT id FROM _live_exec_logs ORDER BY id DESC LIMIT ?)`,
         MAX_EXEC_LOG_ROWS,
       );
     };
@@ -10861,6 +10898,24 @@ export class StandaloneLiveHubCore {
       impersonated: r.impersonated === 1,
     }));
 
+    if (this.execLogRing.length > 0) {
+      const seen = new Set(logs.map((l) => l.id));
+      const kindFilter = typeof input?.kind === "string" && input.kind.trim().length > 0 ? input.kind.trim() : null;
+      const sinceFilter = typeof input?.since === "number" && Number.isFinite(input.since) ? Math.floor(input.since) : null;
+      for (let i = this.execLogRing.length - 1; i >= 0; i--) {
+        const item = this.execLogRing[i]!;
+        if (item.persisted || seen.has(item.id)) continue;
+        if (kindFilter && item.kind !== kindFilter) continue;
+        if (input?.onlyErrors && item.ok) continue;
+        if (sinceFilter !== null && item.ts < sinceFilter) continue;
+        seen.add(item.id);
+        const { persisted: _, ...entry } = item;
+        logs.push(entry);
+      }
+      logs.sort((a, b) => (b.ts - a.ts) || (b.id - a.id));
+      if (logs.length > limit) logs.length = limit;
+    }
+
     return { logs };
   }
 
@@ -12383,11 +12438,35 @@ export class StandaloneLiveHubCore {
         if (request.method === "GET" && kind === "logs") {
           this.flushPendingExecLogs();
           const limit = Math.max(1, Math.min(500, Math.floor(Number(url.searchParams.get("limit")) || 100)));
-          const logs = this.sql.exec(`SELECT id, ts, kind, target AS path, duration_ms AS durationMs, detail_json,
+          const fnKinds = new Set(["query", "mutation", "action", "httpRouter", "queue", "workflow"]);
+          const logs = this.sql.exec<{
+            id: number; ts: number; kind: string; path: string; durationMs: number; detail_json: string | null; status: string;
+          }>(`SELECT id, ts, kind, target AS path, duration_ms AS durationMs, detail_json,
               CASE WHEN ok THEN 'success' ELSE 'error' END AS status
             FROM _live_exec_logs WHERE kind IN ('query','mutation','action','httpRouter','queue','workflow') ORDER BY id DESC LIMIT 500`);
           const entries: Record<string, unknown>[] = logs.map(({ detail_json, ...entry }) =>
             ({ ...entry, ...safeParseJson<Record<string, unknown>>(String(detail_json), {}) }));
+          if (this.execLogRing.length > 0) {
+            const seen = new Set(entries.map((e) => e.id));
+            for (let i = this.execLogRing.length - 1; i >= 0; i--) {
+              const item = this.execLogRing[i]!;
+              if (item.persisted || seen.has(item.id) || !fnKinds.has(item.kind)) continue;
+              seen.add(item.id);
+              const detailObj = item.detail && typeof item.detail === "object" && !Array.isArray(item.detail)
+                ? (item.detail as Record<string, unknown>) : {};
+              entries.push({
+                id: item.id,
+                ts: item.ts,
+                kind: item.kind,
+                path: item.target,
+                durationMs: item.durationMs,
+                status: item.ok ? "success" : "error",
+                ...detailObj,
+              });
+            }
+            entries.sort((a, b) => Number(b.id) - Number(a.id));
+            if (entries.length > 500) entries.length = 500;
+          }
           const trace = url.searchParams.get("traceId");
           const linked = trace && url.searchParams.get("linked") === "true";
           const sample = linked ? linkedCalls(entries, trace) : entries;
