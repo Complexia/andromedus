@@ -1,3 +1,4 @@
+import { canResumeConfig, REFRESH_MS } from "./socket-refresh";
 import { hubMetrics, type HubTiming } from "./preview-timing";
 import { payerName, updateBudget, type Reservation } from "./payer-budget";
 import { enqueueShard } from "./workflow-shard";
@@ -63,8 +64,8 @@ function wrapWebSocket(ws: WebSocket): LiveSocketHandle {
       }
     },
     setAttachment: (attachment) => {
-      socketAttachmentCache.set(ws, attachment);
       ws.serializeAttachment(attachment);
+      socketAttachmentCache.set(ws, attachment);
     },
   };
   socketHandleCache.set(ws, handle);
@@ -820,7 +821,7 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
         return;
       }
       const received = typeof message === "string" ? Date.now() : undefined;
-      const context = await this.backgroundContext();
+      const context = await this.backgroundContext(socket, attachment);
       const decoded = preDecoded ?? decodeWsFrame(message, context.limits.maxPayloadBytes);
       const growth = isWriteWsFrame(decoded) ? 1 : 0;
       await this.measured(context, { messages: 1 }, growth, async () => {
@@ -873,15 +874,30 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
     await this.webSocketClose(ws);
   }
 
-  private async backgroundContext() {
+  private async backgroundContext(socket?: LiveSocketHandle, attachment?: StandaloneSocketAttachment | null) {
     const prior = this.core.getRuntimeContext();
-    if (prior.isAnonymous || Date.now() - this.refreshedAt < 60_000) return prior;
+    const now = Date.now();
+    if (prior.isAnonymous || now - this.refreshedAt < REFRESH_MS) return prior;
+    // The stamp is local to this socket. It cannot refresh alarms, another
+    // socket or the isolate-wide clock. Admission and user expiry still run.
+    if (attachment?.configCheck && canResumeConfig(prior, attachment, now)) return prior;
     if (!this.env.DURANGO_CONTROL_PLANE_URL && !this.env.DURANGO_LIVE_STATIC_PROJECTS_JSON) return prior;
     const project = await getProjectConfig(prior.projectSlug, this.env, { bypassCache: true });
     if (!project || project.id !== prior.projectId || project.status !== "active")
       throw new LiveError("project_suspended", "Inactive project.");
-    if (prior === this.core.getRuntimeContext()) this.core.setRuntimeContext(buildRuntimeContext(project, prior.hub));
-    this.refreshedAt = Date.now();
+    if (prior === this.core.getRuntimeContext()) {
+      this.core.setRuntimeContext(buildRuntimeContext(project, prior.hub));
+      this.refreshedAt = Date.now();
+      const current = this.core.getRuntimeContext();
+      if (socket && attachment && current.configVersion && current.account && !current.protectedApp &&
+          !current.isAnonymous && !current.expiresAt && !current.hub.startsWith("scoped-")) {
+        const configCheck = { at: this.refreshedAt, version: current.configVersion, revision: current.account.revision };
+        // A full attachment or a closing socket must not break delivery.
+        if (socket.getAttachment() === attachment) {
+          try { socket.setAttachment({ ...attachment, configCheck }); } catch { /* refresh on next wake */ }
+        }
+      }
+    }
     return this.core.getRuntimeContext();
   }
 

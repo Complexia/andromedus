@@ -874,6 +874,7 @@ export interface LiveSql {
 }
 
 export interface StandaloneSocketAttachment {
+  configCheck?: { at: number; version: number; revision: number };
   connId: string;
   projectId: string;
   projectSlug: string;
