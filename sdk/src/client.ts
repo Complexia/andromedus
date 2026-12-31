@@ -949,6 +949,8 @@ export class AndromedusClient {
   private pausedForOffline = false;
   private serverSupportsRpc = false;
   private wsRpcActivated = false;
+  private lastAutoHttpFnAt = 0;
+  private autoWsWarm = false;
   private lastSocketAuthError: { error: AndromedusError; emitted: boolean } | null = null;
 
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
@@ -1178,6 +1180,8 @@ export class AndromedusClient {
     this.explicitlyConnected = false;
     this.stoppedByClose = false;
     this.wsRpcActivated = false;
+    this.lastAutoHttpFnAt = 0;
+    this.autoWsWarm = false;
     this.pausedForBackground = false;
     this.pausedForOffline = false;
     this.serverSupportsRpc = false;
@@ -1850,7 +1854,36 @@ export class AndromedusClient {
         !this.awaitingHello &&
         this.serverSupportsRpc
       ) {
-        return this.invokeFunctionViaWs<T>(kind, path, args, opts);
+        this.clearIdleCloseTimer();
+        return this.invokeFunctionViaWs<T>(kind, path, args, opts).finally(() => {
+          if (this.pendingRpcs.size === 0 && !this.hasActiveWork()) {
+            this.maybeScheduleIdleClose();
+          }
+        });
+      }
+      if (
+        this.transport === "auto" &&
+        !this.ws &&
+        !this.autoWsWarm &&
+        !this.stoppedByClose &&
+        !this.pausedForOffline &&
+        !this.pausedForBackground &&
+        this.idleCloseMs > 0 &&
+        Number.isFinite(this.idleCloseMs)
+      ) {
+        const nowMs = Date.now();
+        const isRepeatSession = this.lastAutoHttpFnAt > 0 && nowMs - this.lastAutoHttpFnAt <= 30_000;
+        this.lastAutoHttpFnAt = nowMs;
+        const canOpenWs =
+          Boolean(this.wsCtor) ||
+          (typeof globalThis.WebSocket === "function" &&
+            typeof window !== "undefined" &&
+            typeof document !== "undefined");
+        if (isRepeatSession && canOpenWs) {
+          this.autoWsWarm = true;
+          this.ensureConnected();
+          this.maybeScheduleIdleClose();
+        }
       }
     }
 
@@ -2285,7 +2318,7 @@ export class AndromedusClient {
   }
 
   private shouldBeConnected(): boolean {
-    return !this.pausedForBackground && !this.pausedForOffline && !this.stoppedByClose && (this.explicitlyConnected || this.hasActiveWork());
+    return !this.pausedForBackground && !this.pausedForOffline && !this.stoppedByClose && (this.explicitlyConnected || this.hasActiveWork() || this.autoWsWarm);
   }
 
   private isTopicActive(topic: string): boolean {
@@ -2374,6 +2407,8 @@ export class AndromedusClient {
 
   private pauseSocket(reason: "background" | "offline" = "background"): void {
     this.connectGeneration += 1;
+    this.autoWsWarm = false;
+    this.clearIdleCloseTimer();
     this.abortTokenFetch();
     this.abortPendingOverlap(reason);
     this.serverSupportsRpc = false;
@@ -2806,6 +2841,7 @@ export class AndromedusClient {
     this.abortPendingOverlap("primary_closed");
     this.lastSocketAuthError = null;
     this.serverSupportsRpc = false;
+    this.autoWsWarm = false;
     this.clearPingTimer();
     this.clearTokenRefreshTimer();
     this.clearHandshakeTimer();
@@ -3274,10 +3310,17 @@ export class AndromedusClient {
           this.connectGeneration += 1;
           connectAbort?.abort();
           this.abortTokenFetch();
+          if (!this.explicitlyConnected && !this.hasActiveWork()) {
+            this.autoWsWarm = false;
+            this.clearIdleCloseTimer();
+          }
           this.emitError(err);
           this.rejectPendingAuth(err);
           this.rejectReadyWaiters(err);
-          if (!this.shouldBeConnected()) return;
+          if (!this.shouldBeConnected()) {
+            this.setStatus("idle");
+            return;
+          }
           this.scheduleReconnect();
           return;
         }
@@ -3306,6 +3349,10 @@ export class AndromedusClient {
         } catch (err) {
           if (gen !== this.connectGeneration) return;
           this.clearHandshakeTimer();
+          if (!this.explicitlyConnected && !this.hasActiveWork()) {
+            this.autoWsWarm = false;
+            this.clearIdleCloseTimer();
+          }
           const liveErr =
             err instanceof AndromedusError
               ? err
@@ -3314,7 +3361,10 @@ export class AndromedusClient {
                 });
           this.emitError(liveErr);
           this.rejectReadyWaiters(liveErr);
-          if (gen !== this.connectGeneration || !this.shouldBeConnected()) return;
+          if (gen !== this.connectGeneration || !this.shouldBeConnected()) {
+            if (!this.shouldBeConnected()) this.setStatus("idle");
+            return;
+          }
           this.scheduleReconnect();
           return;
         }
@@ -3327,6 +3377,8 @@ export class AndromedusClient {
         WebSocketImpl = this.resolveWebSocketCtor();
       } catch (err) {
         this.clearHandshakeTimer();
+        this.autoWsWarm = false;
+        this.clearIdleCloseTimer();
         const liveErr =
           err instanceof AndromedusError
             ? err
@@ -3475,6 +3527,10 @@ export class AndromedusClient {
           }
         }
         this.serverSupportsRpc = (msg as { rpc?: boolean }).rpc === true;
+        if (this.autoWsWarm && !this.serverSupportsRpc && !this.explicitlyConnected && !this.hasActiveWork()) {
+          this.disconnect();
+          return;
+        }
         const expiresAt = this.resolveTokenExpiresAt(msg.expiresAt, this.currentToken);
         const nextAuth: LiveAuthState = {
           authenticated: Boolean(msg.user),

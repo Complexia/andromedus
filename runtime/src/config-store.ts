@@ -1,10 +1,12 @@
 import { isValidTier, resolveProjectLimits, SANDBOX_MAX_STORAGE_BYTES } from "./limits";
 import {
+  LIVE_LOCATION_HINTS,
   LiveError,
   managedProviders,
   type LiveApiKeyRole,
   type LiveEnv,
   type LiveHubRuntimeContext,
+  type LiveLocationHint,
   type LiveProjectApiKey,
   type LiveProjectAuthConfig,
   type LiveProjectConfig,
@@ -243,12 +245,21 @@ function normalizeProjectConfig(
 
   const rawShard =
     raw.shardConfig && typeof raw.shardConfig === "object" ? (raw.shardConfig as Record<string, unknown>) : {};
+  const rawHint = typeof rawShard.locationHint === "string"
+    ? rawShard.locationHint.trim()
+    : typeof raw.locationHint === "string"
+      ? raw.locationHint.trim()
+      : "";
+  const locationHint = (LIVE_LOCATION_HINTS as readonly string[]).includes(rawHint)
+    ? (rawHint as LiveLocationHint)
+    : undefined;
   const shardConfig: LiveProjectShardConfig = {
     strategy: rawShard.strategy === "auto" ? "auto" : "manual",
     shardCount:
       typeof rawShard.shardCount === "number" && Number.isFinite(rawShard.shardCount) && rawShard.shardCount >= 1
         ? Math.min(limits.maxShards, Math.floor(rawShard.shardCount))
         : 1,
+    ...(locationHint ? { locationHint } : {}),
   };
 
   const apiKeys: LiveProjectApiKey[] = Array.isArray(raw.apiKeys)

@@ -196,6 +196,7 @@ interface FnInvokeRpcResult {
   status: number;
   json: string;
   cacheable?: boolean;
+  edgeCache?: { ttlSec: number; swrSec?: number };
   tables?: string[];
   release?: string;
   wsActive?: boolean;
@@ -1176,13 +1177,42 @@ async function readOptionalJsonObject(
   return parsed as Record<string, unknown>;
 }
 
+const PUBLIC_QUERY_CACHE_NAME = "andromedus-public-query-v1";
+
+async function publicQueryCacheRequest(
+  origin: string,
+  projectId: string,
+  configVersion: number,
+  hub: string,
+  fnPath: string,
+  serializedArgs: string,
+): Promise<Request> {
+  // Opt-in public query responses are TTL-bounded across mutations, deploys, and rollbacks;
+  // configVersion isolates entries across control-plane project config updates.
+  const digest = await crypto.subtle.digest(
+    "SHA-256",
+    new TextEncoder().encode(`${projectId}\0${configVersion}\0${hub}\0${fnPath}\0${serializedArgs}`),
+  );
+  const hash = Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
+  return new Request(new URL(`/__andromedus_public_query/${encodeURIComponent(projectId)}/${hash}`, origin).toString(), {
+    method: "GET",
+  });
+}
+
+function formatEdgeCacheControl(edgeCache: { ttlSec: number; swrSec?: number }): string {
+  return edgeCache.swrSec
+    ? `public, max-age=${edgeCache.ttlSec}, stale-while-revalidate=${edgeCache.swrSec}`
+    : `public, max-age=${edgeCache.ttlSec}`;
+}
+
 function getHubStub(env: LiveEnv, project: LiveProjectConfig, hub: string): DurableObjectStub {
   if (!env.LIVE_HUB) {
     throw new LiveError("unavailable", "LIVE_HUB Durable Object binding is not configured.", 503);
   }
   const objectName = projectHubObjectName(project.id, hub);
   const id = env.LIVE_HUB.idFromName(objectName);
-  return env.LIVE_HUB.get(id);
+  const locationHint = project.shardConfig.locationHint;
+  return locationHint ? env.LIVE_HUB.get(id, { locationHint }) : env.LIVE_HUB.get(id);
 }
 
 const runtimeContextCache = new WeakMap<LiveProjectConfig, Map<string, ReturnType<typeof buildRuntimeContext>>>();
@@ -2666,8 +2696,8 @@ export async function handleWorkerFetch(
           body.expectedSubject === undefined &&
           body.subscription === undefined;
         let cacheKey: string | undefined;
+        let serializedArgs: string | undefined;
         if (edgeCacheEligible) {
-          let serializedArgs: string | undefined;
           try {
             serializedArgs = JSON.stringify(body.args ?? {});
           } catch {
@@ -2687,6 +2717,47 @@ export async function handleWorkerFetch(
           if (hit && !hit.wsActive) {
             recordPendingEdgeHit(env, project, targetHub, queryNow, ctx);
             return buildFnJsonResponse(hit.json, hit.status, origin, allowedOrigins, corsHeaders);
+          }
+        }
+
+        // Opt-in regional Cache API lookup for unauthenticated public queries ($0 DO cost).
+        // Excluded for anonymous/local previews so previewHub remains the single revocation point.
+        const publicRegionalEligible =
+          edgeCacheEligible &&
+          serializedArgs !== undefined &&
+          !project.isAnonymous &&
+          !hubChecksAccess &&
+          !user &&
+          !isServer &&
+          !explicitServerKey &&
+          !request.headers.has("authorization") &&
+          typeof caches !== "undefined" &&
+          typeof caches.open === "function";
+        let publicCacheReq: Request | undefined;
+        let regionalCache: Cache | undefined;
+        if (publicRegionalEligible) {
+          try {
+            regionalCache = await caches.open(PUBLIC_QUERY_CACHE_NAME);
+            publicCacheReq = await publicQueryCacheRequest(
+              url.origin,
+              project.id,
+              project.configVersion ?? 0,
+              targetHub,
+              fnPath,
+              serializedArgs!,
+            );
+            const regionalHit = await regionalCache.match(publicCacheReq);
+            if (regionalHit) {
+              const hitBody = await regionalHit.text();
+              const resHeaders = new Headers(corsHeaders);
+              resHeaders.set("content-type", "application/json");
+              resHeaders.set("cache-control", regionalHit.headers.get("cache-control") ?? "public, max-age=1");
+              resHeaders.set("x-andromedus-cache", "HIT");
+              return new Response(hitBody, { status: 200, headers: resHeaders });
+            }
+          } catch {
+            regionalCache = undefined;
+            publicCacheReq = undefined;
           }
         }
 
@@ -2716,6 +2787,8 @@ export async function handleWorkerFetch(
         }
 
         const doneNow = now();
+        const sameGen = getHubGeneration(hubKey) === startGen;
+        const storeRegional = Boolean(regionalCache && publicCacheReq && rpc.status === 200 && rpc.edgeCache);
         if (rpc.status === 200) rememberShardRelease(project.id, targetHub, rpc.release, doneNow);
         if (rpc.wsActive) {
           wsActiveUntil.set(hubKey, doneNow + EDGE_WS_SUPPRESS_MS);
@@ -2724,11 +2797,15 @@ export async function handleWorkerFetch(
           if (rpc.wsActive === false) {
             wsActiveUntil.delete(hubKey);
           }
+          // Skip isolate L1 insertion when stored in the regional Cache API so back-to-back
+          // requests on the same isolate hit the regional cache with public Cache-Control
+          // and $0 DO hit-flush overhead instead of being shadowed by L1.
           if (
+            !storeRegional &&
             cacheKey &&
             rpc.status === 200 &&
             rpc.cacheable &&
-            getHubGeneration(hubKey) === startGen
+            sameGen
           ) {
             edgeQueryCache.set(cacheKey, {
               status: rpc.status,
@@ -2742,6 +2819,29 @@ export async function handleWorkerFetch(
               commitSeq: rpc.commitSeq,
             });
           }
+        }
+
+        if (storeRegional && sameGen) {
+          const cc = formatEdgeCacheControl(rpc.edgeCache!);
+          const putTask = Promise.resolve()
+            .then(() =>
+              regionalCache!.put(
+                publicCacheReq!,
+                new Response(rpc.json, {
+                  status: 200,
+                  headers: { "content-type": "application/json", "cache-control": cc },
+                }),
+              ),
+            )
+            .catch(() => {});
+          if (ctx && typeof ctx.waitUntil === "function") ctx.waitUntil(putTask);
+          else await putTask;
+          const resHeaders = new Headers(corsHeaders);
+          resHeaders.set("content-type", "application/json");
+          resHeaders.set("cache-control", cc);
+          resHeaders.set("x-andromedus-cache", "MISS");
+          const cachedOut = new Response(rpc.json, { status: 200, headers: resHeaders });
+          return trace ? trace.finish(cachedOut, source) : cachedOut;
         }
 
         const out = buildFnJsonResponse(rpc.json, rpc.status, origin, allowedOrigins, corsHeaders);

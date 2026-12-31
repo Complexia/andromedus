@@ -1468,6 +1468,7 @@ export interface DirectInvokeResult {
   status: number;
   json: string;
   cacheable?: boolean;
+  edgeCache?: { ttlSec: number; swrSec?: number };
   tables?: string[];
   release?: string;
   commitSeq?: number;
@@ -12215,6 +12216,10 @@ export class StandaloneLiveHubCore {
         await this.pushLiveQueries(committedChanges);
       }
       log(200);
+      const edgeCache =
+        kind === "query" && !user && !server && typeof call.path === "string"
+          ? this.hosted.getQueryEdgeCache(call.path)
+          : undefined;
       const pre = "_preSerialized" in result ? result._preSerialized : undefined;
       if (pre && "tableSeq" in result) {
         const tsObj = result.tableSeq as Record<string, number>;
@@ -12228,6 +12233,7 @@ export class StandaloneLiveHubCore {
           status: 200,
           json,
           cacheable: kind === "query",
+          ...(edgeCache ? { edgeCache } : {}),
           tables,
           ...(detail.release ? { release: detail.release } : {}),
           commitSeq: Math.max(0, this.lastCommitSeq),
@@ -12250,6 +12256,7 @@ export class StandaloneLiveHubCore {
         status: 200,
         json: JSON.stringify({ ...publicResult, traceId }),
         cacheable: false,
+        ...(edgeCache ? { edgeCache } : {}),
         ...(tables ? { tables } : {}),
         ...(detail.release ? { release: detail.release } : {}),
         ...(commitSeq !== undefined ? { commitSeq } : {}),

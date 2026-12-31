@@ -455,6 +455,7 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
     status: number;
     json: string;
     cacheable?: boolean;
+    edgeCache?: { ttlSec: number; swrSec?: number };
     tables?: string[];
     release?: string;
     wsActive?: boolean;
@@ -476,6 +477,7 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
         status: res.status,
         json: res.json,
         ...(res.cacheable !== undefined ? { cacheable: res.cacheable } : {}),
+        ...(res.edgeCache ? { edgeCache: res.edgeCache } : {}),
         ...(res.tables !== undefined ? { tables: res.tables } : {}),
         ...(res.release !== undefined ? { release: res.release } : {}),
         ...(res.commitSeq !== undefined ? { commitSeq: res.commitSeq } : {}),

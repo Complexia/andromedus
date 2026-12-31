@@ -595,6 +595,19 @@ function handlers(manifest: Input): Handler[] {
         throw new LiveError("invalid", "Invalid or duplicate function.");
       }
       paths.add(entry.path);
+      if (entry.edgeCache !== undefined) {
+        if (kind !== "query" || entry.visibility !== "public" || !entry.edgeCache || typeof entry.edgeCache !== "object") {
+          throw new LiveError("invalid", "Edge cache configuration is only valid on public queries.");
+        }
+        const ttlSec = entry.edgeCache.ttlSec;
+        const swrSec = entry.edgeCache.swrSec;
+        if (!Number.isInteger(ttlSec) || ttlSec < 1 || ttlSec > 3_600) {
+          throw new LiveError("invalid", "Invalid query edge cache ttlSec. Use 1 to 3600 seconds.");
+        }
+        if (swrSec !== undefined && (!Number.isInteger(swrSec) || swrSec < 0 || swrSec > 86_400)) {
+          throw new LiveError("invalid", "Invalid query edge cache swrSec. Use 0 to 86400 seconds.");
+        }
+      }
       const cpu = entry.computeCpuMs;
       if (cpu !== undefined) {
         if (kind !== "action" || !Number.isInteger(cpu) || cpu < 1 || cpu > 30_000)
@@ -664,7 +677,11 @@ export class HostedFunctions {
   private readonly inFlightQueries = new Map<string, InFlightQuery>();
   private readonly deterministicPaths = new Set<string>();
   private readonly recentChanges: Array<{ rev: number; changes: readonly RowChange[] | null }> = [];
-  private cachedManifest?: { manifest: Input; handlerMap: Map<string, Handler> };
+  private cachedManifest?: {
+    manifest: Input;
+    handlerMap: Map<string, Handler>;
+    edgeCaches: Map<string, { ttlSec: number; swrSec?: number }>;
+  };
   private cachedCode?: { release: string; vars: string; env: Record<string, string> };
   private cachedSchema?: SchemaSnapshot;
   private cachedPlans?: { release: string; plans: Map<string, FastPlan> };
@@ -789,7 +806,11 @@ export class HostedFunctions {
     return false;
   }
 
-  private getActiveManifest(): { manifest: Input; handlerMap: Map<string, Handler> } | null {
+  private getActiveManifest(): {
+    manifest: Input;
+    handlerMap: Map<string, Handler>;
+    edgeCaches: Map<string, { ttlSec: number; swrSec?: number }>;
+  } | null {
     if (this.cachedManifest) return this.cachedManifest;
     const manifest = this.deps.manifest();
     if (!manifest) return null;
@@ -799,8 +820,33 @@ export class HostedFunctions {
       const h = list[i]!;
       handlerMap.set(h[1] + "\0" + h[0], h);
     }
-    this.cachedManifest = { manifest, handlerMap };
+    const edgeCaches = new Map<string, { ttlSec: number; swrSec?: number }>();
+    if (Array.isArray(manifest.queries)) {
+      for (const entry of manifest.queries) {
+        if (
+          entry &&
+          entry.visibility === "public" &&
+          typeof entry.path === "string" &&
+          entry.edgeCache &&
+          typeof entry.edgeCache === "object" &&
+          Number.isInteger(entry.edgeCache.ttlSec) &&
+          entry.edgeCache.ttlSec >= 1 &&
+          entry.edgeCache.ttlSec <= 3_600
+        ) {
+          const swrSec =
+            Number.isInteger(entry.edgeCache.swrSec) && entry.edgeCache.swrSec > 0 && entry.edgeCache.swrSec <= 86_400
+              ? (entry.edgeCache.swrSec as number)
+              : undefined;
+          edgeCaches.set(entry.path, { ttlSec: entry.edgeCache.ttlSec as number, ...(swrSec ? { swrSec } : {}) });
+        }
+      }
+    }
+    this.cachedManifest = { manifest, handlerMap, edgeCaches };
     return this.cachedManifest;
+  }
+
+  getQueryEdgeCache(path: string): { ttlSec: number; swrSec?: number } | undefined {
+    return this.getActiveManifest()?.edgeCaches.get(path);
   }
 
   private getActiveCode(): { release: string; vars: string; env: Record<string, string> } | null {

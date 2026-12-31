@@ -1,0 +1,246 @@
+import { describe, expect, test } from "bun:test";
+import { createAndromedusClient, type ClientFetchLike } from "./client";
+import { anyApi, internalQuery, mutation, query } from "./functions";
+
+class FakeWs {
+  static readonly CONNECTING = 0;
+  static readonly OPEN = 1;
+  static readonly CLOSING = 2;
+  static readonly CLOSED = 3;
+  static instances: FakeWs[] = [];
+
+  readyState = FakeWs.CONNECTING;
+  readonly sent: string[] = [];
+  private readonly listeners = new Map<string, Set<(ev: any) => void>>();
+
+  constructor(public readonly url: string, public readonly protocols?: string | string[]) {
+    FakeWs.instances.push(this);
+  }
+  addEventListener(type: string, fn: (ev: any) => void) {
+    let set = this.listeners.get(type);
+    if (!set) this.listeners.set(type, (set = new Set()));
+    set.add(fn);
+  }
+  removeEventListener(type: string, fn: (ev: any) => void) {
+    this.listeners.get(type)?.delete(fn);
+  }
+  private emit(type: string, ev: any) {
+    for (const fn of this.listeners.get(type) ?? []) fn(ev);
+  }
+  send(data: string) { this.sent.push(data); }
+  close() {
+    this.readyState = FakeWs.CLOSED;
+    this.emit("close", { code: 1000, reason: "" });
+  }
+  simulateOpen() {
+    this.readyState = FakeWs.OPEN;
+    this.emit("open", {});
+  }
+  simulateServerMessage(msg: Record<string, unknown>) {
+    this.emit("message", { data: JSON.stringify(msg) });
+  }
+}
+
+describe("Phase 3 SDK features", () => {
+  test("query() parses opt-in edge cache durations and rejects invalid configs or non-public-query usage", () => {
+    const simple = query({ cache: "5s", handler: () => 1 });
+    expect(simple.edgeCache).toEqual({ ttlSec: 5 });
+
+    const withSwr = query({ cache: { ttl: "2m", swr: "10m" }, handler: () => 2 });
+    expect(withSwr.edgeCache).toEqual({ ttlSec: 120, swrSec: 600 });
+
+    expect(() => query({ cache: "0s" as any, handler: () => 0 })).toThrow(/between 1s and 3600s/);
+    expect(() => query({ cache: "120m" as any, handler: () => 0 })).toThrow(/between 1s and 3600s/);
+    expect(() => internalQuery({ cache: "5s" as any, handler: () => 0 })).toThrow(/only supported on public query/);
+    expect(() => mutation({ cache: "5s" as any, handler: () => 0 })).toThrow(/only supported on public query/);
+  });
+
+  test('transport: "auto" stays HTTP for a one-shot call and warms WebSocket RPC on repeat session calls', async () => {
+    FakeWs.instances = [];
+    const httpCalls: string[] = [];
+    const mockFetch: ClientFetchLike = async (_input, init) => {
+      const body = JSON.parse(String(init?.body ?? "{}")) as { path: string };
+      httpCalls.push(body.path);
+      return new Response(JSON.stringify({ value: { via: "http", path: body.path } }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    };
+
+    const client = createAndromedusClient({
+      url: "https://api.andromedus.dev",
+      project: "acme",
+      WebSocket: FakeWs as any,
+      fetch: mockFetch,
+      lifecycle: { subscribe: () => () => {} },
+      pingIntervalMs: 0,
+    });
+
+    // 1st call: one-shot HTTP, zero WebSockets opened
+    expect(await client.query(anyApi.tasks.list, {})).toEqual({ via: "http", path: "tasks:list" });
+    expect(FakeWs.instances).toHaveLength(0);
+
+    // 2nd call within 30s: serves via HTTP while warming WebSocket in background
+    expect(await client.query(anyApi.tasks.count, {})).toEqual({ via: "http", path: "tasks:count" });
+    expect(FakeWs.instances).toHaveLength(1);
+
+    // Once the warmed socket completes hello with rpc: true, 3rd call uses WS rpc_req (0 HTTP)
+    const ws = FakeWs.instances[0]!;
+    ws.simulateOpen();
+    ws.simulateServerMessage({
+      type: "hello",
+      connId: "c1",
+      project: "acme",
+      hub: "global",
+      user: null,
+      expiresAt: null,
+      rpc: true,
+    });
+
+    const p3 = client.mutation(anyApi.tasks.add, { title: "ws-fast" });
+    await Promise.resolve();
+    await Promise.resolve();
+    const req = JSON.parse(ws.sent[ws.sent.length - 1]!) as { id: string; type: string; kind: string; path: string };
+    expect(req).toMatchObject({ type: "rpc_req", kind: "mutation", path: "tasks:add" });
+    ws.simulateServerMessage({ type: "rpc_res", id: req.id, ok: true, value: { via: "ws" } });
+    expect(await p3).toEqual({ via: "ws" });
+    expect(httpCalls).toEqual(["tasks:list", "tasks:count"]);
+
+    client.disconnect();
+  });
+
+  test('auto-warmed WebSocket closes on idle (with or without WS RPCs), closes when hello omits rpc, and skips warming when idleCloseMs <= 0', async () => {
+    const mockFetch: ClientFetchLike = async () =>
+      new Response(JSON.stringify({ value: "ok" }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+
+    // 1. Closes after idleCloseMs when no 3rd call arrives
+    FakeWs.instances = [];
+    const c1 = createAndromedusClient({
+      url: "https://api.andromedus.dev",
+      project: "acme",
+      WebSocket: FakeWs as any,
+      fetch: mockFetch,
+      lifecycle: { subscribe: () => () => {} },
+      pingIntervalMs: 0,
+      idleCloseMs: 25,
+    });
+    await c1.query(anyApi.tasks.list, {});
+    await c1.query(anyApi.tasks.list, {});
+    expect(FakeWs.instances).toHaveLength(1);
+    const ws1 = FakeWs.instances[0]!;
+    ws1.simulateOpen();
+    ws1.simulateServerMessage({ type: "hello", connId: "c1", project: "acme", hub: "global", user: null, expiresAt: null, rpc: true });
+    await new Promise((r) => setTimeout(r, 60));
+    expect(ws1.readyState).toBe(FakeWs.CLOSED);
+
+    // 2. Also closes after idleCloseMs following a 3rd WS RPC call
+    FakeWs.instances = [];
+    const c2 = createAndromedusClient({
+      url: "https://api.andromedus.dev",
+      project: "acme",
+      WebSocket: FakeWs as any,
+      fetch: mockFetch,
+      lifecycle: { subscribe: () => () => {} },
+      pingIntervalMs: 0,
+      idleCloseMs: 25,
+    });
+    await c2.query(anyApi.tasks.list, {});
+    await c2.query(anyApi.tasks.list, {});
+    const ws2 = FakeWs.instances[0]!;
+    ws2.simulateOpen();
+    ws2.simulateServerMessage({ type: "hello", connId: "c2", project: "acme", hub: "global", user: null, expiresAt: null, rpc: true });
+    const p = c2.query(anyApi.tasks.list, {});
+    await Promise.resolve();
+    await Promise.resolve();
+    const req = JSON.parse(ws2.sent[ws2.sent.length - 1]!) as { id: string };
+    ws2.simulateServerMessage({ type: "rpc_res", id: req.id, ok: true, value: "ws-ok" });
+    expect(await p).toBe("ws-ok");
+    await new Promise((r) => setTimeout(r, 60));
+    expect(ws2.readyState).toBe(FakeWs.CLOSED);
+
+    // 3. Closes immediately when server hello reports rpc !== true
+    FakeWs.instances = [];
+    const c3 = createAndromedusClient({
+      url: "https://api.andromedus.dev",
+      project: "acme",
+      WebSocket: FakeWs as any,
+      fetch: mockFetch,
+      lifecycle: { subscribe: () => () => {} },
+      pingIntervalMs: 0,
+      idleCloseMs: 500,
+    });
+    await c3.query(anyApi.tasks.list, {});
+    await c3.query(anyApi.tasks.list, {});
+    const ws3 = FakeWs.instances[0]!;
+    ws3.simulateOpen();
+    ws3.simulateServerMessage({ type: "hello", connId: "c3", project: "acme", hub: "global", user: null, expiresAt: null });
+    expect(ws3.readyState).toBe(FakeWs.CLOSED);
+
+    // 4. idleCloseMs <= 0 disables auto-warming
+    FakeWs.instances = [];
+    const c4 = createAndromedusClient({
+      url: "https://api.andromedus.dev",
+      project: "acme",
+      WebSocket: FakeWs as any,
+      fetch: mockFetch,
+      lifecycle: { subscribe: () => () => {} },
+      pingIntervalMs: 0,
+      idleCloseMs: 0,
+    });
+    await c4.query(anyApi.tasks.list, {});
+    await c4.query(anyApi.tasks.list, {});
+    expect(FakeWs.instances).toHaveLength(0);
+
+    // 5. Early rejection (pre-aborted signal) on an auto-warmed WS re-arms idleCloseMs instead of leaking the socket
+    FakeWs.instances = [];
+    const c5 = createAndromedusClient({
+      url: "https://api.andromedus.dev",
+      project: "acme",
+      WebSocket: FakeWs as any,
+      fetch: mockFetch,
+      lifecycle: { subscribe: () => () => {} },
+      pingIntervalMs: 0,
+      idleCloseMs: 25,
+    });
+    await c5.query(anyApi.tasks.list, {});
+    await c5.query(anyApi.tasks.list, {});
+    const ws5 = FakeWs.instances[0]!;
+    ws5.simulateOpen();
+    ws5.simulateServerMessage({ type: "hello", connId: "c5", project: "acme", hub: "global", user: null, expiresAt: null, rpc: true });
+    const ac = new AbortController();
+    ac.abort();
+    await expect(c5.queryWithMeta(anyApi.tasks.list, {}, { signal: ac.signal })).rejects.toThrow(/aborted/i);
+    await new Promise((r) => setTimeout(r, 60));
+    expect(ws5.readyState).toBe(FakeWs.CLOSED);
+
+    // 6. Pre-socket getToken failure during background auto-warm does NOT trigger a reconnect retry loop
+    FakeWs.instances = [];
+    let tokenCalls = 0;
+    const c6 = createAndromedusClient({
+      url: "https://api.andromedus.dev",
+      project: "acme",
+      WebSocket: FakeWs as any,
+      fetch: mockFetch,
+      lifecycle: { subscribe: () => () => {} },
+      pingIntervalMs: 0,
+      idleCloseMs: 100,
+      baseBackoffMs: 10,
+      maxBackoffMs: 15,
+      getToken: async () => {
+        tokenCalls += 1;
+        // Call 1: 1st HTTP call. Call 2: background auto-warm openConnection (fail it). Call 3: 2nd HTTP call.
+        if (tokenCalls === 2) throw new Error("transient token failure");
+        return null;
+      },
+    });
+    await c6.query(anyApi.tasks.list, {});
+    await expect(c6.query(anyApi.tasks.list, {})).rejects.toThrow(/transient token failure/);
+    await new Promise((r) => setTimeout(r, 60));
+    expect(tokenCalls).toBe(2);
+    expect(FakeWs.instances).toHaveLength(0);
+    expect(c6.getStatus()).toBe("idle");
+  });
+});

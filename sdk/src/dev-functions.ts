@@ -239,6 +239,7 @@ export interface BackendLiveBridge {
 
 export interface BackendFunctionManifestEntry {
   computeCpuMs?: number;
+  edgeCache?: { readonly ttlSec: number; readonly swrSec?: number };
   path: string;
   module: string;
   name: string;
@@ -2168,6 +2169,7 @@ export class BackendRuntime {
         visibility: fn.visibility,
         argsSchema: fn.argsSchemaJson,
         ...(fn.computeCpuMs !== undefined ? { computeCpuMs: fn.computeCpuMs } : {}),
+        ...(fn.edgeCache !== undefined ? { edgeCache: fn.edgeCache } : {}),
         ...(fn.returnsSchemaJson !== undefined ? { returnsSchema: fn.returnsSchemaJson } : {}),
       };
       if (fn.kind === "query") queries.push(entry);

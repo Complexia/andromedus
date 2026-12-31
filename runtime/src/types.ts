@@ -41,9 +41,18 @@ export interface LiveProjectAuthConfig {
   scopedTopicPrefixes?: string[];
 }
 
+export const LIVE_LOCATION_HINTS = ["wnam", "enam", "sam", "weur", "eeur", "apac", "oc", "afr", "me"] as const;
+export type LiveLocationHint = (typeof LIVE_LOCATION_HINTS)[number];
+
+export interface QueryEdgeCacheConfig {
+  ttlSec: number;
+  swrSec?: number;
+}
+
 export interface LiveProjectShardConfig {
   strategy: LiveShardStrategy;
   shardCount: number;
+  locationHint?: LiveLocationHint;
 }
 
 export interface LiveProjectApiKey {

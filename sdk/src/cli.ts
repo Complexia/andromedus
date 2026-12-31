@@ -716,6 +716,7 @@ function buildManifestFromLoaded(functionsDir: string, loaded: StageAndLoadResul
       visibility: fn.visibility,
       argsSchema: fn.argsSchemaJson,
       ...(fn.computeCpuMs !== undefined ? { computeCpuMs: fn.computeCpuMs } : {}),
+      ...(fn.edgeCache !== undefined ? { edgeCache: fn.edgeCache } : {}),
       ...(fn.returnsSchemaJson !== undefined ? { returnsSchema: fn.returnsSchemaJson } : {}),
     };
     if (fn.kind === "query") queries.push(entry);

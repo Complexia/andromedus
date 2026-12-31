@@ -925,6 +925,20 @@ export type ComputeReference<Args = any, Return = any, Visibility extends Functi
 // Registered function, HTTP action, queue, and workflow artifacts
 // ---------------------------------------------------------------------------
 
+export type QueryCacheDuration = `${number}s` | `${number}m`;
+
+export type QueryCacheSpec =
+  | QueryCacheDuration
+  | {
+      ttl: QueryCacheDuration;
+      swr?: QueryCacheDuration;
+    };
+
+export interface QueryEdgeCacheConfig {
+  readonly ttlSec: number;
+  readonly swrSec?: number;
+}
+
 export interface RegisteredFunction<
   Kind extends FunctionKind = FunctionKind,
   Visibility extends FunctionVisibility = FunctionVisibility,
@@ -936,6 +950,8 @@ export interface RegisteredFunction<
   readonly visibility: Visibility;
   /** Present only for handlers that require the isolated compute executor. */
   readonly computeCpuMs?: number;
+  /** Opt-in regional edge Cache API settings for unauthenticated public queries. */
+  readonly edgeCache?: QueryEdgeCacheConfig;
   readonly argsValidator: ArgsValidator | undefined;
   readonly returnsValidator:
     | Validator<any, any>
@@ -1128,18 +1144,44 @@ export interface FunctionBuilder<
   <ArgsVal extends ArgsValidator, Output>(config: {
     args: ArgsVal;
     returns?: Validator<Output, any> | StandardSchemaV1<any, Output>;
+    cache?: Kind extends "query" ? (Visibility extends "public" ? QueryCacheSpec : never) : never;
     handler: (ctx: Ctx, args: Infer<ArgsVal>) => Promise<Output> | Output;
   }): RegisteredFunction<Kind, Visibility, Infer<ArgsVal>, Awaited<Output>>;
 
   <Output>(config: {
     args?: undefined;
     returns?: Validator<Output, any> | StandardSchemaV1<any, Output>;
+    cache?: Kind extends "query" ? (Visibility extends "public" ? QueryCacheSpec : never) : never;
     handler: (ctx: Ctx, args: Record<string, never>) => Promise<Output> | Output;
   }): RegisteredFunction<Kind, Visibility, Record<string, never>, Awaited<Output>>;
 
   <Output>(
     handler: (ctx: Ctx, args: Record<string, never>) => Promise<Output> | Output,
   ): RegisteredFunction<Kind, Visibility, Record<string, never>, Awaited<Output>>;
+}
+
+function parseCacheSeconds(raw: unknown, label: string, minSec: number, maxSec: number): number {
+  const match = typeof raw === "string" && /^([0-9]{1,6})(s|m)$/.exec(raw.trim());
+  const seconds = match ? Number(match[1]) * (match[2] === "m" ? 60 : 1) : NaN;
+  if (!Number.isInteger(seconds) || seconds < minSec || seconds > maxSec) {
+    throw new AndromedusError(
+      "invalid",
+      `query() cache ${label} must be whole seconds or minutes between ${minSec}s and ${maxSec}s.`,
+    );
+  }
+  return seconds;
+}
+
+function parseQueryCache(spec: QueryCacheSpec): QueryEdgeCacheConfig {
+  if (typeof spec === "string") {
+    return Object.freeze({ ttlSec: parseCacheSeconds(spec, "ttl", 1, 3_600) });
+  }
+  if (!spec || typeof spec !== "object" || Array.isArray(spec)) {
+    throw new AndromedusError("invalid", 'query() cache must be a duration string (e.g. "5s") or { ttl, swr? }.');
+  }
+  const ttlSec = parseCacheSeconds(spec.ttl, "ttl", 1, 3_600);
+  const swrSec = spec.swr !== undefined ? parseCacheSeconds(spec.swr, "swr", 0, 86_400) : undefined;
+  return Object.freeze({ ttlSec, ...(swrSec !== undefined && swrSec > 0 ? { swrSec } : {}) });
 }
 
 function makeFunctionBuilder<
@@ -1152,6 +1194,7 @@ function makeFunctionBuilder<
       | {
           args?: ArgsValidator;
           returns?: Validator<any, any> | StandardSchemaV1<any, any>;
+          cache?: QueryCacheSpec;
           handler: (ctx: Ctx, args: any) => any;
         }
       | ((ctx: Ctx, args: any) => any),
@@ -1168,6 +1211,14 @@ function makeFunctionBuilder<
       );
     }
 
+    let edgeCache: QueryEdgeCacheConfig | undefined;
+    if (config.cache !== undefined) {
+      if (kind !== "query" || visibility !== "public") {
+        throw new AndromedusError("invalid", "Edge `cache` is only supported on public query() handlers.");
+      }
+      edgeCache = parseQueryCache(config.cache);
+    }
+
     const argsValidator = config.args;
     const returnsValidator = config.returns;
     const argsSchemaJson = validatorToJsonSchema(argsValidator);
@@ -1180,6 +1231,7 @@ function makeFunctionBuilder<
       [REGISTERED_FN_SYMBOL]: true as const,
       kind,
       visibility,
+      ...(edgeCache !== undefined ? { edgeCache } : {}),
       argsValidator,
       returnsValidator,
       argsSchemaJson,
