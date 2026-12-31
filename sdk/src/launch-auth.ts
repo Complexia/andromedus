@@ -24,6 +24,7 @@ export class LaunchError extends Error {
     readonly code: string,
     message: string,
     readonly status?: number,
+    readonly retryAfterSeconds?: number,
   ) {
     super(message);
   }
@@ -65,6 +66,20 @@ export async function control(
       signal: io.signal && AbortSignal.any ? AbortSignal.any([io.signal, timeout]) : timeout,
       headers: { "content-type": "application/json", ...(token ? { authorization: "Bearer " + token } : {}) },
     });
+    if (response.status === 429) {
+      // Never echo raw control-plane responses in agent logs.
+      const rate = await response.json().catch(() => null);
+      const seconds = Number(response.headers.get("Retry-After"));
+      const retry = Number.isSafeInteger(seconds) && seconds > 0 && seconds <= 86400 ? seconds : undefined;
+      const limit = Number.isSafeInteger(rate?.limit) && rate.limit > 0 && rate.limit <= 10000 ? rate.limit : undefined;
+      const reason = rate?.code === "creation_rate"
+        ? limit
+          ? `Hourly limit of ${limit} project creations or claims${rate.includesDeleted === true ? ", including deleted projects," : ""} reached.`
+          : "Hourly project creation or claim limit reached."
+        : "Too many requests to Andromedus.";
+      throw new LaunchError("RATE_LIMITED",
+        reason + (retry ? ` Retry in ${retry} seconds.` : " Try again later."), response.status, retry);
+    }
     if (action === "code-launch" && response.status >= 400 && response.status < 500)
       throw new LaunchError("LAUNCH_DENIED",
         `Project creation denied (${response.status}). Check hosting permissions and project limits before retrying.`,
@@ -334,7 +349,7 @@ export async function approve(
       const result = await control(io, "code-launch", {
         id: request.id, code: request.userCode, expectedOwnerId,
       }, pass).catch((error) => {
-        if (error instanceof LaunchError && error.code === "LAUNCH_DENIED") {
+        if (error instanceof LaunchError && (error.code === "LAUNCH_DENIED" || error.code === "RATE_LIMITED")) {
           clearPending(io, vault, request);
           throw error;
         }

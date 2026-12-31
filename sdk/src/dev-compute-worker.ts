@@ -1,6 +1,6 @@
 // Each trusted local invocation gets a fresh worker. This keeps the server
 // responsive while user code runs, but does not sandbox local project code.
-import { parentPort, workerData } from "node:worker_threads";
+import { parentPort } from "node:worker_threads";
 import { runCompute } from "./hosted.js";
 import type { ComputeAttempt } from "./dev-compute.js";
 
@@ -37,9 +37,12 @@ async function execute({ target, input, server, maxBytes }: ComputeAttempt) {
   parentPort!.postMessage({ result });
 }
 
-execute(workerData).catch((err) => {
-  parentPort!.postMessage({
-    error: err instanceof Error ? err.message.slice(0, 512) : "Compute failed.",
-    code: "invalid",
+parentPort!.once("message", (attempt: ComputeAttempt) => {
+  execute(attempt).catch((err) => {
+    parentPort!.postMessage({
+      error: err instanceof Error ? err.message.slice(0, 512) : "Compute failed.",
+      code: "invalid",
+    });
   });
 });
+parentPort!.postMessage({ ready: true });

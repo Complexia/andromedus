@@ -31,25 +31,39 @@ const DAY = 86_400_000;
 function execute(attempt: ComputeAttempt, signal: AbortSignal, progress: (percent: number) => void) {
   const source = import.meta.url.endsWith(".ts") ? "./dev-compute-worker.ts" : "./dev-compute-worker.js";
   return new Promise<unknown>((resolve, reject) => {
-    const worker = new Worker(new URL(source, import.meta.url), { workerData: attempt });
+    const worker = new Worker(new URL(source, import.meta.url));
+    // Bun can crash when terminating a worker during initialization. Wait for
+    // its handshake before dispatching work or honoring an early cancellation.
+    let ready = false;
     let done = false;
     const finish = (error?: Error, result?: unknown) => {
       if (done) return;
       done = true;
       clearTimeout(timeout);
       signal.removeEventListener("abort", cancel);
-      void worker.terminate();
-      if (error) reject(error);
-      else resolve(result);
+      // Bun may never resolve terminate() for non-yielding user code.
+      // Keep deadlines and server shutdown bounded even in that case.
+      const settle = () => error ? reject(error) : resolve(result);
+      const fallback = setTimeout(() => {
+        worker.unref();
+        settle();
+      }, 250);
+      worker.terminate().then(settle, reject).finally(() => clearTimeout(fallback));
     };
     const cancel = () => finish(new AndromedusError("unavailable", "Compute interrupted."));
     const timeout = setTimeout(
       () => finish(new AndromedusError("timeout", "Compute deadline exceeded.")),
       attempt.target.cpuMs + 5000,
     );
-    signal.addEventListener("abort", cancel, { once: true });
     worker.on("message", (msg) => {
       if (done) return;
+      if (!ready && msg?.ready === true) {
+        ready = true;
+        if (signal.aborted) return cancel();
+        signal.addEventListener("abort", cancel, { once: true });
+        try { worker.postMessage(attempt); } catch { cancel(); }
+        return;
+      }
       if (typeof msg?.progress === "number") progress(Math.min(msg.progress, 99));
       else if (typeof msg?.result === "string") {
         try {
@@ -67,6 +81,14 @@ function execute(attempt: ComputeAttempt, signal: AbortSignal, progress: (percen
 // Only short state transitions use the storage connection. A handler never
 // holds a database transaction, even if the operation waits for its result.
 export function createDevCompute(backend: BackendRuntime, storage: DevStorage, project: string, maxBytes: number) {
+  const running = new Set<Promise<unknown>>();
+  function run(...args: Parameters<typeof execute>) {
+    const task = execute(...args);
+    running.add(task);
+    const remove = () => running.delete(task);
+    task.then(remove, remove);
+    return task;
+  }
   const jobs = new Map<string, RecordRow>();
   const active = new Map<string, AbortController>();
   let closed = false;
@@ -141,7 +163,7 @@ export function createDevCompute(backend: BackendRuntime, storage: DevStorage, p
       const job = save(row, { status: "running", attempts: row.job.attempts + 1 });
       const control = new AbortController();
       active.set(job.id, control);
-      void execute(
+      void run(
         { target, input: row.input, server: row.owner === "server", maxBytes },
         control.signal,
         (percent) => {
@@ -232,24 +254,24 @@ export function createDevCompute(backend: BackendRuntime, storage: DevStorage, p
           const target = backend.computeTarget(path, server);
           if (!target) throw new AndromedusError("not_found", "Compute function not found.");
           if (active.size >= MAX_PARALLEL) throw new AndromedusError("limit_exceeded", "Compute workers busy.");
-          const run = randomUUID();
+          const runId = randomUUID();
           const control = new AbortController();
           const cancel = () => control.abort();
           signal?.addEventListener("abort", cancel, { once: true });
-          active.set(run, control);
+          active.set(runId, control);
           try {
             await storage.appRunRead(async () => {
               if (closed || signal?.aborted) throw new AndromedusError("unavailable", "Compute closed.");
               usage(target.cpuMs);
             });
             if (closed || signal?.aborted) throw new AndromedusError("unavailable", "Compute closed.");
-            const value = await execute({ target, input, server, maxBytes }, control.signal, () => {});
+            const value = await run({ target, input, server, maxBytes }, control.signal, () => {});
             if (backend.computeTarget(path, server)?.revision !== target.revision)
               throw new AndromedusError("conflict", "Compute deployment changed.");
             return value;
           } finally {
             signal?.removeEventListener("abort", cancel);
-            await settle(run, {});
+            await settle(runId, {});
           }
         }
         return storage.appRunRead(async () => {
@@ -307,9 +329,10 @@ export function createDevCompute(backend: BackendRuntime, storage: DevStorage, p
       });
     },
 
-    close() {
+    async close() {
       closed = true;
       for (const controller of active.values()) controller.abort();
+      await Promise.allSettled(running);
       active.clear();
     },
   };

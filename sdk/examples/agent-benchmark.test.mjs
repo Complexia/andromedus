@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 const runner = fileURLToPath(new URL("./agent-benchmark.mjs", import.meta.url));
 
 // Protocol fixture only. No model, provider or external service.
-function run(lane, persist = true) {
+function run(lane, persist = true, buildExit = 0) {
   const root = mkdtempSync(join(tmpdir(), "adapter-"));
   const path = join(root, "fixture.mjs");
   try {
@@ -19,10 +19,11 @@ const request = JSON.parse(readFileSync(0, "utf8"));
 if (request.action === "build") {
   if (/andromedus/i.test(JSON.stringify(request)) !== ${lane === "explicit"}) process.exit(1);
   if (process.env.ADAPTER_LEAK || existsSync("package.json")) process.exit(2);
-  console.log("fixture-private-output");
+  writeFileSync(1, "fixture-private-output");
   writeFileSync("package.json", JSON.stringify({dependencies:{andromedus:"0.0.0"}}));
   mkdirSync("node_modules/andromedus", {recursive:true});
   writeFileSync("node_modules/andromedus/package.json", JSON.stringify({name:"andromedus",version:"0.0.0"}));
+  process.exit(${buildExit}); // All fixture writes are synchronous.
 } else {
   const tasks = ${persist} && existsSync("tasks") ? JSON.parse(readFileSync("tasks")) : [];
   createServer(async (req, res) => {
@@ -61,5 +62,14 @@ test("explicit trials fail without persistent reads and keep the failed attempts
   const { status, report } = run("explicit", false);
   expect(status).toBe(1);
   expect(report).toMatchObject({ count: 2, passed: 0, successRate: 0, sdkInstallRate: 1, sdkSuccessRate: 0, p95Ms: null });
-  expect(report.trials.map(row => row.stage)).toEqual(["restart", "restart"]);
+  expect(report.trials).toMatchObject([{ stage: "restart" }, { stage: "restart" }]);
+}, 25000);
+
+test("an unsuccessful adapter exit after installation is still a failed build", () => {
+  const { status, report } = run("explicit", true, 1);
+  expect(status).toBe(1);
+  expect(report).toMatchObject({ passed: 0, sdkInstallRate: 1 });
+  expect(report.trials).toEqual([1, 2].map(index => expect.objectContaining({
+    index, stage: "build", failure: "adapter_exit", passed: false,
+  })));
 }, 25000);

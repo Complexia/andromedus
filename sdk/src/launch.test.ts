@@ -107,6 +107,9 @@ function fixture() {
         if (url.endsWith("/code-launch")) {
           expect(auth).toBe("Bearer al1:test:only:pass");
           expect(body).toEqual({ id, code: "ABCD-1234", ...(options.login && { expectedOwnerId: "owner" }) });
+          if (options.codeResult === "limited") return Response.json({
+            code: "creation_rate", limit: 20, includesDeleted: true, error: "private-server-message",
+          }, { status: 429, headers: { "Retry-After": "75" } });
           if (options.codeResult === "denied") return new Response(null, { status: 403 });
           if (options.codeResult === "lost") throw Error("lost response");
           return Response.json({ status: options.codeResult });
@@ -251,7 +254,7 @@ test.skipIf(process.platform === "win32")("signed-in launch exchanges a scoped p
       "#!/bin/sh",
       '[ "$1" = whoami ] && [ "$2" = --andromedus-launch-pass ] && [ "${#3}" = 80 ] && echo al1:test:only:pass',
     ].join("\n"), { mode: 0o755 });
-    for (const scenario of ["launch", "authorization", "lost", "denied", "account-mismatch", "opt-out"]) {
+    for (const scenario of ["launch", "authorization", "lost", "denied", "limited", "account-mismatch", "opt-out"]) {
       const f = fixture();
       f.options.codeLaunch = true;
       globalThis.fetch = f.io.fetch as typeof fetch;
@@ -262,7 +265,7 @@ test.skipIf(process.platform === "win32")("signed-in launch exchanges a scoped p
         f.err.length = 0;
       }
       if (scenario === "opt-out") f.io.env.ANDROMEDUS_NO_DURANGO = "1";
-      if (["lost", "denied", "account-mismatch"].includes(scenario)) f.options.codeResult = scenario;
+      if (["lost", "denied", "limited", "account-mismatch"].includes(scenario)) f.options.codeResult = scenario;
       const result = await f.command("launch", { device: true, ...(scenario !== "launch" && { "approval-only": true }) });
       expect(f.calls.includes(CONTROL + "/api/live/cli/code-launch")).toBe(scenario !== "opt-out");
       expect(f.calls.includes("deploy")).toBe(scenario === "launch");
@@ -272,8 +275,13 @@ test.skipIf(process.platform === "win32")("signed-in launch exchanges a scoped p
         continue;
       }
       expect(f.err.join(" ")).not.toContain("ABCD-1234");
-      if (scenario === "denied") {
-        expect(result.code).toBe("LAUNCH_DENIED");
+      if (scenario === "denied" || scenario === "limited") {
+        if (scenario === "limited") {
+          expect(result).toMatchObject({ ok: false, code: "RATE_LIMITED", retryAfterSeconds: 75 });
+          expect(result.message).toContain("20 project creations or claims, including deleted projects");
+          expect(result.message).toContain("Retry in 75 seconds");
+          expect(JSON.stringify(result)).not.toContain("private-server-message");
+        } else expect(result.code).toBe("LAUNCH_DENIED");
         expect(f.saved.size).toBe(0);
         expect(existsSync(join(f.cwd, ".andromedus/launch-pending.json"))).toBe(false);
         continue;

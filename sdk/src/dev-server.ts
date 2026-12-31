@@ -6151,7 +6151,7 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
     }
     connections.clear();
     docs.close();
-    compute?.close();
+    await compute?.close();
     if (bunServer) {
       bunServer.stop(true);
     }

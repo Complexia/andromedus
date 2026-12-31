@@ -18,7 +18,13 @@ const fixture = `
     handler: async (ctx, { value }) => {
       if (value === -1) throw new Error("rejected");
       await ctx.progress(45);
-      if (value === -2) while (true) { /* terminate worker on cancel */ }
+      // Bun cannot interrupt a tight JS loop. Keep the handler busy but
+      // yield between chunks so cancellation can finish on both runtimes.
+      if (value === -2) while (true) {
+        const end = performance.now() + 5;
+        while (performance.now() < end) {}
+        await new Promise(resolve => setTimeout(resolve, 1));
+      }
       if (value === 0) await new Promise(resolve => setTimeout(resolve, 120));
       return { value: add(value), userId: ctx.userId, isMainThread };
     }

@@ -36,6 +36,10 @@ const onboarding = fileURLToPath(new URL("../../scripts/test-onboarding.mjs", im
 
 // Only launch explicitly selected executables. Kill the whole process group,
 // including dev servers, before checking persistence or cleaning a trial.
+class AdapterFailure extends Error {
+  constructor(reason) { super(reason); }
+}
+
 async function session(command, args, cwd, input, timeout, inspect) {
   const child = spawn(command, args, {
     cwd, detached: true, stdio: ["pipe", inspect ? "pipe" : "ignore", input ? "ignore" : "inherit"],
@@ -59,8 +63,8 @@ async function session(command, args, cwd, input, timeout, inspect) {
         }
         throw Error("Missing readiness response");
       }
-      const [code] = await exited;
-      if (code !== 0) throw Error("Trial failed");
+      const [code, signal] = await exited;
+      if (code !== 0) throw new AdapterFailure(signal ? "adapter_signal" : "adapter_exit");
     };
     await Promise.race([
       work(),
@@ -70,7 +74,9 @@ async function session(command, args, cwd, input, timeout, inspect) {
   } finally {
     clearTimeout(timer);
     if (child.pid) {
-      try { process.kill(-child.pid, "SIGKILL"); } catch (err) { if (err.code !== "ESRCH") throw err; }
+      try { process.kill(-child.pid, "SIGKILL"); } catch (err) {
+        if (err.code !== "ESRCH") throw new AdapterFailure("adapter_cleanup");
+      }
       await exited;
     }
   }
@@ -148,8 +154,9 @@ async function trial(index) {
     }
     row.passed = true;
     delete row.stage;
-  } catch {
-    // Keep adapter output, generated data and credentials out of the report.
+  } catch (error) {
+    // Only report fixed runner categories, never raw adapter output or errors.
+    if (error instanceof AdapterFailure) row.failure = error.message;
   } finally {
     if (root) {
       row.sdkVersion ??= installedSdk(join(root, "app"));

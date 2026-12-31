@@ -370,6 +370,6 @@ export async function runLaunch(
       err instanceof LaunchError
         ? err
         : new LaunchError("LAUNCH_FAILED", "Check the local project, OS credential store and approval status.");
-    return show({ ok: false, code: issue.code, message: issue.message });
+    return show({ ok: false, code: issue.code, message: issue.message, retryAfterSeconds: issue.retryAfterSeconds });
   }
 }
