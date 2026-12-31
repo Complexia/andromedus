@@ -962,6 +962,10 @@ export class AndromedusClient {
   private serverSupportsRpc = false;
   private wsRpcActivated = false;
   private readonly onRpcTiming?: AndromedusClientOptions["onRpcTiming"];
+  private sameTurnRead?: {
+    path: string; body: string; scope: number; token: string | null;
+    result: Promise<{ response: Response; text: string }>;
+  };
   private lastHttpRead?: { path: string; body: string; until: number };
   private lastAutoHttpFnAt = 0;
   private autoWsWarm = false;
@@ -1196,6 +1200,7 @@ export class AndromedusClient {
     this.stoppedByClose = false;
     this.wsRpcActivated = false;
     this.lastHttpRead = undefined;
+    this.sameTurnRead = undefined;
     this.lastAutoHttpFnAt = 0;
     this.autoWsWarm = false;
     this.pausedForBackground = false;
@@ -1862,17 +1867,26 @@ export class AndromedusClient {
     // Prefer an existing edge cache opportunity over opening a socket.
     // This hint only selects a transport. Never serve a value from it.
     const autoRead = this.transport === "auto" && kind === "query" && !requiresHttp && !opts?.idempotencyKey;
+    // Only plain automatic queries share a wire call. Explicit transports,
+    // metadata, cancellation and subscriptions keep independent lifetimes.
+    const share = autoRead && !opts && !this.getTokenFn;
+    const pending = share ? this.sameTurnRead : undefined;
     const previous = this.lastHttpRead;
     let candidateBody: string | undefined;
-    if (autoRead && previous?.path === path && previous.until > Date.now()) {
+    if (pending?.path === path || (autoRead && previous?.path === path && previous.until > Date.now())) {
       candidateBody = JSON.stringify({
         path, args: args ?? {},
         ...(effectiveHub && effectiveHub !== DEFAULT_HUB && { hub: effectiveHub }),
         ...(effectiveShardKey && { shardKey: effectiveShardKey }),
       });
     }
-    const repeatRead = candidateBody !== undefined && candidateBody === previous?.body;
-    if (kind !== "query") this.lastHttpRead = undefined;
+    const join = pending && pending.body === candidateBody && pending.scope === this.cacheScope &&
+      pending.token === this.currentToken ? pending : undefined;
+    const repeatRead = join || (candidateBody !== undefined && candidateBody === previous?.body && previous.until > Date.now());
+    if (kind !== "query") {
+      this.lastHttpRead = undefined;
+      this.sameTurnRead = undefined;
+    }
 
     if (kind !== "compute" && !requiresHttp && !repeatRead) {
       if (this.transport === "ws") {
@@ -2006,14 +2020,25 @@ export class AndromedusClient {
 
     let res: Response;
     let body: string;
+    let sharedText: string | undefined;
     try {
       body = candidateBody ?? JSON.stringify(payload);
-      res = await fetchFn(endpoint, {
-        method: "POST",
-        headers,
-        body,
-        signal: opts?.signal,
-      });
+      if (share && body.length <= 8192) {
+        // One slot per client, dropped before the next turn even on network
+        // failure. Parse separately so callers never share a mutable value.
+        const result = join?.result ?? fetchFn(endpoint, { method: "POST", headers, body })
+          .then(async response => ({ response, text: await response.text() }));
+        if (!join) {
+          const entry = { path, body, scope: this.cacheScope, token, result };
+          this.sameTurnRead = entry;
+          queueMicrotask(() => {
+            if (this.sameTurnRead === entry) this.sameTurnRead = undefined;
+          });
+        }
+        ({ response: res, text: sharedText } = await result);
+      } else {
+        res = await fetchFn(endpoint, { method: "POST", headers, body, signal: opts?.signal });
+      }
     } catch (err) {
       const isAbort = err instanceof Error && err.name === "AbortError";
       throw new AndromedusError(
@@ -2025,7 +2050,7 @@ export class AndromedusClient {
       );
     }
 
-    const rawText = await res.text();
+    const rawText = sharedText ?? await res.text();
     if (autoRead && res.ok && body.length <= 8192) {
       const ttl = Number(res.headers?.get("cache-control")?.match(/^public, max-age=(\d+)/)?.[1] ?? 0);
       const age = Number(res.headers?.get("age") ?? 0);

@@ -193,6 +193,7 @@ export function resetProjectRateLimits(): void {
 // ---------------------------------------------------------------------------
 
 interface FnInvokeRpcResult {
+  needsDeployment?: true;
   status: number;
   json: string;
   cacheable?: boolean;
@@ -2632,14 +2633,28 @@ export async function handleWorkerFetch(
         }), corsHeaders);
         return trace ? trace.finish(out, source) : out;
       }
-      if (targetHub !== "global") {
-        await maybePreSyncShard(env, project, targetHub, now());
-      }
       const kind = route.subpath.slice("/fn/".length) as "query" | "mutation" | "action";
       const isServer = Boolean(matchedServerKey);
       const baseUrl = projectBaseUrl(url, route, project);
       const stub = getHubStub(env, project, targetHub) as HubRpcStub;
       const hubKey = edgeHubKey(project.id, targetHub);
+
+      // Cache hits need no deployment metadata. Keep pre-sync on writes
+      // and uncached fallback transports, and defer it for RPC reads.
+      if (targetHub !== "global" && (kind !== "query" || typeof stub.fnInvokeRpc !== "function")) {
+        await maybePreSyncShard(env, project, targetHub, now());
+      }
+      const invokeViaFetch = async () => {
+        const send = () => forwardRpc(env, project, targetHub, "POST", "/__live" + route.subpath, {
+          call: body, user, server: isServer, baseUrl,
+        });
+        let res = await send();
+        if (targetHub !== "global" && res.status === 404 && res.headers.has("x-live-needs-deployment")) {
+          await ensureShardSynced(env, project, targetHub, now(), true);
+          res = await send();
+        }
+        return attachCorsToResponse(res, corsHeaders);
+      };
 
       if (kind !== "query") {
         // Strict linearizability: invalidate before and after mutation/action & flush pending L1 hits
@@ -2658,7 +2673,7 @@ export async function handleWorkerFetch(
             if (
               targetHub !== "global" &&
               rpc.status === 404 &&
-              rpc.json.includes("No executable deployment found")
+              rpc.needsDeployment
             ) {
               await ensureShardSynced(env, project, targetHub, now(), true);
               rpc = await stub.fnInvokeRpc(
@@ -2673,13 +2688,7 @@ export async function handleWorkerFetch(
             if (rpc.status === 200) rememberShardRelease(project.id, targetHub, rpc.release, now());
             return buildFnJsonResponse(rpc.json, rpc.status, origin, allowedOrigins, corsHeaders);
           }
-          const res = await forwardRpc(env, project, targetHub, "POST", "/__live" + route.subpath, {
-            call: body,
-            user,
-            server: isServer,
-            baseUrl,
-          });
-          return attachCorsToResponse(res, corsHeaders);
+          return await invokeViaFetch();
         } finally {
           invalidateEdgeCacheForHub(project.id, targetHub);
         }
@@ -2768,6 +2777,7 @@ export async function handleWorkerFetch(
           }
         }
 
+        if (targetHub !== "global") await maybePreSyncShard(env, project, targetHub, now());
         const startGen = getHubGeneration(hubKey);
         let rpc = await stub.fnInvokeRpc!(
           cachedRuntimeContext(project, targetHub),
@@ -2780,7 +2790,7 @@ export async function handleWorkerFetch(
         if (
           targetHub !== "global" &&
           rpc.status === 404 &&
-          rpc.json.includes("No executable deployment found")
+          rpc.needsDeployment
         ) {
           await ensureShardSynced(env, project, targetHub, now(), true);
           rpc = await stub.fnInvokeRpc!(
@@ -2858,25 +2868,7 @@ export async function handleWorkerFetch(
         return trace ? trace.finish(out, source) : out;
       }
 
-      let res = await forwardRpc(env, project, targetHub, "POST", "/__live" + route.subpath, {
-        call: body,
-        user,
-        server: isServer,
-        baseUrl,
-      });
-      if (targetHub !== "global" && res.status === 404) {
-        const text = await res.clone().text().catch(() => "");
-        if (text.includes("No executable deployment found")) {
-          await ensureShardSynced(env, project, targetHub, now(), true);
-          res = await forwardRpc(env, project, targetHub, "POST", "/__live" + route.subpath, {
-            call: body,
-            user,
-            server: isServer,
-            baseUrl,
-          });
-        }
-      }
-      return attachCorsToResponse(res, corsHeaders);
+      return await invokeViaFetch();
     }
 
     // POST /storage/upload (?token=... OR server API key; streams raw binary body to DO)

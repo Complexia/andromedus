@@ -1154,16 +1154,37 @@ Grant other documents with `docs`, `docsRead` or `docPrefixes` in
 [guide](https://github.com/Complexia/andromedus/blob/main/docs/live-documents.md)
 for conflicts, access, cost and limits.
 
+## Choosing a region
+
+Automatic placement works well when the first request comes from near your
+users. If a remote build machine or agent will deploy first, set a location
+hint at project creation. For example, use `andromedus launch --region oc`
+for players in Australia or New Zealand. The same option works with
+`preview` and `dev --cloud`. For a concentrated Asian audience, choose
+`apac-ne` for Northeast Asia or `apac-se` for Southeast Asia. Use `apac`
+for a broader Asia-Pacific audience.
+
+[Cloudflare placement hints](https://developers.cloudflare.com/durable-objects/reference/data-location/)
+are best effort. Changing a hint affects new hubs only. Compare fresh projects
+from a representative player connection before committing data. Keep the same
+shard key across all reads, writes and subscriptions for one room.
+
 ## Choosing a transport
 
 The default `transport: "auto"` starts with HTTP. When you repeat a small
 query with identical arguments within 250 ms of its HTTP response, the SDK
 keeps it on HTTP so the edge can serve a cached result. Public responses
 can extend this preference for up to 30 seconds based on their remaining
-freshness. Every call still goes to the server. A different call within 30
+freshness. A different call within 30
 seconds can warm a socket in the background. Use `"http"` for a public
 leaderboard that always benefits from regional caching, or `"ws"` for
 continuous interactive traffic. Compute stays on HTTP.
+
+Consecutive identical `client.query()` calls started together, for example
+in `Promise.all`, can share one HTTP request in auto mode. Each caller gets
+a separate parsed value. Sharing ends at the next microtask and excludes
+dynamic token providers, metadata requests and bodies over 8 KiB. A write
+breaks the group. Sequential reads still contact the server.
 
 To diagnose successful WebSocket calls, supply this client option.
 

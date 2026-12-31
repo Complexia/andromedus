@@ -12020,6 +12020,13 @@ export class StandaloneLiveHubCore {
     }
   }
 
+  // The router may land directly on a never-used shard. Signal this before
+  // entering the handler or reserving a billable invocation. A missing path
+  // in a deployed bundle is an ordinary 404 and must never trigger a retry.
+  needsShardDeployment(context: LiveHubRuntimeContext): boolean {
+    return context.hub !== "global" && !this.hosted.hasExecutableDeployment();
+  }
+
   getDeploymentRelease(): { release: string; deploymentEpoch: number } | null {
     const codeRow = this.sql.exec<{ release: string }>(
       `SELECT release FROM _live_fn_code WHERE id = 1`,

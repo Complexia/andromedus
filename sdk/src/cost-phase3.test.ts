@@ -120,6 +120,59 @@ describe("Phase 3 SDK features", () => {
     client.disconnect();
   });
 
+  test("same-turn automatic queries use one fetch, isolated results and no socket", async () => {
+    FakeWs.instances = [];
+    let calls = 0;
+    const client = createAndromedusClient({
+      url: "https://api.andromedus.dev", project: "acme", WebSocket: FakeWs as any,
+      fetch: async () => Response.json({ value: { n: ++calls } }),
+      lifecycle: { subscribe: () => () => {} },
+    });
+    try {
+      const read = () => client.query(anyApi.tasks.list, { room: "a" });
+      const rows = await Promise.all(Array.from({ length: 6 }, read));
+      expect(calls).toBe(1);
+      expect(FakeWs.instances).toHaveLength(0);
+      expect(rows[0]).not.toBe(rows[1]);
+      expect(await read()).toEqual({ n: 2 });
+      await Promise.all([read(), client.mutation(anyApi.tasks.add, {}), read()]);
+      expect(calls).toBe(5);
+      await Promise.all([read(), client.queryWithMeta(anyApi.tasks.list, { room: "a" })]);
+      expect(calls).toBe(7);
+    } finally { client.dispose(); }
+  });
+
+  test("never combines distinct requests or reads across credentials, failures or forced HTTP", async () => {
+    let calls = 0;
+    const make = (transport: "auto" | "http") => createAndromedusClient({
+      url: "https://api.andromedus.dev", project: "acme", transport, idleCloseMs: 0,
+      fetch: async (_url, init) => {
+        if (++calls === 1) throw new Error("offline");
+        return Response.json({ value: new Headers(init?.headers).get("Authorization") });
+      },
+      lifecycle: { subscribe: () => () => {} },
+    });
+    const auto = make("auto");
+    const http = make("http");
+    try {
+      const read = (room = "a") => auto.query(anyApi.tasks.list, { room });
+      const failed = await Promise.allSettled([read(), read()]);
+      expect(failed.map(r => r.status)).toEqual(["rejected", "rejected"]);
+      expect(calls).toBe(1);
+      await Promise.all([read(), read("b")]);
+      expect(calls).toBe(3);
+      const guest = read();
+      const changed = auto.setToken("replacement");
+      const signed = read();
+      expect(await guest).toBeNull();
+      expect(await signed).toBe("Bearer replacement");
+      await changed;
+      expect(calls).toBe(5);
+      await Promise.all([http.query(anyApi.tasks.list, {}), http.query(anyApi.tasks.list, {})]);
+      expect(calls).toBe(7);
+    } finally { auto.dispose(); http.dispose(); }
+  });
+
   test("auto repeats HTTP reads without opening a socket or reusing results", async () => {
     FakeWs.instances = [];
     let calls = 0;
@@ -273,6 +326,8 @@ describe("Phase 3 SDK features", () => {
 
   test("CLI --region validates location hints and forwards them to sandbox provisioning and launch plans", async () => {
     expect(parseLocationHint(undefined)).toBeUndefined();
+    expect(parseLocationHint("APAC-NE")).toBe("apac-ne");
+    expect(parseLocationHint("apac-se")).toBe("apac-se");
     expect(parseLocationHint("WEUR")).toBe("weur");
     expect(() => parseLocationHint("mars")).toThrow(/Invalid --region/);
     expect(() => parseLocationHint(true)).toThrow(/Invalid --region/);

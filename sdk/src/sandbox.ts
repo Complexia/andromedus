@@ -42,7 +42,7 @@ export function solveSandboxPowChallenge(prefix: string, difficulty: number): st
   throw new Error(`Failed to solve sandbox proof-of-work challenge (difficulty ${difficulty}).`);
 }
 
-export const LIVE_LOCATION_HINTS = ["wnam", "enam", "sam", "weur", "eeur", "apac", "oc", "afr", "me"] as const;
+export const LIVE_LOCATION_HINTS = ["wnam", "enam", "sam", "weur", "eeur", "apac", "apac-ne", "apac-se", "oc", "afr", "me"] as const;
 export type LiveLocationHint = (typeof LIVE_LOCATION_HINTS)[number];
 
 export function parseLocationHint(raw: unknown): LiveLocationHint | undefined {

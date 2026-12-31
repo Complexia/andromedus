@@ -34,7 +34,22 @@ const config = {
   ],
 };
 const source = await build({
-  entryPoints: [join(root, "src/index.ts")],
+  // Test-only wrapper simulates routing from a fresh isolate without
+  // throwing away the deployed global hub or its SQLite storage.
+  stdin: {
+    resolveDir: root,
+    contents: `
+      import worker from "./src/index.ts";
+      import { resetRouterEdgeState } from "./src/router.ts";
+      export * from "./src/index.ts";
+      export default {
+        fetch(request, env, ctx) {
+          if (request.headers.has("x-test-cold")) resetRouterEdgeState();
+          return worker.fetch(request, env, ctx);
+        },
+      };
+    `,
+  },
   write: false,
   bundle: true,
   format: "esm",
@@ -275,6 +290,11 @@ try {
     assert(!text.includes(secret), "environment leaked");
     return JSON.parse(text);
   }
+  const cold = { ...pub, "x-test-cold": "1" };
+  const fresh = { path: "other:count", hub: "shard-1" };
+  assert.equal((await request("query", fresh, cold)).value, 0);
+  assert.equal((await request("query", fresh, cold)).value, 0);
+  await request("query", { ...fresh, path: "other:secret" }, cold, 404);
   const cors = await mf.dispatchFetch(api + "/v1/projects/" + slug + "/fn/query", {
     method: "OPTIONS",
     headers: {

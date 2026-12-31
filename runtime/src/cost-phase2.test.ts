@@ -121,7 +121,7 @@ describe("Phase 2 cost & scale optimizations", () => {
             async fnInvokeRpc() {
               const rel = shardReleases.get(hub);
               if (!rel) {
-                return { status: 404, json: JSON.stringify({ error: "not_found", message: "No executable deployment found" }) };
+                return { status: 404, needsDeployment: true, json: JSON.stringify({ error: "not_found", message: "No executable deployment found" }) };
               }
               return { status: 200, json: JSON.stringify({ value: { hub, rel } }), release: rel, wsActive: false };
             },

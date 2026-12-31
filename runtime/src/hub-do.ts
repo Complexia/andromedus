@@ -461,6 +461,7 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
   ): Promise<{
     status: number;
     json: string;
+    needsDeployment?: true;
     cacheable?: boolean;
     edgeCache?: { ttlSec: number; swrSec?: number };
     tables?: string[];
@@ -468,6 +469,12 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
     wsActive?: boolean;
     commitSeq?: number;
   }> {
+    if (this.core.needsShardDeployment(context)) {
+      return {
+        status: 404, needsDeployment: true,
+        json: JSON.stringify({ error: "not_found", message: "No executable deployment found." }),
+      };
+    }
     const growth = kind === "query" ? 0 : 1;
     try {
       const res = await this.measured(
@@ -584,6 +591,12 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
       const snapshot = { database: this.ctx.storage.sql.databaseSize, files: this.core.meteredFileBytes() };
       const result = await meter(this.env, account, { kind: "report", units: {}, snapshot }, projectId + ":" + hub);
       return result ? Response.json(snapshot) : new Response(null, { status: 503 });
+    }
+    if (request.method === "POST" && (path === "/__live/fn/query" ||
+        path === "/__live/fn/mutation" || path === "/__live/fn/action") &&
+        this.core.needsShardDeployment(context)) {
+      return Response.json({ error: "not_found", message: "No executable deployment found." },
+        { status: 404, headers: { "x-live-needs-deployment": "1" } });
     }
     const freeing = request.method === "DELETE" || path === "/__live/jobs/cancel";
     const growth = freeing || request.method === "GET" || /\/(query|get|list|search|ws)$/.test(path)

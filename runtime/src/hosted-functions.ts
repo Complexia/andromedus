@@ -849,6 +849,11 @@ export class HostedFunctions {
     return this.getActiveManifest()?.edgeCaches.get(path);
   }
 
+  hasExecutableDeployment(): boolean {
+    // Reuse the same cached code record that invocation needs.
+    return this.getActiveCode() !== null;
+  }
+
   private getActiveCode(): { release: string; vars: string; env: Record<string, string> } | null {
     if (this.cachedCode) return this.cachedCode;
     const current = this.deps.sql.exec<{ release: string; vars: string }>(

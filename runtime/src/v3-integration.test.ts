@@ -530,6 +530,9 @@ async function createRouterHarness(opts?: {
           baseUrl: string,
         ) {
           const node = getHubNode(name);
+          if (node.core.needsShardDeployment(context)) {
+            return { status: 404, needsDeployment: true, json: "{}" };
+          }
           node.fnInvokeCount++;
           if (kind === "query" && opts?.queryDelayMs) {
             const delay = opts.queryDelayMs();
@@ -1308,6 +1311,30 @@ describe("V3 Integration: Router Singleflight, Linearizable Edge L1 Cache, and E
 // ---------------------------------------------------------------------------
 
 describe("V3 Integration: Hosted Function Sharding & Lazy Shard Sync", () => {
+  test("a cold router initializes an empty shard on first read or write, without replaying missing handlers", async () => {
+    const h = await createRouterHarness({ maxShards: 4 });
+    await h.deploy("v1");
+    const global = h.hubs.get(`proj:${h.project.id}:hub:global`)!;
+    resetRouterEdgeState();
+    const first = await h.query("chat.list", { room: "alpha" }, { hub: "shard-0" });
+    expect(first.status).toBe(200);
+    expect(global.exportCount).toBe(1);
+    resetRouterEdgeState();
+    const firstWrite = await h.mutate("chat.sendFast", { room: "alpha", text: "once", seq: 1 }, { hub: "shard-1" });
+    expect(firstWrite.status).toBe(200);
+    expect(global.exportCount).toBe(2);
+    const shard = h.hubs.get(`proj:${h.project.id}:hub:shard-1`)!;
+    expect(shard.syncCount).toBe(1);
+    resetRouterEdgeState();
+    const after = await h.query("chat.list", { room: "alpha" }, { hub: "shard-1" });
+    expect(await after.json()).toMatchObject({ value: { count: 1 } });
+    const before = shard.fnInvokeCount;
+    const missing = await h.mutate("chat.missing", {}, { hub: "shard-1" });
+    expect(missing.status).toBe(404);
+    expect(shard.fnInvokeCount - before).toBe(1);
+    expect(global.exportCount).toBe(2);
+  });
+
   test("routes hosted functions by shardKey/hub, lazily syncs deployment without deploy quota, isolates data, and re-syncs on deploy/rollback", async () => {
     const h = await createRouterHarness({ maxShards: 8 });
     const v1 = await h.deploy("v1");

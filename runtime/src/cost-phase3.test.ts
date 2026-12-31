@@ -12,6 +12,8 @@ describe("Phase 3: opt-in regional edge cache and DO locationHint", () => {
     const secretKey = "and_sk_phase3_cache";
     const projectConfig = {
       id: "proj-p3-cache",
+      limits: { maxShards: 4 },
+      shardConfig: { strategy: "manual", shardCount: 2 },
       slug: "p3cache",
       status: "active",
       tier: "free",
@@ -43,18 +45,23 @@ describe("Phase 3: opt-in regional edge cache and DO locationHint", () => {
     };
 
     let fnInvokes = 0;
+    let releaseChecks = 0;
     const env = {
       DURANGO_LIVE_STATIC_PROJECTS_JSON: JSON.stringify([projectConfig]),
       LIVE_HUB: {
         idFromName(name: string) { return { name } as unknown as DurableObjectId; },
         get() {
           return {
+            async getDeploymentReleaseRpc() {
+              releaseChecks++;
+              return { release: "v1", deploymentEpoch: 1 };
+            },
             async fnInvokeRpc(_ctx: unknown, _kind: string, _call: unknown, user: unknown, server: boolean) {
               fnInvokes += 1;
               return {
                 status: 200,
                 json: JSON.stringify({ value: { rank: fnInvokes, server } }),
-                cacheable: true,
+                cacheable: true, release: "v1",
                 ...(!user && !server ? { edgeCache: { ttlSec: 5, swrSec: 30 } } : {}),
                 wsActive: false,
               };
@@ -67,7 +74,7 @@ describe("Phase 3: opt-in regional edge cache and DO locationHint", () => {
     try {
       const publicCall = () =>
         handleWorkerFetch(
-          new Request("https://api.andromedus.dev/v1/projects/p3cache/fn/query", {
+          new Request("https://api.andromedus.dev/v1/projects/p3cache/fn/query?hub=shard-1", {
             method: "POST",
             headers: {
               "content-type": "application/json",
@@ -88,6 +95,7 @@ describe("Phase 3: opt-in regional edge cache and DO locationHint", () => {
 
       // 2. Back-to-back public call on the SAME isolate hits regional Cache API directly (not shadowed by L1)
       const sameIsolate = await publicCall();
+      expect(releaseChecks).toBe(0);
       expect(sameIsolate.status).toBe(200);
       expect(sameIsolate.headers.get("x-andromedus-cache")).toBe("HIT");
       expect(sameIsolate.headers.get("cache-control")).toBe("public, max-age=5, stale-while-revalidate=30");
@@ -107,7 +115,7 @@ describe("Phase 3: opt-in regional edge cache and DO locationHint", () => {
 
       // 4. Server-authenticated caller MUST bypass the public regional cache completely
       const authed = await handleWorkerFetch(
-        new Request("https://api.andromedus.dev/v1/projects/p3cache/fn/query", {
+        new Request("https://api.andromedus.dev/v1/projects/p3cache/fn/query?hub=shard-1", {
           method: "POST",
           headers: {
             "content-type": "application/json",
@@ -175,13 +183,14 @@ describe("Phase 3: opt-in regional edge cache and DO locationHint", () => {
         shardConfig: {
           strategy: "manual",
           shardCount: 1,
-          locationHint: slug === "eu-app" ? "weur" : "invalid-region",
+          locationHint: slug === "eu-app" ? "weur" : slug === "asia-app" ? "apac-se" : "invalid-region",
         },
       });
     }) as typeof fetch;
 
     const eu = await getProjectConfig("eu-app", env, { fetchImpl });
     const bad = await getProjectConfig("bad-app", env, { fetchImpl });
+    expect((await getProjectConfig("asia-app", env, { fetchImpl }))?.shardConfig.locationHint).toBe("apac-se");
     expect(eu?.shardConfig.locationHint).toBe("weur");
     expect(bad?.shardConfig.locationHint).toBeUndefined();
 
