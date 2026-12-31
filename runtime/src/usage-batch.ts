@@ -16,6 +16,7 @@ const MAX_IDLE_MS = 15_000;
 type Window = {
   account: UsageAccount; source: string; report: Report; deadline: number; checkpointed?: boolean;
   wake?: WakeRead;
+  warmIdle?: number;
   last: number; idle: number; remaining: number; count: number; active: number; closed: boolean; growth: number;
 };
 
@@ -156,8 +157,16 @@ export class UsageBatch {
         if (batch.wake) {
           // Retire the resume right before any await or application work.
           this.wake!.consume(batch.wake);
-          this.current = undefined;
-          batch.closed = true;
+          // An immediate second read of an acknowledged release is still
+          // inside its normal in-memory batching window. A recovered or
+          // idle grant must always settle after this single follow-up.
+          if (batch.warmIdle && this.now() < batch.last + batch.warmIdle) {
+            batch.idle = batch.warmIdle;
+            batch.warmIdle = undefined;
+          } else {
+            this.current = undefined;
+            batch.closed = true;
+          }
           batch.wake = undefined;
         }
         batch.idle = Math.min(MAX_IDLE_MS, Math.max(batch.idle, gap * 1.5));
@@ -183,7 +192,7 @@ export class UsageBatch {
         // carries only measured execution, tied to this admission's permit.
         // Promote a cold window to open when concurrent waiters queued behind
         // this admission so bursts coalesce into one RPC instead of two.
-        const keepOpen = (hot || this.waiters > 0) && !!grant;
+        const keepOpen = (hot || this.waiters > 0 || (!!socket && !!this.wake && !windowGrowth)) && !!grant;
         opened = {
           account, source, remaining: grant - base, deadline: started + 180_000,
           last: started, idle: keepOpen ? Math.min(MAX_IDLE_MS, Math.max(MIN_IDLE_MS, hot ? gap * 1.5 : 0)) : 0,
@@ -197,6 +206,21 @@ export class UsageBatch {
       await this.opening;
       return opened!;
     }
+  }
+
+  private park(batch: Window, socket: string) {
+    const until = Math.min(batch.deadline, batch.last + 45_000);
+    if (!this.wake || this.current !== batch || batch.active || batch.growth || batch.wake ||
+        batch.remaining <= 0 || batch.count >= maxEvents || until <= this.now()) return false;
+    const read = { account: batch.account, source: batch.source, op: batch.report,
+      socket, until, remaining: batch.remaining };
+    if (!this.wake.park(read)) return false;
+    if (this.isReleaseAcknowledged?.(batch.account, batch.source, batch.report)) batch.warmIdle = batch.idle;
+    batch.wake = read;
+    batch.checkpointed = true;
+    batch.deadline = until;
+    batch.idle = until - batch.last;
+    return true;
   }
 
   async finish(batch: Window, delta: Report, query = false, socket?: string) {
@@ -213,20 +237,11 @@ export class UsageBatch {
     batch.remaining -= price(delta.units);
     batch.active--;
     batch.checkpointed = false;
-    if (socket && this.wake && this.current === batch && !batch.active && batch.count === 1 &&
-        !batch.growth && batch.remaining > 0 && batch.deadline > this.now() &&
-        !this.isReleaseAcknowledged?.(batch.account, batch.source, report)) {
-      const until = Math.min(batch.deadline, this.now() + 45_000);
-      const read = { account: batch.account, source: batch.source, op: report,
-        socket, until, remaining: batch.remaining };
-      if (this.wake.park(read)) {
-        batch.wake = read;
-        batch.checkpointed = true;
-        batch.deadline = until;
-        batch.idle = until - batch.last;
-        return;
-      }
-    }
+    // The first query can share a reservation with its upgrade request.
+    // A cold socket can also send its first query long after connecting.
+    if (socket && !changed && report.units.messages === 1 &&
+        (batch.count === 1 || (batch.count === 2 && report.units.requests === 1)) &&
+        this.park(batch, socket)) return;
     if (batch.closed || batch.count >= maxEvents || batch.remaining <= 0 ||
         delta.settled?.length || changed || delta.snapshot?.files !== undefined || batch.deadline <= this.now()) {
       // Only a single, cold read may return once the outbox is durable.

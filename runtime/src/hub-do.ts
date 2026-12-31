@@ -119,9 +119,11 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
   }
 
   private async armReads() {
-    if (this.readWake) return;
-    const now = Date.now();
+    // A parked socket may go hot again. Its regular settlement deadline
+    // can precede the existing wake alarm by tens of seconds.
     const batchDue = this.batch.nextFlushAt();
+    if (this.readWake && (batchDue === null || this.readWake <= batchDue)) return;
+    const now = Date.now();
     const at = this.readWake = batchDue !== null ? Math.max(now + 300, batchDue) : now + 300;
     try {
       const alarm = await this.ctx.storage.getAlarm();

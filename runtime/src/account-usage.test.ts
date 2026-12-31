@@ -1162,3 +1162,62 @@ test("one socket query can resume on its remaining grant after eviction, then se
     expect(summary(now).units).toMatchObject({calls:2, messages:variant === "no-room" ? 100001 : 2, releases:1});
   }
 });
+
+test("warm upgrades and cold socket queries keep one wake read without splitting hot traffic", async () => {
+  for (const variant of ["warm", "cold", "burst", "unacknowledged", "wrong-socket"]) {
+    const { kv, account, run, summary } = ledger();
+    const source = "first:global", socket = "a:v1";
+    const result = () => ({ kind: "report" as const, units: { calls: 1 },
+      releases: [{ day: 1, id: "v1" }], snapshot: { database: 100 } });
+    let now = start, admissions = 0, reports = 0;
+    const create = () => {
+      const cp = new ReadCheckpoint(kv);
+      if (variant !== "unacknowledged") cp.ack(account, source, result());
+      const batch = new UsageBatch(async (_, src, op) => {
+        admissions++;
+        return run(op, src, now) as AdmissionResult;
+      }, async (_, src, op) => {
+        run({ ...op, sequence: ++reports }, src, now);
+        if (op.window) cp.discard(op.window);
+      }, () => {}, () => now, (a, s, op) => cp.save(a, s, op, 100),
+      (a, s, op) => cp.isAcknowledged(a, s, op), {
+        park: read => cp.park(read, 100), consume: read => cp.consume(read),
+      });
+      cp.recover(read => batch.resume(read));
+      return batch;
+    };
+    let batch = create();
+    if (variant !== "cold") {
+      // A prior request primes a short shared window for the next upgrade.
+      for (let i = 0; i < 2; i++) {
+        const open = await batch.begin(account, source, { requests: 1, hubRequests: 1 }, 0);
+        await batch.finish(open, { kind: "report", units: {}, snapshot: { database: 100 } });
+      }
+    }
+    const query = async (key = socket) => {
+      const call = await batch.begin(account, source, { messages: 1 }, 0, key);
+      await batch.finish(call, result(), false, key);
+    };
+    await query();
+    expect(batch.nextFlushAt()).toBe(start + 45_000);
+    const before = admissions;
+    if (variant === "burst") {
+      for (let i = 0; i < 60; i++) {
+        now += 50;
+        await query();
+      }
+      expect(batch.nextFlushAt()).toBe(now + 1500);
+    } else {
+      now += 31500;
+      batch = create();
+      await query(variant === "wrong-socket" ? "b:v1" : socket);
+      if (variant !== "wrong-socket") expect(batch.hasOpen()).toBeFalse();
+    }
+    await batch.flushOpen();
+    expect(admissions - before).toBe(variant === "wrong-socket" ? 1 : 0);
+    const count = variant === "burst" ? 61 : 2;
+    expect(summary(now).units).toMatchObject({ messages: count, calls: count, releases: 1 });
+    if (variant !== "cold") expect(summary(now).units?.requests).toBe(2);
+    expect(kv.list({ prefix: "readWindow:" })).toHaveLength(0);
+  }
+});

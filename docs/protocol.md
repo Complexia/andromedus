@@ -72,12 +72,19 @@ reconnection. Room names match `[A-Za-z0-9_-]{1,64}`.
   frame. A shared batch may include your own sample.
 
 The relay allows 32 sockets per room and 30 samples/s per socket across
-rooms with a burst of eight. Unsent samples may be replaced or dropped.
+rooms. Connections start with eight tokens and refill at 30 per second up
+to 16. This lets the relay absorb a short network stall. Older relays cap
+the bucket at eight. Pace sends evenly and skip missed ticks. Unsent
+samples may be replaced or dropped.
 No sequence cursor, replay or persistence applies. Standard message and
 connection metering still applies.
 
-With the 0.19.0 relay a full batch leaves immediately. Partial batches use
-shared timers of 6 ms for 2–4 sockets, 12 ms for 5–8 and 16 ms for 9–32.
+Full batches leave immediately. Partial batches use shared timers of 6 ms
+for 2–4 sockets, 12 ms for 5–8 and 16 ms for 9–32. The adaptive relay
+measures room traffic over intervals of at least half a second. Above
+24 samples/s per member on average, the two larger groups target 8 ms
+and 12 ms respectively. Shorter delays reduce coalescing and can send more
+frames. The timers revert when traffic slows.
 These are scheduling targets. Timer delays, congestion and network transit
 can increase end-to-end latency. Receivers should interpolate absolute
 positions and tolerate gaps. The frame format is unchanged from 0.18.0.

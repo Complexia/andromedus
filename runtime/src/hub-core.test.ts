@@ -3699,7 +3699,7 @@ test("stream rates are independent of the control budget, bounded and recover af
   expect(a.messages().some(m=>m.type === "error")).toBe(false);
   await h.core.onMessage(a, new Uint8Array(610).fill(0xa1).buffer);
   expect(a.messages().at(-1)).toMatchObject({type:"error",code:"invalid"});
-  for (let i=0;i<16;i++) await h.core.onMessage(a, update);
+  for (let i=0;i<17;i++) await h.core.onMessage(a, update);
   expect(a.messages().at(-1)).toMatchObject({type:"error",code:"limit_exceeded"});
   await h.core.onMessage(a, JSON.stringify({type:"ping"}));
   expect(a.messages().at(-1)?.type).toBe("pong");

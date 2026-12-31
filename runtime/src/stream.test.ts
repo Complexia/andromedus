@@ -141,3 +141,57 @@ test("a delayed admission cannot move a peer backwards across batches", () => {
   timers.shift()!();
   expect(samples).toEqual([4, 2]);
 });
+
+test("established sockets absorb a 400 ms stall without increasing sustained rate or initial credit", () => {
+  for (const hz of [20, 30]) {
+    const source = {}, members = new Set([source]);
+    let now = 0, charges = 0;
+    const relay = new StreamRelay<object>({
+      now: () => now, members: () => members, identity: () => "driver",
+      deliver() {}, charge: () => { charges++; },
+    });
+    const frames = ["a","b"].map(name => streamUpdate(streamHeader("auth:stream:" + name), Uint8Array.of(1)));
+    const send = () => relay.accept(source, frames[charges % 2]!);
+    for (let i = 0; i < hz * 4; i++) {
+      now = i < hz ? i * 1000 / hz : Math.max(1400, i * 1000 / hz);
+      expect(send()).toBeUndefined();
+    }
+    now += 1000;
+    for (let i = 0; i < 16; i++) expect(send()).toBeUndefined();
+    expect(send()).toBe("limit_exceeded");
+    now += 100;
+    for (let i = 0; i < 3; i++) expect(send()).toBeUndefined();
+    expect(send()).toBe("limit_exceeded");
+    for (let i = 0; i < 58; i++) expect(send()).toBe("limit_exceeded");
+    expect(send()).toBe("close");
+    const fresh = {};
+    members.clear();
+    members.add(fresh);
+    for (let i = 0; i < 8; i++) expect(relay.accept(fresh, frames[0]!)).toBeUndefined();
+    expect(relay.accept(fresh, frames[0]!)).toBe("limit_exceeded");
+  }
+});
+
+test("partial batches accelerate only under sustained high cadence and slow down again", () => {
+  for (const [size, slow, fast] of [[8, 12, 8], [32, 16, 12]] as const) {
+    const members = new Set(Array.from({length: size}, () => ({})));
+    const frame = streamUpdate(streamHeader("auth:stream:test"), Uint8Array.of(1));
+    let now = 0, delay = 0;
+    const queue: (() => void)[] = [];
+    const relay = new StreamRelay<object>({
+      now: () => now, members: () => members, identity: () => "driver", charge() {}, deliver() {},
+      schedule(run, ms) { delay = ms; queue.push(run); },
+    });
+    for (const [hz, expected] of [[20, slow], [30, fast], [10, slow]] as const) {
+      const start = now;
+      for (let i = 0; i < hz; i++) {
+        now = start + i * 1000 / hz;
+        for (const peer of members) expect(relay.accept(peer, frame)).toBeUndefined();
+        expect(queue.length).toBe(1);
+        queue.shift()!();
+      }
+      expect(delay).toBe(expected);
+      now = start + 1000;
+    }
+  }
+});

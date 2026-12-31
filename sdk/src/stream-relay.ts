@@ -1,5 +1,5 @@
 // Mirrored in both servers. One latest sample per socket per room.
-// Up to three shared, demand-driven timers per hub. No durable state or replay.
+// Up to four shared, demand-driven timers per hub. No durable state or replay.
 import { STREAM_FRAME, STREAM_MAX, STREAM_ROOM, streamTopic } from "./stream.js";
 
 const encode = new TextEncoder();
@@ -11,6 +11,9 @@ type Room<S extends object> = {
   header: Uint8Array;
   updates: Map<S, Update>;
   queued: boolean;
+  since: number;
+  samples: number;
+  fast: boolean;
   lastArrival?: WeakMap<S, number>;
 };
 interface Options<S> {
@@ -25,7 +28,7 @@ interface Options<S> {
 export class StreamRelay<S extends object> {
   private rates = new WeakMap<S, { at: number; tokens: number; excess: number; userId?: string; id?: Uint8Array }>();
   private rooms = new WeakMap<Set<S>, Room<S>>();
-  private waiting: Record<6 | 12 | 16, Room<S>[]> = { 6: [], 12: [], 16: [] };
+  private waiting: Record<6 | 8 | 12 | 16, Room<S>[]> = { 6: [], 8: [], 12: [], 16: [] };
 
   constructor(private options: Options<S>) {}
 
@@ -36,8 +39,12 @@ export class StreamRelay<S extends object> {
       rate = { at: now, tokens: 8, excess: 0 };
       this.rates.set(source, rate);
     }
-    rate.tokens = Math.min(8, rate.tokens + Math.max(0, now - rate.at) * 0.03);
-    rate.at = now;
+    // Keep the initial eight tokens. Bank up to half a second of jitter
+    // credit on an established connection, shared across all its rooms.
+    if (now > rate.at) {
+      rate.tokens = Math.min(16, rate.tokens + (now - rate.at) * 0.03);
+      rate.at = now;
+    }
     if (rate.tokens < 1) return ++rate.excess >= 60 ? "close" : "limit_exceeded";
     rate.tokens--;
     rate.excess = Math.max(0, rate.excess - 1);
@@ -64,7 +71,7 @@ export class StreamRelay<S extends object> {
     this.options.charge();
     if (members.size < 2) return;
     if (!room) {
-      room = { members, topic, header: encode.encode(topic), updates: new Map(), queued: false };
+      room = { members, topic, header: encode.encode(topic), updates: new Map(), queued: false, since: now, samples: 0, fast: false };
       this.rooms.set(members, room);
     }
     // Account and configuration checks may finish out of order. Never
@@ -74,6 +81,15 @@ export class StreamRelay<S extends object> {
       if ((last.get(source) ?? -1) >= arrival) return;
       last.set(source, arrival);
     }
+    // Measure accepted cadence without a new timer or per-player history.
+    // Smaller batches help fast rooms avoid overwriting jittered samples.
+    const elapsed = now - room.since;
+    if (elapsed >= 500) {
+      room.fast = elapsed < 1000 && room.samples * 1000 > 24 * members.size * elapsed;
+      room.samples = 0;
+      room.since = now;
+    }
+    room.samples++;
     room.updates.set(source, { userId, id: rate.id, data: bytes.subarray(start) });
     // Waiting cannot improve a complete batch. Leave the existing timer
     // armed so another round in this window never needs a second timer.
@@ -82,7 +98,9 @@ export class StreamRelay<S extends object> {
     } else if (!room.queued) {
       // Wider windows amortize fanout for crowded rooms. Keep a room on
       // its original timer until it drains, even if membership changes.
-      const delay = members.size <= 4 ? 6 : members.size <= 8 ? 12 : 16;
+      const delay = members.size <= 4 ? 6
+        : members.size <= 8 ? (room.fast ? 8 : 12)
+        : room.fast ? 12 : 16;
       const queue = this.waiting[delay];
       room.queued = true;
       if (queue.push(room) === 1) {

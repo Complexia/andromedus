@@ -55,8 +55,11 @@ per second per connection. A false return means the client skipped the
 update. A true return only means it accepted a sample for best-effort delivery.
 Changing accounts closes existing streams. Rejoin after authentication.
 The relay keeps the latest pending sample per sender and stores no replay.
-The 0.18.0 relay used a 33 ms timer. The 0.19.0 relay sends complete batches
-immediately and uses shorter, room-size dependent timers for partial batches.
+The relay sends complete batches immediately and shortens the wait for
+partial batches in busy rooms. For a steady 30 Hz target, schedule ticks
+against a monotonic clock. Sleeping for 33 ms after each send adds the
+time spent processing each frame to the interval. Skip missed ticks after
+a stall and send the current position. See the [stream protocol](https://github.com/Complexia/andromedus/blob/main/docs/protocol.md#binary-position-streams-sdk-0180-and-later).
 Start at 10 Hz and interpolate between updates. Higher rates and shorter
 windows can increase downstream traffic. Validate peer data. Keep physics
 local and validate important outcomes on a trusted server.
