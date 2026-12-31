@@ -661,7 +661,7 @@ export function buildFtsStatementsForTable(table: SchemaTableSpec): string[] {
       `CREATE TRIGGER IF NOT EXISTS ${adTrigger} AFTER DELETE ON ${tableIdent} BEGIN INSERT INTO ${ftsIdent}(${ftsIdent}, rowid, ${fieldIdent}) VALUES('delete', old.rowid, COALESCE(old.${fieldIdent}, '')); END`,
     );
     statements.push(
-      `CREATE TRIGGER IF NOT EXISTS ${auTrigger} AFTER UPDATE ON ${tableIdent} BEGIN INSERT INTO ${ftsIdent}(${ftsIdent}, rowid, ${fieldIdent}) VALUES('delete', old.rowid, COALESCE(old.${fieldIdent}, '')); INSERT INTO ${ftsIdent}(rowid, ${fieldIdent}) VALUES (new.rowid, COALESCE(new.${fieldIdent}, '')); END`,
+      `CREATE TRIGGER IF NOT EXISTS ${auTrigger} AFTER UPDATE ON ${tableIdent} WHEN old.rowid IS NOT new.rowid OR old.${fieldIdent} IS NOT new.${fieldIdent} BEGIN INSERT INTO ${ftsIdent}(${ftsIdent}, rowid, ${fieldIdent}) VALUES('delete', old.rowid, COALESCE(old.${fieldIdent}, '')); INSERT INTO ${ftsIdent}(rowid, ${fieldIdent}) VALUES (new.rowid, COALESCE(new.${fieldIdent}, '')); END`,
     );
     statements.push(`INSERT INTO ${ftsIdent}(${ftsIdent}) VALUES('rebuild')`);
   }

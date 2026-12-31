@@ -1685,7 +1685,7 @@ export class HostedFunctions {
               now() + 86_400_000,
             );
           });
-          trace.rowsWritten = db.writes.length;
+          trace.rowsWritten = db.rowsWritten;
           if (enqueued.length) trace.enqueuedIds = enqueued;
           if (intents.length) {
             await this.deps.syncAlarm();
@@ -2155,7 +2155,7 @@ export class HostedFunctions {
 
     trace.sqlStatements += db.sqlStatements;
     trace.rowsRead += db.rowsRead;
-    trace.rowsWritten = db.writes.length;
+    trace.rowsWritten = db.rowsWritten;
     trace.readTables = [...db.reads];
     trace.writtenTables = [...new Set(db.writes.map((w) => w.table.name))];
     trace.retries = 0;

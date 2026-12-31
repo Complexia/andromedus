@@ -1882,3 +1882,64 @@ describe("Track 1 hardening: fast-path schema validation, requireUser 401, IS NU
     expect(vecHits[0]!.doc.embedding).toEqual([0.5, -0.25, 1]);
   });
 });
+
+describe("function update writes", () => {
+  function game() {
+    const sql = createSqlite();
+    sql.exec("CREATE TABLE laps (_id TEXT PRIMARY KEY, _creationTime REAL, player TEXT, course TEXT, run INTEGER, open INTEGER, extra TEXT, note TEXT, UNIQUE(player,course))");
+    sql.exec("INSERT INTO laps VALUES ('a', 10, 'ada', 'city', 1, 1, '[1,2]', 'first'), ('b', 20, 'bea', 'city', 3, 1, '[]', NULL)");
+    // SQLite fires UPDATE OF for columns named in SET even when the value is identical.
+    sql.exec("CREATE TABLE touched (id TEXT)");
+    sql.exec("CREATE TRIGGER watch AFTER UPDATE OF player,course,open,extra ON laps BEGIN INSERT INTO touched VALUES(new._id); END");
+    const schema: SchemaSnapshot = { version: 1, tables: [{
+      name: "laps",
+      columns: [
+        { name: "player", sqlType: "TEXT", nullable: false, optional: false },
+        { name: "course", sqlType: "TEXT", nullable: false, optional: false },
+        { name: "run", sqlType: "INTEGER", nullable: false, optional: false },
+        { name: "open", sqlType: "BOOLEAN", nullable: false, optional: false },
+        { name: "extra", sqlType: "JSON", nullable: false, optional: false },
+        { name: "note", sqlType: "TEXT", nullable: false, optional: true },
+      ],
+      indexes: [{ name: "by_player_course", fields: ["player", "course"], unique: true }],
+    }] };
+    const db = new FunctionDatabase(sql, (q, p) => sql.exec(q, ...p), schema, true, 1024 * 1024, noopSearch);
+    return { db, sql };
+  }
+
+  const replace = { op: "replace", table: "laps", id: "a" };
+  const fields = { player: "ada", course: "city", run: 2, open: true, extra: [1, 2] };
+
+  test("old bundles can replace a whole document without touching unchanged indexes", () => {
+    const { db, sql } = game();
+    db.exec({ ...replace, value: fields });
+    const [change] = db.apply();
+    expect(db.sqlStatements).toBe(2); // existing before-image read and one UPDATE
+    expect(db.rowsWritten).toBe(1);
+    expect(change!.before).toMatchObject({ note: "first", run: 1 });
+    expect(change!.after).toEqual({ ...fields, _id: "a", _creationTime: 10 });
+    expect(sql.exec("SELECT run, note FROM laps WHERE _id='a'")).toEqual([{ run: 2, note: null }]);
+    expect(sql.exec("SELECT * FROM touched")).toEqual([]);
+  });
+
+  test("compare each write against its predecessor, including identical patches and replacements", () => {
+    const { db, sql } = game();
+    db.exec({ ...replace, value: fields });
+    db.exec({ ...replace, op: "patch", patch: { open: true, run: 2 } });
+    db.exec({ ...replace, value: fields });
+    db.exec({ ...replace, value: { ...fields, run: 1, open: false } });
+    const changes = db.apply();
+    expect(changes.map(c => [c.before?.run, c.after?.run])).toEqual([[1, 2], [2, 2], [2, 2], [2, 1]]);
+    expect(db.rowsWritten).toBe(2);
+    expect(sql.exec("SELECT * FROM touched")).toEqual([{ id: "a" }]);
+    expect(sql.exec("SELECT run, open FROM laps WHERE _id='a'")).toEqual([{ run: 1, open: 0 }]);
+  });
+
+  test("changed unique keys still enforce constraints and roll back earlier writes", () => {
+    const { db, sql } = game();
+    db.exec({ ...replace, value: fields });
+    db.exec({ ...replace, value: { ...fields, player: "bea" } });
+    expect(() => sql.transactionSync!(() => db.apply())).toThrow(/UNIQUE/);
+    expect(sql.exec("SELECT run FROM laps WHERE _id='a'")).toEqual([{ run: 1 }]);
+  });
+});

@@ -19,12 +19,12 @@ type Read = (query: string, params: unknown[]) => RecordValue[];
 type Write = {
   table: SchemaTableSpec;
   id: string;
-  sql: string;
   params: unknown[];
-  kind: RowChange["op"];
-  afterDoc?: RecordValue;
-  explicitId?: boolean;
-};
+} & (
+  | { kind: "insert"; sql: string; afterDoc: RecordValue; explicitId?: boolean }
+  | { kind: "update"; columns: string[]; afterDoc: RecordValue }
+  | { kind: "delete"; sql: string }
+);
 
 const sharedEncoder = new TextEncoder();
 
@@ -524,6 +524,7 @@ export class FunctionDatabase {
   readonly writes: Write[] = [];
   sqlStatements = 0;
   rowsRead = 0;
+  rowsWritten = 0;
   private remainingSearches = 4;
   private remainingCalls = 256;
   private remainingBytes = 8 * 1024 * 1024;
@@ -628,8 +629,7 @@ export class FunctionDatabase {
     try {
       this.sql.transactionSync!(() => {
         for (let i = 0; i < relevant.length; i++) {
-          const write = relevant[i]!;
-          this.sql.exec(write.sql, ...write.params);
+          this.executeWrite(relevant[i]!);
         }
         value = read();
         throw rollback;
@@ -922,12 +922,11 @@ export class FunctionDatabase {
       for (let i = 0; i < patchKeys.length; i++) {
         const k = patchKeys[i]!;
         const c = colMap.get(k)!;
-        setColumns.push(`"${c.name}"`);
+        setColumns.push(c.name);
         const raw = Object.hasOwn(doc, c.name) ? doc[c.name] : undefined;
         setValues.push(encode(c, raw, table));
       }
-      const sql = `UPDATE "${table.name}" SET ${setColumns.map((c) => c + " = ?").join(",")} WHERE "_id" = ?`;
-      this.writes.push({ table, id, sql, params: [...setValues, id], kind: "update", afterDoc });
+      this.writes.push({ table, id, columns: setColumns, params: setValues, kind: "update", afterDoc });
       return null;
     }
     const doc = validateInsertDoc(table, req.value);
@@ -937,7 +936,7 @@ export class FunctionDatabase {
     afterDoc._id = id;
     for (let i = 0; i < table.columns.length; i++) {
       const c = table.columns[i]!;
-      columns.push(`"${c.name}"`);
+      columns.push(c.name);
       const raw = Object.hasOwn(doc, c.name) ? doc[c.name] : undefined;
       values.push(encode(c, raw, table));
       if (raw == null) {
@@ -959,9 +958,9 @@ export class FunctionDatabase {
       }
       const creationTime = Date.now();
       afterDoc._creationTime = creationTime;
-      columns.unshift('"_id"', '"_creationTime"');
+      columns.unshift("_id", "_creationTime");
       values.unshift(id, creationTime);
-      const sql = `INSERT INTO "${table.name}" (${columns.join(",")}) VALUES (${columns.map(() => "?").join(",")})`;
+      const sql = `INSERT INTO "${table.name}" (${columns.map(c => `"${c}"`).join(",")}) VALUES (${columns.map(() => "?").join(",")})`;
       this.writes.push({ table, id, sql, params: values, kind: "insert", afterDoc, ...(hasExplicitId ? { explicitId: true } : {}) });
       return id;
     }
@@ -970,51 +969,70 @@ export class FunctionDatabase {
       const existing = this.preview(table.name, () => this.findUniqueForMutation(table, id), id);
       check(existing, "Document not found.");
     }
-    const sql = `UPDATE "${table.name}" SET ${columns.map((c) => c + " = ?").join(",")} WHERE "_id" = ?`;
-    this.writes.push({ table, id, sql, params: [...values, id], kind: "update", afterDoc });
+    this.writes.push({ table, id, columns, params: values, kind: "update", afterDoc });
     return null;
   }
 
-  private find(table: SchemaTableSpec, id: string): RecordValue | null {
-    const row = this.read(`SELECT * FROM "${table.name}" WHERE "_id" = ?`, [id])[0];
+  private findUniqueForMutation(table: SchemaTableSpec, id: string): RecordValue | null {
+    const row = this.mutationRow(table, id);
     return row ? decode(table, row) : null;
   }
 
-  private findUniqueForMutation(table: SchemaTableSpec, id: string): RecordValue | null {
-    if (!isClusteredWithoutIdIndex(table)) {
-      return this.find(table, id);
-    }
-    const rows = this.read(`SELECT * FROM "${table.name}" WHERE "_id" = ? LIMIT 2`, [id]);
+  private mutationRow(table: SchemaTableSpec, id: string): RecordValue | null {
+    const limit = isClusteredWithoutIdIndex(table) ? " LIMIT 2" : "";
+    const rows = this.read(`SELECT * FROM "${table.name}" WHERE "_id" = ?${limit}`, [id]);
     if (rows.length > 1) {
       throw new LiveError(
         "conflict",
         `Ambiguous _id ${JSON.stringify(id)} matches multiple rows in clustered table "${table.name}" (idIndex: false).`,
       );
     }
-    return rows[0] ? decode(table, rows[0]) : null;
+    return rows[0] ?? null;
+  }
+
+  private executeWrite(write: Write, stored?: RecordValue | null): boolean {
+    if (write.kind !== "update") {
+      this.sql.exec(write.sql, ...write.params);
+      return true;
+    }
+
+    // SQLite maintains an index whenever its columns appear in SET, even
+    // for unchanged keys. Compare encoded values to the raw row already
+    // read inside this commit, never a cached document from an earlier read.
+    const assignments: string[] = [];
+    const values: unknown[] = [];
+    for (let i = 0; i < write.columns.length; i++) {
+      const column = write.columns[i]!;
+      const value = write.params[i];
+      if (stored && stored[column] === value) continue;
+      assignments.push(`"${column}" = ?`);
+      values.push(value);
+    }
+    if (!assignments.length) return false;
+    this.sql.exec(`UPDATE "${write.table.name}" SET ${assignments.join(",")} WHERE "_id" = ?`, ...values, write.id);
+    return true;
   }
 
   apply(): RowChange[] {
-    return this.writes.map(({ table, id, kind, sql, params, afterDoc, explicitId }) => {
-      if (kind === "insert" && explicitId && isClusteredWithoutIdIndex(table)) {
+    return this.writes.map((write) => {
+      const { table, id, kind } = write;
+      if (kind === "insert" && write.explicitId && isClusteredWithoutIdIndex(table)) {
         const dup = this.read(`SELECT 1 AS exists_flag FROM "${table.name}" WHERE "_id" = ? LIMIT 1`, [id]);
         if (dup.length > 0) {
           throw new LiveError("conflict", `Duplicate _id ${JSON.stringify(id)} in clustered table "${table.name}".`);
         }
       }
-      const before = kind === "insert" ? null : this.findUniqueForMutation(table, id);
-      check(kind === "insert" || before, "Document no longer exists.");
-      this.sqlStatements++;
-      this.sql.exec(sql, ...params);
-      let after: RecordValue | null;
-      if (kind === "delete") {
-        after = null;
-      } else if (afterDoc) {
-        if (kind === "update" && before) afterDoc._creationTime = before._creationTime;
-        after = afterDoc;
-      } else {
-        after = this.find(table, id);
+      const stored = kind === "insert" ? null : this.mutationRow(table, id);
+      check(kind === "insert" || stored, "Document no longer exists.");
+      const before = stored ? decode(table, stored) : null;
+      if (this.executeWrite(write, stored)) {
+        this.sqlStatements++;
+        this.rowsWritten++;
       }
+      // Even an identical replacement keeps its logical change, receipts,
+      // commit sequence and subscriber invalidation.
+      const after = kind === "delete" ? null : write.afterDoc;
+      if (after && before) after._creationTime = before._creationTime;
       return { table: table.name, id, op: kind, before, after, decoded: true, source: "function" as const };
     });
   }

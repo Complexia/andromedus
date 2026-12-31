@@ -633,6 +633,17 @@ describe("Phase 4: Schema compatibility validation, search/vector DDL, vector si
     );
     const hits = db.query(`SELECT rowid FROM "_live_fts_articles_search_body" WHERE "_live_fts_articles_search_body" MATCH '"Durable"'`).all();
     expect(hits).toHaveLength(1);
+    const changes = () => (db.query("SELECT total_changes() AS n").get() as { n: number }).n;
+    const before = changes();
+    db.exec("UPDATE articles SET category = 'storage', body = body WHERE _id = 'a1'");
+    expect(changes() - before).toBe(1);
+    db.exec("UPDATE articles SET body = 'lobby', rowid = 42 WHERE _id = 'a1'");
+    const search = db.query('SELECT rowid FROM "_live_fts_articles_search_body" WHERE "_live_fts_articles_search_body" MATCH ?');
+    expect(search.all("Durable")).toEqual([]);
+    expect(search.all("lobby")).toEqual([{ rowid: 42 }]);
+    db.exec("UPDATE articles SET rowid = 43 WHERE _id = 'a1'");
+    expect(search.all("lobby")).toEqual([{ rowid: 43 }]);
+    db.close();
   });
 
   test("computes cosine, dot, and euclidean vector similarity and ranks full-text fallback rows", () => {
