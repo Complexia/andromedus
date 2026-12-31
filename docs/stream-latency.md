@@ -75,6 +75,24 @@ stop the runner.
   zero draws the latest position of each local peer on the next animation
   frame. Keep the tab visible. A frame callback precedes display scanout.
 
+## Reproducing a backlog
+
+Run `node scripts/stream-workerd.mjs --backpressure` for four eight-player
+30 Hz trials with a 700 ms hold. The first and last hide the delay from
+the client. The middle two set `exposeHold: true`, simulating a transport
+that reports a nonempty WebSocket buffer during the hold. Compare writes,
+replacements, explicit limit replies and final positions. Fewer writes can
+mean the client skipped obsolete positions. The simulated buffer is a
+controlled signal. Real transports may transfer bytes to the operating
+system before congestion becomes visible.
+
+Run `bun scripts/stream-budget.ts` for a separate offline experiment. It
+checks the baseline against the relay and models a temporary 24-token
+ceiling for 34 ms after 500 ms of silence at the same 30/s refill rate.
+The higher ceiling absorbs the modeled 700 ms hold but also admits 24
+instead of 16 writes per repeated 800 ms burst. The relay retains the
+16-token ceiling.
+
 ## Reading the measurements
 
 Time arrays are [minimum, median, p95, p99] in ms, or null when unavailable.
@@ -144,7 +162,21 @@ positive integer of at least 16. For example, 64 randomly samples about one
 binary message in 64. Omit the binding to disable timing. Use bounded
 experiments because logging has a cost.
 
-Sampled `stream_timing` records contain only durations and an outcome.
+The sampler keeps transient per-socket timing for all binary events when
+enabled. Sampled `stream_timing` records omit identifiers and payloads.
+`ingressGapMs` measures the interval from the previous binary event on
+that socket, including unsampled events. `ingressRun` counts successive
+arrivals no more than 5 ms apart, starting at one. `precedingGapMs` gives
+the gap before that run when known. `checkGapMs` measures spacing between
+stream rate checks on the socket after admission. First events lack a
+previous gap. A short ingress gap after a long pause points to a burst
+already present at handler entry. Regular ingress with closely spaced
+checks suggests work queued during context refresh or admission. Checks
+can finish out of order. Handler entry cannot separate upstream transport
+from platform scheduling. The `rate_limited` outcome distinguishes an
+empty bucket from other rejections. Completed timing stages remain visible
+on rejected and replaced samples.
+
 A fanout record breaks down event ingress through context refresh, admission,
 relay checks, batch wait, batch encoding and synchronous socket dispatch.
 Fanout means a dispatch attempt. It cannot confirm receipt. Other outcomes

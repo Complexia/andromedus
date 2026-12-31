@@ -101,7 +101,11 @@ The relay allows 32 sockets per room and 30 samples/s per socket across
 rooms. Connections start with eight tokens and refill at 30 per second up
 to 16. This lets the relay absorb a short network stall. Older relays cap
 the bucket at eight. Pace sends evenly and skip missed ticks. Unsent
-samples may be replaced or dropped.
+samples may be replaced or dropped. When the socket reports buffered
+bytes, the SDK holds one replaceable sample per stream and checks again
+about every 33 ms. It drops a sample more than 250 ms past its scheduled
+send time. Above 16 KiB of buffered data it declines new samples. Bytes
+already handed to the WebSocket cannot be withdrawn.
 No sequence cursor, replay or persistence applies. Standard message and
 connection metering still applies.
 
@@ -114,7 +118,10 @@ and 14 ms respectively. The timers revert when traffic slows.
 At this higher rate, if a burst arrives before a batch leaves, the relay
 keeps the two newest samples per socket. It sends the older one first and
 the newest in a separate batch. If the older sample has already waited
-more than 20 ms at the relay, it sends only the newest. Slower rooms keep
+more than 20 ms at the relay, it sends only the newest. After at least
+150 ms between rate checks on a socket, the relay also keeps only its
+newest accepted sample per room and batch for 34 ms. This recovery window
+uses the server clock and changes neither credit nor metering. Slower rooms keep
 only the latest sample. The relay rechecks access before each delivery.
 Recovering more samples can increase payload bytes even with fewer frames.
 

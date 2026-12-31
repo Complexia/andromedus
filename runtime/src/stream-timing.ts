@@ -11,12 +11,34 @@ export function streamTimer(
 ) {
   const period = Number(every);
   if (!Number.isSafeInteger(period) || period < 16) return;
-  return (): StreamProbe | undefined => {
-    if (random() >= 1 / period) return;
+  // Follow every binary event only when diagnostics are enabled. Sampling
+  // the gaps themselves would mistake skipped observations for stalls.
+  const arrivals = new WeakMap<
+    object,
+    { at: number; run: number; lead?: number }
+  >();
+  return (socket: object): StreamProbe | undefined => {
     const ingress = clock();
-    let context = ingress,
-      admitted = ingress,
-      ready = ingress;
+    let state = arrivals.get(socket);
+    const gap = state && ingress - state.at;
+    if (!state) {
+      state = { at: ingress, run: 1 };
+      arrivals.set(socket, state);
+    } else {
+      if (ingress - state.at <= 5) state.run++;
+      else {
+        state.lead = gap;
+        state.run = 1;
+      }
+      state.at = ingress;
+    }
+    if (random() >= 1 / period) return;
+    // Snapshot before asynchronous context and account checks.
+    const { run, lead } = state;
+    let context: number | undefined,
+      admitted: number | undefined,
+      ready: number | undefined;
+    let checkGapMs: number | undefined;
     let finished = false;
     return {
       context() {
@@ -24,6 +46,9 @@ export function streamTimer(
       },
       admitted() {
         admitted = clock();
+      },
+      checked(gapMs) {
+        checkGapMs = gapMs;
       },
       queued() {
         ready = clock();
@@ -37,12 +62,22 @@ export function streamTimer(
             event: "stream_timing",
             outcome,
             totalMs: end - ingress,
-            ...(drain === undefined || fanout === undefined
+            ingressRun: run,
+            ...(checkGapMs === undefined ? {} : { checkGapMs }),
+            ...(gap === undefined ? {} : { ingressGapMs: gap }),
+            ...(lead === undefined ? {} : { precedingGapMs: lead }),
+            ...(context === undefined ? {} : { contextMs: context - ingress }),
+            ...(admitted === undefined || context === undefined
+              ? {}
+              : { admissionMs: admitted - context }),
+            ...(admitted === undefined || ready === undefined
+              ? {}
+              : { relayMs: ready - admitted }),
+            ...(drain === undefined ||
+            fanout === undefined ||
+            ready === undefined
               ? {}
               : {
-                  contextMs: context - ingress,
-                  admissionMs: admitted - context,
-                  relayMs: ready - admitted,
                   batchMs: drain - ready,
                   encodeMs: fanout - drain,
                   fanoutMs: end - fanout,

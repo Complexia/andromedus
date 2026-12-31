@@ -233,19 +233,36 @@ function fastRoom() {
   }
   received.length = 0;
   charges = 0;
-  return { send, tick, sender, observer, members, timers, received, charges: () => charges };
+  return { send, tick, advance(ms: number) { now += ms; }, sender, observer, members, timers, received, charges: () => charges };
 }
 
-test("fast rooms deliver the newest two burst positions on separate ticks and stop", () => {
+test("fast rooms collapse a backlog to one newest position without replay or unmetered writes", () => {
   const r = fastRoom();
+  r.advance(180);
   for (const n of [1, 2, 3, 4]) r.send(n);
   r.send(0, r.sender, 1); // An earlier admission completes late.
   r.tick();
-  expect(r.received).toEqual([3]);
-  r.tick();
-  expect(r.received).toEqual([3, 4]);
+  expect(r.received).toEqual([4]);
   expect(r.charges()).toBe(5);
   expect(r.timers).toHaveLength(0);
+});
+
+test("recovery lasts one tick across drains, then ordinary jitter can again carry a sample", () => {
+  const r = fastRoom();
+  r.advance(170);
+  r.send(1);
+  r.send(2);
+  r.tick();
+  r.send(3);
+  r.send(4);
+  r.tick();
+  expect(r.received).toEqual([2, 4]);
+  r.advance(24);
+  r.send(5);
+  r.send(6);
+  r.tick();
+  r.tick();
+  expect(r.received).toEqual([2, 4, 5, 6]);
 });
 
 test("the immediate full-room drain retains the newest sample and uses the original timer", () => {

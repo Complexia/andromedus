@@ -51,6 +51,7 @@ test("paired trials keep separate clock correction, client loss and post-write g
   const stalled = { ...a, stall: true };
   assert.equal(compare(stalled, { ...b, stall: true, holdMs: 400 }).holdMs, 400);
   assert.throws(() => compare(stalled, { ...b, stall: true, holdMs: 700 }));
+  assert.throws(() => compare(stalled, { ...b, stall: true, exposeHold: true }));
 });
 test("matrix alternates order and covers all combinations", () => {
   const rows = matrix();

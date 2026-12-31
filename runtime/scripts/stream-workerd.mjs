@@ -32,9 +32,10 @@ const source = await build({
   write: false,
   bundle: true,
 });
+const backpressure = process.argv.includes("--backpressure");
 const compareSlots = process.argv.includes("--slots");
 for (const enabled of [false, true, true, false]) {
-  const sample = !compareSlots && enabled;
+  const sample = backpressure || (!compareSlots && enabled);
   const compactStreams = !compareSlots || enabled;
   const mf = new Miniflare(
     convertV4MiniflareOptions({
@@ -75,14 +76,25 @@ for (const enabled of [false, true, true, false]) {
       );
     const row = await trial(
       { url, project: project.slug, publishableKey: pk, tokens, compactStreams },
-      { room: "p1a", start: Date.now() + 3000, n: 32, hz: 30, seconds: 8 },
+      {
+        room: "p1a", start: Date.now() + 3000, n: backpressure ? 8 : 32, hz: 30,
+        seconds: 8, ...(backpressure ? { holdMs: 700, exposeHold: enabled } : {}),
+      },
     );
     console.log(JSON.stringify({ sample, compactStreams, ...row }));
     assert.equal(row.compactFrames > 0, compactStreams);
     assert.equal(row.bindingFrames > 0, compactStreams);
-    assert.equal(row.final, 992);
+    assert.equal(row.final, row.n * (row.n - 1));
     assert.equal(row.invalid + row.stale + row.duplicate, 0);
-    assert.deepEqual(row.errors, {});
+    assert.equal(row.close.timedOut + row.close.unclean, 0);
+    if (backpressure && !enabled) {
+      assert.ok(row.held > 0);
+      assert.equal(row.errors.limit_exceeded ?? 0, row.relayLimits);
+      assert.ok(Object.keys(row.errors).every((code) => code === "limit_exceeded"));
+    } else {
+      assert.deepEqual(row.errors, {});
+      if (backpressure) assert.ok(row.coalescedOrCancelled > 0);
+    }
   } finally {
     await mf.dispose();
   }

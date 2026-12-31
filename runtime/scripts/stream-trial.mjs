@@ -48,7 +48,7 @@ export function matrix(seconds = 8) {
 
 export async function trial(
   config,
-  { n, hz, seconds, stall = false, holdMs = stall ? 400 : 0, room, start },
+  { n, hz, seconds, stall = false, holdMs = stall ? 400 : 0, exposeHold = false, room, start },
   draw,
 ) {
   const { AndromedusClient } = await import("../../sdk/dist/client.js");
@@ -71,6 +71,8 @@ export async function trial(
     holdMs < 0 ||
     holdMs > 1000 ||
     (stall && !holdMs) ||
+    typeof exposeHold !== "boolean" ||
+    (exposeHold && !holdMs) ||
     ![1, 2].includes(runners) ||
     !Number.isInteger(index) ||
     index < 0 ||
@@ -146,6 +148,14 @@ export async function trial(
     record = bursts.sender();
     backlog = [];
     pingAt;
+    // Distinguish a locally visible queue from delay after WebSocket.send.
+    get bufferedAmount() {
+      if (exposeHold) {
+        const t = now() - start;
+        if (t >= 1000 && t < 1000 + holdMs) return super.bufferedAmount + 1;
+      }
+      return super.bufferedAmount;
+    }
     ping() {
       if (this.readyState === WebSocket.OPEN && this.pingAt === undefined) {
         this.send("ping");
@@ -356,6 +366,7 @@ export async function trial(
       seconds,
       stall: holdMs > 0,
       holdMs,
+      exposeHold,
       index,
       runners,
       start,
@@ -426,6 +437,7 @@ export function compare(a, b) {
     a.runners !== 2 ||
     b.runners !== 2 ||
     hold(a) !== hold(b) ||
+    !!a.exposeHold !== !!b.exposeHold ||
     ["room", "n", "hz", "seconds", "start", "stall"].some(
       (k) => a[k] !== b[k],
     ) ||
@@ -448,6 +460,7 @@ export function compare(a, b) {
     seconds: a.seconds,
     stall: a.stall,
     holdMs: hold(a),
+    exposeHold: !!a.exposeHold,
     offsetMs: round(clock.offset),
     uncertaintyMs: round(clock.uncertainty),
     forwardP95: round(b.remote[2] - clock.offset),

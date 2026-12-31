@@ -824,7 +824,7 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
     message: string | ArrayBuffer,
     preDecoded?: ReturnType<typeof decodeWsFrame>,
   ): Promise<void> {
-    const probe = typeof message === "string" ? undefined : this.sampleStream?.();
+    const probe = typeof message === "string" ? undefined : this.sampleStream?.(ws);
     try {
       const socket = wrapWebSocket(ws);
       const attachment = socket.getAttachment();

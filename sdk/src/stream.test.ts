@@ -166,3 +166,44 @@ test("mixed stream clients receive full sender identities across a subscription 
     await dev.close();
   }
 });
+
+test("backlog keeps one replaceable sample, with no replay after a credential change or expiration", async () => {
+  const sent: number[] = [];
+  const socket = {
+    bufferedAmount: 39,
+    send(frame: string | Uint8Array) {
+      if (typeof frame !== "string") sent.push(frame[frame.length - 1]!);
+    },
+  };
+  let token = "one";
+  const sender = streamSender(streamHeader("auth:stream:race"), 30, () => socket, () => token);
+  try {
+    const point = Uint8Array.of(0);
+    for (let i = 1; i <= 8; i++) {
+      point[0] = i;
+      expect(sender.send(point)).toBe(true);
+    }
+    point.fill(0);
+    await Bun.sleep(55);
+    expect(sent).toEqual([]);
+    socket.bufferedAmount = 0;
+    await Bun.sleep(60);
+    expect(sent).toEqual([8]);
+    socket.bufferedAmount = 40;
+    sender.send(Uint8Array.of(9));
+    token = "two";
+    socket.bufferedAmount = 0;
+    await Bun.sleep(60);
+    expect(sent).toEqual([8]);
+    socket.bufferedAmount = 1;
+    sender.send(Uint8Array.of(10));
+    await Bun.sleep(330);
+    socket.bufferedAmount = 0;
+    await Bun.sleep(60);
+    expect(sent).toEqual([8]);
+    sender.send(Uint8Array.of(11));
+    expect(sent).toEqual([8, 11]);
+  } finally {
+    sender.clear();
+  }
+});

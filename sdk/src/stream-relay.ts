@@ -1,5 +1,5 @@
 // Mirrored in both servers. A fast room may carry one extra position
-// per socket to the next tick. The newest position always wins a burst.
+// per socket to the next tick. Collapse backlogs to the newest position.
 // Up to five shared, demand-driven timers per hub. No durable state or replay.
 import { SLOT_BATCH, SLOT_BIND, STREAM_FRAME, STREAM_MAX, STREAM_ROOM, streamTopic } from "./stream.js";
 
@@ -7,10 +7,11 @@ const encode = new TextEncoder();
 const decode = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 // Never defer the newest sample for an old position after a delayed timer.
 const MAX_PREVIOUS_AGE_MS = 20;
-export type StreamOutcome = "fanout" | "replaced" | "rejected" | "stale" | "discarded";
+export type StreamOutcome = "fanout" | "rate_limited" | "replaced" | "rejected" | "stale" | "discarded";
 export interface StreamProbe {
   context(): void;
   admitted(): void;
+  checked(gapMs: number): void;
   queued(): void;
   finish(outcome: StreamOutcome, drain?: number, fanout?: number): void;
 }
@@ -49,7 +50,7 @@ interface Options<S> {
 }
 
 export class StreamRelay<S extends object> {
-  private rates = new WeakMap<S, { at: number; tokens: number; excess: number; userId?: string; id?: Uint8Array }>();
+  private rates = new WeakMap<S, { at: number; tokens: number; excess: number; latestUntil: number; userId?: string; id?: Uint8Array }>();
   private rooms = new WeakMap<Set<S>, Room<S>>();
   private waiting: Record<6 | 10 | 12 | 14 | 16, Room<S>[]> = { 6: [], 10: [], 12: [], 14: [], 16: [] };
 
@@ -100,16 +101,25 @@ export class StreamRelay<S extends object> {
     const now = this.options.now();
     let rate = this.rates.get(source);
     if (!rate) {
-      rate = { at: now, tokens: 8, excess: 0 };
+      rate = { at: now, tokens: 8, excess: 0, latestUntil: -Infinity };
       this.rates.set(source, rate);
+    } else {
+      probe?.checked(Math.max(0, now - rate.at));
     }
     // Keep the initial eight tokens. Bank up to half a second of jitter
     // credit on an established connection, shared across all its rooms.
     if (now > rate.at) {
-      rate.tokens = Math.min(16, rate.tokens + (now - rate.at) * 0.03);
+      // After a long silence favor freshness for one 30 Hz tick. Never
+      // grant extra tokens or let a client timestamp affect admission.
+      const gap = now - rate.at;
+      if (gap >= 150) rate.latestUntil = now + 34;
+      rate.tokens = Math.min(16, rate.tokens + gap * 0.03);
       rate.at = now;
     }
-    if (rate.tokens < 1) return ++rate.excess >= 60 ? "close" : "limit_exceeded";
+    if (rate.tokens < 1) {
+      probe?.finish("rate_limited");
+      return ++rate.excess >= 60 ? "close" : "limit_exceeded";
+    }
     rate.tokens--;
     rate.excess = Math.max(0, rate.excess - 1);
     const start = 2 + bytes[1]!;
@@ -161,9 +171,13 @@ export class StreamRelay<S extends object> {
     }
     const pending = (room.fast || room.traced) && room.updates.get(source);
     if (room.fast && pending && pending.userId === userId) {
-      // Retain only the last two, even when an entire backlog arrives at once.
       pending.previous?.probe?.finish("replaced");
-      pending.previous = { data: pending.data, at: pending.at, probe: pending.probe };
+      if (now < rate.latestUntil) {
+        pending.previous = undefined;
+        pending.probe?.finish("replaced");
+      } else {
+        pending.previous = { data: pending.data, at: pending.at, probe: pending.probe };
+      }
       pending.probe = probe;
       pending.data = data;
       pending.at = now;
