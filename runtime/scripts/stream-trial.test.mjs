@@ -48,6 +48,9 @@ test("paired trials keep separate clock correction, client loss and post-write g
   assert.equal(result.crossDeliveryPct, 92.5);
   assert.throws(() => compare(a, { ...b, start: 11 }));
   assert.throws(() => compare(a, { ...b, remote: null }));
+  const stalled = { ...a, stall: true };
+  assert.equal(compare(stalled, { ...b, stall: true, holdMs: 400 }).holdMs, 400);
+  assert.throws(() => compare(stalled, { ...b, stall: true, holdMs: 700 }));
 });
 test("matrix alternates order and covers all combinations", () => {
   const rows = matrix();

@@ -1,7 +1,8 @@
 // Usable from Node, a browser worker or a page. Each runner gets only its own
 // short-lived client tokens. The controller assigns a common UTC start.
 
-import { trackJoins } from "./stream-join.mjs";
+import { JoinError, trackJoins } from "./stream-join.mjs";
+import { trackSockets, trackBursts } from "./stream-diagnostics.mjs";
 
 const sleep = (ms) =>
   new Promise((resolve) => setTimeout(resolve, Math.max(0, Math.round(ms))));
@@ -47,7 +48,7 @@ export function matrix(seconds = 8) {
 
 export async function trial(
   config,
-  { n, hz, seconds, stall = false, room, start },
+  { n, hz, seconds, stall = false, holdMs = stall ? 400 : 0, room, start },
   draw,
 ) {
   const { AndromedusClient } = await import("../../sdk/dist/client.js");
@@ -66,6 +67,10 @@ export async function trial(
     !Number.isInteger(seconds) ||
     seconds < 3 ||
     seconds > 180 ||
+    !Number.isInteger(holdMs) ||
+    holdMs < 0 ||
+    holdMs > 1000 ||
+    (stall && !holdMs) ||
     ![1, 2].includes(runners) ||
     !Number.isInteger(index) ||
     index < 0 ||
@@ -75,6 +80,8 @@ export async function trial(
   )
     throw Error("Invalid trial");
   const peers = [],
+    sockets = trackSockets(),
+    bursts = trackBursts(),
     joins = trackJoins(n / runners, now),
     errors = {};
   const ticks = seconds * hz,
@@ -136,6 +143,7 @@ export async function trial(
     return data;
   }
   class Socket extends WebSocket {
+    record = bursts.sender();
     backlog = [];
     pingAt;
     ping() {
@@ -145,6 +153,7 @@ export async function trial(
     }
     constructor(...args) {
       super(...args);
+      sockets.watch(this);
       // Probe just one socket per runner. The hub answers without JS dispatch.
       this.addEventListener("open", () => {
         if (probeSocket?.readyState !== WebSocket.OPEN) probeSocket = this;
@@ -170,8 +179,11 @@ export async function trial(
     }
     write(frame) {
       const v = new DataView(frame.buffer, frame.byteOffset + 2 + frame[1], 16);
-      if (v.getUint32(8) < ticks) {
-        const elapsed = now() - v.getFloat64(0);
+      const at = now(),
+        play = v.getUint32(8) < ticks;
+      this.record(at, this.bufferedAmount, play);
+      if (play) {
+        const elapsed = at - v.getFloat64(0);
         queue.push(elapsed);
         v.setFloat32(12, elapsed);
         writes++;
@@ -188,7 +200,7 @@ export async function trial(
       ).getUint32(8);
       if (tick < ticks) sdkWrites++;
       const t = now() - start;
-      if (stall && t >= 1000 && t < 1400) {
+      if (t >= 1000 && t < 1000 + holdMs) {
         this.backlog.push(frame.slice());
         held++;
         return;
@@ -201,6 +213,7 @@ export async function trial(
   const transit = [],
     crossTransit = [],
     crossGaps = [];
+  let result, joinFailure;
   try {
     for (let i = index; i < n; i += runners) {
       while (joins.full) {
@@ -228,8 +241,10 @@ export async function trial(
       client.onError((e) => {
         if (now() < start) join.error(e.code);
         // Only count known relay rejections. Never include error text in logs.
-        if (e.code === "limit_exceeded" && e.message === "Stream update rejected: limit_exceeded")
+        if (e.code === "limit_exceeded" && e.message === "Stream update rejected: limit_exceeded") {
           relayLimits++;
+          bursts.limit(now());
+        }
         errors[e.code] = (errors[e.code] || 0) + 1;
       });
       peer.stream = client.stream(room, {
@@ -334,12 +349,13 @@ export async function trial(
     for (const peer of peers)
       for (const p of peer.last.values()) if (p.tick === ticks - 1) final++;
     const scheduled = peers.length * ticks;
-    return {
+    result = {
       room,
       n,
       hz,
       seconds,
-      stall,
+      stall: holdMs > 0,
+      holdMs,
       index,
       runners,
       start,
@@ -350,6 +366,7 @@ export async function trial(
       writes,
       held,
       relayLimits,
+      bursts: bursts.report(),
       compactFrames,
       bindingFrames,
       rejected: scheduled - accepted,
@@ -383,21 +400,32 @@ export async function trial(
       age: stats(age),
       correction: stats(correction),
     };
+  } catch (error) {
+    if (error instanceof JoinError) joinFailure = error.report;
+    throw error;
   } finally {
     active = false;
     clearInterval(pingTimer);
-    for (const p of peers) p.client.dispose();
+    const close = await sockets.drain(() => {
+      for (const p of peers) p.client.dispose();
+    });
+    if (result) result.close = close;
+    if (joinFailure) joinFailure.close = close;
   }
+  return result;
 }
 
 // Correct the two directions with opposite signs. The mean of their p95s
 // cancels constant clock skew but is not a pooled percentile.
 export function compare(a, b) {
+  // Older results only recorded the fixed 400 ms stall flag.
+  const hold = (row) => row.holdMs ?? (row.stall ? 400 : 0);
   if (
     a.index !== 0 ||
     b.index !== 1 ||
     a.runners !== 2 ||
     b.runners !== 2 ||
+    hold(a) !== hold(b) ||
     ["room", "n", "hz", "seconds", "start", "stall"].some(
       (k) => a[k] !== b[k],
     ) ||
@@ -419,6 +447,7 @@ export function compare(a, b) {
     hz: a.hz,
     seconds: a.seconds,
     stall: a.stall,
+    holdMs: hold(a),
     offsetMs: round(clock.offset),
     uncertaintyMs: round(clock.uncertainty),
     forwardP95: round(b.remote[2] - clock.offset),

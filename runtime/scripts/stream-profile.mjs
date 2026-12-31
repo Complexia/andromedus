@@ -124,6 +124,8 @@ if (action === "prepare") {
       row.duplicate ||
       row.invalid ||
       row.stale ||
+      row.close.timedOut ||
+      row.close.unclean ||
       row.final !== (row.n * (row.n - 1)) / row.runners ||
       Object.keys(row.errors).length
     )

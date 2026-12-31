@@ -61,6 +61,9 @@ stop the runner.
   30 Hz, alternating steady traffic with a 400 ms upstream hold beginning
   one second in. The hold queues writes in order before sending a burst.
   It models one kind of stall, without simulating network packet loss.
+  For a longer stall, pass `holdMs: 700` in the trial row on both runners.
+  Use the same workload with no hold as a control. At 30 Hz the longer
+  hold can flush more than 16 positions per socket and trigger rejections.
 - Reuse the fixture, distinguish the first setup from warm joins and
   alternate release order. Record measured placement and network paths.
   Two clients in one city with a distant shard test relay distance. Testing
@@ -92,6 +95,23 @@ The runner uses a monotonic clock anchored at the performance time origin.
   send result counts toward `accepted`. Compare it with `scheduled`,
   `sdkWrites` and `writes` to locate client rejection, coalescing or
   cancellation and traffic still held by the transport wrapper.
+- `bursts.writes` and `bursts.limitReplies` count position writes and
+  stream limit replies by Unix second. Missing seconds have zero events.
+  Align them with the hub's event counts on an isolated shard. Replies
+  include return travel time. Hub counts may include other socket events.
+  `maxGapMs` is the longest gap between writes on one socket and
+  `maxBufferedBytes` samples WebSocket bufferedAmount before each write.
+- `bursts.overBudget` replays the relay budget at the sender. Each socket
+  starts with eight tokens and earns 30 per second up to 16. Calibration
+  uses tokens but only gameplay writes count toward the reported excess.
+  Compare with `relayLimits` for actual replies. A steady sender can still
+  hit the limit after transport or dispatch stalls. These counters alone
+  cannot identify the slow hop or distinguish a full room.
+- `close` covers every socket attempt, including retries. After measurement
+  the runner disposes all clients and waits up to two seconds total for
+  close events. Keep browser workers alive until the trial settles. Check
+  `codes`, `unclean`, `timedOut` and `waitMs` separately from play latency.
+  Unclean or missing closes cause a nonzero runner exit status.
 - `local` and `remote` measure enqueue to peer callback on the same and
   opposite runner. `transit` and `crossTransit` start at the socket write.
   They include both network legs, server handling, browser buffering and
