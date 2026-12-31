@@ -691,6 +691,7 @@ export class HostedFunctions {
 
   constructor(private readonly deps: Dependencies) {
     this.compute = new HostedCompute({
+      generation: () => this.generation,
       sql: deps.sql, now: deps.now, context: deps.context, assertActive: deps.assertActive,
       checkStorage: deps.budget, syncAlarm: deps.syncAlarm, charge: () => deps.charge("attempts"),
       resolve: (path, allowInternal) => {
@@ -1452,6 +1453,7 @@ export class HostedFunctions {
           let failed = false;
           let storageWrite = false;
           let pendingCompute = 0;
+          let queuedCompute: AbortController | undefined;
           let computeError: LiveError | undefined;
           let result: string;
           try {
@@ -1474,6 +1476,7 @@ export class HostedFunctions {
                     return response;
                   } catch {
                     failed = true;
+                    queuedCompute?.abort();
                     throw new Error("Database operation failed.");
                   }
                 },
@@ -1494,7 +1497,8 @@ export class HostedFunctions {
                       storageWrite = true;
                       pendingCompute++;
                       try {
-                        const value = await this.compute.run(operation.path, operation.args, user, server, true);
+                        const value = await this.compute.run(operation.path, operation.args, user, server,
+                          () => (queuedCompute ??= new AbortController()).signal);
                         if (!active || failed) throw new Error("Closed invocation.");
                         check();
                         const response = JSON.stringify(value);
@@ -1583,6 +1587,7 @@ export class HostedFunctions {
                     return response;
                   } catch {
                     failed = true;
+                    queuedCompute?.abort();
                     throw new Error("Storage operation failed.");
                   }
                 },
@@ -1608,6 +1613,7 @@ export class HostedFunctions {
             throw new LiveError("invalid", "Function failed. Check arguments, permissions and deployment.");
           } finally {
             active = false;
+            queuedCompute?.abort();
           }
           check();
           const replay = receipt();

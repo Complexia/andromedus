@@ -232,6 +232,12 @@ action. Never take a handler path or a verified time from the browser.
   slots and 64 pending jobs. Work runs outside database transactions. A
   background interruption or timeout gets one retry. A replaced release
   cannot resume an old job. Local dev shares two slots.
+- When both direct slots are occupied, direct calls (including
+  `ctx.runCompute`) wait in arrival order for up to two seconds. Up to eight
+  calls can wait in memory with 2 MiB of combined JSON arguments. Waiting
+  counts toward the action's five-second deadline. A full queue or expired
+  wait returns `limit_exceeded` without reserving Compute CPU. Use
+  `jobs.start` for work that needs to survive a restart or a longer backlog.
 - Each attempt reserves its full CPU limit against the UTC day, including
   retries, failures and canceled work already dispatched. The default daily
   ceilings are 60 seconds for anonymous previews, 300 for Free, 3,600 for

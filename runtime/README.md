@@ -275,6 +275,12 @@ CPU limit on each attempt. The global hub admits the call, records the
 reservation and stores leased jobs in its SQLite database. A release mismatch
 fails pending work. A claimed sandbox needs a fresh backend deployment.
 
+Two direct calls can run at once per project. The global hub holds up to
+eight more in memory for two seconds, in arrival order, with a combined
+2 MiB argument limit. This includes direct calls from actions. The wait
+creates no job, alarm or CPU reservation. Overflow and expired waits return
+HTTP 429 (`limit_exceeded`). Background jobs keep their separate slots.
+
 `POST /fn/compute` accepts `run` or `start` with a function path and JSON args,
 and `get` or `cancel` with a job ID. Specify the operation as `op`. Responses
 wrap the result in `value`. The server-only operations are `usage` and

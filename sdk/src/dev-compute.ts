@@ -4,6 +4,7 @@ import type { BackendRuntime, ComputeTarget } from "./dev-functions.js";
 import type { DevStorage } from "./dev-storage.js";
 import type { ComputeUsage } from "./server.js";
 import type { ComputeJob as Job } from "./compute-jobs.js";
+import { ComputeQueue } from "./compute-queue.js";
 import { AndromedusError } from "./types.js";
 
 type Input = { path: string; args: unknown; userId: string | null };
@@ -91,6 +92,7 @@ export function createDevCompute(backend: BackendRuntime, storage: DevStorage, p
   }
   const jobs = new Map<string, RecordRow>();
   const active = new Map<string, AbortController>();
+  let waiting: ComputeQueue | undefined;
   let closed = false;
   let budget: ComputeUsage = {
     day: "",
@@ -200,7 +202,9 @@ export function createDevCompute(backend: BackendRuntime, storage: DevStorage, p
         );
       }
       prune();
+      // Keep the existing priority of durable jobs on the shared local pool.
       drain();
+      if (active.size < MAX_PARALLEL) waiting?.grant();
     });
   }
 
@@ -244,7 +248,8 @@ export function createDevCompute(backend: BackendRuntime, storage: DevStorage, p
         if (typeof path !== "string" || !path || path.length > 256)
           throw new AndromedusError("invalid", "Expected compute path.");
         const encoded = JSON.stringify(args);
-        if (Buffer.byteLength(encoded) > maxBytes)
+        const size = Buffer.byteLength(encoded);
+        if (size > maxBytes)
           throw new AndromedusError("payload_too_large", "Compute arguments exceed payload limit.");
         if (key !== undefined && (op !== "start" || typeof key !== "string" || !key.trim() || key.length > 128)) {
           throw new AndromedusError("invalid", "Supply a 1–128 character idempotency key only for start.");
@@ -253,15 +258,24 @@ export function createDevCompute(backend: BackendRuntime, storage: DevStorage, p
         if (op === "run") {
           const target = backend.computeTarget(path, server);
           if (!target) throw new AndromedusError("not_found", "Compute function not found.");
-          if (active.size >= MAX_PARALLEL) throw new AndromedusError("limit_exceeded", "Compute workers busy.");
+          const queued = active.size >= MAX_PARALLEL;
+          if (queued) waiting?.checkCapacity(size);
           const runId = randomUUID();
           const control = new AbortController();
+          if (queued) {
+            waiting ??= new ComputeQueue(
+              () => new AndromedusError("limit_exceeded", "Compute workers busy."),
+              () => new AndromedusError("unavailable", "Compute interrupted."),
+            );
+            await waiting.wait(size, signal, () => active.set(runId, control));
+          } else active.set(runId, control);
           const cancel = () => control.abort();
           signal?.addEventListener("abort", cancel, { once: true });
-          active.set(runId, control);
           try {
             await storage.appRunRead(async () => {
               if (closed || signal?.aborted) throw new AndromedusError("unavailable", "Compute closed.");
+              if (queued && backend.computeTarget(path, server)?.revision !== target.revision)
+                throw new AndromedusError("conflict", "Compute deployment changed.");
               usage(target.cpuMs);
             });
             if (closed || signal?.aborted) throw new AndromedusError("unavailable", "Compute closed.");
@@ -331,6 +345,7 @@ export function createDevCompute(backend: BackendRuntime, storage: DevStorage, p
 
     async close() {
       closed = true;
+      waiting?.close();
       for (const controller of active.values()) controller.abort();
       await Promise.allSettled(running);
       active.clear();

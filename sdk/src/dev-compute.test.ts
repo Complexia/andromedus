@@ -164,6 +164,20 @@ test("actions run private compute as the original caller, then persist the worke
     await expect(ada.action(race.submit, { ticks: 50 })).rejects.toMatchObject({ code: "limit_exceeded" });
     expect(await ada.query(race.scores, {})).toMatchObject([{ _id: id, driver: "ada", score: 41 }]);
     expect(await server.fn.computeUsage()).toMatchObject({ attempts: 1, reservedCpuMs: 500 });
+
+    await server.fn.setComputeBudget(3500);
+    const drivers = await Promise.all(Array.from({ length: 6 }, (_, i) => connect(dev, "driver-" + i)));
+    try {
+      const ids = await Promise.all(drivers.map((driver, ticks) => driver.action(race.submit, { ticks })));
+      const scores = await ada.query(race.scores, {});
+      expect(scores).toHaveLength(7);
+      for (const [i, _id] of ids.entries()) {
+        expect(scores).toContainEqual(expect.objectContaining({ _id, driver: "driver-" + i, score: i + 1 }));
+      }
+      expect(await server.fn.computeUsage()).toMatchObject({ attempts: 7, reservedCpuMs: 3500 });
+    } finally {
+      for (const driver of drivers) driver.dispose();
+    }
   } finally {
     ada.dispose();
     regional.dispose();

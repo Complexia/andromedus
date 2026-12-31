@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
 import { Miniflare, convertV4MiniflareOptions } from "miniflare";
 import { createAndromedusClient } from "../../sdk/dist/client.js";
-import { createLiveServer } from "../../sdk/dist/server.js";
+import { createClientToken, createLiveServer } from "../../sdk/dist/server.js";
 import { anyApi } from "../../sdk/dist/functions.js";
 import { runCli } from "../../sdk/dist/cli.js";
 import { scaffoldBackendProject } from "../../sdk/dist/codegen.js";
@@ -424,6 +424,20 @@ try {
   // Removing the initial acceleration produces a valid, one-tick faster replay.
   assert.equal(await submit(nextRun.run, inputs.slice(1)), true);
   assert.equal(await client.query(anyApi.ranked.best, {}), 4828);
+  // Exercise the actual action -> private Compute -> mutation path in workerd.
+  const drivers = await Promise.all(Array.from({ length: 6 }, async (_, i) => {
+    const token = await createClientToken({
+      secret: config.signingSecret, user: { id: "driver-" + i }, expiresInSeconds: 300,
+    });
+    const headers = { ...pub, Authorization: "Bearer " + token };
+    const { value: { run } } = await request("mutation", { path: "ranked:begin" }, headers);
+    return { headers, run };
+  }));
+  await Promise.all(drivers.map(async ({ headers, run }) => {
+    const result = await request("action", { path: "ranked:submit", args: { run, inputs } }, headers);
+    assert.equal(result.value, true);
+    assert.equal((await request("query", { path: "ranked:best" }, headers)).value, inputs.length);
+  }));
   const lastRun = await client.mutation(anyApi.ranked.begin, {});
   // The same global hub must authorize a signed query and a Compute call
   // without another control-plane trip. Credentials remain per request.
@@ -541,9 +555,9 @@ try {
   assert.equal(revoked.status, 403);
   assert.equal(revoked.headers.get("server-timing"), null);
   const usage = await server.fn.computeUsage();
-  assert.equal(usage.reservedCpuMs, 7510);
-  assert.equal(usage.attempts, 7);
-  await server.fn.setComputeBudget(7510);
+  assert.equal(usage.reservedCpuMs, 10510);
+  assert.equal(usage.attempts, 13);
+  await server.fn.setComputeBudget(10510);
   await request("action", { path: "ranked:submit", args: { run: lastRun.run, inputs: "11" } }, signed, 429);
   await request("compute", calculation, signed, 429);
   const queued = { path: "other:upload", expectedSubject: "verified", idempotencyKey: randomUUID() };

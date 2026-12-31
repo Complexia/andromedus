@@ -3848,6 +3848,70 @@ describe("isolated Compute", () => {
     expect(invocations[0]!.id).toEndWith(":compute");
   });
 
+  test("Compute still enforces byte limits for multibyte results", async () => {
+    const { call, value } = await fixture(async ({ args }) => JSON.stringify({ value: "€".repeat(Number(args)) }));
+    expect((await value("run", { args: 21000 })).length).toBe(21000);
+    expect((await call("run", { args: 22000 })).status).toBe(413);
+  });
+
+  test("six finishes share two slots FIFO without jobs or extra reservations", async () => {
+    const started: string[] = [];
+    const release: Array<() => void> = [];
+    const { request, value, sql } = await fixture(async ({ userId }) => {
+      started.push(userId!);
+      await new Promise<void>(resolve => release.push(resolve));
+      return JSON.stringify({ value: userId });
+    });
+    const submit = (id: string, detach = false) =>
+      request("action", { call: { path: "race:submit", args: { detach } }, user: { id } });
+    const calls = Array.from({ length: 6 }, (_, i) => submit(String(i)));
+    expect((await submit("detached", true)).status).toBe(400);
+    expect(started).toEqual(["0", "1"]);
+    expect(await value("usage", {}, "server")).toMatchObject({ attempts: 2, reservedCpuMs: 2 });
+    expect(sql.exec("SELECT * FROM _live_compute_jobs")).toEqual([]);
+    for (const [i, response] of calls.entries()) {
+      expect(started).toHaveLength(Math.min(i + 2, 6));
+      release[i]!();
+      expect(await (await response).json()).toMatchObject({ value: String(i) });
+    }
+    expect(started).toEqual(["0", "1", "2", "3", "4", "5"]);
+    expect(await value("usage", {}, "server")).toMatchObject({ attempts: 6, reservedCpuMs: 6 });
+  });
+
+  test("direct overflow fails fast and waiting calls respect a lowered budget", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const { call, value, invocations } = await fixture(async () => {
+      await gate;
+      return JSON.stringify({ value: true });
+    });
+    const calls = Array.from({ length: 10 }, () => call("run"));
+    expect((await call("run")).status).toBe(429);
+    expect(invocations).toHaveLength(2);
+    await value("configure", { dailyCpuMs: 4000 }, "server");
+    release();
+    expect((await Promise.all(calls)).map(res => res.status)).toEqual([200, 200, ...Array(8).fill(429)]);
+    expect(await value("usage", {}, "server")).toMatchObject({ attempts: 2, reservedCpuMs: 4000 });
+    await value("configure", { dailyCpuMs: 6000 }, "server");
+    expect(await value("run")).toBe(true);
+  });
+
+  test("a change to project access while waiting prevents dispatch and reservation", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const { call, value, invocations, h } = await fixture(async () => {
+      await gate;
+      return JSON.stringify({ value: true });
+    });
+    const calls = [call("run"), call("run"), call("run")];
+    expect(await value("usage", {}, "server")).toMatchObject({ attempts: 2 });
+    h.core.setRuntimeContext({ ...h.core.getRuntimeContext(), configVersion: 2 });
+    release();
+    expect((await Promise.all(calls)).map(res => res.status)).toEqual([403, 403, 403]);
+    expect(invocations).toHaveLength(2);
+    expect(await value("usage", {}, "server")).toMatchObject({ attempts: 2 });
+  });
+
   test("action compute shares synchronous slots, rejects detached calls and fences redeploys", async () => {
     let release!: () => void, ready!: () => void;
     const gate = new Promise<void>(resolve => { release = resolve; });
@@ -3862,10 +3926,13 @@ describe("isolated Compute", () => {
     const action = submit(false);
     await waiting;
     expect((await submit(true)).status).toBe(400);
-    expect((await call("run")).status).toBe(429);
+    const queued = call("run");
+    // A detached action behind both active slots must withdraw its waiter.
+    expect((await submit(true)).status).toBe(400);
     expect((await deploy("v2")).status).toBe(200);
     release();
     expect((await action).status).toBe(409);
+    expect((await queued).status).toBe(409);
     expect(invocations).toHaveLength(2);
   });
 

@@ -1,6 +1,7 @@
 // Compute runs in a separate Dynamic Worker, outside database transactions.
 // The global hub owns admission, job leases and results. Guest code receives
 // only plain inputs and a bounded progress callback.
+import { ComputeQueue } from "./compute-queue";
 import { sha256Hex } from "./auth";
 import type { LiveSql } from "./hub-core";
 import { LiveError, type LiveHubRuntimeContext, type LiveUser } from "./types";
@@ -16,6 +17,7 @@ interface Dependencies {
   now(): number;
   context(): LiveHubRuntimeContext;
   assertActive(): void;
+  generation(): number;
   checkStorage(bytes: number): void;
   charge(): void;
   syncAlarm(): Promise<unknown>;
@@ -51,6 +53,12 @@ function bytes(data: string, limit: number) {
   return size;
 }
 
+// A UTF-16 code unit needs at most three UTF-8 bytes. Skip the allocation
+// when only checking a limit and even the upper bound fits.
+function checkBytes(data: string, limit: number) {
+  if (typeof data !== "string" || data.length * 3 > limit) bytes(data, limit);
+}
+
 function view(row: Row) {
   return {
     id: row.id,
@@ -71,6 +79,7 @@ function scope(ctx: LiveHubRuntimeContext) {
 
 export class HostedCompute {
   private synchronous = 0;
+  private waiting?: ComputeQueue;
   private draining = false;
   constructor(private readonly deps: Dependencies) {}
 
@@ -147,24 +156,52 @@ export class HostedCompute {
 
   // Only the hub can grant internal visibility. An action retains its caller's
   // identity and cannot use that grant to manage budgets or other users' jobs.
-  async run(path: unknown, args: unknown, user: LiveUser | null, server: boolean, fromAction = false) {
+  async run(path: unknown, args: unknown, user: LiveUser | null, server: boolean, actionSignal?: () => AbortSignal) {
     this.deps.assertActive();
-    if (this.deps.context().hub !== "global") throw new LiveError("invalid", "Compute requires the global hub.");
+    const ctx = this.deps.context();
+    if (ctx.hub !== "global") throw new LiveError("invalid", "Compute requires the global hub.");
     if (!server && !user?.id) throw new LiveError("unauthorized", "Sign in to use compute.");
     if (typeof path !== "string" || !path || path.length > 256)
       throw new LiveError("invalid", "Invalid compute path.");
-    bytes(JSON.stringify(args ?? {}), this.payloadLimit());
-    if (this.synchronous >= 2) throw new LiveError("limit_exceeded", "Compute slots busy.");
-    const allowInternal = server || fromAction;
-    const target = this.deps.resolve(path, allowInternal);
-    this.synchronous++;
+    const encoded = JSON.stringify(args ?? {});
+    const limit = this.payloadLimit();
+    const allowInternal = server || !!actionSignal;
+    let target: Target;
+    let queued: { size: number; generation: number; signal?: AbortSignal } | undefined;
+    if (this.synchronous < 2) {
+      checkBytes(encoded, limit);
+      target = this.deps.resolve(path, allowInternal);
+      this.synchronous++;
+    } else {
+      const size = bytes(encoded, limit);
+      this.waiting ??= new ComputeQueue(
+        () => new LiveError("limit_exceeded", "Compute slots busy."),
+        () => new LiveError("unavailable", "Compute interrupted."),
+      );
+      // Reject overflow before the manifest SQL read. Resolve before waiting
+      // so missing or inaccessible handlers cannot take a place in the queue.
+      this.waiting.checkCapacity(size);
+      target = this.deps.resolve(path, allowInternal);
+      queued = { size, generation: this.deps.generation(), signal: actionSignal?.() };
+      await this.waiting.wait(size, queued.signal);
+    }
     try {
+      if (queued) {
+        this.deps.assertActive();
+        const current = this.deps.context();
+        if (queued.signal?.aborted) throw new LiveError("unavailable", "Compute interrupted.");
+        if (ctx.configVersion !== current.configVersion || ctx.signingSecret !== current.signingSecret ||
+            ctx.projectId !== current.projectId || scope(ctx) !== scope(current))
+          throw new LiveError("forbidden", "Project access changed.");
+        if (queued.size > this.payloadLimit()) throw new LiveError("payload_too_large", "Compute payload exceeds the project limit.");
+        if (queued.generation !== this.deps.generation()) throw new LiveError("conflict", "Compute deployment changed.");
+      }
       const value = await this.execute(target, args ?? {}, server ? null : user!.id);
       if (this.deps.resolve(path, allowInternal).release !== target.release)
         throw new LiveError("conflict", "Compute deployment changed.");
       return value;
     } finally {
-      this.synchronous--;
+      if (!this.waiting?.grant()) this.synchronous--;
     }
   }
 
@@ -289,10 +326,10 @@ export class HostedCompute {
         }),
       ]);
       this.deps.assertActive();
-      bytes(raw, this.payloadLimit() + 10);
+      checkBytes(raw, this.payloadLimit() + 10);
       const parsed = JSON.parse(raw);
       if (!parsed || !Object.hasOwn(parsed, "value")) throw new LiveError("invalid", "Compute handler failed.");
-      bytes(JSON.stringify(parsed.value), this.payloadLimit());
+      checkBytes(JSON.stringify(parsed.value), this.payloadLimit());
       return parsed.value;
     } catch (err) {
       if (err instanceof LiveError) throw err;
