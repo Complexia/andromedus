@@ -42,6 +42,20 @@ export function solveSandboxPowChallenge(prefix: string, difficulty: number): st
   throw new Error(`Failed to solve sandbox proof-of-work challenge (difficulty ${difficulty}).`);
 }
 
+export const LIVE_LOCATION_HINTS = ["wnam", "enam", "sam", "weur", "eeur", "apac", "oc", "afr", "me"] as const;
+export type LiveLocationHint = (typeof LIVE_LOCATION_HINTS)[number];
+
+export function parseLocationHint(raw: unknown): LiveLocationHint | undefined {
+  if (raw === undefined || raw === false || raw === null || raw === "") return undefined;
+  if (typeof raw === "string") {
+    const normalized = raw.trim().toLowerCase();
+    if ((LIVE_LOCATION_HINTS as readonly string[]).includes(normalized)) {
+      return normalized as LiveLocationHint;
+    }
+  }
+  throw new Error(`Invalid --region "${String(raw)}". Expected one of: ${LIVE_LOCATION_HINTS.join(", ")}.`);
+}
+
 export async function provisionCloudSandbox(
   controlUrl: string,
   sandboxName: string,
@@ -50,6 +64,7 @@ export async function provisionCloudSandbox(
   origin?: string,
   previewToken?: string,
   fallbackPass?: () => string | undefined,
+  locationHint?: LiveLocationHint,
 ): Promise<CloudSandboxRecord> {
   type SandboxProvisionResponse = {
     project?: CloudSandboxProject;
@@ -78,6 +93,7 @@ export async function provisionCloudSandbox(
       },
       body: JSON.stringify({
         name: sandboxName, pow: powProof, origin,
+        ...(locationHint ? { locationHint } : {}),
         ...(auth === "durango" && { appAuth: true }),
         ...((auth === "managed" || auth === "guest") && { managedAuth: auth }),
       }),

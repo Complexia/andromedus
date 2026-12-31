@@ -1,6 +1,11 @@
 import { describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { runCli } from "./cli";
 import { createAndromedusClient, type ClientFetchLike } from "./client";
 import { anyApi, internalQuery, mutation, query } from "./functions";
+import { parseLocationHint, provisionCloudSandbox } from "./sandbox";
 
 class FakeWs {
   static readonly CONNECTING = 0;
@@ -242,5 +247,57 @@ describe("Phase 3 SDK features", () => {
     expect(tokenCalls).toBe(2);
     expect(FakeWs.instances).toHaveLength(0);
     expect(c6.getStatus()).toBe("idle");
+  });
+
+  test("CLI --region validates location hints and forwards them to sandbox provisioning and launch plans", async () => {
+    expect(parseLocationHint(undefined)).toBeUndefined();
+    expect(parseLocationHint("WEUR")).toBe("weur");
+    expect(() => parseLocationHint("mars")).toThrow(/Invalid --region/);
+    expect(() => parseLocationHint(true)).toThrow(/Invalid --region/);
+
+    const bodies: Array<Record<string, unknown>> = [];
+    const fakeFetch = async (_input: unknown, init?: RequestInit) => {
+      bodies.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+      return new Response(
+        JSON.stringify({
+          project: { id: "p1", slug: "dev-test", edgeUrl: "https://api.andromedus.dev" },
+          credentials: { publishableKey: "and_pk_1", secretKey: "and_sk_1", signingSecret: "and_jwt_1" },
+          claim: { token: "and_claim_1", url: "https://andromedus.dev/claim/1" },
+        }),
+        { status: 201, headers: { "content-type": "application/json" } },
+      );
+    };
+
+    await provisionCloudSandbox("https://andromedus.dev", "eu-app", fakeFetch as any, "guest", undefined, undefined, undefined, "weur");
+    await provisionCloudSandbox("https://andromedus.dev", "auto-app", fakeFetch as any, "guest");
+    expect(bodies[0]?.locationHint).toBe("weur");
+    expect("locationHint" in (bodies[1] ?? {})).toBe(false);
+
+    const cwd = mkdtempSync(join(tmpdir(), "andromedus-region-plan-"));
+    try {
+      writeFileSync(
+        join(cwd, "andromedus.json"),
+        JSON.stringify({ access: "private", auth: "managed", hosting: { enabled: true } }),
+      );
+      const out: string[] = [];
+      const codeOk = await runCli(["launch", "--plan", "--region", "apac", "--json"], {
+        cwd,
+        env: {},
+        stdout: (line) => out.push(line),
+      });
+      expect(codeOk).toBe(0);
+      expect(JSON.parse(out.at(-1)!)).toMatchObject({ ok: true, region: "apac", approvalRequired: true });
+
+      const errOut: string[] = [];
+      const codeBad = await runCli(["launch", "--plan", "--region", "invalid-region", "--json"], {
+        cwd,
+        env: {},
+        stdout: (line) => errOut.push(line),
+      });
+      expect(codeBad).toBe(1);
+      expect(JSON.parse(errOut.at(-1)!)).toMatchObject({ ok: false, code: "INVALID_REGION" });
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+    }
   });
 });

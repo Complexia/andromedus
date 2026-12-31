@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { buildFrontend, callEdge, projectFetch, stageAssets, type AppTarget, type Release } from "./hosting.js";
 import { managedProviders, hostingEnabled, type ManagedAuth } from "./launch-config.js";
-import { provisionCloudSandbox } from "./sandbox.js";
+import { parseLocationHint, provisionCloudSandbox } from "./sandbox.js";
 export { solveSandboxPowChallenge } from "./sandbox.js";
 import { createApp, starterAccess, type StarterAuth } from "./starter.js";
 import { fork } from "node:child_process";
@@ -103,7 +103,7 @@ export {
 const DEFAULT_EDGE_URL = "https://api.andromedus.dev";
 const DEFAULT_CONTROL_URL = "https://andromedus.dev";
 const CONSOLE_URL = "https://andromedus.dev";
-const CLI_VERSION = "0.20.0";
+const CLI_VERSION = "0.21.0";
 suppressNodeSqliteExperimentalWarning();
 
 const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
@@ -1100,7 +1100,7 @@ function printHelp(stdout: (line: string) => void): void {
       "  dev [--port <n>] [--host <host>] [--project <slug>]    Start local dev server with functions & hot reload",
       "      [--dir <dir>] [--once] [--no-watch] [--preview <branch>]",
       "      [--db <path>] [--env-file <path>] [--no-env] [--reset] [--strict-port]",
-      "  dev --cloud [--new] [--name <name>] [--env-file <path>] Provision a free temporary cloud sandbox + claim URL",
+      "  dev --cloud [--new] [--name <name>] [--region <hint>] [--env-file <path>] Provision a free temporary cloud sandbox + claim URL",
       "      [--control-url <url>] [--no-env]",
       "  claim [token] [--preview <branch>] [--control-url <url>] Inspect status and display a private claim link",
       "",
@@ -1130,11 +1130,11 @@ function printHelp(stdout: (line: string) => void): void {
       "  mcp [--allow-local [--allow-local-calls]] [--allow-build] [--allow-diagnostics] [--allow-production]   Serve project tools over stdio",
       "",
       "Managed hosting (trusted apps only)",
-      "  launch --plan | launch [--device] [--auth google|durango] [--name <app>]  Check config or request approval and deploy",
+      "  launch --plan | launch [--device] [--auth google|durango] [--name <app>] [--region <hint>]  Check config or request approval and deploy",
       "  launch --approval-only | launch --status               Request or resume approval without publishing",
       "  login [--device] | whoami | logout [--private|--production]   Manage OS credentials",
       "  link <project-slug> [--device]                         Authorize an existing production project",
-      "  preview --private [--ttl-hours 1..168] [--device]      Protect backend access. Static files are public.",
+      "  preview --private [--ttl-hours 1..168] [--region <hint>] [--device]      Protect backend access. Static files are public.",
       "  deploy [--production|--private]                        Deploy with a linked grant or ANDROMEDUS_DEPLOY_TOKEN",
       "  inspect | verify | doctor --production|--private        Inspect or verify a hosted application",
       "  diagnostics --production|--private                     Recent execution summaries, forecast and budget warnings",
@@ -1151,12 +1151,12 @@ function printHelp(stdout: (line: string) => void): void {
       "    [--auth guest|managed|none]                         Explicit guest/none selects public access by default.",
       "  templates                                             List local examples and access defaults",
       "  start [--port <backend>] [--frontend-port <n>] [--json]  Run the installed starter locally without an account",
-      "  preview [--public] [--branch <name>] [--no-dashboard] [--name <app>] [--out <dir>] [--seed <mutation>] [--from <branch>] Publish a public link for 72 hours",
+      "  preview [--public] [--branch <name>] [--no-dashboard] [--name <app>] [--region <hint>] [--out <dir>] [--seed <mutation>] [--from <branch>] Publish a public link for 72 hours",
       "  dev --share [--branch <name>]                         Rebuild and refresh a hosted preview on file changes",
       "  preview attach [branch]                               Add an existing link to the signed-in dashboard",
       "  preview status|rollback [branch]                      Inspect or roll back the frontend release",
       "  deploy --app [--claimed <branch>] [--out <dir>]         Publish an app. Set ANDROMEDUS_CLAIMED_KEY in the shell after claiming.",
-      "  preview create [branch] [--cloud] [--control-url <url>] Create an isolated local or cloud preview branch",
+      "  preview create [branch] [--cloud] [--region <hint>] [--control-url <url>] Create an isolated local or cloud preview branch",
       "  preview list                                           List preview environments",
       "  preview delete --private [--json]                     Permanently remove this linked private preview and its data",
       "  preview delete <branch> [--local-only]                Remove a preview and its remote sandbox",
@@ -1488,6 +1488,7 @@ async function runCloudDevCommand(flags: Record<string, string | boolean>, io: C
   const controlUrl = resolveControlUrl(flags, io);
   const forceNew = flags.new === true;
   const customName = flagString(flags, "name");
+  const locationHint = parseLocationHint(flags.region);
   const envFile = flagString(flags, "env-file");
   const noEnv = flags["no-env"] === true;
 
@@ -1542,8 +1543,16 @@ async function runCloudDevCommand(flags: Record<string, string | boolean>, io: C
   if (!record) {
     const sandboxName = customName ?? (basename(resolve(io.cwd)) || "andromedus-sandbox");
     const auth = configuredAuth(io.cwd);
-    record = await provisionCloudSandbox(controlUrl, sandboxName, fetchFn, auth,
-      auth === "guest" || auth === "managed" ? "http://localhost:5173" : undefined);
+    record = await provisionCloudSandbox(
+      controlUrl,
+      sandboxName,
+      fetchFn,
+      auth,
+      auth === "guest" || auth === "managed" ? "http://localhost:5173" : undefined,
+      undefined,
+      undefined,
+      locationHint,
+    );
     saveCachedCloudSandbox(io.cwd, record);
   }
 
@@ -2523,8 +2532,17 @@ async function provisionPreview(branch: string, name: string, flags: Flags, io: 
     const login = control === DEFAULT_CONTROL_URL && !io.fetch && !flags["no-dashboard"]
       ? await import("./launch-auth.js") : undefined;
     const token = login?.previewCredential(io);
-    const record = await provisionCloudSandbox(control, name.slice(0, 60), io.fetch ?? fetch, auth, undefined,
-      token, token?.startsWith("and_cli_") ? () => login?.codePass(io) : undefined);
+    const locationHint = parseLocationHint(flags.region);
+    const record = await provisionCloudSandbox(
+      control,
+      name.slice(0, 60),
+      io.fetch ?? fetch,
+      auth,
+      undefined,
+      token,
+      token?.startsWith("and_cli_") ? () => login?.codePass(io) : undefined,
+      locationHint,
+    );
     ensurePreviewMetadata(io.cwd, branch, record);
     return record;
   } finally {

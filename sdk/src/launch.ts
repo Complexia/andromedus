@@ -1,5 +1,6 @@
 import { basename } from "node:path";
 import type { CliIo } from "./cli.js";
+import { LIVE_LOCATION_HINTS, type LiveLocationHint } from "./sandbox.js";
 import { projectPath, readManifest } from "./project.js";
 import { managedProviders, hostingEnabled } from "./launch-config.js";
 import { systemVault, type Vault } from "./launch-vault.js";
@@ -199,13 +200,13 @@ export async function runLaunch(
         "Pass --confirm <active backend release UUID> from andromedus releases.",
       );
     } else if (cmd === "launch") {
-      only("plan", "device", "approval-only", "status", "name", "auth");
+      only("plan", "device", "approval-only", "status", "name", "auth", "region");
       check(
         [flags.plan, flags.status, flags["approval-only"]].filter(Boolean).length <= 1,
         "INVALID_ARGUMENT",
         "Choose one launch operation.",
       );
-    } else if (cmd === "preview" && flags.private) only("private", "device", "ttl-hours", "name", "auth");
+    } else if (cmd === "preview" && flags.private) only("private", "device", "ttl-hours", "name", "auth", "region");
     else if (cmd === "deploy") only(...names, "app");
     else throw new LaunchError("INVALID_ARGUMENT", "Unsupported launch command. Use andromedus help.");
 
@@ -235,6 +236,17 @@ export async function runLaunch(
       "INVALID_NAME",
       "Choose a short project name starting with a letter or digit.",
     );
+    const rawRegion = flags.region;
+    let region: LiveLocationHint | undefined;
+    if (rawRegion !== undefined) {
+      const normalized = typeof rawRegion === "string" ? rawRegion.trim().toLowerCase() : "";
+      check(
+        (LIVE_LOCATION_HINTS as readonly string[]).includes(normalized),
+        "INVALID_REGION",
+        `Choose a region hint from: ${LIVE_LOCATION_HINTS.join(", ")}.`,
+      );
+      region = normalized as LiveLocationHint;
+    }
     const ttl =
       typeof flags["ttl-hours"] === "string"
         ? Number(flags["ttl-hours"])
@@ -246,10 +258,10 @@ export async function runLaunch(
       "INVALID_TTL",
       "Choose a preview lifetime of 1 to 168 hours.",
     );
-    if (flags.plan) return show({ ...config, linked: isBound(io, mode), approvalRequired: !isBound(io, mode) });
+    if (flags.plan) return show({ ...config, ...(region ? { region } : {}), linked: isBound(io, mode), approvalRequired: !isBound(io, mode) });
     if (cmd === "preview" && isBound(io, mode))
       check(
-        !flags["ttl-hours"] && !named && !flags.auth,
+        !flags["ttl-hours"] && !named && !flags.auth && !region,
         "ALREADY_LINKED",
         "Update the existing link with andromedus preview --private without creation options. Its expiry stays the same.",
       );
@@ -285,6 +297,7 @@ export async function runLaunch(
                 "My app"),
             access: config?.access,
             providers: config?.providers,
+            ...(region ? { region } : {}),
             ...(mode === "preview" ? { ttlHours: ttl } : {}),
           },
           device,
