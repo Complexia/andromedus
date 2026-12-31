@@ -4,8 +4,10 @@ type Report = Extract<Operation, { kind: "report" }>;
 type Admission = Extract<Operation, { kind: "admit" }>;
 // The monetary ceiling usually closes a batch first. Bound the number of
 // tiny messages and the number of simultaneous, still unpriced executions.
-const maxEvents = 2048;
+const maxEvents = 10_000;
 const maxInFlight = 256;
+const HOT_GAP_MS = 15_000;
+const MAX_IDLE_MS = 15_000;
 type Window = {
   account: UsageAccount; source: string; report: Report; deadline: number; checkpointed?: boolean;
   last: number; idle: number; remaining: number; count: number; active: number; closed: boolean; growth: number;
@@ -102,7 +104,7 @@ export class UsageBatch {
     const base = price(units);
     const nowMs = this.now();
     const gap = nowMs - this.last;
-    const hot = gap <= 2000;
+    const hot = gap <= HOT_GAP_MS;
     this.last = nowMs;
     if (growth) this.lastGrowthAt = nowMs;
     for (;;) {
@@ -124,7 +126,7 @@ export class UsageBatch {
           await this.close(batch);
           continue;
         }
-        batch.idle = Math.min(3000, Math.max(batch.idle, gap * 1.5));
+        batch.idle = Math.min(MAX_IDLE_MS, Math.max(batch.idle, gap * 1.5));
         batch.last = this.now();
         batch.count++;
         batch.active++;
@@ -137,7 +139,7 @@ export class UsageBatch {
       // When writes occurred recently (e.g. mixed read/write load), open the
       // grant with growth enabled so reads and writes share one window instead
       // of closing and re-admitting on every write.
-      const windowGrowth = growth || (hot && nowMs - this.lastGrowthAt <= 2000 ? 1 : 0);
+      const windowGrowth = growth || (hot && nowMs - this.lastGrowthAt <= HOT_GAP_MS ? 1 : 0);
       const started = this.now();
       let opened: Window | undefined;
       const open = async () => {
@@ -150,7 +152,7 @@ export class UsageBatch {
         const keepOpen = (hot || this.waiters > 0) && !!grant;
         opened = {
           account, source, remaining: grant - base, deadline: started + 180_000,
-          last: started, idle: keepOpen ? Math.min(3000, Math.max(250, hot ? gap * 1.5 : 250)) : 0,
+          last: started, idle: keepOpen ? Math.min(MAX_IDLE_MS, Math.max(250, hot ? gap * 1.5 : 250)) : 0,
           active: 1, count: 1, closed: !keepOpen, growth: windowGrowth,
           report: { kind: "report", window: grant ? window : undefined, permit,
             units: grant || preview ? { ...units } : {} },

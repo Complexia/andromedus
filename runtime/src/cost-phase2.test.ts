@@ -1,0 +1,152 @@
+import { describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
+import { invalidateProjectConfig } from "./config-store";
+import { handleWorkerFetch, resetRouterEdgeState } from "./router";
+import { UsageBatch } from "./usage-batch";
+import type { LiveEnv } from "./types";
+
+describe("Phase 2 cost & scale optimizations", () => {
+  test("UsageBatch keeps interactive 5-10s traffic in one coarse admission window and settles via alarm without timers", async () => {
+    let nowMs = 1_000_000;
+    let admissions = 0;
+    let reports = 0;
+    const batch = new UsageBatch(
+      async () => {
+        admissions += 1;
+        return { grant: 1_000_000 };
+      },
+      async () => {
+        reports += 1;
+      },
+      () => {},
+      () => nowMs,
+    );
+    const account = { owner: "acct-p2", tier: "free" as const, mode: "enforce" as const, revision: 1 };
+
+    // First cold request settles immediately
+    const w0 = await batch.begin(account, "p:global", { requests: 1 }, 0);
+    await batch.finish(w0, { kind: "report", units: {} });
+    expect(admissions).toBe(1);
+    expect(reports).toBe(1);
+
+    // Second request arrives 6 seconds later (within 15s hot window) -> opens reusable grant
+    nowMs += 6_000;
+    const w1 = await batch.begin(account, "p:global", { requests: 1 }, 0);
+    await batch.finish(w1, { kind: "report", units: {} });
+    expect(admissions).toBe(2);
+    expect(batch.hasOpen()).toBe(true);
+
+    // 10 more interactive requests spaced 8 seconds apart all share that single admission window
+    for (let i = 0; i < 10; i++) {
+      nowMs += 8_000;
+      const w = await batch.begin(account, "p:global", { requests: 1 }, 0);
+      await batch.finish(w, { kind: "report", units: {} });
+    }
+    expect(admissions).toBe(2);
+    expect(reports).toBe(1);
+    expect(batch.hasOpen()).toBe(true);
+
+    // Once idle past dueAt, durable alarm flushIfDue settles everything in one report
+    nowMs = batch.nextFlushAt()!;
+    expect(await batch.flushIfDue()).toBe(true);
+    expect(reports).toBe(2);
+    expect(batch.hasOpen()).toBe(false);
+  });
+
+  test("cold isolate routes directly to a synced shard with zero Global Hub calls and pulls on 404 for mutations", async () => {
+    resetRouterEdgeState();
+    invalidateProjectConfig();
+    let nowMs = 1_750_000_000_000;
+    const pubKey = "and_pk_phase2_shard";
+    const projectConfig = {
+      id: "proj-p2-shards",
+      slug: "p2shards",
+      status: "active",
+      tier: "pro",
+      limits: { maxShards: 4 },
+      shardConfig: { strategy: "manual", shardCount: 4 },
+      allowedOrigins: ["*"],
+      authConfig: { mode: "open", allowAnonymous: true },
+      signingSecret: "sec",
+      apiKeys: [{ id: "pk", role: "publishable", keyHash: createHash("sha256").update(pubKey).digest("hex") }],
+    };
+
+    const shardReleases = new Map<string, string | null>([
+      ["shard-0", "rel-v1"],
+      ["shard-1", null], // brand new shard with no deployment yet
+    ]);
+    let globalExportCalls = 0;
+    let globalReleaseCalls = 0;
+    let shardSyncCalls = 0;
+
+    const env = {
+      DURANGO_LIVE_STATIC_PROJECTS_JSON: JSON.stringify([projectConfig]),
+      LIVE_HUB: {
+        idFromName(name: string) { return { name } as unknown as DurableObjectId; },
+        get(id: DurableObjectId) {
+          const name = (id as unknown as { name: string }).name;
+          const hub = name.split(":hub:")[1]!;
+          return {
+            async getDeploymentReleaseRpc() {
+              globalReleaseCalls += 1;
+              return { release: "rel-v1", deploymentEpoch: 1 };
+            },
+            async exportDeploymentRpc() {
+              globalExportCalls += 1;
+              return { release: "rel-v1", deploymentEpoch: 1, version: "v1", bundle: "", manifest: {} };
+            },
+            async syncDeploymentRpc(_ctx: unknown, payload: { release: string }) {
+              shardSyncCalls += 1;
+              shardReleases.set(hub, payload.release);
+              return { ok: true, synced: true, release: payload.release, deploymentEpoch: 1 };
+            },
+            async fnInvokeRpc() {
+              const rel = shardReleases.get(hub);
+              if (!rel) {
+                return { status: 404, json: JSON.stringify({ error: "not_found", message: "No executable deployment found" }) };
+              }
+              return { status: 200, json: JSON.stringify({ value: { hub, rel } }), release: rel, wsActive: false };
+            },
+          };
+        },
+      },
+    } as unknown as LiveEnv;
+
+    const call = (kind: "query" | "mutation", hub: string) =>
+      handleWorkerFetch(
+        new Request(`https://api.andromedus.dev/v1/projects/p2shards/fn/${kind}`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "x-andromedus-publishable-key": pubKey,
+          },
+          body: JSON.stringify({ path: "items:op", args: {}, hub }),
+        }),
+        env,
+        { now: () => nowMs },
+      );
+
+    // 1. Cold isolate hits shard-0 (already synced) -> 0 Global Hub calls, 0 syncs!
+    const r0 = await call("query", "shard-0");
+    expect(r0.status).toBe(200);
+    expect(await r0.json()).toEqual({ value: { hub: "shard-0", rel: "rel-v1" } });
+    expect(globalExportCalls).toBe(0);
+    expect(globalReleaseCalls).toBe(0);
+    expect(shardSyncCalls).toBe(0);
+
+    // 2. Cold isolate hits shard-1 (brand new, 404) with a mutation -> pulls deployment once and retries cleanly!
+    const r1 = await call("mutation", "shard-1");
+    expect(r1.status).toBe(200);
+    expect(await r1.json()).toEqual({ value: { hub: "shard-1", rel: "rel-v1" } });
+    expect(globalExportCalls).toBe(1);
+    expect(shardSyncCalls).toBe(1);
+
+    // 3. Subsequent call on shard-1 within 60s TTL -> zero additional Global Hub calls!
+    nowMs += 30_000;
+    const r2 = await call("query", "shard-1");
+    expect(r2.status).toBe(200);
+    expect(globalExportCalls).toBe(1);
+    expect(globalReleaseCalls).toBe(0);
+    expect(shardSyncCalls).toBe(1);
+  });
+});

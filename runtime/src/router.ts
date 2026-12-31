@@ -362,7 +362,7 @@ const recentlyBilledEdgeHubs = new Map<
   { project: LiveProjectConfig; hub: string; at: number }
 >();
 
-const SHARD_SYNC_META_TTL_MS = 5_000;
+const SHARD_SYNC_META_TTL_MS = 60_000;
 const MAX_SHARD_SYNC_CACHE_ENTRIES = 1024;
 const MAX_WS_ACTIVE_ENTRIES = 4096;
 
@@ -662,6 +662,75 @@ async function pushDeploymentToShard(
     deploymentEpoch: body?.deploymentEpoch,
     stale: body?.stale,
   };
+}
+
+function getActiveSyncedShards(projectId: string): string[] {
+  const prefix = `${projectId}\0`;
+  const shards: string[] = [];
+  for (const key of syncedShardRelease.keys()) {
+    if (key.startsWith(prefix)) {
+      const hub = key.slice(prefix.length);
+      if (hub && hub !== "global") shards.push(hub);
+    }
+  }
+  return shards;
+}
+
+function pushDeploymentToActiveShards(
+  env: LiveEnv,
+  project: LiveProjectConfig,
+  shards: string[],
+  nowMs: number,
+  ctx?: ExecutionContext,
+): void {
+  if (!shards.length || functionsDisabled(env)) return;
+  const run = (async () => {
+    const deployment = await fetchGlobalDeployment(env, project);
+    if (!deployment) return;
+    const epoch = typeof deployment.deploymentEpoch === "number" ? deployment.deploymentEpoch : 0;
+    setBoundedMapEntry(projectGlobalRelease, project.id, { release: deployment.release, deploymentEpoch: epoch, cachedAt: nowMs }, MAX_SHARD_SYNC_CACHE_ENTRIES);
+    setBoundedMapEntry(projectGlobalDeployment, project.id, { deployment, cachedAt: nowMs }, MAX_SHARD_SYNC_CACHE_ENTRIES);
+    await Promise.allSettled(shards.slice(0, 16).map(async (hub) => {
+      const pushed = await pushDeploymentToShard(env, project, hub, deployment);
+      if (pushed.ok && !pushed.stale) {
+        setBoundedMapEntry(
+          syncedShardRelease,
+          edgeHubKey(project.id, hub),
+          { release: deployment.release, deploymentEpoch: epoch, cachedAt: nowMs },
+          MAX_SHARD_SYNC_CACHE_ENTRIES,
+        );
+      }
+    }));
+  })().catch(() => {});
+  if (ctx && typeof ctx.waitUntil === "function") ctx.waitUntil(run);
+}
+
+function rememberShardRelease(projectId: string, hub: string, release: string | undefined, nowMs: number): void {
+  if (!release || hub === "global") return;
+  const shardKey = edgeHubKey(projectId, hub);
+  if (!syncedShardRelease.has(shardKey)) {
+    setBoundedMapEntry(
+      syncedShardRelease,
+      shardKey,
+      { release, deploymentEpoch: 0, cachedAt: nowMs },
+      MAX_SHARD_SYNC_CACHE_ENTRIES,
+    );
+  }
+}
+
+async function maybePreSyncShard(
+  env: LiveEnv,
+  project: LiveProjectConfig,
+  hub: string,
+  nowMs: number,
+): Promise<void> {
+  if (hub === "global" || functionsDisabled(env)) return;
+  const shardKey = edgeHubKey(project.id, hub);
+  const knownGlobal = projectGlobalRelease.get(project.id);
+  const knownShard = syncedShardRelease.get(shardKey);
+  // Cold isolate fast path: route directly to the shard (1 DO hop) and pull on 404 mismatch.
+  if (!knownGlobal && !knownShard) return;
+  await ensureShardSynced(env, project, hub, nowMs);
 }
 
 async function ensureShardSynced(
@@ -2534,7 +2603,7 @@ export async function handleWorkerFetch(
         return trace ? trace.finish(out, source) : out;
       }
       if (targetHub !== "global") {
-        await ensureShardSynced(env, project, targetHub, now());
+        await maybePreSyncShard(env, project, targetHub, now());
       }
       const kind = route.subpath.slice("/fn/".length) as "query" | "mutation" | "action";
       const isServer = Boolean(matchedServerKey);
@@ -2548,7 +2617,7 @@ export async function handleWorkerFetch(
         await flushEdgeHitsForHub(env, project.id, targetHub, false);
         try {
           if (typeof stub.fnInvokeRpc === "function") {
-            const rpc = await stub.fnInvokeRpc(
+            let rpc = await stub.fnInvokeRpc(
               cachedRuntimeContext(project, targetHub),
               kind,
               body,
@@ -2556,6 +2625,22 @@ export async function handleWorkerFetch(
               isServer,
               baseUrl,
             );
+            if (
+              targetHub !== "global" &&
+              rpc.status === 404 &&
+              rpc.json.includes("No executable deployment found")
+            ) {
+              await ensureShardSynced(env, project, targetHub, now(), true);
+              rpc = await stub.fnInvokeRpc(
+                cachedRuntimeContext(project, targetHub),
+                kind,
+                body,
+                user,
+                isServer,
+                baseUrl,
+              );
+            }
+            if (rpc.status === 200) rememberShardRelease(project.id, targetHub, rpc.release, now());
             return buildFnJsonResponse(rpc.json, rpc.status, origin, allowedOrigins, corsHeaders);
           }
           const res = await forwardRpc(env, project, targetHub, "POST", "/__live" + route.subpath, {
@@ -2631,6 +2716,7 @@ export async function handleWorkerFetch(
         }
 
         const doneNow = now();
+        if (rpc.status === 200) rememberShardRelease(project.id, targetHub, rpc.release, doneNow);
         if (rpc.wsActive) {
           wsActiveUntil.set(hubKey, doneNow + EDGE_WS_SUPPRESS_MS);
           invalidateEdgeCacheForHub(project.id, targetHub);
@@ -2922,7 +3008,10 @@ export async function handleWorkerFetch(
       });
       if (res.ok) {
         const out = (await res.clone().json().catch(() => null)) as { release?: string } | null;
-        onProjectDeploymentChanged(project.id, out?.release ?? null, now());
+        const activeShards = getActiveSyncedShards(project.id);
+        const changedAt = now();
+        onProjectDeploymentChanged(project.id, out?.release ?? null, changedAt);
+        pushDeploymentToActiveShards(env, project, activeShards, changedAt, ctx);
       } else {
         invalidateEdgeCacheForProject(project.id);
       }

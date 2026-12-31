@@ -85,7 +85,7 @@ function parseUserHeader(raw: string | null): { user: LiveUser | null; expiresAt
 }
 
 type SocketCheck = { account: UsageAccount; source: string; at: number };
-const socketInterval = 15 * 60_000;
+const socketInterval = 6 * 60 * 60_000;
 
 type Outbox = { last: number; queue: MeterRequest[] };
 
@@ -166,10 +166,8 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
   private batch = new UsageBatch(
     async (account, source, op) => await meter(this.env, account, op, source) ?? {},
     async (account, source, report) => { await this.settle(account, source, report); },
-    (flush, delay) => this.ctx.waitUntil(scheduler.wait(delay).then(flush).catch(() => {
-      this.filesDirty = true;
-      console.error("Deferred usage settlement failed");
-    })),
+    // Let armReads() durable alarms settle idle windows so the DO can hibernate immediately ($0 idle GB-s).
+    () => {},
     Date.now,
     (account, source, report) => !this.pending && this.checkpoint.save(account, source, report, this.reportedDatabase),
     (account, source, report) => !this.pending && this.checkpoint.isAcknowledged(account, source, report),
@@ -812,6 +810,17 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
       try {
         await meter(this.env, context.account, { kind: "report", units: {}, snapshot: { sockets: 0 } },
           scope + ":" + attachment.connId);
+        // If no non-observer sockets remain open, cancel the idle socketCheck alarm so the hub stays hibernated.
+        const hasOpen = this.ctx.getWebSockets().some((peer) => {
+          if (peer === ws || peer.readyState !== WebSocket.OPEN) return false;
+          const peerAtt = wrapWebSocket(peer).getAttachment();
+          return !!peerAtt && !peerAtt.consoleObserver;
+        });
+        if (!hasOpen && this.socketCheck && this.socketCheck.source === scope) {
+          this.socketCheck = undefined;
+          this.ctx.storage.kv.delete("socketCheck");
+          await this.core.syncAlarm();
+        }
       } catch {
         await this.armSockets(context.account, scope, 60_000);
       }

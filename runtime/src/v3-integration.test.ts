@@ -1662,8 +1662,8 @@ describe("Track 2 Hardening: Shard Sync Security, Monotonicity, Concurrency, Cra
     const v2Export = globalHub().core.exportDeployment()!;
     expect(v2Export.deploymentEpoch).toBe(2);
 
-    // Advance past router shard-sync metadata TTL (> 5000ms) -> isolate refreshes from global and upgrades shard-1!
-    h.advanceNow(6_000);
+    // Advance past router shard-sync metadata TTL (> 60000ms) -> isolate refreshes from global and upgrades shard-1!
+    h.advanceNow(61_000);
     const q2 = await h.query("chat.version", {}, { hub: "shard-1" });
     expect(((await q2.json()) as { value: { version: string } }).value.version).toBe("v2");
 
@@ -2139,7 +2139,7 @@ describe("Track 2 Hardening: Shard Sync Security, Monotonicity, Concurrency, Cra
     expect(JSON.parse(row!.value).count).toBe(15);
   });
 
-  test("ensureShardSynced reuses lightweight release check after 5s TTL without re-exporting or re-pushing the bundle", async () => {
+  test("ensureShardSynced reuses lightweight release check after 60s TTL without re-exporting or re-pushing the bundle", async () => {
     const h = await createRouterHarness();
     await h.deploy("v1");
 
@@ -2150,8 +2150,8 @@ describe("Track 2 Hardening: Shard Sync Security, Monotonicity, Concurrency, Cra
     expect(globalNode.exportCount).toBe(1);
     expect(syncedShard.syncCount).toBe(1);
 
-    // Advance past SHARD_SYNC_META_TTL_MS (5_000ms) with no new deployment
-    h.advanceNow(6_000);
+    // Advance past SHARD_SYNC_META_TTL_MS (60_000ms) with no new deployment
+    h.advanceNow(61_000);
     const shardRes2 = await h.query("chat.list", { room: "alpha" }, { shardKey: "tenant-ttl" });
     expect(shardRes2.status).toBe(200);
     // Must verify lightweight release without re-exporting or re-pushing the full bundle
@@ -2160,7 +2160,7 @@ describe("Track 2 Hardening: Shard Sync Security, Monotonicity, Concurrency, Cra
 
     // Deploying v2 updates the release and triggers a fresh sync on next shard call
     await h.deploy("v2");
-    h.advanceNow(6_000);
+    h.advanceNow(61_000);
     const shardRes3 = await h.query("chat.list", { room: "alpha" }, { shardKey: "tenant-ttl" });
     expect(shardRes3.status).toBe(200);
     expect(globalNode.exportCount).toBe(2);
