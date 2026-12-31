@@ -128,3 +128,9 @@ They do not measure hosted performance.
 - `bytesSec` and `framesSec` count average incoming stream payload bytes
   and frames per second per receiver. These include echoes and exclude
   WebSocket framing and transport overhead. Shorter waits can increase both.
+
+### Profile a hosted stream
+
+For a reproducible two-machine test, see [Stream latency measurements](stream-latency.md).
+It covers clock uncertainty, browser drawing, simulated stalls and optional
+operator timing on an isolated Worker.

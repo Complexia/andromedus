@@ -1,5 +1,5 @@
 import { STREAM_FRAME, STREAM_PREFIX, STREAM_ROOM, streamAllowed } from "./stream.js";
-import { StreamRelay } from "./stream-relay.js";
+import { StreamRelay, type StreamProbe } from "./stream-relay.js";
 import { Recovery } from "./recovery";
 import { linkedCalls } from "./trace-links";
 import {
@@ -3387,6 +3387,7 @@ export class StandaloneLiveHubCore {
     preDecoded?: DecodedWsFrame,
     received?: number,
     arrival?: number,
+    probe?: StreamProbe,
   ): Promise<void> {
     const att = ws.getAttachment();
     if (!att) return;
@@ -3426,10 +3427,12 @@ export class StandaloneLiveHubCore {
 
     if (decoded.ok && decoded.kind === "stream") {
       try {
-        const error = this.streams.accept(ws, decoded.bytes, arrival);
+        const error = this.streams.accept(ws, decoded.bytes, arrival, probe);
+        if (error) probe?.finish("rejected");
         if (error === "close") ws.close(1008, "Stream rate exceeded");
         else if (error) this.send(ws, { type: "error", code: error, message: "Stream update rejected: " + error });
       } catch (error) {
+        probe?.finish("rejected");
         this.send(ws, { type: "error", code: error instanceof LiveError ? error.code : "invalid",
           message: "Stream update unavailable." });
       }

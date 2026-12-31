@@ -1,0 +1,153 @@
+# Measuring stream latency
+
+Use a disposable, authorized project. This test opens real sockets and
+consumes messages. Keep the same shard, application version and client build
+across trials. Run from the runtime directory with Node 22.13 or later after
+building the [SDK](protocol.md#measure-stream-performance). Build it on both
+machines before distributing credentials.
+
+## Two runners
+
+On a trusted controller, set `ANDROMEDUS_URL` to your HTTPS API origin and
+set `ANDROMEDUS_PROJECT`, `ANDROMEDUS_PUBLISHABLE_KEY` and
+`ANDROMEDUS_SECRET_KEY` for the test project. Set `ANDROMEDUS_HUB` when
+targeting a particular shard. Use synchronized system clocks and choose a
+UTC start a few minutes ahead. This example uses two minutes.
+
+```sh
+start=$(node -p 'new Date(Date.now()+120000).toISOString()')
+node scripts/stream-profile.mjs prepare /tmp/private-pair pair "$start"
+```
+
+Use a new private directory for each preparation. The controller issues
+30-minute client credentials for test identities with two locked stream
+topics. The project must support client token issuance. Use a dedicated
+fixture with no other data or users. Each runner file contains a publishable
+key and bearer tokens for its own peers. Privately transfer only 0.json to
+machine A and 1.json to B. Never transfer the server key, commit these files
+or include them in results. Run the corresponding command on each host
+before the shared start.
+
+```sh
+node scripts/stream-profile.mjs run 0.json > a.jsonl
+node scripts/stream-profile.mjs run 1.json > b.jsonl
+```
+
+Bring the two results back together and compare them.
+
+```sh
+node scripts/stream-profile.mjs compare a.jsonl b.jsonl
+```
+
+Delete the temporary credentials and retire the test fixture when finished.
+A join failure invalidates that pair. Keep failed attempts in the experiment
+log and use a fresh start for retries.
+
+- `pair` schedules 32 peers at 30 Hz for 45 seconds. `control` schedules
+  the same workload on one runner. Each schedules 43,200 positions.
+- `matrix` runs 18 eight-second cases at 2, 8 and 32 peers, 10, 20 and
+  30 Hz, alternating steady traffic with a 400 ms upstream hold beginning
+  one second in. The hold queues writes in order before sending a burst.
+  It models one kind of stall, without simulating network packet loss.
+- Reuse the fixture, distinguish the first setup from warm joins and
+  alternate release order. Record measured placement and network paths.
+  Two clients in one city with a distant shard test relay distance. Testing
+  geographically mixed players requires clients in separate regions.
+- To use a browser, bundle `scripts/stream-trial.mjs` with the SDK and
+  invoke `await trial(config, row)` once per plan entry in a dedicated
+  worker. For a separate main-thread control, pass a third argument
+  `(driver, position) => draw(driver, position)` in a visible page. Runner
+  zero draws the latest position of each local peer on the next animation
+  frame. Keep the tab visible. A frame callback precedes display scanout.
+
+## Reading the measurements
+
+Time arrays are [minimum, median, p95, p99] in ms, or null when unavailable.
+The runner uses a monotonic clock anchored at the performance time origin.
+
+- `joinMs` ends when all local peers subscribe. Calibration requests and
+  responses use reserved tick values before play. `rtt` includes the return
+  peer, SDK and both trips through the relay. With at most three probes per
+  trial, use the raw distribution as a diagnostic only.
+- `pingRtt` measures keepalive round trips. One socket per runner also
+  pings once a second during play. The hosted hub auto-responds without
+  dispatching the message to application code. This includes client and
+  socket buffering and scheduling. It is a reference for connection delay,
+  not an estimate of one-way propagation. `pingReplies` counts all replies
+  timed during play, including regular SDK keepalives.
+- `schedule` measures SDK enqueue against the intended tick. `queue`
+  measures enqueue to socket write, including any injected hold. A true
+  send result counts toward `accepted`. Compare it with `scheduled`,
+  `sdkWrites` and `writes` to locate client rejection, coalescing or
+  cancellation and traffic still held by the transport wrapper.
+- `local` and `remote` measure enqueue to peer callback on the same and
+  opposite runner. `transit` and `crossTransit` start at the socket write.
+  They include both network legs, server handling, browser buffering and
+  receive scheduling. They cannot identify a particular network hop.
+- Across machines the raw times include clock offset. The minimum observed
+  wire delay in each direction bounds the offset if delays are nonnegative
+  and clock offset is stable. The midpoint assumes symmetric minimum paths.
+  Report its half-width alongside each estimate. The mean of directional
+  p95s cancels a constant offset. It is distinct from a pooled percentile.
+- `gaps` and `crossGaps` measure per-sender intervals on one receiver clock.
+  `lateLocal` counts same-runner samples over 100 ms. `age` measures age at
+  a sampled draw and `render` measures callback to that frame. `freshness`
+  samples age on every frame during play, even when a position stays on
+  screen through a gap. `correction`
+  is absolute prediction error in synthetic world units for a sinusoidal
+  trajectory extrapolated from the last sample. It is not a physics score.
+- Delivery excludes self echoes, invalid records, duplicates and stale
+  ticks. The denominator is all scheduled peer deliveries. The difference
+  after socket writes may include relay replacement, rejection, transport
+  delay or missing callbacks. The observation window ends 850 ms after play.
+  Check errors and final positions before interpreting the numbers.
+
+## Operator sampling
+
+Run `node scripts/stream-workerd.mjs` for an offline Worker comparison with
+sampling off, on, on and off. It uses generated keys and an unmetered
+project. It does not measure paid account admission. For an isolated
+instrumented Worker, operators can set `LIVE_STREAM_SAMPLE_EVERY` to a
+positive integer of at least 16. For example, 64 randomly samples about one
+binary message in 64. Omit the binding to disable timing. Use bounded
+experiments because logging has a cost.
+
+Sampled `stream_timing` records contain only durations and an outcome.
+A fanout record breaks down event ingress through context refresh, admission,
+relay checks, batch wait, batch encoding and synchronous socket dispatch.
+Fanout means a dispatch attempt. It cannot confirm receipt. Other outcomes
+record replacement, staleness, rejection or discard. Sampling does not
+change authorization, pacing or billing. Worker clocks can remain fixed
+within an event, so a zero duration can mean below clock resolution.
+Compare distributions independently. Subtracting percentiles across
+different trials cannot recover network latency.
+
+For cost comparisons, separate setup and warm windows, confirm the shard
+and reconcile socket upgrades with observed connections. Wait for delayed
+provider counters and report measurement scope before applying rates.
+
+## Disabled instrumentation overhead
+
+From the runtime directory, pass a trusted copy of the baseline
+`stream-relay.ts` to `node scripts/stream-overhead.mjs /path/to/stream-relay.ts`.
+Both versions use the same codec and compiler. The script replays 43,200
+deterministically jittered updates against each version, alternating order.
+It discards ten warm-up pairs and reports 42 sorted process CPU measurements
+per version. Compare the two medians and repeat to check noise. The run
+fails if charges, frames, bytes or timer counts differ. This isolates relay
+code and excludes sockets, account checks and Worker dispatch.
+
+## Example interpretation
+
+In two 45-second runs with 32 peers at 30 Hz on version 0.21.7, two
+machines in Melbourne using a Melbourne relay delivered 95.73% and 95.81%
+of scheduled positions. The mean of the two directional p95s was 115.7 ms
+and 106.6 ms. From socket write onward the same measure was 110.8 ms and
+100.9 ms. The runs used Chrome in a dedicated worker and Node on Linux.
+
+Changing the relay to Los Angeles with the clients in the same city raised
+the mean directional p95 to 299.9 ms and 290.1 ms. All final positions
+arrived, but both distant runs reported rate-limit errors. Include failures
+and gaps when comparing placements. The runs did not measure a distributed
+player population or low-end phones. Server sampling was off, so the
+post-write interval cannot be attributed to the relay alone.

@@ -119,6 +119,7 @@ export interface LiveHubRuntimeContext {
 }
 
 export interface LiveEnv {
+  LIVE_STREAM_SAMPLE_EVERY?: string;
   LIVE_USAGE?: DurableObjectNamespace;
   ANDROMEDUS_FREE_DAILY_CENTS?: string;
   ANDROMEDUS_IDLE_PAUSE?: string;

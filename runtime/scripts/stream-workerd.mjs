@@ -1,0 +1,84 @@
+// Local, single-host comparison. Builds the Worker from source. Only generated
+// test credentials enter this process. Use the SDK build under ../sdk/dist.
+import assert from "node:assert/strict";
+import { randomUUID, createHash } from "node:crypto";
+import { fileURLToPath } from "node:url";
+import { build } from "esbuild";
+import { Miniflare, convertV4MiniflareOptions } from "miniflare";
+import { createLiveServer } from "../../sdk/dist/server.js";
+import { trial } from "./stream-trial.mjs";
+
+const key = randomUUID(),
+  pk = randomUUID();
+const hash = (value) => createHash("sha256").update(value).digest("hex");
+const project = {
+  slug: "timing",
+  id: randomUUID(),
+  status: "active",
+  tier: "pro",
+  unmetered: true,
+  signingSecret: randomUUID(),
+  allowedOrigins: [],
+  authConfig: { mode: "hs256", allowAnonymous: false },
+  apiKeys: [
+    { role: "server", id: "server", keyHash: hash(key) },
+    { role: "publishable", id: "pk", keyHash: hash(pk) },
+  ],
+};
+const source = await build({
+  entryPoints: [fileURLToPath(new URL("../src/index.ts", import.meta.url))],
+  external: ["cloudflare:*"],
+  format: "esm",
+  write: false,
+  bundle: true,
+});
+for (const sample of [false, true, true, false]) {
+  const mf = new Miniflare(
+    convertV4MiniflareOptions({
+      modules: true,
+      script: source.outputFiles[0].text,
+      cf: false,
+      host: "127.0.0.1",
+      port: 0,
+      compatibilityDate: "2026-08-01",
+      bindings: {
+        DURANGO_LIVE_STATIC_PROJECTS_JSON: JSON.stringify([project]),
+        ...(sample ? { LIVE_STREAM_SAMPLE_EVERY: "64" } : {}),
+      },
+      durableObjects: {
+        LIVE_HUB: { className: "DurangoLiveHub", useSQLite: true },
+      },
+      outboundService: () => {
+        throw Error("Unexpected outbound request");
+      },
+    }),
+  );
+  try {
+    const url = (await mf.ready).origin;
+    const live = createLiveServer({
+      project: project.slug,
+      url,
+      secretKey: key,
+    });
+    const tokens = [];
+    for (let i = 0; i < 32; i++)
+      tokens.push(
+        (
+          await live.tokens.create({
+            user: { id: "driver" + i },
+            topics: ["auth:stream:locked:p1a"],
+          })
+        ).token,
+      );
+    const row = await trial(
+      { url, project: project.slug, publishableKey: pk, tokens },
+      { room: "p1a", start: Date.now() + 3000, n: 32, hz: 30, seconds: 8 },
+    );
+    console.log(JSON.stringify({ sample, ...row }));
+    assert.equal(row.final, 992);
+    assert.equal(row.invalid + row.stale + row.duplicate, 0);
+    assert.deepEqual(row.errors, {});
+  } finally {
+    await mf.dispose();
+  }
+}

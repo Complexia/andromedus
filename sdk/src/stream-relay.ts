@@ -7,7 +7,14 @@ const encode = new TextEncoder();
 const decode = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 // Never defer the newest sample for an old position after a delayed timer.
 const MAX_PREVIOUS_AGE_MS = 20;
-type Position = { data: Uint8Array; at: number };
+export type StreamOutcome = "fanout" | "replaced" | "rejected" | "stale" | "discarded";
+export interface StreamProbe {
+  context(): void;
+  admitted(): void;
+  queued(): void;
+  finish(outcome: StreamOutcome, drain?: number, fanout?: number): void;
+}
+type Position = { data: Uint8Array; at: number; probe?: StreamProbe };
 type Update = Position & { userId: string; id: Uint8Array; previous?: Position };
 type Room<S extends object> = {
   members: Set<S>;
@@ -15,11 +22,17 @@ type Room<S extends object> = {
   header: Uint8Array;
   updates: Map<S, Update>;
   queued: boolean;
+  traced?: boolean;
   since: number;
   samples: number;
   fast: boolean;
   lastArrival?: WeakMap<S, number>;
 };
+function discard(update: Update) {
+  update.previous?.probe?.finish("discarded");
+  update.probe?.finish("discarded");
+}
+
 interface Options<S> {
   now(): number;
   members(sender: S, topic: string): Set<S> | undefined;
@@ -36,7 +49,7 @@ export class StreamRelay<S extends object> {
 
   constructor(private options: Options<S>) {}
 
-  accept(source: S, bytes: Uint8Array, arrival?: number): "invalid" | "forbidden" | "limit_exceeded" | "close" | undefined {
+  accept(source: S, bytes: Uint8Array, arrival?: number, probe?: StreamProbe): "invalid" | "forbidden" | "limit_exceeded" | "close" | undefined {
     const now = this.options.now();
     let rate = this.rates.get(source);
     if (!rate) {
@@ -73,7 +86,7 @@ export class StreamRelay<S extends object> {
     }
     if (room && room.updates.size >= STREAM_ROOM && !room.updates.has(source)) return "limit_exceeded";
     this.options.charge();
-    if (members.size < 2) return;
+    if (members.size < 2) { probe?.finish("discarded"); return; }
     if (!room) {
       room = { members, topic, header: encode.encode(topic), updates: new Map(), queued: false, since: now, samples: 0, fast: false };
       this.rooms.set(members, room);
@@ -82,7 +95,7 @@ export class StreamRelay<S extends object> {
     // overwrite a newer position, even if its batch has already drained.
     if (arrival !== undefined) {
       const last = room.lastArrival ??= new WeakMap<S, number>();
-      if ((last.get(source) ?? -1) >= arrival) return;
+      if ((last.get(source) ?? -1) >= arrival) { probe?.finish("stale"); return; }
       last.set(source, arrival);
     }
     // Measure accepted cadence without a new timer or per-player history.
@@ -95,14 +108,24 @@ export class StreamRelay<S extends object> {
     }
     room.samples++;
     const data = bytes.subarray(start);
-    const pending = room.fast && room.updates.get(source);
-    if (pending && pending.userId === userId) {
+    if (probe) {
+      probe.queued();
+      room.traced = true;
+    }
+    const pending = (room.fast || room.traced) && room.updates.get(source);
+    if (room.fast && pending && pending.userId === userId) {
       // Retain only the last two, even when an entire backlog arrives at once.
-      pending.previous = { data: pending.data, at: pending.at };
+      pending.previous?.probe?.finish("replaced");
+      pending.previous = { data: pending.data, at: pending.at, probe: pending.probe };
+      pending.probe = probe;
       pending.data = data;
       pending.at = now;
     } else {
-      room.updates.set(source, { userId, id: rate.id, data, at: now, previous: undefined });
+      if (pending) {
+        pending.previous?.probe?.finish("replaced");
+        pending.probe?.finish("replaced");
+      }
+      room.updates.set(source, { userId, id: rate.id, data, at: now, previous: undefined, probe });
     }
     if (room.updates.size === members.size) this.flush(room);
     if (!room.queued && room.updates.size) this.arm(room);
@@ -130,8 +153,11 @@ export class StreamRelay<S extends object> {
 
   private flush(room: Room<S>) {
     const { members, topic, header, updates } = room;
+    const drain = room.traced ? performance.now() : undefined;
+    if (room.traced) room.traced = false;
     // Detach samples from the room even when all peers left before the tick.
     if (members.size < 2 || members.size > STREAM_ROOM) {
+      if (drain !== undefined) for (const update of updates.values()) discard(update);
       updates.clear();
       return;
     }
@@ -140,11 +166,18 @@ export class StreamRelay<S extends object> {
     let size = topic.length + 2;
     for (const [source, update] of updates) {
       // A grant can expire or change between ingress and this tick.
-      if (!members.has(source) || this.options.identity(source, topic) !== update.userId) updates.delete(source);
-      else {
+      if (!members.has(source) || this.options.identity(source, topic) !== update.userId) {
+        discard(update);
+        updates.delete(source);
+      } else {
         if (update.previous) {
-          if (update.previous.at < cutoff) update.previous = undefined;
-          else (carry ??= new Map()).set(source, update);
+          if (update.previous.at < cutoff) {
+            update.previous.probe?.finish("stale");
+            update.previous = undefined;
+          } else {
+            (carry ??= new Map()).set(source, update);
+            if (update.probe) room.traced = true;
+          }
         }
         size += 3 + update.id.length + (update.previous ?? update).data.length;
       }
@@ -155,9 +188,11 @@ export class StreamRelay<S extends object> {
     batch[1] = topic.length;
     batch.set(header, 2);
     let at = topic.length + 2;
+    let probes: StreamProbe[] | undefined;
     for (const update of updates.values()) {
       const { id } = update;
-      const { data } = update.previous ?? update;
+      const { data, probe } = update.previous ?? update;
+      if (probe) (probes ??= []).push(probe);
       if (update.previous) update.previous = undefined;
       batch[at++] = id.length;
       batch.set(id, at);
@@ -167,11 +202,13 @@ export class StreamRelay<S extends object> {
       batch.set(data, at);
       at += data.length;
     }
+    const fanout = probes && performance.now();
     for (const target of members) {
       if (updates.size === 1 && updates.has(target)) continue;
       if (!this.options.identity(target, topic)) continue;
       try { this.options.deliver(target, batch); } catch { /* Dead socket. */ }
     }
+    if (probes) for (const probe of probes) probe.finish("fanout", drain, fanout);
     // Recheck membership and identity again on the next drain.
     if (carry) room.updates = carry;
     else updates.clear();

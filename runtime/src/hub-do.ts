@@ -1,3 +1,4 @@
+import { streamTimer } from "./stream-timing";
 import { canResumeConfig, REFRESH_MS, SocketRefresh } from "./socket-refresh";
 import { hubMetrics, type HubTiming } from "./preview-timing";
 import { payerName, updateBudget, type Reservation } from "./payer-budget";
@@ -290,6 +291,7 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
 
   constructor(ctx: DurableObjectState, env: LiveEnv) {
     super(ctx, env);
+    this.sampleStream = streamTimer(env.LIVE_STREAM_SAMPLE_EVERY);
     this.checkpoint = new ReadCheckpoint(ctx.storage.kv, 16);
     this.ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
     this.hubCore = new StandaloneLiveHubCore({
@@ -815,12 +817,14 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
   }
 
   private binaryArrival = 0;
+  private readonly sampleStream: ReturnType<typeof streamTimer>;
 
   protected async dispatchWebSocketMessage(
     ws: WebSocket,
     message: string | ArrayBuffer,
     preDecoded?: ReturnType<typeof decodeWsFrame>,
   ): Promise<void> {
+    const probe = typeof message === "string" ? undefined : this.sampleStream?.();
     try {
       const socket = wrapWebSocket(ws);
       const attachment = socket.getAttachment();
@@ -834,6 +838,7 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
       const arrival = typeof message === "string" ? undefined : ++this.binaryArrival;
       const context = await this.backgroundContext(socket, attachment);
       const decoded = preDecoded ?? decodeWsFrame(message, context.limits.maxPayloadBytes);
+      probe?.context();
       const growth = isWriteWsFrame(decoded) ? 1 : 0;
       const current = socket.getAttachment();
       const socketRead = decoded.ok && decoded.kind === "json" && decoded.msg.type === "rpc_req" &&
@@ -841,9 +846,11 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
         ? current.connId + ":" + context.configVersion : undefined;
       await this.measured(context, { messages: 1 }, growth, async () => {
         this.core.assertSameAccess(context);
-        await this.core.onMessage(socket, message, decoded, received, arrival);
+        probe?.admitted();
+        await this.core.onMessage(socket, message, decoded, received, arrival, probe);
       }, false, false, socketRead);
     } catch {
+      probe?.finish("rejected");
       ws.close(1013, "Account unavailable or usage limit reached");
     }
   }
