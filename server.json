@@ -5,11 +5,11 @@
   "description": "Inspect Andromedus previews. Opt in to local React and SQLite app tools with --allow-local.",
   "websiteUrl": "https://andromedus.dev/docs/agents",
   "repository": { "url": "https://github.com/Complexia/andromedus", "source": "github", "subfolder": "sdk" },
-  "version": "0.21.7",
+  "version": "0.21.8",
   "packages": [{
     "registryType": "npm",
     "identifier": "andromedus",
-    "version": "0.21.7",
+    "version": "0.21.8",
     "transport": { "type": "stdio" },
     "packageArguments": [{ "type": "positional", "value": "mcp" }]
   }]
