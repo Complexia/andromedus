@@ -71,6 +71,27 @@ describe("Phase 2 cost & scale optimizations", () => {
     expect(batch.hasOpen()).toBe(false);
   });
 
+  test("half-second bursts share one hot grant and settle every request on idle", async () => {
+    let now = 1_000_000;
+    const counts: number[] = [];
+    const batch = new UsageBatch(
+      async () => ({ grant: 1_000_000 }),
+      async (_account, _source, report) => { counts.push(report.units.requests ?? 0); },
+      () => {}, () => now,
+    );
+    const account = { owner: "example", tier: "free", mode: "enforce", revision: 1 } as const;
+    for (const gap of [0, 100, 500, 500, 500]) {
+      now += gap;
+      await batch.flushIfDue();
+      const window = await batch.begin(account, "x", { requests: 1 }, 0);
+      await batch.finish(window, { kind: "report", units: {} });
+    }
+    expect(counts).toEqual([1]);
+    now += 1_500;
+    expect(await batch.flushIfDue()).toBe(true);
+    expect(counts).toEqual([1, 4]);
+  });
+
   test("cold isolate routes directly to a synced shard with zero Global Hub calls and pulls on 404 for mutations", async () => {
     resetRouterEdgeState();
     invalidateProjectConfig();

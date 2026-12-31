@@ -2028,6 +2028,7 @@ export async function handleWorkerFetch(
       const hubs = listPossibleProjectHubs(maxShards);
       await revokeHosting(env, projectId, "purge");
       let purgedHubs = 0;
+      let emptyHubs = 0;
       let closedSockets = 0;
       let deletedR2Objects = 0;
       for (let i = 0; i < hubs.length; i += FANOUT_BATCH_SIZE) {
@@ -2043,11 +2044,13 @@ export async function handleWorkerFetch(
             );
             if (!res.ok) return null;
             const payload = (await res.json().catch(() => ({}))) as {
+              empty?: boolean;
               closedSockets?: number;
               deletedR2Objects?: number;
             };
             return {
               closedSockets: Number(payload.closedSockets ?? 0) || 0,
+              empty: payload.empty === true,
               deletedR2Objects: Number(payload.deletedR2Objects ?? 0) || 0,
             };
           }),
@@ -2055,6 +2058,7 @@ export async function handleWorkerFetch(
         for (const outcome of settled) {
           if (outcome.status === "fulfilled" && outcome.value) {
             purgedHubs += 1;
+            if (outcome.value.empty) emptyHubs += 1;
             closedSockets += outcome.value.closedSockets;
             deletedR2Objects += outcome.value.deletedR2Objects;
           }
@@ -2063,7 +2067,7 @@ export async function handleWorkerFetch(
       closedSockets += await closeScopedHubs(env, projectId);
       closedSockets += await closeDocHubs(env, projectId);
       return jsonWithCors(
-        { ok: true, projectId, slug: slug ?? null, purgedHubs, totalHubs: hubs.length, closedSockets, deletedR2Objects },
+        { ok: true, projectId, slug: slug ?? null, purgedHubs, emptyHubs, totalHubs: hubs.length, closedSockets, deletedR2Objects },
         200,
       );
     } catch (err) {

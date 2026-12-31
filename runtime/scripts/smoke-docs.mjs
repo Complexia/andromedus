@@ -189,6 +189,9 @@ try {
   const purged = await internal("projects/purge", { projectId: "game-id", slug: "game" });
   assert.equal(purged.ok, true);
   // An unmetered project can be asked again afterwards.
+  const pristine = await internal("projects/purge", { projectId: "plain-id", slug: "plain", maxShards: 4 });
+  assert.equal(pristine.purgedHubs, pristine.totalHubs);
+  assert.ok(pristine.emptyHubs >= 4, JSON.stringify(pristine));
   const gone = createLiveServer({ url: origin, project: "plain", secretKey });
   await gone.docs.set("world/1", { secret: true });
   assert.equal((await gone.docs.get("world/1")).version, 1);

@@ -269,13 +269,22 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
     return rows as unknown as T[];
   }
 
-  private readonly core: StandaloneLiveHubCore;
+  private readonly hubCore: StandaloneLiveHubCore;
+  private initialized = false;
+
+  private get core(): StandaloneLiveHubCore {
+    if (!this.initialized) {
+      this.hubCore.initSchema();
+      this.initialized = true;
+    }
+    return this.hubCore;
+  }
 
   constructor(ctx: DurableObjectState, env: LiveEnv) {
     super(ctx, env);
     this.checkpoint = new ReadCheckpoint(ctx.storage.kv, 16);
     this.ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
-    this.core = new StandaloneLiveHubCore({
+    this.hubCore = new StandaloneLiveHubCore({
       deferObservability: true,
       onFile: op => { if (this.billingActive) op === "read" ? this.fileReads++ : this.fileWrites++; },
       reserveFile: async bytes => {
@@ -349,7 +358,14 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
       },
     });
     this.ctx.blockConcurrencyWhile(async () => {
-      this.core.initSchema();
+      // A purge enumerates every possible shard. On a pristine object leave
+      // schema creation to first use. Existing objects must recover before
+      // accepting any work, including alarms and hibernating sockets.
+      if (new.target === DurangoLiveHub &&
+          !ctx.storage.sql.exec("SELECT 1 FROM sqlite_master WHERE type='table' AND name NOT GLOB '_cf_*' LIMIT 1").toArray().length &&
+          ![...ctx.storage.kv.list({ limit: 1 })].length && !ctx.getWebSockets().length &&
+          await ctx.storage.getAlarm() === null) return;
+      const core = this.core;
       this.ctx.storage.transactionSync(() => this.checkpoint.recover());
       const kv = this.ctx.storage.kv;
       this.socketCheck = kv.get<SocketCheck>("socketCheck");
@@ -364,8 +380,8 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
       }
       // A later alarm (including preview expiry) can predate a committed,
       // earlier intent whose registration was interrupted.
-      if (this.core.getRuntimeContext().status === "active") {
-        await this.core.syncAlarm(await this.ctx.storage.getAlarm());
+      if (core.getRuntimeContext().status === "active") {
+        await core.syncAlarm(await this.ctx.storage.getAlarm());
       }
       this.reads = this.writes = 0;
     });
@@ -569,6 +585,9 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
     const path = new URL(request.url).pathname;
     if (path === "/__live/disconnect" || path === "/__live/purge") {
       this.previewAccess.disconnect();
+    }
+    if (!this.initialized && path === "/__live/purge" && request.method === "POST") {
+      return Response.json({ purged: true, empty: true, closedSockets: 0, deletedR2Objects: 0 });
     }
     if (isBackendRelease(request, path)) {
       // Scope the entire operation, including storage inventory at settlement.

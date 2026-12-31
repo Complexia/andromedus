@@ -172,8 +172,8 @@ test("a hot hub aggregates 10,000 reads and keeps precise per-unit totals", asyn
     if (b) await batch.finish(b, report);
     else run({ ...report, sequence: ++reports });
   }
-  clock += 251;
-  for (const flush of timers) await flush();
+  clock = batch.nextFlushAt()! + 1;
+  for (const flush of timers.splice(0)) await flush();
   console.log({ admissions, reports, ledgerWrites: writes() });
   expect(admissions).toBeLessThan(100);
   expect(reports).toEqual(admissions);
@@ -264,7 +264,7 @@ test("an in-flight batch closes exactly once across timer expiry and overlapping
   expect(first.closed).toBe(true);
   const [a, b] = await Promise.all([begin(), begin()]);
   expect(a).toBe(b);
-  clock += 251;
+  clock = batch.nextFlushAt()! + 1;
   await timers[0]!();
   expect(sent).toBe(0);
   await batch.finish(a!, { kind: "report", units: { rowsRead: 1 } });

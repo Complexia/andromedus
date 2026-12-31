@@ -7,6 +7,10 @@ type Admission = Extract<Operation, { kind: "admit" }>;
 const maxEvents = 10_000;
 const maxInFlight = 256;
 const HOT_GAP_MS = 15_000;
+// Keep a brief pause between interactive calls inside the same grant.
+// This avoids a durable alarm, an outbox write and an acknowledgement
+// per burst. Cold calls still settle immediately.
+const MIN_IDLE_MS = 1_500;
 const MAX_IDLE_MS = 15_000;
 type Window = {
   account: UsageAccount; source: string; report: Report; deadline: number; checkpointed?: boolean;
@@ -152,7 +156,7 @@ export class UsageBatch {
         const keepOpen = (hot || this.waiters > 0) && !!grant;
         opened = {
           account, source, remaining: grant - base, deadline: started + 180_000,
-          last: started, idle: keepOpen ? Math.min(MAX_IDLE_MS, Math.max(250, hot ? gap * 1.5 : 250)) : 0,
+          last: started, idle: keepOpen ? Math.min(MAX_IDLE_MS, Math.max(MIN_IDLE_MS, hot ? gap * 1.5 : 0)) : 0,
           active: 1, count: 1, closed: !keepOpen, growth: windowGrowth,
           report: { kind: "report", window: grant ? window : undefined, permit,
             units: grant || preview ? { ...units } : {} },
