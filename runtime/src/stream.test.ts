@@ -173,7 +173,7 @@ test("established sockets absorb a 400 ms stall without increasing sustained rat
 });
 
 test("partial batches accelerate only under sustained high cadence and slow down again", () => {
-  for (const [size, slow, fast] of [[8, 12, 8], [32, 16, 12]] as const) {
+  for (const [size, slow, fast] of [[8, 12, 10], [32, 16, 14]] as const) {
     const members = new Set(Array.from({length: size}, () => ({})));
     const frame = streamUpdate(streamHeader("auth:stream:test"), Uint8Array.of(1));
     let now = 0, delay = 0;
@@ -194,4 +194,149 @@ test("partial batches accelerate only under sustained high cadence and slow down
       now = start + 1000;
     }
   }
+});
+
+function fastRoom() {
+  const sender = { id: "first" }, observer = { id: "other" };
+  const members = new Set([sender, observer]);
+  const timers: (() => void)[] = [];
+  const received: number[] = [];
+  let now = 0, charges = 0, arrival = 0;
+  const relay = new StreamRelay<typeof sender>({
+    now: () => now, members: () => members, identity: peer => peer.id || undefined,
+    schedule(run) { timers.push(run); },
+    charge() { charges++; },
+    deliver(peer, data) {
+      if (peer !== observer) return;
+      const samples = readStreamBatch(data)!.samples;
+      const others = samples.filter(x => x.userId !== observer.id);
+      expect(others.length).toBeLessThanOrEqual(1);
+      for (const sample of others) {
+        expect(sample.userId).toBe(sender.id);
+        received.push(sample.data[0]!);
+      }
+    },
+  });
+  const header = streamHeader("auth:stream:fast");
+  const send = (value: number, peer = sender, seq = ++arrival) =>
+    expect(relay.accept(peer, streamUpdate(header, Uint8Array.of(value)), seq)).toBeUndefined();
+  function tick(ms = 6) {
+    expect(timers).toHaveLength(1);
+    now += ms;
+    timers.shift()!();
+  }
+  for (let i = 0; i < 16; i++) {
+    now = i * 34;
+    send(i);
+    send(i, observer);
+    tick();
+  }
+  received.length = 0;
+  charges = 0;
+  return { send, tick, sender, observer, members, timers, received, charges: () => charges };
+}
+
+test("fast rooms deliver the newest two burst positions on separate ticks and stop", () => {
+  const r = fastRoom();
+  for (const n of [1, 2, 3, 4]) r.send(n);
+  r.send(0, r.sender, 1); // An earlier admission completes late.
+  r.tick();
+  expect(r.received).toEqual([3]);
+  r.tick();
+  expect(r.received).toEqual([3, 4]);
+  expect(r.charges()).toBe(5);
+  expect(r.timers).toHaveLength(0);
+});
+
+test("the immediate full-room drain retains the newest sample and uses the original timer", () => {
+  const r = fastRoom();
+  r.send(1);
+  r.send(2);
+  r.send(3, r.observer);
+  expect(r.received).toEqual([1]);
+  r.tick();
+  expect(r.received).toEqual([1, 2]);
+  expect(r.timers).toHaveLength(0);
+});
+
+test("a late timer sends only the newest position", () => {
+  const r = fastRoom();
+  r.send(1);
+  r.send(2);
+  r.tick(21);
+  expect(r.received).toEqual([2]);
+  expect(r.timers).toHaveLength(0);
+});
+
+test("a carried position cannot cross a change in identity, authorization or membership", () => {
+  for (const mode of ["reauth", "leave", "recipient", "replace"]) {
+    const r = fastRoom();
+    r.send(1);
+    r.send(2);
+    r.tick();
+    if (mode === "reauth") r.sender.id = "new";
+    if (mode === "recipient") r.observer.id = "";
+    if (mode === "leave") {
+      r.members.delete(r.sender);
+      r.members.add({ id: "replacement" });
+    }
+    if (mode === "replace") {
+      r.sender.id = "new";
+      r.send(3);
+    }
+    r.tick();
+    expect(r.received).toEqual(mode === "replace" ? [1, 3] : [1]);
+    expect(r.timers).toHaveLength(0);
+  }
+});
+
+test("32 players at 30 Hz recover jittered updates within the existing fanout budget", () => {
+  const players = Array.from({ length: 32 }, (_, i) => ({ id: "driver" + i, i, arrival: 0 }));
+  const members = new Set(players);
+  const header = streamHeader("auth:stream:race");
+  const seconds = 10;
+  let seed = 457452;
+  const random = () => (seed = seed * 16807 % 2147483647) / 2147483647;
+  const events = [];
+  for (let tick = 0; tick < seconds * 30; tick++) {
+    const frame = streamUpdate(header, new Uint8Array(16));
+    for (const player of players) {
+      const lag = random() * 38 + (random() < 0.09 ? random() * 55 : 0);
+      // Each socket preserves ordering when an earlier packet stalls.
+      player.arrival = Math.max(player.arrival, (tick + player.i / players.length) * 1000 / 30 + lag);
+      events.push({ at: player.arrival, player, frame });
+    }
+  }
+  let now = 0, charges = 0, deliveries = 0, frames = 0;
+  let timer: { at: number; run: () => void } | undefined;
+  const relay = new StreamRelay<typeof players[number]>({
+    now: () => now, members: () => members, identity: player => player.id,
+    charge() { charges++; },
+    schedule(run, delay) {
+      if (timer) throw Error("duplicate room timer");
+      timer = { at: now + delay, run };
+    },
+    deliver(target, data) {
+      if (target !== players[0]) return;
+      frames++;
+      deliveries += new Set(readStreamBatch(data)!.samples.map(sample => sample.userId)).size;
+    },
+  });
+  function drain(until: number) {
+    while (timer && timer.at <= until) {
+      now = timer.at;
+      const run = timer.run;
+      timer = undefined;
+      run();
+    }
+  }
+  for (const { at, player, frame } of events.sort((a, b) => a.at - b.at)) {
+    drain(at);
+    now = at;
+    expect(relay.accept(player, frame)).toBeUndefined();
+  }
+  drain(Infinity);
+  expect(charges).toBe(events.length);
+  expect(deliveries / charges).toBeGreaterThan(0.97);
+  expect(frames / seconds).toBeLessThanOrEqual(77);
 });

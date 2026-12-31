@@ -1,10 +1,14 @@
-// Mirrored in both servers. One latest sample per socket per room.
-// Up to four shared, demand-driven timers per hub. No durable state or replay.
+// Mirrored in both servers. A fast room may carry one extra position
+// per socket to the next tick. The newest position always wins a burst.
+// Up to five shared, demand-driven timers per hub. No durable state or replay.
 import { STREAM_FRAME, STREAM_MAX, STREAM_ROOM, streamTopic } from "./stream.js";
 
 const encode = new TextEncoder();
 const decode = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
-type Update = { userId: string; data: Uint8Array; id: Uint8Array };
+// Never defer the newest sample for an old position after a delayed timer.
+const MAX_PREVIOUS_AGE_MS = 20;
+type Position = { data: Uint8Array; at: number };
+type Update = Position & { userId: string; id: Uint8Array; previous?: Position };
 type Room<S extends object> = {
   members: Set<S>;
   topic: string;
@@ -28,7 +32,7 @@ interface Options<S> {
 export class StreamRelay<S extends object> {
   private rates = new WeakMap<S, { at: number; tokens: number; excess: number; userId?: string; id?: Uint8Array }>();
   private rooms = new WeakMap<Set<S>, Room<S>>();
-  private waiting: Record<6 | 8 | 12 | 16, Room<S>[]> = { 6: [], 8: [], 12: [], 16: [] };
+  private waiting: Record<6 | 10 | 12 | 14 | 16, Room<S>[]> = { 6: [], 10: [], 12: [], 14: [], 16: [] };
 
   constructor(private options: Options<S>) {}
 
@@ -82,7 +86,7 @@ export class StreamRelay<S extends object> {
       last.set(source, arrival);
     }
     // Measure accepted cadence without a new timer or per-player history.
-    // Smaller batches help fast rooms avoid overwriting jittered samples.
+    // Keep slower rooms on the latest-only path.
     const elapsed = now - room.since;
     if (elapsed >= 500) {
       room.fast = elapsed < 1000 && room.samples * 1000 > 24 * members.size * elapsed;
@@ -90,44 +94,60 @@ export class StreamRelay<S extends object> {
       room.since = now;
     }
     room.samples++;
-    room.updates.set(source, { userId, id: rate.id, data: bytes.subarray(start) });
-    // Waiting cannot improve a complete batch. Leave the existing timer
-    // armed so another round in this window never needs a second timer.
-    if (room.updates.size === members.size) {
-      this.flush(room);
-    } else if (!room.queued) {
-      // Wider windows amortize fanout for crowded rooms. Keep a room on
-      // its original timer until it drains, even if membership changes.
-      const delay = members.size <= 4 ? 6
-        : members.size <= 8 ? (room.fast ? 8 : 12)
-        : room.fast ? 12 : 16;
-      const queue = this.waiting[delay];
-      room.queued = true;
-      if (queue.push(room) === 1) {
-        const run = () => {
-          this.waiting[delay] = [];
-          for (const dirty of queue) {
-            dirty.queued = false;
-            if (dirty.updates.size) this.flush(dirty);
-          }
-        };
-        if (this.options.schedule) this.options.schedule(run, delay);
-        else setTimeout(run, delay);
-      }
+    const data = bytes.subarray(start);
+    const pending = room.fast && room.updates.get(source);
+    if (pending && pending.userId === userId) {
+      // Retain only the last two, even when an entire backlog arrives at once.
+      pending.previous = { data: pending.data, at: pending.at };
+      pending.data = data;
+      pending.at = now;
+    } else {
+      room.updates.set(source, { userId, id: rate.id, data, at: now, previous: undefined });
     }
+    if (room.updates.size === members.size) this.flush(room);
+    if (!room.queued && room.updates.size) this.arm(room);
   }
 
-  private flush({ members, topic, header, updates }: Room<S>) {
+  private arm(room: Room<S>) {
+    // Slightly wider fast-room windows amortize the cost of carrying
+    // collisions. A complete batch can still drain before this timer.
+    const size = room.members.size;
+    const delay = size <= 4 ? 6 : size <= 8 ? (room.fast ? 10 : 12) : room.fast ? 14 : 16;
+    const queue = this.waiting[delay];
+    room.queued = true;
+    if (queue.push(room) !== 1) return;
+    const run = () => {
+      this.waiting[delay] = [];
+      for (const dirty of queue) {
+        dirty.queued = false;
+        if (dirty.updates.size) this.flush(dirty);
+        if (dirty.updates.size) this.arm(dirty);
+      }
+    };
+    if (this.options.schedule) this.options.schedule(run, delay);
+    else setTimeout(run, delay);
+  }
+
+  private flush(room: Room<S>) {
+    const { members, topic, header, updates } = room;
     // Detach samples from the room even when all peers left before the tick.
     if (members.size < 2 || members.size > STREAM_ROOM) {
       updates.clear();
       return;
     }
+    const cutoff = this.options.now() - MAX_PREVIOUS_AGE_MS;
+    let carry: Map<S, Update> | undefined;
     let size = topic.length + 2;
     for (const [source, update] of updates) {
       // A grant can expire or change between ingress and this tick.
       if (!members.has(source) || this.options.identity(source, topic) !== update.userId) updates.delete(source);
-      else size += 3 + update.id.length + update.data.length;
+      else {
+        if (update.previous) {
+          if (update.previous.at < cutoff) update.previous = undefined;
+          else (carry ??= new Map()).set(source, update);
+        }
+        size += 3 + update.id.length + (update.previous ?? update).data.length;
+      }
     }
     if (!updates.size) return;
     const batch = new Uint8Array(size);
@@ -135,7 +155,10 @@ export class StreamRelay<S extends object> {
     batch[1] = topic.length;
     batch.set(header, 2);
     let at = topic.length + 2;
-    for (const { id, data } of updates.values()) {
+    for (const update of updates.values()) {
+      const { id } = update;
+      const { data } = update.previous ?? update;
+      if (update.previous) update.previous = undefined;
       batch[at++] = id.length;
       batch.set(id, at);
       at += id.length;
@@ -149,6 +172,8 @@ export class StreamRelay<S extends object> {
       if (!this.options.identity(target, topic)) continue;
       try { this.options.deliver(target, batch); } catch { /* Dead socket. */ }
     }
-    updates.clear();
+    // Recheck membership and identity again on the next drain.
+    if (carry) room.updates = carry;
+    else updates.clear();
   }
 }

@@ -5,10 +5,11 @@ import { resolve } from "node:path";
 
 // Exercise a trusted SDK build against its own loopback server. For
 // comparison, pass a path to an unpacked SDK's dist directory.
+const stress = process.argv.includes("--stress");
 const path =
   pathToFileURL(
     resolve(
-      process.argv[2] ??
+      process.argv.slice(2).find(arg => arg !== "--stress") ??
         fileURLToPath(new URL("../../sdk/dist", import.meta.url)),
     ),
   ).href + "/";
@@ -16,6 +17,7 @@ const { startLocalDevServer } = await import(path + "dev-server.js");
 const { createLiveServer } = await import(path + "server.js");
 const { AndromedusClient } = await import(path + "client.js");
 async function run(hz, n, condition, seconds) {
+  const [jitter, probability] = condition === "stress" ? [38, 0.09] : [24, 0.06];
   const dev = await startLocalDevServer({
     port: 0,
     host: "127.0.0.1",
@@ -60,13 +62,13 @@ async function run(hz, n, condition, seconds) {
       if (typeof f === "string") return super.send(f);
       const copy = f.slice();
       const view = new DataView(copy.buffer, copy.byteOffset + 2 + copy[1], 16);
-      // Synthetic upstream delay, 0–24 ms plus an occasional 0–55 ms
+      // Synthetic upstream jitter plus an occasional 0–55 ms
       // stall. Drain in order like a single WebSocket under congestion.
       const delay =
         condition === "loopback"
           ? 0
-          : this.random() * 24 +
-            (this.random() < 0.06 ? this.random() * 55 : 0);
+          : this.random() * jitter +
+            (this.random() < probability ? this.random() * 55 : 0);
       const dispatch = () => {
         writes++;
         stamps.set(view.getUint32(8), performance.now());
@@ -105,7 +107,12 @@ async function run(hz, n, condition, seconds) {
           hz,
           onBatch: (batch) => {
             const now = performance.now();
+            // Each test client has a distinct identity. Count only
+            // separately delivered positions, never extra records in a frame.
+            const seen = new Set();
             for (const { userId, data } of batch) {
+              assert(!seen.has(userId));
+              seen.add(userId);
               if (userId === id) continue;
               const view = new DataView(
                   data.buffer,
@@ -180,12 +187,15 @@ async function run(hz, n, condition, seconds) {
     await dev.close();
   }
 }
-const seconds = 15;
-for (const [hz, n, condition] of [
-  [30, 8, "loopback"],
-  [30, 8, "jitter"],
-  [20, 8, "jitter"],
-  [30, 32, "jitter"],
-  [10, 8, "jitter"],
-])
-  await run(hz, n, condition, seconds);
+if (stress) {
+  await run(30, 32, "stress", 45);
+} else {
+  for (const [hz, n, condition] of [
+    [30, 8, "loopback"],
+    [30, 8, "jitter"],
+    [20, 8, "jitter"],
+    [30, 32, "jitter"],
+    [10, 8, "jitter"],
+  ])
+    await run(hz, n, condition, 15);
+}

@@ -54,7 +54,10 @@ sample. The client defaults to 10 Hz, with a shared ceiling of 30 updates
 per second per connection. A false return means the client skipped the
 update. A true return only means it accepted a sample for best-effort delivery.
 Changing accounts closes existing streams. Rejoin after authentication.
-The relay keeps the latest pending sample per sender and stores no replay.
+The relay usually keeps only the latest sample per socket. In rooms averaging
+over 24 Hz per member it can keep the two newest samples and deliver them in
+separate batches. If the older one has waited over 20 ms at the relay, only
+the newest goes out. There is no replay.
 The relay sends complete batches immediately and shortens the wait for
 partial batches in busy rooms. For a steady 30 Hz target, schedule ticks
 against a monotonic clock. Sleeping for 33 ms after each send adds the

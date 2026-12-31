@@ -82,9 +82,16 @@ connection metering still applies.
 Full batches leave immediately. Partial batches use shared timers of 6 ms
 for 2–4 sockets, 12 ms for 5–8 and 16 ms for 9–32. The adaptive relay
 measures room traffic over intervals of at least half a second. Above
-24 samples/s per member on average, the two larger groups target 8 ms
-and 12 ms respectively. Shorter delays reduce coalescing and can send more
-frames. The timers revert when traffic slows.
+24 samples/s per member on average, the two larger groups target 10 ms
+and 14 ms respectively. The timers revert when traffic slows.
+
+At this higher rate, if a burst arrives before a batch leaves, the relay
+keeps the two newest samples per socket. It sends the older one first and
+the newest in a separate batch. If the older sample has already waited
+more than 20 ms at the relay, it sends only the newest. Slower rooms keep
+only the latest sample. The relay rechecks access before each delivery.
+Recovering more samples can increase payload bytes even with fewer frames.
+
 These are scheduling targets. Timer delays, congestion and network transit
 can increase end-to-end latency. Receivers should interpolate absolute
 positions and tolerate gaps. The frame format is unchanged from 0.18.0.
@@ -101,11 +108,15 @@ loopback test, build the SDK and use Node 22.13 or later.
 ```sh
 (cd ../sdk && bun install --frozen-lockfile && bun run build)
 node scripts/stream-loopback.mjs
+node scripts/stream-loopback.mjs --stress
 ```
 
 To compare a prior release, pass its installed `andromedus/dist` directory
 as the first argument. Each run uses the same SDK version on both ends.
 The jitter cases inject ordered upstream delays on local WebSockets.
+The `--stress` case runs 32 peers at 30 Hz for 45 seconds with 0–38 ms
+of injected delay and a 9% chance of up to 55 ms of additional delay.
+The tests check that each sender appears at most once per batch.
 They do not measure hosted performance.
 
 - `pct` counts received peer samples divided by scheduled peer samples,
