@@ -114,6 +114,6 @@ const { token } = await server.tokens.create({
 });
 ```
 
-The pinned 0.23.3 local demo signs directly. Upgrade both the token issuer
+The pinned 0.24.0 local demo signs directly. Upgrade both the token issuer
 and edge runtime before using the hosted call. Older versions omit the claim
 and the example refuses access.
