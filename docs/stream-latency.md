@@ -122,12 +122,22 @@ Pacing adds pings and can skip positions. Record both costs.
 
 Run `bun scripts/stream-congestion.ts` for a deterministic 160-second
 30 Hz replay of 32 independent socket budgets with 120 ms ping RTT.
-Delaying 16 writes at second 120 until 531 ms into that second produces
-one rejection per socket with no excess at send time. When the delay
-also holds pings, pacing coalesces 256 writes and prevents all 32
-rejections in this model. When only admission stalls and automatic
-pongs keep arriving, both modes get 32 rejections. The replay isolates
-admission from fanout and cannot attribute a real incident to either path.
+Each simulated stall starts at 120 s and lasts 531 ms, spanning 16
+scheduled writes. Each row checks the sender budget. The relay earns
+credit from the time the server handler receives each frame.
+
+- A transport stall delays handler entry and automatic pongs. Without
+  pacing the relay rejects 32 writes. With pacing the sender coalesces
+  256 positions and the relay rejects none.
+- An admission stall delays dispatch while handler arrivals and pongs
+  stay evenly spaced. Both pacing modes report zero `limits` and 153,600
+  charged inputs. For comparison, `dispatchControlLimits` counts the
+  32 rejections when an independent relay processes the same frames
+  without the handler timestamps, using dispatch time for credit.
+
+The script asserts these outcomes and exits nonzero on a mismatch.
+It isolates rate accounting from fanout and cannot attribute a real
+incident to either path.
 
 Run `bun scripts/stream-budget.ts` for a separate offline experiment. It
 checks the baseline against the relay and models a temporary 24-token
