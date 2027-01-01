@@ -147,13 +147,30 @@ try {
   await post("internal/usage", { account, op: { kind: "project", project: "alpha", cents: 0 } });
   await post("projects/alpha/state/get", { key: "test" }, key, 429);
   await post("internal/usage", { account, op: { kind: "project", project: "alpha", cents: null } });
-  const socket = await mf.dispatchFetch("https://api.andromedus.dev/v1/projects/alpha/ws", { headers: { upgrade: "websocket" } });
-  assert.equal(socket.status, 101);
-  socket.webSocket.accept();
+  const sockets = await Promise.all(Array.from({ length: 12 }, async () => {
+    const response = await mf.dispatchFetch("https://api.andromedus.dev/v1/projects/alpha/ws", { headers: { upgrade: "websocket" } });
+    assert.equal(response.status, 101);
+    response.webSocket.accept();
+    return response.webSocket;
+  }));
+  assert.equal((await summary()).connections, sockets.length);
+  // Model a missing close report from a previous client, followed by a clean
+  // disconnect. The hub must reconcile the orphan even if nobody reconnects.
+  const usage = await mf.getDurableObjectNamespace("LIVE_USAGE");
+  const meter = usage.get(usage.idFromName("account:" + account.owner));
+  const admitted = await meter.fetch("https://usage.internal/", {
+    method: "POST", body: JSON.stringify({ account, op: { kind: "admit", connect: true }, source: "alpha:ws:global:lost" }),
+  });
+  assert.equal(admitted.status, 200);
+  assert.equal((await summary()).connections, sockets.length + 1);
+  for (const socket of sockets) socket.close(1000);
+  for (let i = 0; i < 100 && (await summary()).connections > 1; i++) await new Promise(resolve => setTimeout(resolve, 20));
   assert.equal((await summary()).connections, 1);
-  socket.webSocket.close(1000);
-  for (let i = 0; i < 20 && (await summary()).connections; i++) await new Promise(resolve => setTimeout(resolve, 10));
+  const cleanupDeadline = Date.now() + 20_000;
+  while ((await summary()).connections && Date.now() < cleanupDeadline) await new Promise(resolve => setTimeout(resolve, 250));
   assert.equal((await summary()).connections, 0);
+  const repaired = await post("internal/usage", { account, op: { kind: "projects", project: "alpha" } });
+  assert.equal(repaired.items[0].connections, 0);
   const file = await mf.dispatchFetch("https://api.andromedus.dev/v1/projects/beta/storage/upload", {
     method: "POST", headers: { authorization: "Bearer " + key, "content-type": "text/plain" }, body: "hello",
   });
@@ -164,12 +181,13 @@ try {
   // Let the hot read window close before spending the exact remaining budget.
   // Account for the 15s maximum idle window and durable alarm scheduling.
   const deadline = Date.now() + 18_000;
+  const expectedRequests = 2 + sockets.length + 1 + 512;
   let after = await summary();
-  while ((after.units.requests ?? 0) < 516 && Date.now() < deadline) {
+  while ((after.units.requests ?? 0) < expectedRequests && Date.now() < deadline) {
     await new Promise(resolve => setTimeout(resolve, 250));
     after = await summary();
   }
-  assert.equal(after.units.requests, 2 + 1 + 1 + 512);
+  assert.equal(after.units.requests, expectedRequests);
   console.log("Concurrent reads settled", after.units.requests);
   assert.equal(after.fileBytes, 5);
   assert.equal(after.units.fileWrites, 1);

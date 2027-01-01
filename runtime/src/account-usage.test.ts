@@ -449,6 +449,20 @@ test("Free accounts check storage and sockets before allocating, and a lost slic
   expect(() => allocateSlice(kv, 2, 1000, start, { ...request, holder: "c" })).toThrow("Daily");
 });
 
+test("close acknowledgements track remaining project sockets across duplicate reports", () => {
+  const { run, summary } = ledger();
+  for (const id of ["first:ws:global:lost", "first:ws:global:last", "second:ws:global:open"])
+    run({ kind: "admit", connect: true }, id);
+  const close = { kind: "report", units: {}, snapshot: { sockets: 0 } } as const;
+  expect(run(close, "first:ws:global:last")).toMatchObject({ socketsPending: true });
+  expect(run(close, "first:ws:global:last")).toMatchObject({ socketsPending: true });
+  run({ kind: "sockets", active: [], before: start + 1 }, "first:ws:global", start + 2);
+  expect(run(close, "first:ws:global:lost")).toMatchObject({ socketsPending: false });
+  expect(summary().connections).toBe(1);
+  expect(run(close, "second:ws:global:open")).toMatchObject({ socketsPending: false });
+  expect(summary().connections).toBe(0);
+});
+
 test("socket reconciliation clears only missing older connections in the reporting hub", () => {
   const { run, summary } = ledger();
   for (const id of ["global:gone", "global:live", "other:live"])

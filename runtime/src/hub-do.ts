@@ -88,6 +88,8 @@ function parseUserHeader(raw: string | null): { user: LiveUser | null; expiresAt
 
 type SocketCheck = { account: UsageAccount; source: string; at: number };
 const socketInterval = 6 * 60 * 60_000;
+const socketGrace = 10_000;
+const socketRetry = socketGrace + 5_000;
 
 type Outbox = { last: number; queue: MeterRequest[] };
 
@@ -113,6 +115,7 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
   private readWake = 0;
   private socketCheck?: SocketCheck;
   private socketGeneration = 0;
+  private admittingSockets = 0;
 
   private async scheduleAlarm(business?: number) {
     const next = Math.min(business ?? Infinity, this.readWake || Infinity, this.retryAt || Infinity, this.socketCheck?.at ?? Infinity);
@@ -138,9 +141,13 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
   }
 
   private async armSockets(account: UsageAccount, source: string, delay: number) {
-    const at = Date.now() + delay;
+    const now = Date.now();
+    const at = now + delay;
+    // A repair already in progress took its snapshot before a new retry.
+    // Ordinary admissions must never push an overdue repair back six hours.
     if (this.socketCheck && this.socketCheck.at <= at && this.socketCheck.source === source &&
-        this.socketCheck.account.mode === account.mode && this.socketCheck.account.owner === account.owner) return;
+        this.socketCheck.account.mode === account.mode && this.socketCheck.account.owner === account.owner &&
+        (delay === socketInterval || this.socketCheck.at > now)) return;
     this.socketCheck = { account, source, at };
     this.ctx.storage.kv.put("socketCheck", this.socketCheck);
     const wake = await this.ctx.storage.getAlarm();
@@ -149,6 +156,7 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
 
   private async repairSockets(check: SocketCheck) {
     const generation = this.socketGeneration;
+    const admitting = this.admittingSockets > 0;
     const before = Date.now();
     const active: string[] = [];
     for (const ws of this.ctx.getWebSockets()) {
@@ -157,13 +165,14 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
     }
     let failed = false;
     try {
-      const result = await meter(this.env, check.account, { kind: "sockets", active, before: before - 10_000 }, check.source);
+      const result = await meter(this.env, check.account, { kind: "sockets", active, before: before - socketGrace }, check.source);
       failed = !!result?.socketsPending;
     } catch { failed = true; }
     if (this.socketCheck !== check) return;
     this.socketCheck = undefined;
-    if (failed || active.length || generation !== this.socketGeneration)
-      await this.armSockets(check.account, check.source, failed ? 60_000 : socketInterval);
+    const changed = admitting || generation !== this.socketGeneration;
+    if (failed || active.length || changed)
+      await this.armSockets(check.account, check.source, failed ? 60_000 : changed ? socketRetry : socketInterval);
     else this.ctx.storage.kv.delete("socketCheck");
   }
 
@@ -780,8 +789,18 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
       const meterAccount = consoleObserver || context.unmetered ? undefined : context.account;
       if (meterAccount) {
         this.socketGeneration++;
-        await this.armSockets(meterAccount, scope, socketInterval);
-        await meter(this.env, meterAccount, { kind: "admit", connect: true }, source);
+        this.admittingSockets++;
+        try {
+          await this.armSockets(meterAccount, scope, socketInterval);
+          await meter(this.env, meterAccount, { kind: "admit", connect: true }, source);
+        } catch (error) {
+          // A lost admission reply can leave a reservation without a socket.
+          if (!(error instanceof LiveError && error.status === 429))
+            await this.armSockets(meterAccount, scope, socketRetry);
+          throw error;
+        } finally {
+          this.admittingSockets--;
+        }
       }
       try {
         this.core.assertSameAccess(context);
@@ -790,7 +809,11 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
         this.ctx.acceptWebSocket(server);
       } catch (err) {
         if (meterAccount) {
-          await meter(this.env, meterAccount, { kind: "report", units: {}, snapshot: { sockets: 0 } }, source);
+          try {
+            await meter(this.env, meterAccount, { kind: "report", units: {}, snapshot: { sockets: 0 } }, source);
+          } catch {
+            await this.armSockets(meterAccount, scope, socketRetry);
+          }
         }
         throw err;
       }
@@ -878,21 +901,26 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
       const scope = attachment.projectId + ":ws:" + encodeURIComponent(context.hub);
       try {
         await this.batch.closeSocket(attachment.connId + ":" + context.configVersion);
-        await meter(this.env, context.account, { kind: "report", units: {}, snapshot: { sockets: 0 } },
+        const generation = this.socketGeneration;
+        const result = await meter(this.env, context.account, { kind: "report", units: {}, snapshot: { sockets: 0 } },
           scope + ":" + attachment.connId);
-        // If no non-observer sockets remain open, cancel the idle socketCheck alarm so the hub stays hibernated.
+        // A successful close acknowledges only this socket. A previous close
+        // may have been lost, or another admission may still be in flight.
         const hasOpen = this.ctx.getWebSockets().some((peer) => {
           if (peer === ws || peer.readyState !== WebSocket.OPEN) return false;
           const peerAtt = wrapWebSocket(peer).getAttachment();
           return !!peerAtt && !peerAtt.consoleObserver;
         });
-        if (!hasOpen && this.socketCheck && this.socketCheck.source === scope) {
+        if (hasOpen) return;
+        if (result?.socketsPending !== false || this.admittingSockets || generation !== this.socketGeneration) {
+          await this.armSockets(context.account, scope, socketRetry);
+        } else if (this.socketCheck?.source === scope) {
           this.socketCheck = undefined;
           this.ctx.storage.kv.delete("socketCheck");
           await this.core.syncAlarm();
         }
       } catch {
-        await this.armSockets(context.account, scope, 60_000);
+        await this.armSockets(context.account, scope, socketRetry);
       }
     }
   }

@@ -714,6 +714,10 @@ export function accountOperation(kv: SyncKvStorage, input: MeterRequest, now: nu
   }
   kv.put(key, s);
   if (op.kind === "sockets") return { ok: true, socketsPending };
+  // Let an idle hub skip reconciliation only when the ledger is also empty.
+  // Other hubs can keep this positive. The repair itself stays hub-scoped.
+  if (op.kind === "report" && op.snapshot?.sockets === 0 && project)
+    return { ok: true, grant, socketsPending: project.sockets > 0 };
   if (op.kind === "history" || op.kind === "projects") {
     const prefix = key + (op.kind === "projects" ? ":project:" : ":history:");
     const selected = op.kind === "projects" ? op.project : undefined;
