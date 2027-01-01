@@ -6,6 +6,16 @@ and private file transfers. The [runnable client examples](../sdk/examples/check
 use fetch and WebSocket. A deployment may have additional APIs. The SDK
 also handles reconnect, offline queuing and subscription replay.
 
+## Hosted socket budgets
+
+The hub counts ordinary frames, including presence, in fixed 10-second windows per connection.
+After 60 it responds with `limit_exceeded`, and above 180 it closes the socket.
+Validly framed `auth` requests have a separate allowance of six attempts per 10 seconds,
+including failed token checks. Excess attempts receive `auth_error` with code
+`limit_exceeded` and above 18 the socket closes. Back off before retrying.
+An unsuccessful refresh grants no new privileges. RPC requests and movement streams
+are metered separately.
+
 ## HTTP
 
 Use HTTPS and the base /v1/projects/{slug}. POST JSON to /fn/query,

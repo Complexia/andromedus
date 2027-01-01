@@ -1528,8 +1528,15 @@ export class StandaloneLiveHubCore {
   private schemaInitialized = false;
   private readonly recovery: Recovery;
   private activeLogMeta: { userId?: string | null; impersonated?: boolean } | null = null;
+  private readonly wsAuthWindows = new Map<string, { windowStart: number; count: number }>();
   private readonly wsMsgWindows = new Map<string, { windowStart: number; count: number }>();
   private readonly wsRpcWindows = new Map<string, { windowStart: number; count: number }>();
+  private clearSocketBudgets(id: string) {
+    this.wsAuthWindows.delete(id);
+    this.wsMsgWindows.delete(id);
+    this.wsRpcWindows.delete(id);
+  }
+
   private topicIndexesHydrated = false;
   private readonly topicSockets = new Map<string, Set<LiveSocketHandle>>();
   private readonly topicPresence = new Map<string, Set<LiveSocketHandle>>();
@@ -1843,8 +1850,7 @@ export class StandaloneLiveHubCore {
       const att = ws.getAttachment();
       if (att) {
         this.unindexSocketAll(ws, att);
-        this.wsMsgWindows.delete(att.connId);
-        this.wsRpcWindows.delete(att.connId);
+        this.clearSocketBudgets(att.connId);
       }
       try {
         ws.close(1008, reason);
@@ -3447,8 +3453,7 @@ export class StandaloneLiveHubCore {
 
     if (this.context.status === "suspended" || this.isProjectExpired()) {
       this.unindexSocketAll(ws, att);
-      this.wsMsgWindows.delete(att.connId);
-      this.wsRpcWindows.delete(att.connId);
+      this.clearSocketBudgets(att.connId);
       try {
         ws.close(1008, this.context.status === "suspended" ? "Project suspended" : "Project expired");
       } catch {
@@ -3479,7 +3484,34 @@ export class StandaloneLiveHubCore {
     const wsNow = this.now();
     const WS_MSG_WINDOW_MS = 10_000;
     const isRpcFrame = decoded.ok && decoded.kind === "json" && decoded.msg.type === "rpc_req";
-    if (isRpcFrame) {
+    // Presence can exhaust the ordinary frame budget. Never let that put
+    // a credential refresh (and all RPCs waiting on it) behind a timeout.
+    if (decoded.ok && decoded.kind === "json" && decoded.msg.type === "auth") {
+      const limit = 6;
+      let window = this.wsAuthWindows.get(att.connId);
+      if (!window || wsNow - window.windowStart >= WS_MSG_WINDOW_MS) {
+        window = { windowStart: wsNow, count: 0 };
+        this.wsAuthWindows.set(att.connId, window);
+      }
+      if (++window.count > limit) {
+        if (window.count > limit * 3) {
+          this.unindexSocketAll(ws, att);
+          this.clearSocketBudgets(att.connId);
+          try {
+            ws.close(1008, "WebSocket authentication rate limit exceeded");
+          } catch {
+            // The transport may already be closed.
+          }
+        } else {
+          this.send(ws, {
+            type: "auth_error",
+            code: "limit_exceeded",
+            message: "Too many authentication attempts (6 per 10s). Back off before refreshing again.",
+          });
+        }
+        return;
+      }
+    } else if (isRpcFrame) {
       const tier = this.context.tier;
       const rpcLimit =
         tier === "scale" ? 50_000 : tier === "pro" ? 10_000 : tier === "payg" ? 3_000 : 1_000;
@@ -3521,8 +3553,7 @@ export class StandaloneLiveHubCore {
         wsWindow.count += 1;
         if (wsWindow.count > WS_MSG_LIMIT * 3) {
           this.unindexSocketAll(ws, att);
-          this.wsMsgWindows.delete(att.connId);
-          this.wsRpcWindows.delete(att.connId);
+          this.clearSocketBudgets(att.connId);
           try {
             ws.close(1008, "WebSocket message rate limit exceeded");
           } catch {
@@ -3534,7 +3565,9 @@ export class StandaloneLiveHubCore {
           this.send(ws, {
             type: "error",
             code: "limit_exceeded",
-            message: `WebSocket message rate limit exceeded (max ${WS_MSG_LIMIT} frames per 10s).`,
+            message: `WebSocket message rate limit exceeded (max ${WS_MSG_LIMIT} frames per 10s).` +
+              (decoded.ok && decoded.kind === "json" && decoded.msg.type === "presence"
+                ? " Use client.stream() for movement and presence for membership." : ""),
           });
           return;
         }
@@ -4420,8 +4453,7 @@ export class StandaloneLiveHubCore {
       this.consoleObsHydrated = false;
       return;
     }
-    this.wsMsgWindows.delete(att.connId);
-    this.wsRpcWindows.delete(att.connId);
+    this.clearSocketBudgets(att.connId);
     this.liveQueries.disconnect(att.connId);
     this.unindexSocketAll(ws, att);
     let attachmentDirty = false;

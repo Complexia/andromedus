@@ -214,6 +214,36 @@ function createHarness(opts?: {
 }
 
 describe("WebSocket hello & in-band auth token refresh", () => {
+  test("presence saturation cannot starve refresh and auth floods have a separate budget", async () => {
+    const secret = ["ws", "refresh", "budget", "fixture"].join("-");
+    const h = createHarness({ signingSecret: secret });
+    const ws = h.connect({ id: "a" });
+    const send = (msg: unknown) => h.core.onMessage(ws, JSON.stringify(msg));
+    const presence = { type: "presence", topic: "room:lobby", data: {} };
+    const token = await signHs256Jwt({ sub: "a", exp: Math.floor(h.getNow() / 1000) + 90 }, secret);
+    for (let i = 0; i < 60; i++) await send(presence);
+    ws.clear();
+    await send(presence);
+    expect(ws.messages()[0]).toMatchObject({ type: "error", code: "limit_exceeded", message: expect.stringContaining("client.stream()") });
+    ws.clear();
+    await send({ type: "auth", token: "bad" });
+    expect(ws.messages()[0]).toMatchObject({ type: "auth_error", code: "unauthorized" });
+    for (let i = 0; i < 5; i++) await send({ type: "auth", token });
+    expect(ws.messages().filter(m => m.type === "auth_ok")).toHaveLength(5);
+    ws.clear();
+    await send({ type: "auth", token });
+    await send(presence);
+    expect(ws.messages()[0]).toMatchObject({ type: "auth_error", code: "limit_exceeded" });
+    expect(ws.messages()[1]).toMatchObject({ type: "error", code: "limit_exceeded" });
+    expect(ws.getAttachment()?.user?.id).toBe("a");
+    h.advance(10_000);
+    ws.clear();
+    await send({ type: "auth", token });
+    expect(ws.messages()[0]).toMatchObject({ type: "auth_ok" });
+    for (let i = 0; i < 18; i++) await send({ type: "auth", token: "bad" });
+    expect(ws.closed).toBe(true);
+  });
+
   test("sends hello on connect, upgrades anonymous -> authed, rotates token, and revokes unauthorized user:* topics on identity switch", async () => {
     const secret = ["ws", "auth", "refresh", "fixture"].join("-");
     const h = createHarness({ signingSecret: secret });

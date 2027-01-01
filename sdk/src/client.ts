@@ -3736,7 +3736,7 @@ export class AndromedusClient {
 
       case "auth_error": {
         const err = new AndromedusError(normalizeServerErrorCode(msg.code), msg.message, {
-          status: 401,
+          status: msg.code === "limit_exceeded" ? 429 : 401,
         });
         this.lastSocketAuthError = { error: err, emitted: true };
         this.rejectPendingAuth(err);
@@ -3978,7 +3978,13 @@ export class AndromedusClient {
 
       case "error": {
         const serverErr: LiveServerError = msg;
-        const err = new AndromedusError(normalizeServerErrorCode(serverErr.code), serverErr.message, {
+        // Older hubs report a generic frame budget even for presence.
+        const suggestStream = serverErr.code === "limit_exceeded" && this.localPresence.size > 0 &&
+          serverErr.message === "WebSocket message rate limit exceeded (max 60 frames per 10s).";
+        const message = suggestStream
+          ? serverErr.message + " For frequent position updates, use client.stream() instead of presence."
+          : serverErr.message;
+        const err = new AndromedusError(normalizeServerErrorCode(serverErr.code), message, {
           topic: serverErr.topic,
         });
         if (!this.strictFrames && serverErr.topic && serverErr.code === "limit_exceeded" &&

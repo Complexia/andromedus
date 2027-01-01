@@ -378,6 +378,13 @@ describe("DurangoLiveClient", () => {
       { type: "presence", topic: "doc:9", data: { cursor: { x: 1, y: 2 } } },
     ]);
 
+    const errors: string[] = [];
+    client.onError(e => errors.push(e.message));
+    ws1.simulateServerMessage({ type: "error", code: "limit_exceeded", message: "WebSocket message rate limit exceeded (max 60 frames per 10s)." });
+    expect(errors[0]).toContain("client.stream()");
+    ws1.simulateServerMessage({ type: "error", code: "limit_exceeded", message: "Quota exhausted" });
+    expect(errors[1]).toBe("Quota exhausted");
+
     const peerList: LivePresencePeer[] = [
       { id: "p1", userId: "u1", name: "Ada", data: { cursor: { x: 1, y: 2 } }, updatedAt: 100 },
     ];
@@ -480,6 +487,10 @@ describe("DurangoLiveClient", () => {
     expect(errors).toHaveLength(1);
     expect(errors[0]!.code).toBe("unauthorized");
     expect(MockWebSocket.instances).toHaveLength(1);
+    const throttled = client.refreshAuth();
+    await flushMicrotasks();
+    ws.simulateServerMessage({ type: "auth_error", code: "limit_exceeded", message: "Refresh throttled" });
+    await expect(throttled).rejects.toMatchObject({ code: "limit_exceeded", status: 429 });
     expect(authStates.length).toBeGreaterThanOrEqual(3);
 
     unsub();

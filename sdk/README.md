@@ -47,6 +47,13 @@ For regional matchmaking, see [choosing a stream hub](https://github.com/Complex
 A compatible Worker can issue ping-only probes and short-lived restricted
 room sessions. Keep one hub for the entire match.
 
+Hosted sockets allow 60 ordinary frames per 10 seconds, shared by presence,
+subscriptions and other control messages. At eight presence updates per second
+you can exhaust this allowance before the window resets. Listen to
+`client.onError` for `limit_exceeded`. Send movement through `client.stream()`
+and chat through an acknowledged mutation with a live query or replayable events.
+RPCs and binary streams have separate budgets.
+
 Use presence for a lobby roster and a stream for changing positions. For a
 private race, admit the player on your server before minting a short-lived
 token with the exact topic. Derive the player ID from your verified session.
