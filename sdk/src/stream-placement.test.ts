@@ -99,3 +99,110 @@ test("times out a stalled shard, sends credentials only in subprotocols and clos
   );
   expect(sockets[0]!.protocols).toContain("durango-live.auth.secret");
 });
+
+test("probe retries only a failed transport, keeps route order and closes each attempt", async () => {
+  const opens: string[] = [],
+    closed: string[] = [];
+  class Socket implements WebSocketLike {
+    readyState = 1;
+    hub: string;
+    listeners = new Map<string, (e: any) => void>();
+    constructor(url: string) {
+      this.hub = new URL(url).searchParams.get("hub")!;
+      const first = !opens.includes(this.hub);
+      opens.push(this.hub);
+      queueMicrotask(() => {
+        if (this.hub === "shard-0" && first) this.listeners.get("error")!({});
+        else this.message(JSON.stringify({ type: "hello", hub: this.hub }));
+      });
+    }
+    message(data: string) {
+      this.listeners.get("message")!({ data });
+    }
+    send() {
+      queueMicrotask(() => this.message("pong"));
+    }
+    close() {
+      closed.push(this.hub);
+    }
+    addEventListener(type: string, listener: (e: any) => void) {
+      this.listeners.set(type, listener);
+    }
+  }
+  const opts = {
+    url: "https://example.org",
+    project: "game",
+    publishableKey: "pk",
+    WebSocket: Socket,
+    timeoutMs: 1200,
+  };
+  const tickets = routes.map((r) => ({
+    ...r,
+    probe: true as const,
+    token: "ticket",
+    expiresAt: Date.now() + 5000,
+  }));
+  expect((await measureStreamRoutes(opts, tickets)).map((r) => r.hub)).toEqual([
+    "shard-0",
+    "shard-1",
+  ]);
+  expect(opens).toEqual(["shard-0", "shard-1", "shard-0"]);
+  expect(closed.sort()).toEqual(opens.sort());
+  opens.length = 0;
+  expect(
+    (await measureStreamRoutes({ ...opts, retry: false }, tickets)).map(
+      (r) => r.hub,
+    ),
+  ).toEqual(["shard-1"]);
+  expect(opens.length).toBe(2);
+  expect(
+    await measureStreamRoutes(
+      opts,
+      tickets.map((t) => ({ ...t, expiresAt: 0 })),
+    ),
+  ).toEqual([]);
+  expect(opens.length).toBe(2);
+});
+
+test("ordered pings can overlap without receiving the first pong", async () => {
+  class Socket implements WebSocketLike {
+    readyState = 1;
+    sent = 0;
+    message?: (e: { data: string }) => void;
+    constructor() {
+      queueMicrotask(() =>
+        this.message?.({ data: '{"type":"hello","hub":"shard-0"}' }),
+      );
+    }
+    send() {
+      if (++this.sent === 3)
+        queueMicrotask(() => {
+          for (let i = 0; i < 3; i++) this.message?.({ data: "pong" });
+        });
+    }
+    close() {
+      this.readyState = 3;
+    }
+    addEventListener(type: string, listener: (e: any) => void) {
+      if (type === "message") this.message = listener;
+    }
+  }
+  const results = await measureStreamRoutes(
+    {
+      url: "https://example.org",
+      project: "game",
+      publishableKey: "pk",
+      WebSocket: Socket,
+      timeoutMs: 400,
+    },
+    [
+      {
+        ...routes[0],
+        probe: true,
+        token: "ticket",
+        expiresAt: Date.now() + 5000,
+      },
+    ],
+  );
+  expect(results[0]?.hub).toBe("shard-0");
+});

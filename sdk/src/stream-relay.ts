@@ -1,7 +1,7 @@
 // Mirrored in both servers. A fast room may carry one extra position
 // per socket to the next tick. Collapse backlogs to the newest position.
 // Up to five shared, demand-driven timers per hub. No durable state or replay.
-import { SLOT_BATCH, SLOT_BIND, STREAM_FRAME, STREAM_MAX, STREAM_ROOM, streamTopic } from "./stream.js";
+import { SLOT_BATCH, SLOT_BIND, SLOT_PAIR, STREAM_FRAME, STREAM_MAX, STREAM_ROOM, streamTopic } from "./stream.js";
 
 const encode = new TextEncoder();
 const decode = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
@@ -21,6 +21,7 @@ type Slots<S extends object> = {
   epoch: number;
   senders: Map<S, { slot: number; id: string }>;
   known: Map<S, number>;
+  pairs: Set<S>;
 };
 type Room<S extends object> = {
   members: Set<S>;
@@ -32,6 +33,8 @@ type Room<S extends object> = {
   since: number;
   samples: number;
   fast: boolean;
+  recover: boolean;
+  deadline?: number;
   lastArrival?: WeakMap<S, number>;
 };
 function discard(update: Update) {
@@ -61,19 +64,22 @@ export class StreamRelay<S extends object> {
 
   // Volatile by design. After hibernation even v2 clients accept v1 until
   // their next subscription. Never persist a sender identity or slot.
-  negotiate(socket: S, topic: string, version?: number): 1 | 2 {
+  negotiate(socket: S, topic: string, version?: number, pairs = false): 1 | 2 {
     const members = this.options.members(socket, topic);
     if (!members?.has(socket)) return 1;
     let slots = this.slots.get(members);
     if (version !== 2 || this.epoch >= 0xffffffff) {
       slots?.known.delete(socket);
+      slots?.pairs.delete(socket);
       return 1;
     }
     if (!slots) {
-      slots = { epoch: ++this.epoch, senders: new Map(), known: new Map() };
+      slots = { epoch: ++this.epoch, senders: new Map(), known: new Map(), pairs: new Set() };
       this.slots.set(members, slots);
     }
     slots.known.set(socket, 0);
+    if (pairs === true) slots.pairs.add(socket);
+    else slots.pairs.delete(socket);
     return 2;
   }
 
@@ -81,7 +87,7 @@ export class StreamRelay<S extends object> {
     if (!members) return;
     const slots = this.slots.get(members);
     if (!slots) return;
-    if (leave) slots.known.delete(socket);
+    if (leave) { slots.known.delete(socket); slots.pairs.delete(socket); }
     else if (slots.known.has(socket)) slots.known.set(socket, 0);
     if (!slots.known.size) this.slots.delete(members);
     else if (slots.senders.has(socket)) this.rotate(members, slots);
@@ -145,7 +151,7 @@ export class StreamRelay<S extends object> {
     this.options.charge();
     if (members.size < 2) { probe?.finish("discarded"); return; }
     if (!room) {
-      room = { members, topic, header: encode.encode(topic), updates: new Map(), queued: false, since: now, samples: 0, fast: false };
+      room = { members, topic, header: encode.encode(topic), updates: new Map(), queued: false, since: now, samples: 0, fast: false, recover: false };
       this.rooms.set(members, room);
     }
     // Account and configuration checks may finish out of order. Never
@@ -160,6 +166,7 @@ export class StreamRelay<S extends object> {
     const elapsed = now - room.since;
     if (elapsed >= 500) {
       room.fast = elapsed < 1000 && room.samples * 1000 > 24 * members.size * elapsed;
+      room.recover = elapsed < 1000 && room.samples * 1000 > 16 * members.size * elapsed;
       room.samples = 0;
       room.since = now;
     }
@@ -169,8 +176,11 @@ export class StreamRelay<S extends object> {
       probe.queued();
       room.traced = true;
     }
-    const pending = (room.fast || room.traced) && room.updates.get(source);
-    if (room.fast && pending && pending.userId === userId) {
+    // Preserve the old cadence for mixed rooms. At 20 Hz recover only
+    // when peers can share both positions in a single frame.
+    const recover = room.fast || (room.recover && this.slots.get(members)?.pairs.size === members.size);
+    const pending = (recover || room.traced) && room.updates.get(source);
+    if (recover && pending && pending.userId === userId) {
       pending.previous?.probe?.finish("replaced");
       if (now < rate.latestUntil) {
         pending.previous = undefined;
@@ -188,22 +198,29 @@ export class StreamRelay<S extends object> {
       }
       room.updates.set(source, { slot: 0, userId, id: rate.id, data, at: now, previous: undefined, probe });
     }
-    if (room.updates.size === members.size) this.flush(room);
-    if (!room.queued && room.updates.size) this.arm(room);
+    // Busy event loops can dispatch another socket before a due timer.
+    // Drain overdue work at ingress and keep the original shared wakeup.
+    if (room.updates.size === members.size || (room.deadline !== undefined && now >= room.deadline)) {
+      room.deadline = undefined;
+      this.flush(room);
+    }
+    if (!room.queued && room.updates.size) this.arm(room, now);
   }
 
-  private arm(room: Room<S>) {
+  private arm(room: Room<S>, now = this.options.now()) {
     // Slightly wider fast-room windows amortize the cost of carrying
     // collisions. A complete batch can still drain before this timer.
     const size = room.members.size;
     const delay = size <= 4 ? 6 : size <= 8 ? (room.fast ? 10 : 12) : room.fast ? 14 : 16;
     const queue = this.waiting[delay];
     room.queued = true;
+    room.deadline = now + delay;
     if (queue.push(room) !== 1) return;
     const run = () => {
       this.waiting[delay] = [];
       for (const dirty of queue) {
         dirty.queued = false;
+        dirty.deadline = undefined;
         if (dirty.updates.size) this.flush(dirty);
         if (dirty.updates.size) this.arm(dirty);
       }
@@ -265,11 +282,27 @@ export class StreamRelay<S extends object> {
     if (!updates.size) return;
     // At most one shared encoding per recipient class. Never mutate the
     // previous position until every format has been serialized.
-    const compact = slots && idBytes > 4;
+    const compact = slots && (idBytes > 4 || slots.pairs.size === members.size);
+    // No extra timer or write. Use the two-tick fallback on rebind,
+    // oversized batches, mixed versions, or missing capability state.
+    let pairSize = 0;
+    if (compact && carry && slots!.pairs.size === members.size) {
+      pairSize = size + 4 - idBytes;
+      for (const u of carry.values()) pairSize += 2 + u.data.length;
+      if (pairSize > 25000) pairSize = 0;
+      else for (const target of members) {
+        const known = slots!.known.get(target);
+        if (!slots!.pairs.has(target) || known === undefined || (known & mask) !== mask) {
+          pairSize = 0;
+          break;
+        }
+      }
+    }
     const legacy = !compact || slots!.known.size < members.size;
     let batch: Uint8Array | undefined, bind: Uint8Array | undefined, short: Uint8Array | undefined;
     if (legacy) batch = this.encode(room, size, 0xa2);
-    if (compact) short = this.encode(room, size + 4 - idBytes, SLOT_BATCH, slots);
+    if (pairSize) short = this.encode(room, pairSize, SLOT_PAIR, slots);
+    else if (compact) short = this.encode(room, size + 4 - idBytes, SLOT_BATCH, slots);
     const fanout = drain !== undefined ? performance.now() : undefined;
     for (const target of members) {
       if (updates.size === 1 && updates.has(target)) continue;
@@ -290,11 +323,13 @@ export class StreamRelay<S extends object> {
     if (carry || drain !== undefined) {
       for (const update of updates.values()) {
         (update.previous ?? update).probe?.finish("fanout", drain, fanout);
+        if (pairSize && update.previous) update.probe?.finish("fanout", drain, fanout);
         update.previous = undefined;
       }
     }
     // Recheck membership and identity again on the next drain.
-    if (carry) room.updates = carry;
+    if (pairSize) room.traced = false;
+    if (carry && !pairSize) room.updates = carry;
     else updates.clear();
   }
 
@@ -311,9 +346,16 @@ export class StreamRelay<S extends object> {
     }
     for (const update of updates.values()) {
       const { id } = update;
-      const { data } = update.previous ?? update;
-      if (slots) batch[at++] = update.slot;
-      if (kind !== SLOT_BATCH) {
+      const paired = kind === SLOT_PAIR && update.previous;
+      const { data } = paired ? update : update.previous ?? update;
+      if (slots) batch[at++] = paired ? update.slot | 128 : update.slot;
+      if (paired) {
+        batch[at++] = paired.data.length >> 8;
+        batch[at++] = paired.data.length & 255;
+        batch.set(paired.data, at);
+        at += paired.data.length;
+      }
+      if (kind !== SLOT_BATCH && kind !== SLOT_PAIR) {
         batch[at++] = id.length;
         batch.set(id, at);
         at += id.length;

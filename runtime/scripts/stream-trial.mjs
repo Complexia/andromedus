@@ -180,7 +180,7 @@ export async function trial(
         }
         if (typeof data !== "string" && now() >= start) {
           const kind = new Uint8Array(data.buffer ?? data, data.byteOffset ?? 0, 1)[0];
-          if (kind === 0xa3) compactFrames++;
+          if (kind === 0xa3 || kind === 0xa5) compactFrames++;
           if (kind === 0xa4) bindingFrames++;
           bytes += data.byteLength;
           frames++;

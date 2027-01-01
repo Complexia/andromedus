@@ -80,7 +80,7 @@ are very short. Older clients continue to receive version 1. The universal
 client negotiates automatically. Set `compactStreams: false` on the client
 to opt out. Client-to-server frames always use the original format.
 
-- After the discriminator and length-prefixed topic, both compact formats
+- After the discriminator and length-prefixed topic, all compact formats
   include a four-byte big-endian unsigned dictionary epoch. Each record
   starts with a one-byte server-assigned sender slot in the range 0–31.
 - A binding batch (`0xa4`) follows each slot with the original version 1
@@ -94,6 +94,20 @@ to opt out. Client-to-server frames always use the original format.
   The relay rotates the epoch when a sender leaves or changes identity.
   It retries a dropped binding on the next relevant update. A slot must
   never be used as a persistent player ID or as an authorization grant.
+
+### Paired positions
+
+A version 2 reader can include `streamPairs: true` in its subscription.
+Servers that do not recognize the field continue using ordinary batches.
+The relay can send a paired batch (`0xa5`) only when all current readers
+opted in and already have the relevant slot bindings. It uses the `0xa3`
+layout. Bit 7 of a slot byte signals two length-prefixed samples, older
+first. Bits 5 and 6 must be zero. At least one slot must have a pair.
+Both samples obey the usual 1–512 byte limit. Validate the whole frame,
+including the 25,000 byte ceiling, before dispatch. No new bindings are
+installed. The SDK delivers the older samples as one callback followed by
+the newest samples as another, unless the subscription or session changed.
+Oversized pairs and pending bindings use separate ordinary batches.
 
 ### Stream scheduling
 
@@ -115,9 +129,11 @@ measures room traffic over intervals of at least half a second. Above
 24 samples/s per member on average, the two larger groups target 10 ms
 and 14 ms respectively. The timers revert when traffic slows.
 
-At this higher rate, if a burst arrives before a batch leaves, the relay
-keeps the two newest samples per socket. It sends the older one first and
-the newest in a separate batch. If the older sample has already waited
+When a partial batch is overdue and another accepted update arrives before
+its shared timer fires, the relay drains the batch during that event. The
+timer still services other rooms. Above 16 samples/s per member, rooms
+with paired readers can keep two samples per sender. Mixed rooms recover
+a second sample above 24 samples/s, using separate ordinary batches. If the older sample has already waited
 more than 20 ms at the relay, it sends only the newest. After at least
 150 ms between rate checks on a socket, the relay also keeps only its
 newest accepted sample per room and batch for 34 ms. This recovery window

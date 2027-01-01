@@ -3771,7 +3771,7 @@ export class StandaloneLiveHubCore {
       }
       // Acknowledging latest before replay makes clients discard every replayed event.
       this.send(ws, { type: "subscribed", topic, seq: latest, peers: this.peersForTopic(topic),
-        ...(topic.startsWith(STREAM_PREFIX) ? { streamVersion: this.streams.negotiate(ws, topic, msg.streamVersion) } : {}) });
+        ...(topic.startsWith(STREAM_PREFIX) ? { streamVersion: this.streams.negotiate(ws, topic, msg.streamVersion, msg.streamPairs) } : {}) });
       return;
     }
 

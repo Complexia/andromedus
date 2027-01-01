@@ -1498,7 +1498,7 @@ export class AndromedusClient {
 
   private subscription(topic: string, since?: number) {
     return { type: "subscribe" as const, topic, ...(since !== undefined ? { since } : {}),
-      ...(this.compactStreams && topic.startsWith(STREAM_PREFIX) ? { streamVersion: 2 as const } : {}) };
+      ...(this.compactStreams && topic.startsWith(STREAM_PREFIX) ? { streamVersion: 2 as const, streamPairs: true } : {}) };
   }
 
   private receiveStream(raw: unknown) {
@@ -1508,7 +1508,15 @@ export class AndromedusClient {
     const batch = readStreamBatch(bytes, topic => this.streams.get(topic)?.dictionary);
     if (!batch) return;
     const stream = this.streams.get(batch.topic);
-    if (stream?.readyOn && stream.readyOn === this.ws) stream.receive(batch.samples);
+    if (!stream?.readyOn || stream.readyOn !== this.ws) return;
+    if (batch.previous) {
+      const socket = this.ws, token = this.currentToken;
+      stream.receive(batch.previous);
+      // User callbacks can close the stream, disconnect or change accounts.
+      if (this.streams.get(batch.topic) !== stream || this.ws !== socket ||
+          this.currentToken !== token || !this.streamSessionReady()) return;
+    }
+    stream.receive(batch.samples);
   }
 
   subscribe<T = unknown, TPresence = Record<string, unknown>>(

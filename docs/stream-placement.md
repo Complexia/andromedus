@@ -40,8 +40,16 @@ const report = await measureStreamRoutes({ url, project, publishableKey }, probe
 ```
 
 Each report gives the median of three round trips after the WebSocket hello,
-excluding setup. Failed routes are omitted after at most five seconds by
-default. Adjust `timeoutMs` up to 30 seconds. RTT approximates network cost.
+excluding setup. Pings can overlap, starting the next ping on reply or
+after 20 ms, whichever comes first. On a timeout or transport failure the
+SDK retries just the missing route once, with a randomized 50–150 ms pause.
+Successful measurements stay in the report. A malformed hello, an explicit
+policy refusal or an expired ticket stops that probe. Failed routes are
+omitted. The default total budget is 10 seconds, including retries.
+Set `timeoutMs` up to 30 seconds. The first attempt gets 65% of the budget
+when retrying. Set `retry: false` for one attempt. Budgets below 500 ms
+also use one attempt. Each retry opens a new socket and uses normal quota.
+RTT approximates network cost.
 It excludes gameplay batching and rendering. Budget normal message, socket
 and project usage. Stop probing when the match starts.
 

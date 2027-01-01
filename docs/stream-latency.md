@@ -155,6 +155,22 @@ The runner uses a monotonic clock anchored at the performance time origin.
   delay or missing callbacks. The observation window ends 850 ms after play.
   Check errors and final positions before interpreting the numbers.
 
+## Replay jitter locally
+
+From the runtime directory run `bun scripts/stream-jitter.ts` with and
+without `--legacy`. The flag disables paired frames on the current relay.
+For a release comparison, run the same script against both revisions.
+Each 45-second simulation replays ordered arrivals for one room with a
+fixed seed, staggered producers, jitter and delayed timer callbacks.
+It measures one receiver and excludes its own samples.
+
+`p95` and `p99` include recovered older samples. `latest99` measures only
+the last sample per sender per frame. `queue99` measures arrival-to-flush
+time and `age99` measures the age of the previous position on replacement.
+All timings are in milliseconds. Compare delivery, bytes and frames per
+second alongside latency. Dropping older samples can improve latency
+percentiles while leaving gaps. This replay excludes the downstream network.
+
 ## Operator sampling
 
 Run `node scripts/stream-workerd.mjs` for an offline Worker comparison with

@@ -61,9 +61,11 @@ While the WebSocket reports buffered bytes the client keeps only the newest
 unsent position per stream. A position more than 250 ms past its scheduled
 send is discarded. The client cannot recall writes already in transit.
 Changing accounts closes existing streams. Rejoin after authentication.
-The relay usually keeps only the latest sample per socket. In rooms averaging
-over 24 Hz per member it can keep the two newest samples and deliver them in
-separate batches. If the older one has waited over 20 ms at the relay, only
+The relay usually keeps only the latest sample per socket. Above 16 Hz per
+member, a room of compatible readers can receive the two newest samples
+in one compact frame. Callbacks run in order, with at most one sample per
+socket in each batch. Above 24 Hz, mixed rooms can use separate frames.
+If the older sample has waited over 20 ms at the relay, only
 the newest goes out. After a 150 ms gap between relay checks, the next
 34 ms also use latest-only batching. There is no replay.
 The relay sends complete batches immediately and shortens the wait for

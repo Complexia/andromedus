@@ -3367,7 +3367,7 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
 
       sendWs(conn.ws, {
         type: "subscribed",
-        ...(topic.startsWith(STREAM_PREFIX) ? { streamVersion: streams.negotiate(conn, topic, msg.streamVersion) } : {}),
+        ...(topic.startsWith(STREAM_PREFIX) ? { streamVersion: streams.negotiate(conn, topic, msg.streamVersion, msg.streamPairs) } : {}),
         topic,
         seq: latest,
         peers: peersForTopic(conn.hub, topic),

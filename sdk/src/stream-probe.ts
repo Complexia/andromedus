@@ -12,89 +12,147 @@ import {
   type WebSocketLike,
 } from "./types.js";
 
-/** Probe warm round trips on the same transport as gameplay, excluding setup.
- * Failed routes are omitted. Keep the project origin in trusted app config. */
+interface ProbeOptions {
+  url: string;
+  project: string;
+  publishableKey: string;
+  WebSocket?: WebSocketConstructor;
+  /** Total budget per route, including recovery. Defaults to 10 seconds. */
+  timeoutMs?: number;
+  /** Retry a missing measurement once. Defaults to true. */
+  retry?: boolean;
+}
+
+// Keep a separate clock per ping. WebSocket frames are ordered, so the
+// three measurements can overlap even on a high-latency route.
+function attempt(
+  Socket: WebSocketConstructor,
+  url: string,
+  protocols: string[],
+  hub: string,
+  budget: number,
+) {
+  return new Promise<StreamMeasurement | null | "invalid">((resolve) => {
+    let ws: WebSocketLike | undefined;
+    let done = false,
+      hello = false;
+    let next: ReturnType<typeof setTimeout> | undefined;
+    const sent: number[] = [],
+      samples: number[] = [];
+    const finish = (result: StreamMeasurement | null | "invalid" = null) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      clearTimeout(next);
+      try {
+        ws?.close(1000);
+      } catch {
+        /* already closed */
+      }
+      resolve(result);
+    };
+    const timer = setTimeout(finish, budget);
+    const ping = () => {
+      if (done) return;
+      try {
+        sent.push(performance.now());
+        ws!.send("ping");
+        if (!done && sent.length < 3) next = setTimeout(ping, 20);
+      } catch {
+        finish();
+      }
+    };
+    try {
+      ws = new Socket(url, protocols);
+      ws.addEventListener("error", () => finish());
+      ws.addEventListener("close", (e) =>
+        finish(e.code === 1008 || e.code === 4001 ? "invalid" : null),
+      );
+      ws.addEventListener("message", ({ data }) => {
+        if (done) return;
+        if (typeof data !== "string") return finish("invalid");
+        if (!hello) {
+          try {
+            const m = JSON.parse(data);
+            if (m.type !== "hello" || m.hub !== hub) return finish("invalid");
+          } catch {
+            return finish("invalid");
+          }
+          hello = true;
+          ping();
+          return;
+        }
+        const start = sent[samples.length];
+        if (data !== "pong" || start === undefined) return finish("invalid");
+        samples.push(performance.now() - start);
+        if (samples.length === 3)
+          finish({ hub, rttMs: samples.sort((a, b) => a - b)[1]! });
+        else if (sent.length === samples.length) {
+          clearTimeout(next);
+          ping();
+        }
+      });
+    } catch {
+      finish("invalid");
+    }
+  });
+}
+
+/** Measure warm round trips on the gameplay transport, excluding setup.
+ * Only missing routes retry. Keep the origin in trusted app config. */
 export async function measureStreamRoutes(
-  options: {
-    url: string;
-    project: string;
-    publishableKey: string;
-    WebSocket?: WebSocketConstructor;
-    timeoutMs?: number;
-  },
+  options: ProbeOptions,
   tickets: readonly StreamProbeTicket[],
 ): Promise<StreamMeasurement[]> {
   validateRoutes(tickets);
   const Socket = options.WebSocket ?? globalThis.WebSocket;
-  const timeout = options.timeoutMs ?? 5000;
+  const timeout = options.timeoutMs ?? 10_000;
   if (
     !Socket ||
     !Number.isFinite(timeout) ||
     timeout < 1 ||
     timeout > 30_000 ||
-    tickets.some((t) => t.probe !== true || !t.token)
+    tickets.some(
+      (t) => t.probe !== true || !t.token || !Number.isFinite(t.expiresAt),
+    )
   )
     throw new Error("Invalid stream probe configuration.");
+  const deadline = performance.now() + timeout;
   const results = await Promise.all(
-    tickets.map(
-      ({ hub, token }) =>
-        new Promise<StreamMeasurement | null>((resolve) => {
-          let ws: WebSocketLike | undefined;
-          let done = false,
-            start: number | undefined;
-          const samples: number[] = [];
-          const finish = (result: StreamMeasurement | null = null) => {
-            if (done) return;
-            done = true;
-            clearTimeout(timer);
-            try {
-              ws?.close(1000);
-            } catch {
-              /* already closed */
-            }
-            resolve(result);
-          };
-          const timer = setTimeout(finish, timeout);
-          try {
-            const url = buildLiveWebSocketUrl({
-              url: options.url,
-              project: options.project,
-              hub,
-            });
-            ws = new Socket(url, [
-              WS_SUBPROTOCOL_V1,
-              WS_SUBPROTOCOL_PK_PREFIX + options.publishableKey,
-              WS_SUBPROTOCOL_AUTH_PREFIX + token,
-            ]);
-            ws.addEventListener("error", () => finish());
-            ws.addEventListener("close", () => finish());
-            ws.addEventListener("message", ({ data }) => {
-              if (done || typeof data !== "string") return;
-              try {
-                if (start === undefined) {
-                  const hello = JSON.parse(data);
-                  if (hello.type !== "hello" || hello.hub !== hub)
-                    return finish();
-                } else {
-                  if (data !== "pong") return finish();
-                  samples.push(performance.now() - start);
-                  if (samples.length === 3)
-                    return finish({
-                      hub,
-                      rttMs: samples.sort((a, b) => a - b)[1]!,
-                    });
-                }
-                start = performance.now();
-                ws!.send("ping");
-              } catch {
-                finish();
-              }
-            });
-          } catch {
-            finish();
-          }
-        }),
-    ),
+    tickets.map(async ({ hub, token, expiresAt }) => {
+      const url = buildLiveWebSocketUrl({
+        url: options.url,
+        project: options.project,
+        hub,
+      });
+      const protocols = [
+        WS_SUBPROTOCOL_V1,
+        WS_SUBPROTOCOL_PK_PREFIX + options.publishableKey,
+        WS_SUBPROTOCOL_AUTH_PREFIX + token,
+      ];
+      const remaining = () =>
+        Math.min(deadline - performance.now(), expiresAt - Date.now());
+      const budget = remaining();
+      if (budget <= 0) return null;
+      // Leave time for a fresh handshake. Respect short caller deadlines.
+      const retry = options.retry !== false && budget >= 500;
+      const first = await attempt(
+        Socket,
+        url,
+        protocols,
+        hub,
+        retry ? budget * 0.65 : budget,
+      );
+      if (first === "invalid") return null;
+      if (first || !retry) return first;
+      const pause = 50 + Math.random() * 100;
+      if (remaining() <= pause) return null;
+      await new Promise((resolve) => setTimeout(resolve, pause));
+      const left = remaining();
+      if (left <= 0) return null;
+      const second = await attempt(Socket, url, protocols, hub, left);
+      return second === "invalid" ? null : second;
+    }),
   );
   return results.filter((r): r is StreamMeasurement => r !== null);
 }

@@ -2995,3 +2995,28 @@ test("stream data cannot cross a pending or rejected account switch", async () =
     client.dispose();
   }
 });
+
+test("paired positions are ordered and closing during the older callback cancels the newer one", async () => {
+  resetMocks();
+  const client = createLiveClient({
+    url: "https://example.com", project: "acme", WebSocket: MockWebSocket,
+    token: makeUnsignedJwt({ sub: "alice" }), pingIntervalMs: 0,
+  });
+  const topic = "auth:stream:race";
+  const received: number[] = [];
+  const stream = client.stream("race", { onBatch(samples) {
+    received.push(samples[0]!.data[0]!);
+    if (received.length === 4) stream.close();
+  }});
+  try {
+    await flushMicrotasks();
+    const ws = MockWebSocket.instances[0]!;
+    ws.simulateOpen();
+    ws.simulateServerMessage({ type: "hello", connId: "a", project: "acme", hub: "global", user: { id: "alice" }, expiresAt: null });
+    ws.simulateServerMessage({ type: "subscribed", topic, seq: 0, peers: [], streamVersion: 2 });
+    const header = [topic.length, ...new TextEncoder().encode(topic), 0, 0, 0, 1];
+    ws.simulateBinary(Uint8Array.of(0xa4, ...header, 0, 1, 65, 0, 1, 1));
+    for (const n of [2, 4]) ws.simulateBinary(Uint8Array.of(0xa5, ...header, 128, 0, 1, n, 0, 1, n + 1));
+    expect(received).toEqual([1, 2, 3, 4]);
+  } finally { client.disconnect(); }
+});

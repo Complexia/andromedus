@@ -493,3 +493,97 @@ test("ordered delivery after a long stall can hit burst protection even below 30
     expect(relay.accept(a, frame)).toBeUndefined();
   }
 });
+
+test("20 Hz pairs share one compact frame only after all readers opt in and bind", () => {
+  const a = { id: "a" }, b = { id: "b" };
+  const members = new Set([a,b]);
+  const topic = "auth:stream:paired", header = streamHeader(topic);
+  const dictionary = { epoch: 0, ids: [] as string[] };
+  let now = 0;
+  const queue: (()=>void)[] = [], frames: Uint8Array[] = [];
+  const relay = new StreamRelay<typeof a>({
+    now: () => now, members: () => members, identity: peer => peer.id, charge() {},
+    deliver(peer, batch) { if (peer === b) frames.push(batch); },
+    schedule(run) { queue.push(run); },
+  });
+  const send = (n: number, peer = a) => relay.accept(peer, streamUpdate(header, Uint8Array.of(n)));
+  const read = () => readStreamBatch(frames.shift()!, () => dictionary)!;
+  for (const peer of members) relay.negotiate(peer, topic, 2, true);
+  for (let i=0; i<12; i++) {
+    now = i*50;
+    send(i); send(i,b);
+    read();
+    queue.shift()!();
+  }
+  now += 50;
+  send(21); send(22); send(23);
+  queue.shift()!();
+  expect(queue).toHaveLength(0);
+  expect(frames).toHaveLength(1);
+  const packed = frames[0]!;
+  expect(packed[0]).toBe(0xa5);
+  const pair = read();
+  expect(pair.previous?.[0]?.data[0]).toBe(22);
+  expect(pair.samples[0]?.data[0]).toBe(23);
+  expect(readStreamBatch(packed.subarray(0,-1),()=>dictionary)).toBeUndefined();
+  expect(readStreamBatch(packed,()=>({ epoch:0,ids:[] }))).toBeUndefined();
+  const bad = packed.slice();
+  bad[header.length+4] = 160;
+  expect(readStreamBatch(bad,()=>dictionary)).toBeUndefined();
+  const dup = new Uint8Array([...packed,...packed.slice(header.length+4)]);
+  expect(readStreamBatch(dup,()=>dictionary)).toBeUndefined();
+  relay.negotiate(b,topic,2);
+  now+=50;
+  send(24);send(25);
+  queue.shift()!();
+  expect(frames[0]![0]).not.toBe(0xa5);
+  expect(read().samples[0]?.data[0]).toBe(25);
+  expect(queue).toHaveLength(0);
+});
+
+test("late shared timer drains on the next ingress without duplicating its wakeup", () => {
+  const a={}, b={}, observer={};
+  const members = new Set([a,b,observer]);
+  const timers: (()=>void)[] = [];
+  const delivered: number[] = [];
+  let now = 0;
+  const relay = new StreamRelay<object>({
+    now:()=>now, members:()=>members, identity: peer=>peer===a?"a":"b",
+    schedule(run){timers.push(run);},charge(){},
+    deliver(peer, bytes) { if(peer===observer) delivered.push(readStreamBatch(bytes)!.samples.length); },
+  });
+  const frame = streamUpdate(streamHeader("auth:stream:race"),Uint8Array.of(1));
+  relay.accept(a,frame);
+  now=7;
+  relay.accept(b,frame);
+  expect(delivered).toEqual([2]);
+  expect(timers).toHaveLength(1);
+  timers.shift()!();
+  expect(delivered).toEqual([2]);
+});
+
+test("maximum-size collisions fall back to two bounded frames even with all paired readers", () => {
+  const peers = Array.from({length:32},(_,i)=>({id:"driver"+i}));
+  const members=new Set(peers);
+  const topic="auth:stream:race";
+  const frame=streamUpdate(streamHeader(topic), new Uint8Array(512));
+  let now=0;
+  const queue: (()=>void)[]=[], frames:Uint8Array[]=[];
+  const relay = new StreamRelay<typeof peers[number]>({
+    now:()=>now,members:()=>members,identity:p=>p.id,charge(){},
+    deliver(p,data){if(p===peers[0]) frames.push(data);},
+    schedule(run){queue.push(run);},
+  });
+  for(const p of peers)relay.negotiate(p,topic,2,true);
+  for(let i=0;i<11;i++){
+    for(const p of peers)relay.accept(p,frame);
+    queue.shift()!();
+    now+=50;
+  }
+  frames.length=0;
+  for(const p of peers.slice(1)){relay.accept(p,frame); relay.accept(p,frame);}
+  relay.accept(peers[0]!,frame);
+  queue.shift()!();
+  expect(frames.map(f=>f[0])).toEqual([0xa3,0xa3]);
+  expect(frames.every(f=>f.length<=25000)).toBe(true);
+});
