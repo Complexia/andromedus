@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en">
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Playroom · Andromedus</title>
+  <link rel="icon" href="data:," />
+  <link rel="stylesheet" href="/style.css" />
+  <header>
+    <div class="bar">
+      <strong class="brand"
+        ><svg viewBox="0 0 40 40" aria-hidden="true">
+          <path d="M4 21 20 5l16 16-16 15z" fill="#f9d244" />
+          <path d="M14 20h12m-6-6v12" /></svg
+        >Playroom</strong
+      >
+      <nav><a id="race">Switchback</a><a id="board">Pinboard</a><a id="camp">Ember Isle</a></nav>
+      <button id="link" title="Disconnect and reconnect this player">Connecting</button>
+    </div>
+  </header>
+  <main>
+    <div class="headline">
+      <div>
+        <small id="category"></small>
+        <h1></h1>
+      </div>
+      <div class="actions">
+        <button id="room"></button
+        ><a id="invite" class="button" target="_blank" rel="noopener">＋ Second player</a>
+      </div>
+    </div>
+    <div class="layout">
+      <section>
+        <div id="stage">
+          <canvas width="960" height="540" aria-label="Interactive play area"></canvas>
+        </div>
+        <div id="toolbar"></div>
+      </section>
+      <aside>
+        <div class="identity">
+          <b id="avatar"></b>
+          <div><small>Playing as</small><strong id="player"></strong></div>
+        </div>
+        <div id="panel"></div>
+      </aside>
+    </div>
+    <div id="message" role="status">Joining room…</div>
+    <footer>
+      <span>Andromedus <b>✦</b> Playroom</span><span id="tech"></span>
+    </footer>
+  </main>
+  <dialog>
+    <form method="dialog">
+      <label for="input"></label><input id="input" required autocomplete="off" />
+      <div>
+        <button value="ok" class="primary">Done</button>
+        <button value="cancel" formnovalidate>Cancel</button>
+      </div>
+    </form>
+  </dialog>
+  <script type="module" src="/app.js"></script>
+</html>

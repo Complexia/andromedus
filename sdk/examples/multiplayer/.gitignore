@@ -1,0 +1,4 @@
+.andromedus/
+andromedus/_generated/
+node_modules/
+bun.lock

@@ -4,6 +4,13 @@ Universal, zero-lock-in realtime edge backend SDK and CLI for **Andromedus** ([a
 
 Works across **browsers, Next.js, TanStack Start, Expo / React Native, Node.js, Bun, Deno, and Edge runtimes** with no external dependencies in the core client. The deployment CLI uses esbuild.
 
+## Try multiplayer in two tabs
+
+Open [Andromedus Playroom](https://github.com/Complexia/andromedus/tree/main/sdk/examples/multiplayer) for a time trial with
+server-verified laps, a collaborative whiteboard with offline edits and a
+cooperative survival game with persistent inventories. All three run
+locally with the public SDK and no account.
+
 ## Add persistence to an existing game
 
 Run `andromedus inspect storage --json` from a source checkout with this

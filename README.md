@@ -11,6 +11,13 @@ for isolated TypeScript and WebAssembly calculations. Run a direct call or
 start a durable job and watch its progress. The [lap example](sdk/examples/lap-replay)
 shares one simulation between the browser, a query and a Compute handler.
 
+## Try multiplayer in two tabs
+
+Open [Andromedus Playroom](sdk/examples/multiplayer) for a time trial with
+server-verified laps, a collaborative whiteboard with offline edits and a
+cooperative survival game with persistent inventories. All three run
+locally with the public SDK and no account.
+
 ## Add persistence to an existing game
 
 Run `andromedus inspect storage --json` from a source checkout with this
