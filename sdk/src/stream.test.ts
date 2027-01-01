@@ -239,3 +239,38 @@ test("a missing transport pong cannot block a socket indefinitely", () => {
   expect(pacing.blocked(socket, 1049)).toBe(true);
   expect(pacing.blocked(socket, 1050)).toBe(false);
 });
+
+test("a full room moves just the rotating stream while a second tab stays independent", async () => {
+  const dev = await startLocalDevServer({ port: 0, dbPath: ":memory:", functionsDir: false, project: "full" });
+  const clients: AndromedusClient[] = [];
+  try {
+    const server = createLiveServer({ url: dev.url, project: "full", secretKey: dev.credentials.secretKey });
+    const { token } = await server.tokens.create({ user: { id: "driver" } });
+    const seen = new Set<number>();
+    const errors: string[] = [];
+    let ready = 0;
+    const join = (i: number) => {
+      const client = new AndromedusClient({
+        url: dev.url, project: "full", publishableKey: dev.credentials.publishableKey, token,
+        tokenRotation: "reconnect-overlap", strictFrames: true, onReady: () => ready++,
+      });
+      clients.push(client);
+      client.onError(e => errors.push(e.message));
+      return client.stream("race", { onBatch: () => { seen.add(i); } });
+    };
+    const player = join(0);
+    for (let i = 1; i < 32; i++) join(i);
+    for (let i = 0; i < 200 && ready < 32; i++) await Bun.sleep(10);
+    expect(ready).toBe(32);
+    await clients[0]!.refreshAuth();
+    expect(ready).toBe(33);
+    expect(player.send(Uint8Array.of(1))).toBe(true);
+    for (let i = 0; i < 100 && seen.size < 31; i++) await Bun.sleep(10);
+    expect(errors).toEqual([]);
+    expect(seen.size).toBe(31);
+    expect(seen.has(0)).toBe(false);
+  } finally {
+    for (const client of clients) client.dispose();
+    await dev.close();
+  }
+});

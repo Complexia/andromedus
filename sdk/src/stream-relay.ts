@@ -48,6 +48,8 @@ interface Options<S> {
   identity(socket: S, topic: string): string | undefined;
   // Return false or zero if backpressure dropped the frame.
   deliver(socket: S, batch: Uint8Array): unknown;
+  // A hibernating host must remember the epoch before sending bindings.
+  beforeBind?(socket: S, epoch: number): boolean;
   charge(): void;
   schedule?(run: () => void, delayMs: number): void;
 }
@@ -62,8 +64,12 @@ export class StreamRelay<S extends object> {
 
   constructor(private options: Options<S>) {}
 
-  // Volatile by design. After hibernation even v2 clients accept v1 until
-  // their next subscription. Never persist a sender identity or slot.
+  // On wake, seed above all surviving readers before rebuilding any room.
+  // Never restore sender identities, slot assignments or delivery masks.
+  resumeAfter(epoch: number) {
+    this.epoch = Math.max(this.epoch, epoch);
+  }
+
   negotiate(socket: S, topic: string, version?: number, pairs = false): 1 | 2 {
     const members = this.options.members(socket, topic);
     if (!members?.has(socket)) return 1;
@@ -85,6 +91,14 @@ export class StreamRelay<S extends object> {
 
   reset(socket: S, members: Set<S> | undefined, leave: boolean) {
     if (!members) return;
+    // A departed sender must not occupy the last pending slot or deliver
+    // a pre-disconnect position after an immediate rejoin.
+    const updates = this.rooms.get(members)?.updates;
+    const pending = updates?.get(socket);
+    if (pending) {
+      discard(pending);
+      updates!.delete(socket);
+    }
     const slots = this.slots.get(members);
     if (!slots) return;
     if (leave) { slots.known.delete(socket); slots.pairs.delete(socket); }
@@ -316,6 +330,13 @@ export class StreamRelay<S extends object> {
         } else if ((known & mask) === mask) {
           this.options.deliver(target, short!);
         } else {
+          if (this.options.beforeBind?.(target, slots!.epoch) === false) {
+            // Avoid retrying a full attachment on every tick.
+            slots!.known.delete(target);
+            slots!.pairs.delete(target);
+            this.options.deliver(target, batch ??= this.encode(room, size, 0xa2));
+            continue;
+          }
           bind ??= this.encode(room, size + 4 + updates.size, SLOT_BIND, slots);
           const result = this.options.deliver(target, bind);
           if (result !== false && result !== 0) slots!.known.set(target, known | mask);

@@ -1,4 +1,4 @@
-import { STREAM_FRAME, STREAM_PREFIX, STREAM_ROOM, streamAllowed } from "./stream.js";
+import { STREAM_FRAME, STREAM_PREFIX, STREAM_ROOM, streamAllowed, validStreamKey } from "./stream.js";
 import { StreamRelay, type StreamProbe } from "./stream-relay.js";
 import { parseUploadMetadata, storageDownloadHeaders } from "./storage-http";
 import { Recovery } from "./recovery";
@@ -874,7 +874,11 @@ export interface LiveSql {
   transactionSync?<T>(fn: () => T): T;
 }
 
+type StreamReader = { key?: string; compact: boolean; pairs: boolean };
+
 export interface StandaloneSocketAttachment {
+  streamReaders?: Record<string, StreamReader>;
+  streamEpoch?: number;
   configCheck?: { at: number; version: number; revision: number };
   connId: string;
   projectId: string;
@@ -1545,6 +1549,20 @@ export class StandaloneLiveHubCore {
         return user.id;
     },
     deliver: (socket, bytes) => socket.send(bytes),
+    beforeBind: (socket, epoch) => {
+      // Save the high-water mark once per new dictionary, never per sample.
+      const att = socket.getAttachment()!;
+      const prior = att.streamEpoch;
+      if ((prior ?? 0) >= epoch) return true;
+      att.streamEpoch = epoch;
+      try {
+        socket.setAttachment(att);
+        return true;
+      } catch {
+        att.streamEpoch = prior;
+        return false;
+      }
+    },
     charge: () => this.consumeMonthlyEvents(1),
   });
   private consoleObsHydrated = false;
@@ -3089,6 +3107,7 @@ export class StandaloneLiveHubCore {
       const ws = sockets[i]!;
       const att = ws.getAttachment();
       if (!att || att.consoleObserver) continue;
+      if (att.streamEpoch) this.streams.resumeAfter(att.streamEpoch);
       for (let j = 0; j < att.topics.length; j++) {
         const topic = att.topics[j]!;
         let set = this.topicSockets.get(topic);
@@ -3107,6 +3126,56 @@ export class StandaloneLiveHubCore {
         set.add(ws);
       }
     }
+    // Rebuild only explicitly negotiated capabilities after every prior
+    // epoch is known. Legacy attachments keep receiving full identities.
+    for (const [topic, members] of this.topicSockets) {
+      if (!topic.startsWith(STREAM_PREFIX)) continue;
+      for (const ws of members) {
+        const reader = ws.getAttachment()?.streamReaders?.[topic];
+        if (reader?.compact) this.streams.negotiate(ws, topic, 2, reader.pairs);
+      }
+    }
+  }
+
+  // Stage both sides synchronously before changing the in-memory room.
+  // Preserve object identity for in-flight handlers sharing this attachment.
+  private attachStream(
+    ws: LiveSocketHandle, att: StandaloneSocketAttachment, topic: string,
+    reader: StreamReader | undefined, previous?: LiveSocketHandle,
+  ): boolean {
+    const original = { topics: att.topics, streamReaders: att.streamReaders };
+    if (!att.topics.includes(topic)) att.topics = [...att.topics, topic];
+    const readers = { ...att.streamReaders };
+    if (reader) readers[topic] = reader;
+    else delete readers[topic];
+    att.streamReaders = Object.keys(readers).length ? readers : undefined;
+    try {
+      try {
+        ws.setAttachment(att);
+      } catch (error) {
+        // An ordinary join can fall back to v1 when metadata doesn't fit.
+        // A handoff must retain its key or leave the existing seat alone.
+        if (previous || !reader) throw error;
+        delete readers[topic];
+        if (!Object.keys(readers).length) att.streamReaders = undefined;
+        ws.setAttachment(att);
+      }
+      if (previous) {
+        const prior = previous.getAttachment()!;
+        const remaining = { ...prior.streamReaders };
+        delete remaining[topic];
+        const next = { topics: prior.topics.filter(t => t !== topic), streamReaders: remaining };
+        previous.setAttachment({ ...prior, ...next });
+        Object.assign(prior, next);
+        this.unindexSocketTopic(previous, topic);
+        this.send(previous, { type: "unsubscribed", topic, reason: "replaced" });
+      }
+      return true;
+    } catch {
+      Object.assign(att, original);
+      try { ws.setAttachment(att); } catch { ws.close(1011, "Stream subscription failed"); }
+      return false;
+    }
   }
 
   private indexSocketTopic(ws: LiveSocketHandle, topic: string): void {
@@ -3120,6 +3189,7 @@ export class StandaloneLiveHubCore {
   }
 
   private unindexSocketTopic(ws: LiveSocketHandle, topic: string): void {
+    if (topic.startsWith(STREAM_PREFIX)) delete ws.getAttachment()?.streamReaders?.[topic];
     if (!this.topicIndexesHydrated) return;
     const set = this.topicSockets.get(topic);
     if (!set) return;
@@ -3626,23 +3696,43 @@ export class StandaloneLiveHubCore {
 
       const alreadySubscribed = att.topics.includes(topic);
       const maxTopics = this.context.limits.maxTopicsPerSocket;
-      if (!alreadySubscribed) {
-        if (topic.startsWith(STREAM_PREFIX)) {
-          this.ensureTopicIndexesHydrated();
-          if ((this.topicSockets.get(topic)?.size ?? 0) >= STREAM_ROOM) {
+      if (!alreadySubscribed && att.topics.length >= maxTopics) {
+        this.send(ws, {
+          type: "error",
+          code: "limit_exceeded",
+          message: `Too many topic subscriptions (max ${maxTopics}).`,
+          topic,
+        });
+        return;
+      }
+      if (topic.startsWith(STREAM_PREFIX)) {
+        this.ensureTopicIndexesHydrated();
+        const members = this.topicSockets.get(topic);
+        const key = validStreamKey(msg.streamKey);
+        let previous: LiveSocketHandle | undefined;
+        if (!alreadySubscribed && members && members.size >= STREAM_ROOM) {
+          if (key && user) {
+            for (const peer of members) {
+              const prior = peer.getAttachment();
+              if (prior?.user?.id === user.id && prior.streamReaders?.[topic]?.key === key) {
+                previous = peer;
+                break;
+              }
+            }
+          }
+          if (!previous) {
             this.send(ws, { type: "error", code: "limit_exceeded", message: "Stream room full.", topic });
             return;
           }
         }
-        if (att.topics.length >= maxTopics) {
-          this.send(ws, {
-            type: "error",
-            code: "limit_exceeded",
-            message: `Too many topic subscriptions (max ${maxTopics}).`,
-            topic,
-          });
+        const compact = msg.streamVersion === 2;
+        const reader = compact || key ? { key, compact, pairs: compact && msg.streamPairs === true } : undefined;
+        if (!this.attachStream(ws, att, topic, reader, previous)) {
+          this.send(ws, { type: "error", code: "limit_exceeded", message: "Cannot store stream subscription.", topic });
           return;
         }
+        this.indexSocketTopic(ws, topic);
+      } else if (!alreadySubscribed) {
         att.topics = [...att.topics, topic];
         this.indexSocketTopic(ws, topic);
         ws.setAttachment(att);
@@ -3736,8 +3826,11 @@ export class StandaloneLiveHubCore {
         }
       }
       // Acknowledging latest before replay makes clients discard every replayed event.
+      const reader = att.streamReaders?.[topic];
       this.send(ws, { type: "subscribed", topic, seq: latest, peers: this.peersForTopic(topic),
-        ...(topic.startsWith(STREAM_PREFIX) ? { streamVersion: this.streams.negotiate(ws, topic, msg.streamVersion, msg.streamPairs) } : {}) });
+        ...(topic.startsWith(STREAM_PREFIX) ? {
+          streamVersion: this.streams.negotiate(ws, topic, reader?.compact ? 2 : 1, reader?.pairs),
+        } : {}) });
       return;
     }
 

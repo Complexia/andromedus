@@ -1,7 +1,7 @@
 // Full zero-account local Andromedus HTTP + WebSocket dev server (`andromedus dev`).
 // Implements the exact `api.andromedus.dev` wire protocol using zero runtime dependencies.
 
-import { STREAM_FRAME, STREAM_PREFIX, STREAM_ROOM, streamAllowed } from "./stream.js";
+import { STREAM_FRAME, STREAM_PREFIX, STREAM_ROOM, streamAllowed, validStreamKey } from "./stream.js";
 import { StreamRelay } from "./stream-relay.js";
 import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
@@ -1081,6 +1081,7 @@ interface LocalQuerySub {
 }
 
 interface ConnectedSocket {
+  streamKeys?: Map<string, string>;
   ws: DevSocketTransport;
   connId: string;
   hub: string;
@@ -3179,6 +3180,7 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
   const rooms = new Map<string, Set<ConnectedSocket>>();
   const roomKey = (conn: ConnectedSocket, topic: string) => conn.hub + "/" + topic;
   function leaveRoom(conn: ConnectedSocket, topic: string) {
+    conn.streamKeys?.delete(topic);
     const key = roomKey(conn, topic);
     const members = rooms.get(key);
     if (members) streams.reset(conn, members, true);
@@ -3317,6 +3319,7 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
         return;
       }
 
+      const streamKey = validStreamKey(msg.streamKey);
       if (!conn.topics.includes(topic)) {
         if (conn.topics.length >= limits.maxTopicsPerSocket) {
           sendWs(conn.ws, {
@@ -3331,13 +3334,24 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
           const key = roomKey(conn, topic);
           const members = rooms.get(key) ?? new Set<ConnectedSocket>();
           if (members.size >= STREAM_ROOM) {
-            sendWs(conn.ws, { type: "error", code: "limit_exceeded", message: "Stream room full.", topic });
-            return;
+            const previous = streamKey && user && [...members].find(peer =>
+              peer.user?.id === user.id && peer.streamKeys?.get(topic) === streamKey);
+            if (!previous) {
+              sendWs(conn.ws, { type: "error", code: "limit_exceeded", message: "Stream room full.", topic });
+              return;
+            }
+            leaveRoom(previous, topic);
+            previous.topics = previous.topics.filter(t => t !== topic);
+            sendWs(previous.ws, { type: "unsubscribed", topic, reason: "replaced" });
           }
           members.add(conn);
           rooms.set(key, members);
         }
         conn.topics.push(topic);
+      }
+      if (topic.startsWith(STREAM_PREFIX)) {
+        if (streamKey) (conn.streamKeys ??= new Map()).set(topic, streamKey);
+        else conn.streamKeys?.delete(topic);
       }
       if (topic.startsWith(SUBSCRIPTION_TOPIC_PREFIX)) {
         reactivity.touch(topic.slice(SUBSCRIPTION_TOPIC_PREFIX.length));

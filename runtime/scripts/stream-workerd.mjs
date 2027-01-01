@@ -35,12 +35,14 @@ const source = await build({
 const hidden = process.argv.includes("--hidden");
 const backpressure = hidden || process.argv.includes("--backpressure");
 const compareSlots = process.argv.includes("--slots");
-for (const enabled of [false, true, true, false]) {
+const recovery = process.argv.includes("--recovery");
+for (const enabled of recovery ? [false] : [false, true, true, false]) {
   const streamPings = hidden && enabled;
   const sample = backpressure || (!compareSlots && enabled);
   const compactStreams = !compareSlots || enabled;
   const mf = new Miniflare(
     convertV4MiniflareOptions({
+      name: "relay",
       modules: true,
       script: source.outputFiles[0].text,
       cf: false,
@@ -81,6 +83,10 @@ for (const enabled of [false, true, true, false]) {
           })
         ).token,
       );
+    if (recovery) {
+      await checkRecovery(mf, url, tokens);
+      continue;
+    }
     const row = await trial(
       { url, project: project.slug, publishableKey: pk, tokens, compactStreams, streamPings },
       {
@@ -109,5 +115,82 @@ for (const enabled of [false, true, true, false]) {
     }
   } finally {
     await mf.dispose();
+  }
+}
+
+// Keep the old connection alive across a reconnect, then force workerd
+// hibernation with real socket attachments and retained client dictionaries.
+async function checkRecovery(mf, url, tokens) {
+  const { AndromedusClient } = await import("../../sdk/dist/client.js");
+  const clients = [], streams = [], errors = [], frames = [];
+  const seen = new Set();
+  let ready = 0, held, step = 0, epoch = 0;
+  class Socket extends WebSocket {
+    constructor(...args) {
+      super(...args);
+      this.addEventListener("message", ({ data }) => {
+        if (!(data instanceof ArrayBuffer)) return;
+        const bytes = new Uint8Array(data);
+        frames.push(bytes[0]);
+        if (bytes[0] === 0xa4) epoch = new DataView(data).getUint32(2 + bytes[1]);
+      });
+    }
+    close(code, reason) {
+      if (reason === "reconnect" && !held) held = this;
+      else super.close(code, reason);
+    }
+  }
+  const wait = async (condition) => {
+    for (let i = 0; i < 300 && !condition() && !errors.length; i++)
+      await new Promise(resolve => setTimeout(resolve, 10));
+    assert.deepEqual(errors, []);
+    assert.ok(condition(), JSON.stringify({ ready, step, seen: seen.size, frames: frames.length }));
+  };
+  async function send(driver, kind) {
+    frames.length = 0;
+    seen.clear();
+    step++;
+    assert.ok(streams[driver].send(Uint8Array.of(step)));
+    await wait(() => seen.size === 31);
+    assert.deepEqual(frames, Array(31).fill(kind));
+  }
+  try {
+    for (const [i, token] of tokens.entries()) {
+      const client = new AndromedusClient({
+        url, project: project.slug, publishableKey: pk, token, WebSocket: Socket,
+        onReady: () => ready++,
+      });
+      clients.push(client);
+      client.onError(e => errors.push(e.code));
+      streams.push(client.stream("p1a", {
+        restricted: true, hz: 30,
+        onBatch(samples) {
+          for (const { data, userId } of samples) {
+            if (data[0] !== step || userId !== "driver" + (step <= 2 ? 0 : 1))
+              errors.push("wrong sample");
+            seen.add(i);
+          }
+        },
+      }));
+    }
+    await wait(() => ready === 32);
+    await send(0, 0xa4);
+    clients[0].reconnect();
+    await wait(() => ready === 33);
+    assert.equal(held.readyState, WebSocket.OPEN);
+    await send(0, 0xa4);
+    held.close();
+    const beforeWake = epoch;
+    await mf.unsafeEvictDurableObject("relay", "DurangoLiveHub", {
+      name: "proj:" + project.id + ":hub:global", webSockets: "hibernate",
+    });
+    await send(1, 0xa4);
+    assert.ok(epoch > beforeWake);
+    await send(1, 0xa3);
+    assert.equal(ready, 33);
+    console.log(JSON.stringify({ ready, beforeWake, afterWake: epoch, recipientsPerStep: seen.size, compactAfterWake: frames.length, errors }));
+  } finally {
+    held?.close();
+    for (const client of clients) client.dispose();
   }
 }

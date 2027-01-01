@@ -104,6 +104,12 @@ sorting for peer delays and gaps.
 
 ## Reproducing a backlog
 
+After building the SDK, run `node scripts/stream-workerd.mjs --recovery`
+from the runtime directory. It holds an old socket open during a 32-player
+reconnect, forces local Worker hibernation, then switches senders. It checks
+the new epoch, sender identities, compact delivery to all 31 peers and
+the absence of extra handshakes.
+
 Run `node scripts/stream-workerd.mjs --backpressure` for four eight-player
 30 Hz trials with a 700 ms hold. The first and last hide the delay from
 the client. The middle two set `exposeHold: true`, simulating a transport

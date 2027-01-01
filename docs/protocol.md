@@ -63,6 +63,14 @@ in the signed `topics` array. Project topic restrictions also apply. Wait
 for `subscribed` with `streamVersion: 1` or the negotiated version 2 before sending. Recheck this on
 reconnection. Room names match `[A-Za-z0-9_-]{1,64}`.
 
+For reconnects, `subscribe` accepts an optional `streamKey` of 32 lowercase
+hex digits. Generate 16 random bytes once per stream and reuse them only
+when replacing its socket. At capacity the relay checks the new credentials
+and topic grant, then looks for the same user ID and key in this room.
+A match transfers that subscription and sends `unsubscribed` with reason
+`replaced` to the old socket. Other topics stay open. No seat is reserved
+after disconnect. A key alone grants no access.
+
 * Client frames start with byte `0xa1`, a one-byte topic length, the
   ASCII topic and 1–512 bytes of absolute state.
 * Version 1 server frames start with byte `0xa2`, a one-byte topic length and the
@@ -75,8 +83,11 @@ reconnection. Room names match `[A-Za-z0-9_-]{1,64}`.
 
 A reader can include `streamVersion: 2` in `subscribe`. Enable compact
 decoding only after a matching acknowledgement. Version 2 readers must also
-accept version 1 frames, including after server hibernation or when IDs
-are very short. Older clients continue to receive version 1. The universal
+accept version 1 frames, including when IDs are very short or the host
+cannot retain compact capabilities. After hibernation the hosted relay
+restores the negotiated formats and starts above the highest dictionary
+epoch retained by any connected reader. It sends fresh bindings before
+using short records. No sender mapping or position survives in storage. Older clients continue to receive version 1. The universal
 client negotiates automatically. Set `compactStreams: false` on the client
 to opt out. Client-to-server frames always use the original format.
 

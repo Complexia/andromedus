@@ -142,7 +142,7 @@ export type QueryDeltaOp =
 
 export type ClientLiveMessage =
   | { type: "auth"; token: string }
-  | { type: "subscribe"; topic: string; since?: number; streamVersion?: 2; streamPairs?: boolean }
+  | { type: "subscribe"; topic: string; since?: number; streamVersion?: 2; streamPairs?: boolean; streamKey?: string }
   | { type: "unsubscribe"; topic: string }
   | { type: "presence"; topic: string; data: Record<string, unknown> }
   | { type: "query_subscribe"; subId: string; path: string; args?: Record<string, unknown> }

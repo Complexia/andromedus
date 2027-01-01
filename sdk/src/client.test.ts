@@ -3081,6 +3081,9 @@ test("a full room during reconnect retries only the lost stream on the same sock
     const second = MockWebSocket.instances[1]!;
     open(second);
     const subscribe = second.sentJson()[0];
+    const original = first.sentJson()[0] as { streamKey: string };
+    expect(original.streamKey).toMatch(/^[0-9a-f]{32}$/);
+    expect(subscribe).toMatchObject({ streamKey: original.streamKey });
     second.simulateServerMessage(full);
     expect(stream.send(Uint8Array.of(1))).toBe(false);
     expect(ready).toBe(1);
@@ -3136,6 +3139,41 @@ test("room retries are bounded and skip new, closed and otherwise denied streams
     deny("race");
     await Bun.sleep(150);
     expect(second.sent).toHaveLength(initial + 3);
+  } finally {
+    client.dispose();
+  }
+});
+
+test("a failed overlap after a room handoff reclaims the stream on the primary socket", async () => {
+  resetMocks();
+  const token = makeUnsignedJwt({ sub: "alice" });
+  const client = createLiveClient({
+    url: "https://example.com", project: "acme", WebSocket: MockWebSocket,
+    token, tokenRotation: "reconnect-overlap", strictFrames: true,
+  });
+  const topic = "auth:stream:race";
+  const open = (ws: MockWebSocket) => {
+    ws.simulateOpen();
+    ws.simulateServerMessage({ type: "hello", connId: "c", project: "acme", hub: "global", user: { id: "alice" }, expiresAt: null });
+  };
+  const ack: ServerLiveMessage = { type: "subscribed", topic, seq: 0, peers: [], streamVersion: 2 };
+  const stream = client.stream("race", { onBatch() {} });
+  try {
+    await flushMicrotasks();
+    const first = MockWebSocket.instances[0]!;
+    open(first);
+    first.simulateServerMessage(ack);
+    const initial = first.sentJson()[0];
+    const rotation = client.setToken(token);
+    const pending = MockWebSocket.instances[1]!;
+    open(pending);
+    first.simulateServerMessage({ type: "unsubscribed", topic, reason: "replaced" });
+    expect(stream.send(Uint8Array.of(1))).toBe(false);
+    pending.simulateDrop();
+    await expect(rotation).rejects.toThrow();
+    expect(first.sentJson()).toEqual([initial, initial]);
+    first.simulateServerMessage(ack);
+    expect(stream.send(Uint8Array.of(2))).toBe(true);
   } finally {
     client.dispose();
   }

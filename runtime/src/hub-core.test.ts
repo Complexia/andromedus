@@ -4004,3 +4004,108 @@ describe("isolated Compute", () => {
     expect(await value("get", { id: stale.id })).toMatchObject({ status: "completed", attempts: 2 });
   });
 });
+test("a full room accepts only the same authorized stream, even before the old socket closes", async () => {
+  const h = createHarness({ unmetered: true });
+  const topic = "auth:stream:locked:race";
+  const claims = { topics: [topic, "auth:stream:locked:other"] };
+  const owner = { id: "driver", claims };
+  const join = (streamKey?: string, room = topic) => JSON.stringify({ type: "subscribe", topic: room, streamKey, streamVersion: 2 });
+  const key = "a".repeat(32);
+  const old = h.connect(owner);
+  await h.core.onMessage(old, join(key));
+  await h.core.onMessage(old, join(key, claims.topics[1]!));
+  for (let i = 1; i < 32; i++) await h.core.onMessage(h.connect({ id: String(i), claims }), join());
+  const wake = createHarness({ unmetered: true });
+  wake.sockets.push(...h.sockets);
+  const denied = wake.connect({ id: owner.id });
+  await wake.core.onMessage(denied, join(key));
+  expect(denied.messages().at(-1)).toMatchObject({ code: "forbidden" });
+  for (const [peer, k] of [[owner, undefined], [owner, "b".repeat(32)], [{ id: "other", claims }, key]] as const) {
+    const next = wake.connect(peer);
+    await wake.core.onMessage(next, join(k));
+    expect(next.messages().at(-1)).toMatchObject({ code: "limit_exceeded" });
+  }
+  const next = wake.connect(owner);
+  await wake.core.onMessage(next, join(key));
+  expect(next.messages().at(-1)).toMatchObject({ type: "subscribed", streamVersion: 2 });
+  expect(old.getAttachment()!.topics).toEqual([claims.topics[1]!]);
+  expect(old.closed).toBe(false);
+  const send = (ws: MockSocket) => wake.core.onMessage(ws, streamUpdate(streamHeader(topic), Uint8Array.of(1)).buffer as ArrayBuffer);
+  await send(old);
+  expect(old.messages().at(-1)).toMatchObject({ code: "forbidden" });
+  wake.core.onDisconnect(old);
+  await send(next);
+  const other = wake.connect(owner);
+  await wake.core.onMessage(other, join());
+  expect(other.messages().at(-1)).toMatchObject({ code: "limit_exceeded" });
+  expect(wake.sockets.filter(s => s.getAttachment()?.topics.includes(topic))).toHaveLength(32);
+});
+
+test("wake rebinds compact readers above their last epoch without confusing senders or upgrading legacy readers", async () => {
+  const topic = "auth:stream:race";
+  let h = createHarness({ unmetered: true });
+  const a = h.connect({ id: "alice" }), b = h.connect({ id: "bravo" });
+  const reader = h.connect({ id: "reader" }), legacy = h.connect({ id: "legacy" });
+  const join = (ws: MockSocket, version = 2) => h.core.onMessage(ws, JSON.stringify({ type: "subscribe", topic, streamVersion: version, streamPairs: true }));
+  for (const ws of [a,b,reader]) await join(ws);
+  await join(legacy, 1);
+  const dict = { epoch: 0, ids: [] as string[] };
+  const step = async (source: MockSocket, kind: number) => {
+    reader.clear();
+    legacy.clear();
+    await h.core.onMessage(source, streamUpdate(streamHeader(topic), Uint8Array.of(1)).buffer as ArrayBuffer);
+    await Bun.sleep(24);
+    const frame = reader.sent[0] as unknown as Uint8Array;
+    expect(frame[0]).toBe(kind);
+    expect((legacy.sent[0] as unknown as Uint8Array)[0]).toBe(0xa2);
+    expect(readStreamBatch(frame, () => dict)?.samples[0]?.userId).toBe(source.getAttachment()!.user!.id);
+  };
+  await step(a, 0xa4);
+  await h.core.onMessage(a, JSON.stringify({ type: "unsubscribe", topic }));
+  await join(a);
+  await step(b, 0xa4);
+  for (const source of [a,b]) {
+    const previous = dict.epoch;
+    const wake = createHarness({ unmetered: true });
+    for (const ws of h.sockets) wake.sockets.push(new MockSocket(structuredClone(ws.getAttachment())));
+    // Keep the browser dictionary while the server loses all in-memory state.
+    h = wake;
+    const sender = h.sockets[source === a ? 0 : 1]!;
+    await h.core.onMessage(sender, streamUpdate(streamHeader(topic), Uint8Array.of(2)).buffer as ArrayBuffer);
+    await Bun.sleep(24);
+    const sink = h.sockets[2]!;
+    const frame = sink.sent[0] as unknown as Uint8Array;
+    expect(frame[0]).toBe(0xa4);
+    expect(readStreamBatch(frame, () => dict)?.samples[0]?.userId).toBe(source.getAttachment()!.user!.id);
+    expect(dict.epoch).toBeGreaterThan(previous);
+    await h.core.onMessage(sender, streamUpdate(streamHeader(topic), Uint8Array.of(3)).buffer as ArrayBuffer);
+    await Bun.sleep(24);
+    expect((sink.sent[1] as unknown as Uint8Array)[0]).toBe(0xa3);
+    expect((h.sockets[3]!.sent[1] as unknown as Uint8Array)[0]).toBe(0xa2);
+  }
+});
+
+test("attachment pressure falls back to full identities and steady frames do not rewrite attachments", async () => {
+  const h = createHarness({ unmetered: true });
+  const a = h.connect({ id: "alice" }), b = h.connect({ id: "bravo" }), c = h.connect({ id: "carol" });
+  const topic = "auth:stream:race";
+  const join = JSON.stringify({ type: "subscribe", topic, streamVersion: 2, streamPairs: true });
+  const saveB = b.setAttachment.bind(b), saveC = c.setAttachment.bind(c);
+  let writes = 0;
+  b.setAttachment = att => {
+    if (att.streamReaders) throw new Error("attachment full");
+    saveB(att);
+  };
+  c.setAttachment = att => { writes++; saveC(att); };
+  for (const ws of [a,b,c]) await h.core.onMessage(ws, join);
+  expect(b.messages().at(-1)).toMatchObject({ streamVersion: 1 });
+  b.clear();
+  c.clear();
+  for (let i = 0; i < 3; i++) {
+    await h.core.onMessage(a, streamUpdate(streamHeader(topic), Uint8Array.of(i)).buffer as ArrayBuffer);
+    await Bun.sleep(24);
+  }
+  expect(writes).toBe(2); // subscription and first dictionary
+  expect((b.sent as unknown as Uint8Array[]).map(frame => frame[0])).toEqual([0xa2, 0xa2, 0xa2]);
+  expect((c.sent as unknown as Uint8Array[]).map(frame => frame[0])).toEqual([0xa4, 0xa3, 0xa3]);
+});

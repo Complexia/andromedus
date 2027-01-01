@@ -62,6 +62,12 @@ unsent position per stream. A position more than 250 ms past its scheduled
 send is discarded. The client cannot recall writes already in transit.
 Changing accounts closes existing streams. Rejoin after authentication.
 
+At capacity a compatible relay can immediately transfer your stream to
+its replacement socket. The SDK uses Web Crypto to generate a separate
+random key for each stream. The relay verifies the signed-in user and
+room access again. Other tabs keep their own seats. Keep the same stream
+open across reconnects. Reloading the page creates a new stream.
+
 If the relay still counts a lost socket when its replacement joins a full
 room, the SDK retries that stream subscription up to three times on the
 replacement socket with exponential backoff. Each rejection still reaches

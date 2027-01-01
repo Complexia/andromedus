@@ -8,6 +8,11 @@ export const STREAM_PREFIX = "auth:stream:";
 export const STREAM_FRAME = 0xa1;
 const BATCH = 0xa2;
 export const streamTopic = /^auth:stream:(?:locked:)?[A-Za-z0-9_-]{1,64}$/;
+// Optional continuity hint. Only match within the same authorized user and room.
+export function validStreamKey(value: unknown): string | undefined {
+  return typeof value === "string" && /^[a-f0-9]{32}$/.test(value) ? value : undefined;
+}
+
 export function streamAllowed(topic: string, claims?: Record<string, unknown>) {
   if (!topic.startsWith("auth:stream:locked:")) return true;
   return Array.isArray(claims?.topics) && claims.topics.includes(topic);

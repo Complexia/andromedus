@@ -1455,7 +1455,7 @@ export class AndromedusClient {
   // Subscriptions & presence
   // -------------------------------------------------------------------------
 
-  private readonly streams = new Map<string, { dictionary?: StreamDictionary; readyOn?: WebSocketLike | null; receive: (samples: readonly StreamSample[]) => void; close(): void }>();
+  private readonly streams = new Map<string, { key?: string; replaced?: boolean; dictionary?: StreamDictionary; readyOn?: WebSocketLike | null; receive: (samples: readonly StreamSample[]) => void; close(): void }>();
 
   // A lost connection can still occupy its slot until the relay observes the close.
   // Retry only a previously acknowledged stream, within the original handshake.
@@ -1503,7 +1503,6 @@ export class AndromedusClient {
     const hz = options.hz ?? 10;
     if (!Number.isFinite(hz) || hz < 1 || hz > 30) throw new RangeError("Choose a stream rate between 1 and 30 Hz.");
     if (this.isTopicActive(topic)) throw new Error("Already streaming this room.");
-    const unsubscribe = this.subscribe(topic, { onEvent: () => {} });
     let closed = false;
     const sender = streamSender(header, hz, () => {
       const socket = this.ws;
@@ -1512,6 +1511,7 @@ export class AndromedusClient {
           this.awaitingInitialMessageAuth || (socket.bufferedAmount ?? 0) > 16384) return null;
       return socket;
     }, () => this.currentToken, this.streamPacing);
+    let unsubscribe: (() => void) | undefined;
     const close = () => {
       if (closed) return;
       closed = true;
@@ -1519,15 +1519,23 @@ export class AndromedusClient {
       clearTimeout(this.streamRejoins.get(topic)?.timer);
       this.streamRejoins.delete(topic);
       this.streams.delete(topic);
-      unsubscribe();
+      unsubscribe?.();
     };
-    this.streams.set(topic, { receive: options.onBatch, close });
+    // A per-stream nonce survives socket replacement, never a new stream
+    // or another tab. Without Web Crypto the usual bounded retries apply.
+    const random = globalThis.crypto?.getRandomValues?.(new Uint8Array(16));
+    const key = random && Array.from(random, byte => byte.toString(16).padStart(2, "0")).join("");
+    this.streams.set(topic, { key, receive: options.onBatch, close });
+    unsubscribe = this.subscribe(topic, { onEvent: () => {} });
+    if (closed) unsubscribe();
     return { send: sender.send, close };
   }
 
-  private subscription(topic: string, since?: number) {
+  private subscription(topic: string, since?: number, overlap = false) {
+    const streamKey = this.streams.get(topic)?.key;
     return { type: "subscribe" as const, topic, ...(since !== undefined ? { since } : {}),
-      ...(this.compactStreams && topic.startsWith(STREAM_PREFIX) ? { streamVersion: 2 as const, streamPairs: true } : {}) };
+      ...(streamKey ? { streamKey } : {}),
+      ...(!overlap && this.compactStreams && topic.startsWith(STREAM_PREFIX) ? { streamVersion: 2 as const, streamPairs: true } : {}) };
   }
 
   private receiveStream(raw: unknown) {
@@ -3118,6 +3126,14 @@ export class AndromedusClient {
             // Ignore close failure
           }
         }
+        // A full room may already have moved to the pending socket when
+        // another subscription fails. Reclaim just those streams.
+        if (connGen === this.connectGeneration && rotationGen === this.overlapRotationGen) {
+          for (const topic of expectedTopics) {
+            if (this.streams.get(topic)?.replaced)
+              this.sendMessage(this.subscription(topic));
+          }
+        }
         reject(err);
       };
 
@@ -3132,7 +3148,7 @@ export class AndromedusClient {
           }
           // Overlap sockets discard binary data until swap. Use independent
           // v1 frames here so a skipped binding cannot strand the receiver.
-          nextWs.send(JSON.stringify({ type: "subscribe", topic, ...(since !== undefined ? { since } : {}) }));
+          nextWs.send(JSON.stringify(this.subscription(topic, since, true)));
           const presenceData = this.localPresence.get(topic);
           if (presenceData) {
             nextWs.send(JSON.stringify({ type: "presence", topic, data: presenceData }));
@@ -3737,6 +3753,7 @@ export class AndromedusClient {
       case "subscribed": {
         const stream = this.streams.get(msg.topic);
         if (stream) {
+          stream.replaced = false;
           stream.dictionary = msg.streamVersion === 2 ? { epoch: 0, ids: [] } : undefined;
           stream.readyOn = msg.streamVersion === 1 || msg.streamVersion === 2 ? this.ws : null;
           if (!stream.readyOn) this.emitError(new AndromedusError("invalid", "This server does not support binary streams.", { topic: msg.topic }));
@@ -3975,7 +3992,16 @@ export class AndromedusClient {
 
       case "unsubscribed": {
         const stream = this.streams.get(msg.topic);
-        if (stream) stream.readyOn = null;
+        if (stream) {
+          stream.readyOn = null;
+          stream.replaced = msg.reason === "replaced";
+        }
+        if (stream?.replaced && this.tokenRotation === "reconnect-overlap") {
+          // A failed rotation may be observed before the old socket gets
+          // its handoff notice. A successful swap ignores old-socket frames.
+          if (!this.pendingOverlapWs) this.sendMessage(this.subscription(msg.topic));
+          break;
+        }
         if (this.strictFrames && (this.isTopicActive(msg.topic) || Boolean(msg.reason))) {
           const err = new AndromedusError(
             "invalid",
