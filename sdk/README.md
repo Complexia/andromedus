@@ -814,6 +814,8 @@ bunx andromedus snapshot create [label] [--json]
 bunx andromedus snapshot list [--limit <n>] [--json]
 bunx andromedus snapshot restore <snapshotId> [--json]
 bunx andromedus storage list [--limit <n>] [--prefix <p>] [--json]
+# Above 48 MiB the CLI automatically uploads equal-sized parts and a final remainder.
+# Downloads use the local basename (metadata.filename), visible to anyone with file access.
 bunx andromedus storage upload <filePath> [--content-type <ct>] [--access signed|public|private] [--json]
 bunx andromedus storage url <storageId> [--expires <seconds>] [--json]
 bunx andromedus storage delete <storageId> [--json]

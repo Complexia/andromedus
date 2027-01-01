@@ -40,7 +40,7 @@ export const begin = mutation({
     if (!name.trim() || name.length > 180) throw new Error("Choose a shorter file name.");
     const { uploadUrl } = await ctx.storage.generateUploadUrl({
       access: "private", maxBytes: 1048576, expiresInSeconds: 120,
-      contentType: "application/octet-stream", metadata: { scopeId, name },
+      contentType: "application/octet-stream", metadata: { scopeId, name, filename: name },
     });
     return uploadUrl;
   },

@@ -12,6 +12,7 @@ import type { Duplex } from "node:stream";
 import { pathToFileURL } from "node:url";
 import { resolveFunctionsDir, runCodegen } from "./codegen.js";
 import { createDevDocs, type DocAdmission } from "./dev-docs.js";
+import { parseUploadMetadata, storageDownloadHeaders } from "./storage-http.js";
 import { createDevCompute } from "./dev-compute.js";
 import { DOC_CLOSE, DOC_MAX_MESSAGE_BYTES, DOC_USER_SPACE, parseDocId } from "./doc-engine.js";
 import {
@@ -4093,6 +4094,13 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
           throw new DurangoLiveError("unauthorized", "Signed upload token or server API key required.", {
             status: 401,
           });
+        } else {
+          const raw = getHdr("x-andromedus-metadata");
+          if (raw !== null) {
+            const metadata = parseUploadMetadata(raw);
+            if (!metadata) throw new DurangoLiveError("invalid", "Upload metadata must be a JSON object.");
+            resolvedMetadata = metadata;
+          }
         }
 
         const stored = storage.storagePutFile({
@@ -4145,20 +4153,7 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
           });
         }
 
-        res.send(
-          200,
-          {
-            ...cors,
-            "content-type": found.metadata.contentType,
-            "content-length": String(found.metadata.sizeBytes),
-            etag: `"${found.metadata.sha256}"`,
-            "x-andromedus-storage-id": found.metadata.storageId,
-            "x-andromedus-sha256": found.metadata.sha256,
-            "cache-control":
-              found.metadata.access === "public" ? "public, max-age=3600" : "private, no-store",
-          },
-          found.bytes,
-        );
+        res.send(200, { ...cors, ...storageDownloadHeaders(found.metadata) }, found.bytes);
         return;
       }
 

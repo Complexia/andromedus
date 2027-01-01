@@ -2123,7 +2123,7 @@ describe("Phase 4: Schema fencing/history, Snapshots, Full-Text & Vector Search,
     const upUrlRes = await callSecret("/storage/upload-url", "POST", {
       contentType: "text/plain",
       access: "private",
-      metadata: { purpose: "avatar-caption" },
+      metadata: { purpose: "avatar-caption", filename: "caption.txt" },
       ownerId: "user_42",
       expiresInSeconds: 60,
     });
@@ -2142,7 +2142,7 @@ describe("Phase 4: Schema fencing/history, Snapshots, Full-Text & Vector Search,
     const uploadRes = await handleWorkerFetch(
       new Request(upUrlData.uploadUrl, {
         method: "POST",
-        headers: { "content-type": "text/plain" },
+        headers: { "content-type": "text/plain", "x-andromedus-metadata": JSON.stringify({ filename: "override.txt" }) },
         body: payloadBytes,
       }),
       env,
@@ -2164,7 +2164,7 @@ describe("Phase 4: Schema fencing/history, Snapshots, Full-Text & Vector Search,
     expect(uploaded.sizeBytes).toBe(payloadBytes.byteLength);
     expect(uploaded.sha256).toBe(expectedSha);
     expect(uploaded.access).toBe("private");
-    expect(uploaded.metadata).toEqual({ purpose: "avatar-caption" });
+    expect(uploaded.metadata).toEqual({ purpose: "avatar-caption", filename: "caption.txt" });
     expect(uploaded.ownerId).toBe("user_42");
     expect(uploaded.storageBackend).toBe("sqlite");
 
@@ -2196,6 +2196,7 @@ describe("Phase 4: Schema fencing/history, Snapshots, Full-Text & Vector Search,
     const dlRes = await handleWorkerFetch(new Request(dlUrlData.url), env, { now: () => currentNow });
     expect(dlRes.status).toBe(200);
     expect(dlRes.headers.get("content-type")).toBe("text/plain");
+    expect(dlRes.headers.get("content-disposition")).toContain('inline; filename="caption.txt"');
     expect(dlRes.headers.get("x-andromedus-sha256")).toBe(expectedSha);
     expect(await dlRes.text()).toBe("Hello Andromedus Storage!");
 
@@ -2213,9 +2214,11 @@ describe("Phase 4: Schema fencing/history, Snapshots, Full-Text & Vector Search,
     const mpCreateRes = await callSecret("/storage/multipart/create", "POST", {
       contentType: "text/plain",
       access: "public",
+      metadata: { filename: "game.txt" },
     });
     expect(mpCreateRes.status).toBe(200);
-    const mp = (await mpCreateRes.json()) as { uploadId: string };
+    const mp = (await mpCreateRes.json()) as { uploadId: string; maxPartBytes: number };
+    expect(mp.maxPartBytes).toBe(120);
     expect(mp.uploadId).toMatch(/^mpu_/);
 
     const part1Bytes = new TextEncoder().encode("Multipart part 1 + ");
@@ -2263,6 +2266,7 @@ describe("Phase 4: Schema fencing/history, Snapshots, Full-Text & Vector Search,
       { now: () => currentNow },
     );
     expect(publicDl.status).toBe(200);
+    expect(publicDl.headers.get("content-disposition")).toContain('inline; filename="game.txt"');
     expect(await publicDl.text()).toBe(fullMpText);
 
     // 9. Quota rejection: used = 25 + 36 = 61 bytes, maxStorageBytes = 120 -> uploading 70 bytes fails with 429 limit_exceeded
@@ -3618,6 +3622,7 @@ describe("Edge abuse hardening: bounded sharding, rate limits, sandbox storage c
         headers: {
           Authorization: `Bearer ${serverKey}`,
           "content-type": "text/html; charset=utf-8",
+          "x-andromedus-metadata": JSON.stringify({ filename: "folder/index.html" }),
         },
         body: "<script>alert(1)</script>",
       }),
@@ -3635,7 +3640,7 @@ describe("Edge abuse hardening: bounded sharding, rate limits, sandbox storage c
     expect(dlRes.status).toBe(200);
     expect(dlRes.headers.get("x-content-type-options")).toBe("nosniff");
     expect(dlRes.headers.get("content-security-policy")).toContain("sandbox");
-    expect(dlRes.headers.get("content-disposition")).toContain("attachment");
+    expect(dlRes.headers.get("content-disposition")).toContain('attachment; filename="index.html"');
 
     // Tier-accurate JSON body cap: 32 KiB sandbox -> maxJsonBytes = 256 KiB -> 300 KiB rejected with 413
     const tooBigSandbox = await handleWorkerFetch(

@@ -1,5 +1,6 @@
 import { STREAM_FRAME, STREAM_PREFIX, STREAM_ROOM, streamAllowed } from "./stream.js";
 import { StreamRelay, type StreamProbe } from "./stream-relay.js";
+import { parseUploadMetadata, storageDownloadHeaders } from "./storage-http";
 import { Recovery } from "./recovery";
 import { linkedCalls } from "./trace-links";
 import {
@@ -1070,42 +1071,6 @@ export function defaultRuntimeContext(): LiveHubRuntimeContext {
 // Standalone Multi-Tenant LiveHubCore
 // ---------------------------------------------------------------------------
 
-const ACTIVE_DOWNLOAD_MEDIA_TYPES = new Set([
-  "text/html",
-  "application/xhtml+xml",
-  "image/svg+xml",
-  "application/javascript",
-  "text/javascript",
-  "application/ecmascript",
-  "text/xml",
-  "application/xml",
-  "application/x-shockwave-flash",
-  "text/xsl",
-  "application/xslt+xml",
-  "application/rss+xml",
-  "application/atom+xml",
-  "application/mathml+xml",
-  "application/pdf",
-]);
-
-function buildSafeStorageDownloadHeaders(metadata: StorageFileMetadata): Headers {
-  const normalizedMediaType = normalizeMediaType(metadata.contentType);
-  const headers = new Headers({
-    "content-type": metadata.contentType,
-    "content-length": String(metadata.sizeBytes),
-    etag: `"${metadata.sha256}"`,
-    "x-andromedus-storage-id": metadata.storageId,
-    "x-andromedus-sha256": metadata.sha256,
-    "x-content-type-options": "nosniff",
-    "content-security-policy": "default-src 'none'; sandbox",
-    "cache-control": metadata.access === "public" ? "public, max-age=3600" : "private, no-store",
-  });
-  if (ACTIVE_DOWNLOAD_MEDIA_TYPES.has(normalizedMediaType)) {
-    headers.set("content-disposition", `attachment; filename="${metadata.storageId.replace(/[^a-zA-Z0-9._-]/g, "_")}"`);
-  }
-  return headers;
-}
-
 export interface StandaloneHubCoreDeps {
   onIsolate?: (release: string) => void;
   onFile?: (op: "read" | "write") => void;
@@ -1228,6 +1193,7 @@ export interface StorageSignedFileUrlResult {
 }
 
 export interface StorageMultipartCreateResult {
+  maxPartBytes: number;
   uploadId: string;
   contentType: string;
   access: StorageAccess;
@@ -8834,6 +8800,10 @@ export class StandaloneLiveHubCore {
     };
   }
 
+  private maxStorageUploadBytes(): number {
+    return Math.min(MAX_IN_FLIGHT_UPLOAD_BODY_BYTES, this.context.limits.maxStorageBytes);
+  }
+
   async storageGenerateUploadUrl(input: {
     contentType?: string;
     maxBytes?: number;
@@ -8848,7 +8818,7 @@ export class StandaloneLiveHubCore {
       typeof input.contentType === "string" && input.contentType.trim().length > 0
         ? input.contentType.trim()
         : undefined;
-    const defaultMaxBytes = Math.min(50 * 1024 * 1024, this.context.limits.maxStorageBytes);
+    const defaultMaxBytes = this.maxStorageUploadBytes();
     const maxBytes =
       typeof input.maxBytes === "number" && Number.isFinite(input.maxBytes) && input.maxBytes > 0
         ? Math.min(defaultMaxBytes, Math.floor(input.maxBytes))
@@ -9436,7 +9406,7 @@ export class StandaloneLiveHubCore {
 
       await this.syncAlarm();
 
-      return { uploadId, contentType, access, expiresAt };
+      return { uploadId, contentType, access, expiresAt, maxPartBytes: this.maxStorageUploadBytes() };
     } finally {
       if (reservedInFlight) {
         this.inFlightMultipartCreates = Math.max(0, this.inFlightMultipartCreates - 1);
@@ -12807,9 +12777,12 @@ export class StandaloneLiveHubCore {
         if (!isSecretAuthed && !token) {
           throw new LiveError("unauthorized", "Signed upload token or server API key required.", 401);
         }
+        const rawMetadata = isSecretAuthed && !token ? request.headers.get("x-andromedus-metadata") : null;
+        const metadata = rawMetadata === null ? undefined : parseUploadMetadata(rawMetadata);
+        if (metadata === null) throw new LiveError("invalid", "Upload metadata must be a JSON object.");
         const accessParam = url.searchParams.get("access");
         const ownerIdParam = url.searchParams.get("ownerId") ?? undefined;
-        let maxUploadBytes = Math.min(50 * 1024 * 1024, this.context.limits.maxStorageBytes);
+        let maxUploadBytes = this.maxStorageUploadBytes();
         let claimedJti: string | null = null;
         if (token) {
           const claims = await this.verifyUploadTokenClaims(token);
@@ -12846,6 +12819,7 @@ export class StandaloneLiveHubCore {
               bytes: guarded.bytes,
               contentType: request.headers.get("content-type"),
               access: accessParam === "public" ? "public" : "private",
+              metadata,
               ownerId: ownerIdParam,
               preReservedId: guarded.reservationId,
             });
@@ -12896,7 +12870,7 @@ export class StandaloneLiveHubCore {
           await request.body?.cancel().catch(() => {});
           throw new LiveError("invalid", `Multipart upload ${JSON.stringify(uploadId)} has expired.`);
         }
-        const maxPartBytes = Math.min(50 * 1024 * 1024, this.context.limits.maxStorageBytes);
+        const maxPartBytes = this.maxStorageUploadBytes();
         const guarded = await this.readUploadBytesWithGuards(request, maxPartBytes, {
           excludeMultipartPart: { uploadId: mp.upload_id, partNumber },
         });
@@ -12973,7 +12947,7 @@ export class StandaloneLiveHubCore {
             : body;
         return new Response(responseBody, {
           status: 200,
-          headers: buildSafeStorageDownloadHeaders(metadata),
+          headers: storageDownloadHeaders(metadata),
         });
       }
       if (storageFileMatch && request.method === "DELETE") {

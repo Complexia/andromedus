@@ -1323,7 +1323,11 @@ export class AndromedusServer {
           extraHeaders["X-Andromedus-Access"] = opts.access;
         }
         if (opts?.metadata !== undefined) {
-          extraHeaders["X-Andromedus-Metadata"] = JSON.stringify(opts.metadata);
+          // HTTP headers are byte strings. Escape UTF-16 code units as JSON,
+          // including both halves of surrogate pairs in Unicode filenames.
+          extraHeaders["X-Andromedus-Metadata"] = JSON.stringify(opts.metadata).replace(
+            /[^\x20-\x7e]/g, c => "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0"),
+          );
         }
         const res = await this.requestRaw(
           "POST",

@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, truncateSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { loadDotEnvFiles, parseArgs, parseDotEnv, runCli, writeAndromedusEnvFile } from "./cli.js";
@@ -110,6 +110,78 @@ describe("andromedus CLI", () => {
     const claimParsed = parseArgs(["claim", "--json", "tok_abc123"]);
     expect(claimParsed.positionals).toEqual(["claim", "tok_abc123"]);
     expect(claimParsed.flags).toEqual({ json: true });
+  });
+
+  test("storage upload sends only a Unicode basename and switches to ordered multipart above 50 MiB", async () => {
+    const cwd = mkdtempSync(join(tmpdir(), "andromedus-storage-"));
+    const env = { ANDROMEDUS_PROJECT: "files", ANDROMEDUS_SECRET_KEY: crypto.randomUUID() };
+    const name = "café 🎮.zip";
+    const path = join(cwd, name);
+    const args = ["storage", "upload", path, "--access", "public", "--hub", "shard-1", "--json"];
+    try {
+      writeFileSync(path, "zip");
+      const small = createTestIo(cwd, env);
+      const result = { storageId: "st_small" };
+      expect(await runCli(args, { ...small.io, fetch: async (input, init) => {
+        expect(String(input)).toContain("/storage/upload?hub=shard-1&access=public");
+        const headers = new Headers(init?.headers);
+        expect(JSON.parse(headers.get("x-andromedus-metadata")!)).toEqual({ filename: name });
+        expect(new TextDecoder().decode(init?.body as Uint8Array)).toBe("zip");
+        return Response.json(result);
+      } })).toBe(0);
+      expect(JSON.parse(small.out.join(""))).toEqual({ ok: true, file: result });
+
+      const partSize = 5 * 1024 ** 2;
+      const size = 10 * partSize + 1;
+      truncateSync(path, size);
+      const large = createTestIo(cwd, env);
+      const parts: { partNumber: number; etag: string }[] = [];
+      const uploaded = { storageId: "st_large", sizeBytes: size, access: "public" };
+      expect(await runCli(args, { ...large.io, fetch: async (input, init) => {
+        const url = new URL(String(input));
+        expect(url.searchParams.get("hub")).toBe("shard-1");
+        if (url.pathname.endsWith("/multipart/create")) {
+          expect(JSON.parse(String(init?.body))).toMatchObject({
+            contentType: "application/zip", access: "public", metadata: { filename: name },
+          });
+          return Response.json({ uploadId: "multi", maxPartBytes: partSize });
+        }
+        if (init?.method === "PUT") {
+          const partNumber = parts.length + 1;
+          expect(url.pathname).toEndWith("/multi/part/" + partNumber);
+          const bytes = init.body as Uint8Array;
+          expect(bytes.byteLength).toBe(partNumber === 11 ? 1 : partSize);
+          expect(bytes[0]).toBe(partNumber === 1 ? 122 : 0);
+          const part = { partNumber, etag: "etag-" + partNumber };
+          parts.push(part);
+          return Response.json({ ...part, sizeBytes: bytes.length });
+        }
+        expect(url.pathname).toEndWith("/multi/complete");
+        expect(JSON.parse(String(init?.body)).parts).toEqual(parts);
+        return Response.json(uploaded);
+      } })).toBe(0);
+      expect(parts).toHaveLength(11);
+      expect(JSON.parse(large.out.join(""))).toEqual({ ok: true, file: uploaded });
+    } finally { rmSync(cwd, { recursive: true, force: true }); }
+  });
+
+  test("storage upload aborts on failure and preserves the original error on older Workers", async () => {
+    const cwd = mkdtempSync(join(tmpdir(), "andromedus-storage-"));
+    try {
+      const { io, err } = createTestIo(cwd, { ANDROMEDUS_PROJECT: "files", ANDROMEDUS_SECRET_KEY: crypto.randomUUID() });
+      const path = join(cwd, "game.bin");
+      writeFileSync(path, "");
+      truncateSync(path, 48 * 1024 ** 2 + 1);
+      const calls: string[] = [];
+      expect(await runCli(["storage", "upload", path, "--shard", "files"], { ...io, fetch: async (input, init) => {
+        const url = new URL(String(input));
+        calls.push(init?.method + " " + url.pathname.split("/multipart/")[1] + url.search);
+        if (init?.method === "POST") return Response.json({ uploadId: "multi" });
+        throw new Error(init?.method === "PUT" ? "part failed" : "cleanup failed");
+      } })).toBe(1);
+      expect(calls).toEqual(["POST create?shardKey=files", "PUT multi/part/1?shardKey=files", "DELETE multi?shardKey=files"]);
+      expect(err.join("")).toContain("part failed");
+    } finally { rmSync(cwd, { recursive: true, force: true }); }
   });
 
   test("prints help and version cleanly", async () => {

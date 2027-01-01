@@ -17,6 +17,7 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
+import { open } from "node:fs/promises";
 import { basename, dirname, extname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -77,13 +78,14 @@ import {
   AndromedusServer,
   createClientToken,
   createLiveServer,
+  type AndromedusStorageClient,
   type ApplySchemaOptions,
   type ApplySchemaResult,
   type FetchLike,
   type FunctionLogEntry,
   type RuntimeSchemaSnapshot,
 } from "./server.js";
-import { AndromedusError, type StorageAccess } from "./types.js";
+import { AndromedusError, type LiveRoutingOptions, type StorageAccess } from "./types.js";
 
 export {
   detectProjectFrameworks,
@@ -1182,7 +1184,7 @@ function printHelp(stdout: (line: string) => void): void {
       "  snapshot restore <snapshotId>                          Restore database state from a snapshot",
       "  storage list [--limit <n>] [--prefix <p>]              List stored files and metadata",
       "  storage upload <filePath> [--content-type <ct>] [--access signed|public|private]",
-      "                                                         Upload a local file to Andromedus Storage",
+      "                                                         Upload a file (automatic multipart above 48 MiB)",
       "  storage url <storageId> [--expires <seconds>]          Generate a download URL for a stored file",
       "  storage delete <storageId>                             Delete a file from Andromedus Storage",
       "",
@@ -1214,7 +1216,7 @@ function printHelp(stdout: (line: string) => void): void {
   );
 }
 
-function requireServerClient(flags: Record<string, string | boolean>, io: CliIo) {
+function requireServerClient(flags: Record<string, string | boolean>, io: CliIo, timeoutMs?: number) {
   const cfg = resolveRuntimeConfig(flags, io);
   if (!cfg.project) {
     throw new Error(
@@ -1231,6 +1233,7 @@ function requireServerClient(flags: Record<string, string | boolean>, io: CliIo)
     project: cfg.project,
     secretKey: cfg.secretKey,
     fetch: io.fetch,
+    timeoutMs,
   });
 }
 
@@ -3405,6 +3408,61 @@ async function runSnapshotCommand(
   throw new Error("Unknown snapshot subcommand. Use: create, list, or restore.");
 }
 
+// The Worker hub's in-flight body budget is lower than the router's 50 MiB limit.
+const SINGLE_UPLOAD_BYTES = 48 * 1024 ** 2;
+
+async function uploadStorageFile(
+  storage: AndromedusStorageClient,
+  path: string,
+  contentType: string,
+  access?: StorageAccess,
+  routing?: LiveRoutingOptions,
+) {
+  const options = { contentType, access, metadata: { filename: basename(path) } };
+  const file = await open(path, "r");
+  try {
+    const stat = await file.stat();
+    if (!stat.isFile()) throw new Error("Storage uploads require a regular file.");
+    const size = stat.size;
+    // File reads may be short. R2 needs equal-sized parts except for the last.
+    async function readBytes(length: number) {
+      const bytes = new Uint8Array(length);
+      for (let offset = 0; offset < length;) {
+        const { bytesRead } = await file.read(bytes, offset, length - offset, null);
+        if (!bytesRead) throw new Error("File was truncated during upload.");
+        offset += bytesRead;
+      }
+      return bytes;
+    }
+    if (size <= SINGLE_UPLOAD_BYTES) {
+      return await storage.upload(await readBytes(size), options, routing);
+    }
+
+    const { uploadId, maxPartBytes } = await storage.createMultipart(options, routing);
+    try {
+      // Older Workers omit maxPartBytes. Keep memory bounded and stay below 10,000 parts.
+      const limit = maxPartBytes ?? SINGLE_UPLOAD_BYTES;
+      const partSize = Math.min(limit, SINGLE_UPLOAD_BYTES, Math.max(8 * 1024 ** 2, Math.ceil(size / 10_000)));
+      if (!Number.isSafeInteger(partSize) || partSize <= 0 || Math.ceil(size / partSize) > 10_000) {
+        throw new Error("Cannot upload this file within the server's multipart limits.");
+      }
+      const parts: { partNumber: number; etag: string }[] = [];
+      for (let offset = 0; offset < size; offset += partSize) {
+        const bytes = await readBytes(Math.min(partSize, size - offset));
+        const partNumber = parts.length + 1;
+        const { etag } = await storage.uploadPart(uploadId, partNumber, bytes, routing);
+        parts.push({ partNumber, etag });
+      }
+      return await storage.completeMultipart(uploadId, parts, routing);
+    } catch (error) {
+      await storage.abortMultipart(uploadId, routing).catch(() => {});
+      throw error;
+    }
+  } finally {
+    await file.close();
+  }
+}
+
 async function runStorageCommand(
   sub: string | undefined,
   arg1: string | undefined,
@@ -3412,7 +3470,7 @@ async function runStorageCommand(
   io: CliIo,
   asJson: boolean,
 ): Promise<number> {
-  const server = requireServerClient(flags, io);
+  const server = requireServerClient(flags, io, sub === "upload" ? 120_000 : undefined);
   const shardKey = flagString(flags, "shard");
   const hub = flagString(flags, "hub");
   const routing =
@@ -3470,9 +3528,7 @@ async function runStorageCommand(
       access = accessRaw;
     }
     const contentType = flagString(flags, "content-type") ?? inferContentType(fullPath);
-    const rawBuf = readFileSync(fullPath);
-    const bytes = new Uint8Array(rawBuf.buffer, rawBuf.byteOffset, rawBuf.byteLength);
-    const file = await server.storage.upload(bytes, { contentType, access }, routing);
+    const file = await uploadStorageFile(server.storage, fullPath, contentType, access, routing);
 
     if (asJson) {
       io.stdout(JSON.stringify({ ok: true, file }, null, 2));
@@ -3483,7 +3539,7 @@ async function runStorageCommand(
       `  Content-Type: ${file.contentType}`,
       `  Size:         ${file.sizeBytes} byte(s)`,
       `  Access:       ${file.access}`,
-      `  SHA-256:      ${file.sha256}`,
+      /^[a-f0-9]{64}$/i.test(file.sha256) ? `  SHA-256:      ${file.sha256}` : `  ETag:         ${file.sha256}`,
     ];
     io.stdout(lines.join("\n"));
     return 0;

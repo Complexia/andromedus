@@ -54,7 +54,9 @@ export async function reportLink(env: LiveEnv, slug: string, release: string): P
 // The warning page never serves project scripts. Only the cross-origin frame
 // executes project code. It cannot rewrite the warning or navigate its parent.
 // The browser handles the route locally, including query and fragment values.
-const SANDBOX = "allow-scripts allow-same-origin allow-forms";
+// Both the shell iframe and guest CSP must permit user-initiated mouse look.
+// Keep fullscreen disabled and the warning outside the game frame.
+const SANDBOX = "allow-scripts allow-same-origin allow-forms allow-pointer-lock";
 const PERMISSIONS = "camera=(), microphone=(), geolocation=(), fullscreen=(), display-capture=(), payment=(), clipboard-read=(), clipboard-write=(), publickey-credentials-get=(), usb=(), serial=(), document-domain=()";
 
 export function previewShell(headers: Headers, guest: string, report: string | null, label: string) {

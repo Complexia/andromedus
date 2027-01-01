@@ -1919,6 +1919,7 @@ export const getInfo = query({
         headers: {
           Authorization: `Bearer ${dev.credentials.secretKey}`,
           "Content-Type": "text/plain",
+          "X-Andromedus-Metadata": JSON.stringify({ filename: "hello.txt" }),
         },
         body: "public-hello",
       });
@@ -1927,6 +1928,7 @@ export const getInfo = query({
       expect(pubFile.access).toBe("public");
       const pubGet = await fetch(`${base}/storage/files/${pubFile.storageId}`);
       expect(pubGet.status).toBe(200);
+      expect(pubGet.headers.get("content-disposition")).toContain('inline; filename="hello.txt"');
       expect(await pubGet.text()).toBe("public-hello");
 
       // 3. Multipart upload E2E (create -> part 1 & 2 -> complete -> verify)

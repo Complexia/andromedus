@@ -152,7 +152,12 @@ describe("shareable static hosting", () => {
     const child = await frame();
     const csp = child.headers.get("content-security-policy")!;
     expect(csp).toContain("frame-ancestors " + url);
-    expect(csp).toContain("sandbox allow-scripts allow-same-origin allow-forms");
+    const sandbox = "allow-scripts allow-same-origin allow-forms allow-pointer-lock";
+    expect(body).toContain(`sandbox="${sandbox}"`);
+    expect(csp).toContain(`sandbox ${sandbox};`);
+    for (const response of [shell, child]) {
+      expect(response.headers.get("permissions-policy")).toContain("fullscreen=()");
+    }
     expect(csp).toContain("form-action 'none'");
     expect(csp).toContain("worker-src 'none'");
     const api = "api.andromedus.dev/v1/projects/" + project.slug + "/";

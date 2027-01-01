@@ -3000,6 +3000,7 @@ async function routeRequest(
           413,
         );
       }
+      const metadata = matchedServerKey && !uploadToken ? request.headers.get("x-andromedus-metadata") : null;
       const res = await forwardRawToHub(
         env,
         project,
@@ -3007,7 +3008,10 @@ async function routeRequest(
         "POST",
         `/__live/storage/upload${url.search}`,
         request,
-        matchedServerKey ? { [INTERNAL_SECRET_AUTHED_HEADER]: "1" } : undefined,
+        matchedServerKey ? {
+          [INTERNAL_SECRET_AUTHED_HEADER]: "1",
+          ...(metadata !== null && { "x-andromedus-metadata": metadata }),
+        } : undefined,
       );
       return attachCorsToResponse(res, corsHeaders);
     }
