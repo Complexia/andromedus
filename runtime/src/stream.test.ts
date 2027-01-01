@@ -587,3 +587,24 @@ test("maximum-size collisions fall back to two bounded frames even with all pair
   expect(frames.map(f=>f[0])).toEqual([0xa3,0xa3]);
   expect(frames.every(f=>f.length<=25000)).toBe(true);
 });
+
+test("server waits do not compress 30 Hz credit or grant credit twice for late arrivals", () => {
+  let now = 0;
+  const sender = {}, members = new Set([sender]);
+  const relay = new StreamRelay<object>({
+    now: () => now, identity: () => "driver", members: () => members,
+    charge() {}, deliver() {},
+  });
+  const frame = streamUpdate(streamHeader("auth:stream:motion"), Uint8Array.of(1));
+  const send = (at: number) => relay.accept(sender, frame, undefined, undefined, at);
+  for (let i = 0; i < 8; i++) expect(send(0)).toBeUndefined();
+  // 30 Hz events queued for a second, then admitted together.
+  now = 1000;
+  for (let i = 1; i <= 30; i++) expect(send(Math.ceil(i * 1000 / 30))).toBeUndefined();
+  expect(send(500)).toBe("limit_exceeded");
+  expect(send(1000)).toBe("limit_exceeded");
+  // A true burst at ingress still hits the original ceiling.
+  now = 2000;
+  for (let i = 0; i < 16; i++) expect(send(2000)).toBeUndefined();
+  expect(send(2000)).toBe("limit_exceeded");
+});

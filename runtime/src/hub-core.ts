@@ -3394,7 +3394,7 @@ export class StandaloneLiveHubCore {
 
     if (decoded.ok && decoded.kind === "stream") {
       try {
-        const error = this.streams.accept(ws, decoded.bytes, arrival, probe);
+        const error = this.streams.accept(ws, decoded.bytes, arrival, probe, received);
         if (error) probe?.finish("rejected");
         if (error === "close") ws.close(1008, "Stream rate exceeded");
         else if (error) this.send(ws, { type: "error", code: error, message: "Stream update rejected: " + error });

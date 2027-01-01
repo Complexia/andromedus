@@ -47,3 +47,26 @@ test("a burst shares one refresh, without caching failures or mixing context ver
   await expect(failure).rejects.toThrow("offline");
   expect(await gate.get(next, lookup)).toBe(3);
 });
+
+test("active sockets warm once and a hard expiry shares the same check", async () => {
+  const gate = new SocketRefresh<number>();
+  let calls = 0;
+  const lookup = async () => ++calls;
+  expect(gate.warm(context, 57_999, lookup)).toBeUndefined();
+  const warm = gate.warm(context, 58_000, lookup);
+  expect(gate.warm(context, 59_000, lookup)).toBeUndefined();
+  const blocking = gate.get(context, lookup);
+  expect(await warm).toBe(1);
+  expect(await blocking).toBe(1);
+  expect(gate.warm(context, 60_000, lookup)).toBeUndefined();
+  expect(calls).toBe(1);
+});
+
+test("early failure cannot spin or authorize work at the deadline", async () => {
+  const gate = new SocketRefresh<number>();
+  const fail = async () => { throw Error("offline"); };
+  expect(await gate.warm(context, 58_000, fail)).toBeUndefined();
+  expect(gate.warm(context, 59_999, fail)).toBeUndefined();
+  await expect(gate.get(context, fail)).rejects.toThrow("offline");
+  expect(await gate.get(context, async () => 42)).toBe(42);
+});

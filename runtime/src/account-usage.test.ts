@@ -1221,3 +1221,64 @@ test("warm upgrades and cold socket queries keep one wake read without splitting
     expect(kv.list({ prefix: "readWindow:" })).toHaveLength(0);
   }
 });
+
+test("hot messages enter a reserved window without waiting at 10,000 or double charging", async () => {
+  const { account, run, summary } = ledger();
+  const jobs: Promise<void>[] = [];
+  const admissions: Operation[] = [];
+  let reports = 0;
+  const batch = new UsageBatch(async (_, src, op) => {
+    admissions.push(op);
+    return run(op, src) as AdmissionResult;
+  }, async (_, src, op) => { run({ ...op, sequence: ++reports }, src); },
+  () => {}, () => start, undefined, undefined, undefined, job => jobs.push(job));
+  const event = async () => {
+    const b = await batch.begin(account, "first:global", { messages: 1 }, 0);
+    await batch.finish(b, { kind: "report", units: {} });
+  };
+  await event(); // Cold start.
+  for (let i = 0; i < 9500; i++) await event();
+  await Promise.all(jobs);
+  expect(jobs.length).toBe(1);
+  expect(admissions.length).toBe(3);
+  expect(admissions[2]).not.toHaveProperty("units");
+  for (let i = 0; i < 501; i++) await event();
+  expect(admissions.length).toBe(3);
+  await batch.flushOpen();
+  expect(reports).toBe(3);
+  expect(summary().units?.messages).toBe(10002);
+  expect(summary().availableCents).toBeCloseTo(500 - 10002 * 15 / 1e7, 6);
+});
+
+test("a speculative hold cannot cross a revision, survive idle, or bypass a denied admission", async () => {
+  for (const scenario of ["late", "revision", "idle", "denied", "exact"]) {
+    const { account } = ledger();
+    let release!: () => void;
+    const wait = new Promise<void>(resolve => { release = resolve; });
+    const jobs: Promise<void>[] = [];
+    let billed = 0, empty = 0, normal = 0;
+    const batch = new UsageBatch(async (_, src, op) => {
+      if (!op.units) {
+        if (scenario === "denied") throw Error("exhausted");
+        if (scenario === "exact") return {};
+        if (scenario === "late") await wait;
+      } else if (++normal > 2) throw Error("exhausted");
+      return { grant: 1_000_000 };
+    }, async (_, src, op) => {
+      billed += op.units.messages ?? 0;
+      if (!op.units.messages) empty++;
+    }, () => {}, () => start, undefined, undefined, undefined, job => jobs.push(job));
+    const begin = (a = account) => batch.begin(a, "first:global", { messages: 1 }, 0);
+    const events = scenario === "denied" || scenario === "exact" ? 10001 : 9501;
+    for (let i = 0; i < events; i++) await batch.finish(await begin(), { kind: "report", units: {} });
+    expect(jobs.length).toBe(1);
+    if (scenario === "revision") await expect(begin({ ...account, revision: 2 })).rejects.toThrow("exhausted");
+    else if (events === 10001) await expect(begin()).rejects.toThrow("exhausted");
+    await batch.flushOpen();
+    release();
+    await Promise.all(jobs);
+    expect(empty).toBe(events === 10001 ? 0 : 1);
+    expect(billed).toBe(events);
+    expect(batch.hasOpen()).toBeFalse();
+  }
+});

@@ -17,6 +17,8 @@ type Window = {
   account: UsageAccount; source: string; report: Report; deadline: number; checkpointed?: boolean;
   wake?: WakeRead;
   warmIdle?: number;
+  next?: Window;
+  unused?: boolean;
   last: number; idle: number; remaining: number; count: number; active: number; closed: boolean; growth: number;
 };
 
@@ -46,6 +48,7 @@ export class UsageBatch {
       park(read: WakeRead): boolean;
       consume(read: WakeRead): void;
     },
+    private defer?: (work: Promise<void>) => void,
   ) {}
 
   // One follow-up read may spend the unused portion of the original
@@ -116,15 +119,53 @@ export class UsageBatch {
     return this.current !== undefined && !this.current.closed;
   }
 
-  private async close(batch: Window, coldRead = false) {
+  // Only sustained message traffic approaches the event ceiling before the
+  // monetary ceiling. Ask once, with no units: exact admission must never
+  // prepay a future event. A denied or late grant cannot authorize work.
+  private async replenish(batch: Window) {
+    const { account, source } = batch;
+    const window = crypto.randomUUID();
+    const started = this.now();
+    let result: AdmissionResult;
+    try {
+      result = await this.admit(account, source, { kind: "admit", window });
+    } catch {
+      return; // Normal blocking admission still runs at the boundary.
+    }
+    if (!result.grant) return;
+    const report: Report = { kind: "report", window, permit: result.permit, units: {} };
+    if (this.current !== batch || batch.closed || this.now() >= batch.deadline) {
+      await this.send(account, source, report);
+      return;
+    }
+    batch.next = {
+      account, source, report, remaining: result.grant, deadline: started + 180_000,
+      last: started, idle: batch.idle, active: 0, count: 0, growth: 0, closed: false, unused: true,
+    };
+  }
+
+  private async close(batch: Window, coldRead = false, rollover = false) {
+    const next = batch.next;
+    batch.next = undefined;
     if (this.current === batch) this.current = undefined;
     batch.closed = true;
-    if (!batch.active && batch.count) {
-      batch.count = 0;
-      // Checkpointed reads observed an already-acknowledged size. A later
-      // deletion can bypass admission. Never restore the old gauge on idle.
-      const report = batch.checkpointed ? { ...batch.report, snapshot: undefined } : batch.report;
-      await this.send(batch.account, batch.source, report, coldRead);
+    if (next && rollover && next.deadline > this.now()) {
+      next.last = this.now();
+      this.watch(this.current = next);
+    }
+    const release = next && this.current !== next;
+    try {
+      if (!batch.active && (batch.count || batch.unused)) {
+        batch.count = 0;
+        batch.unused = false;
+        // Checkpointed reads observed an already-acknowledged size. A later
+        // deletion can bypass admission. Never restore the old gauge on idle.
+        const report = batch.checkpointed ? { ...batch.report, snapshot: undefined } : batch.report;
+        await this.send(batch.account, batch.source, report, coldRead);
+      }
+    } finally {
+      // An unused hold must never delay recording actual work.
+      if (release) await this.close(next);
     }
   }
 
@@ -151,7 +192,9 @@ export class UsageBatch {
             batch.account.mode !== account.mode || batch.account.revision !== account.revision ||
             batch.deadline <= this.now() || batch.remaining < base || batch.count >= maxEvents ||
             batch.active >= maxInFlight || (growth && !batch.growth)) {
-          await this.close(batch);
+          await this.close(batch, false, batch.count >= maxEvents && !growth &&
+            batch.source === source && batch.account.owner === account.owner &&
+            batch.account.mode === account.mode && batch.account.revision === account.revision);
           continue;
         }
         if (batch.wake) {
@@ -175,6 +218,11 @@ export class UsageBatch {
         batch.active++;
         batch.remaining -= base;
         merge(batch.report.units, units);
+        if (batch.count === maxEvents - 500 && this.defer && !batch.growth &&
+            batch.report.window && account.mode !== "shadow" &&
+            (batch.report.units.messages ?? 0) >= 9_000 && batch.deadline - batch.last > 1_000) {
+          this.defer(this.replenish(batch));
+        }
         return batch;
       }
       const preview = account.mode === "shadow";
@@ -245,7 +293,8 @@ export class UsageBatch {
     if (batch.closed || batch.count >= maxEvents || batch.remaining <= 0 ||
         delta.settled?.length || changed || delta.snapshot?.files !== undefined || batch.deadline <= this.now()) {
       // Only a single, cold read may return once the outbox is durable.
-      await this.close(batch, query && batch.closed && batch.count === 1 && !batch.growth);
+      await this.close(batch, query && batch.closed && batch.count === 1 && !batch.growth,
+        batch.count >= maxEvents && !changed && !delta.settled?.length && delta.snapshot?.files === undefined);
     } else if (report.releases?.length) {
       batch.checkpointed = !batch.growth && !!this.checkpoint?.(batch.account, batch.source, report);
       if (!batch.checkpointed && !(batch.growth && this.isReleaseAcknowledged?.(batch.account, batch.source, report))) {

@@ -155,7 +155,10 @@ Recovering more samples can increase payload bytes even with fewer frames.
 
 These are scheduling targets. Timer delays, congestion and network transit
 can increase end-to-end latency. Receivers should interpolate absolute
-positions and tolerate gaps. A burst that exceeds available tokens can hit
+positions and tolerate gaps. Hosted hubs calculate rate credit from the
+server arrival time before project and usage checks. Waiting for those checks
+does not turn evenly spaced arrivals into a burst. Client timestamps cannot
+grant credit. A burst that exceeds available tokens can hit
 `limit_exceeded` even if the average sending rate stays below 30 Hz.
 
 ### Measure stream performance

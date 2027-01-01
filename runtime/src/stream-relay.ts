@@ -53,7 +53,7 @@ interface Options<S> {
 }
 
 export class StreamRelay<S extends object> {
-  private rates = new WeakMap<S, { at: number; tokens: number; excess: number; latestUntil: number; userId?: string; id?: Uint8Array }>();
+  private rates = new WeakMap<S, { at: number; checkedAt: number; tokens: number; excess: number; latestUntil: number; userId?: string; id?: Uint8Array }>();
   private rooms = new WeakMap<Set<S>, Room<S>>();
   private waiting: Record<6 | 10 | 12 | 14 | 16, Room<S>[]> = { 6: [], 10: [], 12: [], 14: [], 16: [] };
 
@@ -103,30 +103,32 @@ export class StreamRelay<S extends object> {
     for (const reader of slots.known.keys()) slots.known.set(reader, 0);
   }
 
-  accept(source: S, bytes: Uint8Array, arrival?: number, probe?: StreamProbe): "invalid" | "forbidden" | "limit_exceeded" | "close" | undefined {
+  accept(source: S, bytes: Uint8Array, arrival?: number, probe?: StreamProbe, receivedAt?: number): "invalid" | "forbidden" | "limit_exceeded" | "close" | undefined {
     const now = this.options.now();
+    // Use the server's event clock for credit. A configuration or quota
+    // wait can release many regularly spaced arrivals in the same tick.
+    // A late completion must never rewind the watermark or refill twice.
+    const at = receivedAt === undefined ? now : Math.min(receivedAt, now);
     let rate = this.rates.get(source);
     if (!rate) {
-      rate = { at: now, tokens: 8, excess: 0, latestUntil: -Infinity };
+      rate = { at, checkedAt: now, tokens: 8000, excess: 0, latestUntil: -Infinity };
       this.rates.set(source, rate);
     } else {
-      probe?.checked(Math.max(0, now - rate.at));
-    }
-    // Keep the initial eight tokens. Bank up to half a second of jitter
-    // credit on an established connection, shared across all its rooms.
-    if (now > rate.at) {
-      // After a long silence favor freshness for one 30 Hz tick. Never
-      // grant extra tokens or let a client timestamp affect admission.
-      const gap = now - rate.at;
+      const gap = now - rate.checkedAt;
+      probe?.checked(Math.max(0, gap));
       if (gap >= 150) rate.latestUntil = now + 34;
-      rate.tokens = Math.min(16, rate.tokens + gap * 0.03);
-      rate.at = now;
+      if (gap > 0) rate.checkedAt = now;
+      // Millitokens avoid losing a whole update to rounding at 30 Hz.
+      if (at > rate.at) {
+        rate.tokens = Math.min(16000, rate.tokens + (at - rate.at) * 30);
+        rate.at = at;
+      }
     }
-    if (rate.tokens < 1) {
+    if (rate.tokens < 1000) {
       probe?.finish("rate_limited");
       return ++rate.excess >= 60 ? "close" : "limit_exceeded";
     }
-    rate.tokens--;
+    rate.tokens -= 1000;
     rate.excess = Math.max(0, rate.excess - 1);
     const start = 2 + bytes[1]!;
     if (bytes[0] !== STREAM_FRAME || bytes.length < 3 || start >= bytes.length ||

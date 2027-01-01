@@ -57,7 +57,7 @@ function attempt(
       try {
         sent.push(performance.now());
         ws!.send("ping");
-        if (!done && sent.length < 3) next = setTimeout(ping, 20);
+        if (!done && sent.length < 3) next = setTimeout(ping, 8);
       } catch {
         finish();
       }
@@ -98,6 +98,37 @@ function attempt(
   });
 }
 
+// Only share live measurements for the same endpoint, credentials, transport
+// and budget. Never retain a ticket once its last attempt settles.
+const pending = new WeakMap<WebSocketConstructor, Map<string, Promise<StreamMeasurement | null>>>();
+
+async function probe(
+  Socket: WebSocketConstructor,
+  url: string,
+  protocols: string[],
+  hub: string,
+  budget: number,
+  retry: boolean,
+  remaining: () => number,
+) {
+  const first = await attempt(
+    Socket,
+    url,
+    protocols,
+    hub,
+    retry ? budget * 0.65 : budget,
+  );
+  if (first === "invalid") return null;
+  if (first || !retry) return first;
+  const pause = 50 + Math.random() * 100;
+  if (remaining() <= pause) return null;
+  await new Promise((resolve) => setTimeout(resolve, pause));
+  const left = remaining();
+  if (left <= 0) return null;
+  const second = await attempt(Socket, url, protocols, hub, left);
+  return second === "invalid" ? null : second;
+}
+
 /** Measure warm round trips on the gameplay transport, excluding setup.
  * Only missing routes retry. Keep the origin in trusted app config. */
 export async function measureStreamRoutes(
@@ -136,22 +167,17 @@ export async function measureStreamRoutes(
       if (budget <= 0) return null;
       // Leave time for a fresh handshake. Respect short caller deadlines.
       const retry = options.retry !== false && budget >= 500;
-      const first = await attempt(
-        Socket,
-        url,
-        protocols,
-        hub,
-        retry ? budget * 0.65 : budget,
-      );
-      if (first === "invalid") return null;
-      if (first || !retry) return first;
-      const pause = 50 + Math.random() * 100;
-      if (remaining() <= pause) return null;
-      await new Promise((resolve) => setTimeout(resolve, pause));
-      const left = remaining();
-      if (left <= 0) return null;
-      const second = await attempt(Socket, url, protocols, hub, left);
-      return second === "invalid" ? null : second;
+      let active = pending.get(Socket);
+      if (!active) pending.set(Socket, active = new Map());
+      const key = JSON.stringify([url, hub, protocols, expiresAt, timeout, retry]);
+      let request = active.get(key);
+      if (!request) {
+        request = probe(Socket, url, protocols, hub, budget, retry, remaining)
+          .finally(() => active.delete(key));
+        active.set(key, request);
+      }
+      const result = await request;
+      return result && { ...result };
     }),
   );
   return results.filter((r): r is StreamMeasurement => r !== null);

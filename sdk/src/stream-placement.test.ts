@@ -206,3 +206,39 @@ test("ordered pings can overlap without receiving the first pong", async () => {
   );
   expect(results[0]?.hub).toBe("shard-0");
 });
+
+test("simultaneous probes share identical live work only and return independent results", async () => {
+  let opens = 0, closes = 0;
+  class Socket implements WebSocketLike {
+    readyState = 1;
+    message?: (e: { data: string }) => void;
+    constructor() {
+      opens++;
+      queueMicrotask(() => this.message?.({ data: '{"type":"hello","hub":"shard-0"}' }));
+    }
+    send() { queueMicrotask(() => this.message?.({ data: "pong" })); }
+    close() { closes++; }
+    addEventListener(type: string, listener: (e: any) => void) {
+      if (type === "message") this.message = listener;
+    }
+  }
+  const options = { url: "https://example.org", project: "game", publishableKey: "pk", WebSocket: Socket };
+  const ticket = { ...routes[0]!, probe: true as const, token: "shared", expiresAt: Date.now() + 60000 };
+  const group = await Promise.all(Array.from({ length: 8 }, () => measureStreamRoutes(options, [{ ...ticket }])));
+  expect(opens).toBe(1);
+  expect(closes).toBe(1);
+  expect(group[0]![0]).toEqual(group[1]![0]);
+  expect(group[0]![0]).not.toBe(group[1]![0]);
+  await Promise.all([
+    measureStreamRoutes(options, [ticket]),
+    measureStreamRoutes(options, [{ ...ticket, token: "another" }]),
+    measureStreamRoutes({ ...options, publishableKey: "another" }, [ticket]),
+    measureStreamRoutes({ ...options, project: "other" }, [ticket]),
+    measureStreamRoutes({ ...options, retry: false }, [ticket]),
+    measureStreamRoutes({ ...options, timeoutMs: 2000 }, [ticket]),
+    measureStreamRoutes({ ...options, WebSocket: class extends Socket {} }, [ticket]),
+    measureStreamRoutes(options, [{ ...ticket, expiresAt: ticket.expiresAt - 1000 }]),
+  ]);
+  expect(opens).toBe(9);
+  expect(closes).toBe(9);
+});

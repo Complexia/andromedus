@@ -101,8 +101,9 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
     return this.active > 0 && !(currentEnv as { [releaseScope]?: boolean })[releaseScope];
   }
   private activeSince = 0;
-  private refreshedAt = 0;
-  private readonly socketRefresh = new SocketRefresh<LiveProjectConfig | null>();
+  private refreshedAt = -Infinity;
+  private refreshRequired = false;
+  private readonly socketRefresh = new SocketRefresh<LiveHubRuntimeContext>();
   private calls = 0;
   private fileReads = 0;
   private fileWrites = 0;
@@ -180,6 +181,7 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
       park: read => !this.pending && this.checkpoint.park(read, this.reportedDatabase),
       consume: read => this.checkpoint.consume(read),
     },
+    work => this.ctx.waitUntil(work),
   );
 
   // One FIFO per hub. Keep a report until the account acknowledges its
@@ -835,7 +837,7 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
         await this.core.onMessage(socket, message, decoded);
         return;
       }
-      const received = typeof message === "string" ? Date.now() : undefined;
+      const received = Date.now();
       const arrival = typeof message === "string" ? undefined : ++this.binaryArrival;
       const context = await this.backgroundContext(socket, attachment);
       const decoded = preDecoded ?? decodeWsFrame(message, context.limits.maxPayloadBytes);
@@ -847,6 +849,7 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
         ? current.connId + ":" + context.configVersion : undefined;
       await this.measured(context, { messages: 1 }, growth, async () => {
         this.core.assertSameAccess(context);
+        if (this.refreshRequired) throw new LiveError("project_suspended", "Inactive project.");
         probe?.admitted();
         await this.core.onMessage(socket, message, decoded, received, arrival, probe);
       }, false, false, socketRead);
@@ -901,18 +904,36 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
   private async backgroundContext(socket?: LiveSocketHandle, attachment?: StandaloneSocketAttachment | null) {
     const prior = this.core.getRuntimeContext();
     const now = Date.now();
-    if (prior.isAnonymous || now - this.refreshedAt < REFRESH_MS) return prior;
-    // The stamp is local to this socket. It cannot refresh alarms, another
-    // socket or the isolate-wide clock. Admission and user expiry still run.
-    if (attachment?.configCheck && canResumeConfig(prior, attachment, now)) return prior;
+    if (prior.isAnonymous) return prior;
+    const age = now - this.refreshedAt;
+    if (!this.refreshRequired && age >= 0 && age < REFRESH_MS) {
+      if (socket && age >= REFRESH_MS - 2_000) {
+        const refresh = this.socketRefresh.warm(prior, age, () =>
+          this.refreshSocketContext(prior, now, socket, attachment));
+        if (refresh) this.ctx.waitUntil(refresh);
+      }
+      return prior;
+    }
+    // A hibernation stamp remains local to one socket. A known suspension
+    // invalidates even a still-fresh stamp.
+    if (!this.refreshRequired && attachment?.configCheck && canResumeConfig(prior, attachment, now)) return prior;
     if (!this.env.DURANGO_CONTROL_PLANE_URL && !this.env.DURANGO_LIVE_STATIC_PROJECTS_JSON) return prior;
-    const project = await this.socketRefresh.get(prior, () =>
-      getProjectConfig(prior.projectSlug, this.env, { bypassCache: true }));
-    if (!project || project.id !== prior.projectId || project.status !== "active")
+    return this.socketRefresh.get(prior, () => this.refreshSocketContext(prior, now, socket, attachment));
+  }
+
+  private async refreshSocketContext(prior: LiveHubRuntimeContext, started: number,
+    socket?: LiveSocketHandle, attachment?: StandaloneSocketAttachment | null) {
+    const project = await getProjectConfig(prior.projectSlug, this.env, { bypassCache: true });
+    if (!project || project.id !== prior.projectId || project.status !== "active") {
+      if (prior === this.core.getRuntimeContext()) this.refreshRequired = true;
       throw new LiveError("project_suspended", "Inactive project.");
+    }
+    if (Date.now() - started >= REFRESH_MS)
+      throw new LiveError("unavailable", "Project check timed out.", 503);
     if (prior === this.core.getRuntimeContext()) {
       this.core.setRuntimeContext(buildRuntimeContext(project, prior.hub));
-      this.refreshedAt = Date.now();
+      this.refreshedAt = started;
+      this.refreshRequired = false;
       const current = this.core.getRuntimeContext();
       if (socket && attachment && current.configVersion && current.account && !current.protectedApp &&
           !current.isAnonymous && !current.expiresAt && !current.hub.startsWith("scoped-")) {

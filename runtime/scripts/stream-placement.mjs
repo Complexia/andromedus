@@ -64,16 +64,27 @@ try {
     { hub: "shard-0", locationHint: "oc" },
     { hub: "shard-1", locationHint: "wnam" },
   ];
-  const probes = await Promise.all(
-    routes.map((route) => live.streamProbe(route)),
-  );
-  const reports = await Promise.all(
-    [0, 1].map(() => measureStreamRoutes(config, probes)),
-  );
-  assert.deepEqual(
-    reports.map((r) => r.length),
-    [2, 2],
-  );
+  const issue = () => Promise.all(routes.map((route) => live.streamProbe(route)));
+  const probes = await issue();
+  let opened = 0;
+  class CountedSocket extends WebSocket {
+    constructor(...args) {
+      super(...args);
+      opened++;
+    }
+  }
+  const measure = tickets => measureStreamRoutes({ ...config, WebSocket: CountedSocket }, tickets);
+  // Identical calls on one device should share only the live probes.
+  const local = await Promise.all(Array.from({ length: 8 }, () => measure(probes)));
+  assert.ok(local.every(report => report.length === routes.length));
+  assert.equal(opened, routes.length);
+  // Distinct players always measure their own routes, even on loopback.
+  const players = await Promise.all(Array.from({ length: 8 }, issue));
+  const start = performance.now();
+  const reports = await Promise.all(players.map(measure));
+  assert.ok(reports.every(report => report.length === routes.length));
+  assert.equal(opened, routes.length * (1 + players.length));
+  console.log({ players: players.length, routes: routes.length, opened, groupMs: performance.now() - start });
   const { selected } = selectStreamRoute(routes, reports);
   const room = "race";
   const tokens = await Promise.all(
