@@ -1457,6 +1457,28 @@ export class AndromedusClient {
 
   private readonly streams = new Map<string, { dictionary?: StreamDictionary; readyOn?: WebSocketLike | null; receive: (samples: readonly StreamSample[]) => void; close(): void }>();
 
+  // A lost connection can still occupy its slot until the relay observes the close.
+  // Retry only a previously acknowledged stream, within the original handshake.
+  private readonly streamRejoins = new Map<string, { attempts: number; timer?: ReturnType<typeof setTimeout> }>();
+
+  private retryStreamRejoin(topic: string) {
+    const ws = this.ws;
+    const stream = this.streams.get(topic);
+    if (!ws || !stream?.readyOn || stream.readyOn === ws || this.handshakeCompleted ||
+        !this.handshakeExpectedTopics.has(topic) || this.handshakeAckedTopics.has(topic)) return;
+    const retry = this.streamRejoins.get(topic) ?? { attempts: 0 };
+    if (retry.timer !== undefined || retry.attempts >= 3) return;
+    const delay = Math.max(100, Math.min(this.maxBackoffMs, this.baseBackoffMs * 2 ** retry.attempts));
+    retry.attempts++;
+    retry.timer = setTimeout(() => {
+      retry.timer = undefined;
+      if (this.ws !== ws || this.streams.get(topic) !== stream || this.handshakeAckedTopics.has(topic) ||
+          !this.streamSessionReady() || this.awaitingHello || this.awaitingInitialMessageAuth) return;
+      this.sendMessage(this.subscription(topic, this.handshakeRequestedSince.get(topic)));
+    }, delay);
+    this.streamRejoins.set(topic, retry);
+  }
+
   private closeStreams() {
     for (const stream of this.streams.values()) stream.close();
   }
@@ -1494,6 +1516,8 @@ export class AndromedusClient {
       if (closed) return;
       closed = true;
       sender.clear();
+      clearTimeout(this.streamRejoins.get(topic)?.timer);
+      this.streamRejoins.delete(topic);
       this.streams.delete(topic);
       unsubscribe();
     };
@@ -3938,6 +3962,10 @@ export class AndromedusClient {
         const err = new AndromedusError(normalizeServerErrorCode(serverErr.code), serverErr.message, {
           topic: serverErr.topic,
         });
+        if (!this.strictFrames && serverErr.topic && serverErr.code === "limit_exceeded" &&
+            serverErr.message === "Stream room full.") {
+          this.retryStreamRejoin(serverErr.topic);
+        }
         this.emitError(err);
         if (this.strictFrames) {
           this.failCurrentSocket(4002, "server_error");
@@ -4024,6 +4052,8 @@ export class AndromedusClient {
   }
 
   private clearHandshakeTimer(): void {
+    for (const retry of this.streamRejoins.values()) clearTimeout(retry.timer);
+    this.streamRejoins.clear();
     if (this.handshakeTimer) {
       clearTimeout(this.handshakeTimer);
       this.handshakeTimer = null;

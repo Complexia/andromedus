@@ -62,6 +62,13 @@ unsent position per stream. A position more than 250 ms past its scheduled
 send is discarded. The client cannot recall writes already in transit.
 Changing accounts closes existing streams. Rejoin after authentication.
 
+If the relay still counts a lost socket when its replacement joins a full
+room, the SDK retries that stream subscription up to three times on the
+replacement socket with exponential backoff. Each rejection still reaches
+`onError`. Retries keep the original handshake deadline and stop when the
+stream closes. First joins and clients using `strictFrames` do not retry
+a full room this way.
+
 For fast streams on a path that hides queued bytes, try `streamPings: true`
 on the client. This adds up to one text ping per seven position writes
 across rooms. A delayed pong makes the client replace unsent positions
