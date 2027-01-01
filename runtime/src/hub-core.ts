@@ -4221,6 +4221,16 @@ export class StandaloneLiveHubCore {
       const deps = "dependencies" in result && Array.isArray(result.dependencies) ? result.dependencies : [];
       const deltaSpec = "deltaSpec" in result ? (result.deltaSpec as LiveQueryDeltaSpec | undefined) : undefined;
       const principalIndependent = "principalIndependent" in result && result.principalIndependent === true;
+      // Invocations on the same socket can overlap. A sibling may have
+      // committed another subscription while this query was evaluating.
+      if (this.effectiveSocketUser(att).user !== user) {
+        throw new LiveError("unauthorized", "Session changed during query subscription.");
+      }
+      const latest = att.querySubs ?? [];
+      const nextSubs = latest.filter((s) => s.subId !== subId);
+      if (nextSubs.length === latest.length && att.topics.length + latest.length >= maxTopics) {
+        throw new LiveError("limit_exceeded", `Too many active subscriptions (max ${maxTopics}).`);
+      }
       const group = this.liveQueries.subscribe({
         connId: att.connId,
         subId,
@@ -4234,7 +4244,6 @@ export class StandaloneLiveHubCore {
         dependencies: deps,
         deltaSpec,
       });
-      const nextSubs = existingSubs.filter((s) => s.subId !== subId);
       nextSubs.push({ subId, path, args });
       att.querySubs = nextSubs;
       ws.setAttachment(att);

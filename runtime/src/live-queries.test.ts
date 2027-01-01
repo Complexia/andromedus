@@ -929,6 +929,27 @@ describe("_live_table_versions durability, replay, and rollback safety", () => {
 });
 
 describe("Server-pushed reactive fanout (query_subscribe / pushLiveQueries)", () => {
+  test("parallel subscriptions both survive in-band authentication", async () => {
+    const signingSecret = crypto.randomUUID();
+    const h = createChatHarness({ sql: createSqliteBackend(), signingSecret, allowAnonymous: false });
+    await h.deploy("v1");
+    const ws = h.connect({ id: "viewer" }, 1_750_000_060_000);
+    const send = (msg: unknown) => h.core.onMessage(ws, JSON.stringify(msg));
+    await Promise.all(["one", "two"].map(room =>
+      send({ type: "query_subscribe", subId: room, path: "chat.list", args: { room, token: "good" } })
+    ));
+    expect(ws.getAttachment()?.querySubs?.map(s => s.subId).sort()).toEqual(["one", "two"]);
+    ws.clear();
+    const token = await signHs256Jwt({ sub: "viewer", exp: 1_750_000_300 }, signingSecret);
+    await send({ type: "auth", token });
+    expect(ws.messages().filter(m => m.type === "query_data")).toHaveLength(2);
+    for (const room of ["one", "two"]) {
+      ws.clear();
+      await h.mutate("chat.send", { room, text: "still live", seq: 1 });
+      expect(ws.messages()).toContainEqual(expect.objectContaining({ type: "query_data", subId: room }));
+    }
+  });
+
   test("single-eval fanout to N subscribers, zero pushes on unrelated rooms, auth rejection, expiry, and hibernation", async () => {
     const sql = createSqliteBackend();
     const hsKey = "test-hs256-secret";
