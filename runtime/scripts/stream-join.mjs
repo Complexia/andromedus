@@ -14,7 +14,8 @@ export class JoinError extends Error {
   }
 }
 
-export function trackJoins(total, clock) {
+export function trackJoins(total, clock, start = Infinity) {
+  const interruptions = [];
   const peers = [];
   const closes = {};
   let ready = 0,
@@ -51,6 +52,7 @@ export function trackJoins(total, clock) {
       return ready === total;
     },
     report,
+    interruptions() { return interruptions.map((item) => ({ ...item })); },
     peer() {
       const p = { since: clock(), open: null, ready: false };
       peers.push(p);
@@ -77,6 +79,10 @@ export function trackJoins(total, clock) {
           onClose({ code }) {
             closes[code] = (closes[code] || 0) + 1;
             p.since = clock();
+            if (p.ready && p.since >= start && interruptions.length < 64) {
+              p.loss = { code, atMs: Math.round(p.since - start) };
+              interruptions.push(p.loss);
+            }
             p.open = null;
             if (p.ready) ready--;
             p.ready = false;
@@ -86,6 +92,10 @@ export function trackJoins(total, clock) {
           onReady() {
             if (p.open == null || p.ready) return;
             maxAckMs = Math.max(maxAckMs, clock() - p.open);
+            if (p.loss) {
+              p.loss.readyMs = Math.round(clock() - start);
+              p.loss = undefined;
+            }
             p.ready = true;
             ready++;
           },

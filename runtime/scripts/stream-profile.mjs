@@ -141,11 +141,13 @@ if (action === "prepare") {
     b = load(mode);
   if (a.length !== b.length) throw Error("Incomplete pair");
   for (let i = 0; i < a.length; i++) {
-    if (a[i].joinFailure || b[i].joinFailure) {
+    if ([a[i], b[i]].some((row) => row.joinFailure || row.interrupted || row.missed)) {
       console.log(
         JSON.stringify({
           start: [a[i].start, b[i].start],
           joinFailure: [a[i].joinFailure, b[i].joinFailure],
+          interrupted: [!!a[i].interrupted, !!b[i].interrupted],
+          missed: [!!a[i].missed, !!b[i].missed],
         }),
       );
       process.exitCode = 1;

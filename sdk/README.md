@@ -61,6 +61,14 @@ While the WebSocket reports buffered bytes the client keeps only the newest
 unsent position per stream. A position more than 250 ms past its scheduled
 send is discarded. The client cannot recall writes already in transit.
 Changing accounts closes existing streams. Rejoin after authentication.
+
+For fast streams on a path that hides queued bytes, try `streamPings: true`
+on the client. This adds up to one text ping per seven position writes
+across rooms. A delayed pong makes the client replace unsent positions
+even if the socket reports an empty buffer. It can also reduce delivery
+on slow return paths. The option defaults to false. A pong does not confirm
+that a position was accepted or delivered.
+
 The relay usually keeps only the latest sample per socket. Above 16 Hz per
 member, a room of compatible readers can receive the two newest samples
 in one compact frame. Callbacks run in order, with at most one sample per

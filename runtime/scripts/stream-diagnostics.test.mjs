@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { trackBursts, trackSockets } from "./stream-diagnostics.mjs";
+import { trackBursts, trackSockets, transportHold } from "./stream-diagnostics.mjs";
 
 function socket(tracker) {
   const target = new EventTarget();
@@ -73,4 +73,20 @@ test("steady 30 Hz senders stay within budget and a 700 ms flush exceeds the cap
   assert.equal(bursts.report().overBudget, 0);
   for (let i = 0; i < 22; i++) write(10700, 0, true);
   assert.equal(bursts.report().overBudget, 6);
+});
+
+test("an ordered transport hold releases pings without requiring another write", async () => {
+  const frames = [];
+  const hold = transportHold(5, () => 0, (frame) => frames.push(frame));
+  const frame = Uint8Array.of(1);
+  hold.send(frame, true);
+  frame.fill(2);
+  hold.send("ping", true);
+  assert.deepEqual(frames, []);
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  assert.deepEqual(frames, [Uint8Array.of(1), "ping"]);
+  hold.send("cancelled", true);
+  hold.clear();
+  hold.send("last", false);
+  assert.deepEqual(frames, [Uint8Array.of(1), "ping", "last"]);
 });

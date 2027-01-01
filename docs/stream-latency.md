@@ -78,6 +78,30 @@ stop the runner.
   zero draws the latest position of each local peer on the next animation
   frame. Keep the tab visible. A frame callback precedes display scanout.
 
+## Recovering browser runs
+
+Bundle `scripts/stream-browser.mjs` with the built SDK and call
+`await runBrowserPlan("control-1", input, row => postMessage(row))`
+from a dedicated Chrome worker on a trusted secure origin. Pass the parsed
+private runner file as `input`. Use a unique ID per runner and plan.
+A Web Lock excludes another tab with that ID on the same origin.
+
+If the tab disappears, supply the same ID and runner file on the same
+origin and browser profile. The worker reports saved rows again, flags
+the unfinished trial as `interrupted`, marks elapsed starts as `missed`
+and runs the remaining schedule. Use the returned array as the complete
+log. Never append it to a partial log. Terminal join failures stop the
+plan. Repeat interrupted cases only in a separately scheduled plan with
+valid credentials. A single-trial run cannot resume mid-match.
+
+Chrome's origin-private file system stores plan identifiers, timing
+settings and result rows. The worker does not save keys or tokens.
+Clearing site data loses checkpoints. After exporting results, remove
+the file with
+`await (await navigator.storage.getDirectory()).removeEntry("stream-trial-control-1.json")`.
+For long runs the trial uses fixed-size numeric buffers and in-place
+sorting for peer delays and gaps.
+
 ## Reproducing a backlog
 
 Run `node scripts/stream-workerd.mjs --backpressure` for four eight-player
@@ -88,6 +112,22 @@ replacements, explicit limit replies and final positions. Fewer writes can
 mean the client skipped obsolete positions. The simulated buffer is a
 controlled signal. Real transports may transfer bytes to the operating
 system before congestion becomes visible.
+
+Run `node scripts/stream-workerd.mjs --hidden` after building the SDK
+to compare 32 players with `streamPings` off, on, on and off. The
+700 ms hold queues text and binary frames in order and releases them
+even if the sender has stopped. Compare `sdkBursts` at SDK handoff
+with `bursts` on release, then compare both with actual relay limits.
+Pacing adds pings and can skip positions. Record both costs.
+
+Run `bun scripts/stream-congestion.ts` for a deterministic 160-second
+30 Hz replay of 32 independent socket budgets with 120 ms ping RTT.
+Delaying 16 writes at second 120 until 531 ms into that second produces
+one rejection per socket with no excess at send time. When the delay
+also holds pings, pacing coalesces 256 writes and prevents all 32
+rejections in this model. When only admission stalls and automatic
+pongs keep arriving, both modes get 32 rejections. The replay isolates
+admission from fanout and cannot attribute a real incident to either path.
 
 Run `bun scripts/stream-budget.ts` for a separate offline experiment. It
 checks the baseline against the relay and models a temporary 24-token
@@ -110,7 +150,7 @@ The runner uses a monotonic clock anchored at the performance time origin.
   dispatching the message to application code. This includes client and
   socket buffering and scheduling. It is a reference for connection delay,
   not an estimate of one-way propagation. `pingReplies` counts all replies
-  timed during play, including regular SDK keepalives.
+  timed during play, including regular SDK keepalives and optional stream probes.
 - `schedule` measures SDK enqueue against the intended tick. `queue`
   measures enqueue to socket write, including any injected hold. A true
   send result counts toward `accepted`. Compare it with `scheduled`,
@@ -128,6 +168,11 @@ The runner uses a monotonic clock anchored at the performance time origin.
   Compare with `relayLimits` for actual replies. A steady sender can still
   hit the limit after transport or dispatch stalls. These counters alone
   cannot identify the slow hop or distinguish a full room.
+- `interruptions` records the first 64 gameplay drops of ready sockets.
+  Both `atMs` and `readyMs` are offsets from the shared start. A missing
+  `readyMs` means the runner saw no new subscription acknowledgement
+  before measurement ended. Compare these offsets with limit replies
+  independently of setup failures and teardown.
 - `close` covers every socket attempt, including retries. After measurement
   the runner disposes all clients and waits up to two seconds total for
   close events. Keep browser workers alive until the trial settles. Check

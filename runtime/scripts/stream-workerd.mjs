@@ -32,9 +32,11 @@ const source = await build({
   write: false,
   bundle: true,
 });
-const backpressure = process.argv.includes("--backpressure");
+const hidden = process.argv.includes("--hidden");
+const backpressure = hidden || process.argv.includes("--backpressure");
 const compareSlots = process.argv.includes("--slots");
 for (const enabled of [false, true, true, false]) {
+  const streamPings = hidden && enabled;
   const sample = backpressure || (!compareSlots && enabled);
   const compactStreams = !compareSlots || enabled;
   const mf = new Miniflare(
@@ -80,10 +82,10 @@ for (const enabled of [false, true, true, false]) {
         ).token,
       );
     const row = await trial(
-      { url, project: project.slug, publishableKey: pk, tokens, compactStreams },
+      { url, project: project.slug, publishableKey: pk, tokens, compactStreams, streamPings },
       {
-        room: "p1a", start: Date.now() + 3000, n: backpressure ? 8 : 32, hz: 30,
-        seconds: 8, ...(backpressure ? { holdMs: 700, exposeHold: enabled } : {}),
+        room: "p1a", start: Date.now() + 3000, n: backpressure && !hidden ? 8 : 32, hz: 30,
+        seconds: 8, ...(backpressure ? { holdMs: 700, exposeHold: !hidden && enabled } : {}),
       },
     );
     console.log(JSON.stringify({ sample, compactStreams, ...row }));
@@ -92,6 +94,11 @@ for (const enabled of [false, true, true, false]) {
     assert.equal(row.final, row.n * (row.n - 1));
     assert.equal(row.invalid + row.stale + row.duplicate, 0);
     assert.equal(row.close.timedOut + row.close.unclean, 0);
+    if (hidden) {
+      assert.ok(row.held > 0);
+      assert.equal(row.sdkBursts.overBudget, 0);
+      if (enabled) assert.equal(row.bursts.overBudget, 0);
+    }
     if (backpressure && !enabled) {
       assert.ok(row.held > 0);
       assert.equal(row.errors.limit_exceeded ?? 0, row.relayLimits);

@@ -84,3 +84,22 @@ test("permanent handshake failures and rate limits stop additional setup attempt
     assert.equal(joins.report().terminal, code);
   }
 });
+
+test("a gameplay drop ends only after the replacement subscription is acknowledged", () => {
+  let now = 0;
+  const joins = trackJoins(1, () => now, 1000);
+  const player = joins.peer();
+  player.status("connected");
+  player.options.onReady();
+  now = 1300;
+  player.options.onClose({ code: 1006 });
+  now = 1350;
+  player.options.onClose({ code: 1006 });
+  now = 1800;
+  player.status("connected");
+  const before = joins.interruptions();
+  now = 1835;
+  player.options.onReady();
+  assert.deepEqual(before, [{ code: 1006, atMs: 300 }]);
+  assert.deepEqual(joins.interruptions(), [{ code: 1006, atMs: 300, readyMs: 835 }]);
+});

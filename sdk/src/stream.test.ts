@@ -3,7 +3,7 @@ import { test, expect } from "bun:test";
 import { AndromedusClient } from "./client.js";
 import { startLocalDevServer } from "./dev-server.js";
 import { createLiveServer } from "./server.js";
-import { nextStreamDeadline, streamSender } from "./stream-sender.js";
+import { nextStreamDeadline, StreamPacing, streamSender } from "./stream-sender.js";
 import { streamHeader } from "./stream.js";
 
 test("authenticated stream sends only current binary state over the existing socket", async () => {
@@ -206,4 +206,36 @@ test("backlog keeps one replaceable sample, with no replay after a credential ch
   } finally {
     sender.clear();
   }
+});
+
+test("hidden congestion coalesces across rooms and releases only the latest position", async () => {
+  const calls: (string | number)[] = [];
+  const socket = { send(data: string | Uint8Array) {
+    calls.push(typeof data === "string" ? data : data.at(-1)!);
+  }};
+  const pacing = new StreamPacing();
+  const senders = Array.from({ length: 15 }, (_, i) =>
+    streamSender(streamHeader("auth:stream:r" + i), 30, () => socket, () => "one", pacing));
+  try {
+    senders.forEach((sender, i) => sender.send(Uint8Array.of(i)));
+    expect(calls).toEqual([0, 1, 2, 3, 4, 5, 6, "ping", 7, 8, 9, 10, 11, 12, 13]);
+    const replacement = { send: socket.send };
+    expect(pacing.blocked(replacement, performance.now())).toBe(false);
+    pacing.pong(replacement);
+    expect(pacing.blocked(socket, performance.now())).toBe(true);
+    senders[14]!.send(Uint8Array.of(15));
+    pacing.pong(socket);
+    await Bun.sleep(100);
+    expect(calls.slice(15)).toEqual([15, "ping"]);
+  } finally {
+    for (const sender of senders) sender.clear();
+  }
+});
+
+test("a missing transport pong cannot block a socket indefinitely", () => {
+  const socket = { send() {} };
+  const pacing = new StreamPacing();
+  for (let i = 0; i < 14; i++) pacing.wrote(socket, 50);
+  expect(pacing.blocked(socket, 1049)).toBe(true);
+  expect(pacing.blocked(socket, 1050)).toBe(false);
 });

@@ -2,7 +2,7 @@
 // short-lived client tokens. The controller assigns a common UTC start.
 
 import { JoinError, trackJoins } from "./stream-join.mjs";
-import { trackSockets, trackBursts } from "./stream-diagnostics.mjs";
+import { trackSockets, trackBursts, transportHold } from "./stream-diagnostics.mjs";
 
 const sleep = (ms) =>
   new Promise((resolve) => setTimeout(resolve, Math.max(0, Math.round(ms))));
@@ -13,10 +13,23 @@ const round = (n) => Math.round(n * 100) / 100;
 
 export function stats(values) {
   if (!values.length) return null;
-  values.sort((a, b) => a - b);
+  if (values instanceof Float64Array) values.sort();
+  else values.sort((a, b) => a - b);
   return [0, 0.5, 0.95, 0.99].map((p) =>
     round(values[Math.floor(p * values.length)]),
   );
+}
+
+// Each position can appear at most once per receiver after deduplication.
+// Keep the millions of samples in a long run unboxed and sort in place.
+function series(capacity) {
+  const values = new Float64Array(capacity);
+  let length = 0;
+  return {
+    get length() { return length; },
+    push(value) { values[length++] = value; },
+    stats() { return stats(values.subarray(0, length)); },
+  };
 }
 
 // b's clock minus a's clock. Both one-way paths must take nonnegative time.
@@ -84,15 +97,18 @@ export async function trial(
   const peers = [],
     sockets = trackSockets(),
     bursts = trackBursts(),
-    joins = trackJoins(n / runners, now),
+    sdkBursts = trackBursts(),
+    joins = trackJoins(n / runners, now, start),
     errors = {};
   const ticks = seconds * hz,
     dt = 1000 / hz;
+  const count = n / runners;
+  const same = count * ticks * (count - 1), cross = count * ticks * (n - count);
   const schedule = [],
     queue = [],
-    local = [],
-    remote = [],
-    gaps = [],
+    local = series(same),
+    remote = series(cross),
+    gaps = series(same),
     rtt = [],
     pingRtt = [],
     freshness = [],
@@ -146,8 +162,13 @@ export async function trial(
   }
   class Socket extends WebSocket {
     record = bursts.sender();
-    backlog = [];
-    pingAt;
+    recordSdk = sdkBursts.sender();
+    pingAt = [];
+    hold = transportHold(start + 1000 + holdMs, now, (frame) => {
+      if (this.readyState !== WebSocket.OPEN) return;
+      if (typeof frame === "string") super.send(frame);
+      else this.write(frame);
+    });
     // Distinguish a locally visible queue from delay after WebSocket.send.
     get bufferedAmount() {
       if (exposeHold) {
@@ -157,13 +178,14 @@ export async function trial(
       return super.bufferedAmount;
     }
     ping() {
-      if (this.readyState === WebSocket.OPEN && this.pingAt === undefined) {
+      if (this.readyState === WebSocket.OPEN && !this.pingAt.length) {
         this.send("ping");
       }
     }
     constructor(...args) {
       super(...args);
       sockets.watch(this);
+      this.addEventListener("close", this.hold.clear, { once: true });
       // Probe just one socket per runner. The hub answers without JS dispatch.
       this.addEventListener("open", () => {
         if (probeSocket?.readyState !== WebSocket.OPEN) probeSocket = this;
@@ -174,9 +196,9 @@ export async function trial(
             probeSocket?.ping();
         }, 1000);
       this.addEventListener("message", ({ data }) => {
-        if (data === "pong" && this.pingAt !== undefined) {
-          if (this.pingAt >= start) pingRtt.push(now() - this.pingAt);
-          this.pingAt = undefined;
+        if (data === "pong" && this.pingAt.length) {
+          const sent = this.pingAt.shift();
+          if (sent >= start) pingRtt.push(now() - sent);
         }
         if (typeof data !== "string" && now() >= start) {
           const kind = new Uint8Array(data.buffer ?? data, data.byteOffset ?? 0, 1)[0];
@@ -201,28 +223,23 @@ export async function trial(
       super.send(frame);
     }
     send(frame) {
-      if (frame === "ping") this.pingAt ??= now();
-      if (typeof frame === "string") return super.send(frame);
-      const tick = new DataView(
-        frame.buffer,
-        frame.byteOffset + 2 + frame[1],
-        16,
-      ).getUint32(8);
-      if (tick < ticks) sdkWrites++;
-      const t = now() - start;
-      if (t >= 1000 && t < 1000 + holdMs) {
-        this.backlog.push(frame.slice());
-        held++;
-        return;
+      const at = now();
+      const holding = at >= start + 1000 && at < start + 1000 + holdMs;
+      if (frame === "ping") this.pingAt.push(at);
+      if (typeof frame !== "string") {
+        const tick = new DataView(
+          frame.buffer, frame.byteOffset + 2 + frame[1], 16,
+        ).getUint32(8);
+        this.recordSdk(at, this.bufferedAmount, tick < ticks);
+        if (tick < ticks) sdkWrites++;
+        if (holding) held++;
       }
-      for (const f of this.backlog) this.write(f);
-      this.backlog.length = 0;
-      this.write(frame);
+      this.hold.send(frame, holding);
     }
   }
-  const transit = [],
-    crossTransit = [],
-    crossGaps = [];
+  const transit = series(same),
+    crossTransit = series(cross),
+    crossGaps = series(cross);
   let result, joinFailure;
   try {
     for (let i = index; i < n; i += runners) {
@@ -240,6 +257,7 @@ export async function trial(
         hub,
         token: tokens[i],
         compactStreams: config.compactStreams,
+        streamPings: config.streamPings,
         WebSocket: Socket,
         ...join.options,
       });
@@ -253,7 +271,9 @@ export async function trial(
         // Only count known relay rejections. Never include error text in logs.
         if (e.code === "limit_exceeded" && e.message === "Stream update rejected: limit_exceeded") {
           relayLimits++;
-          bursts.limit(now());
+          const at = now();
+          bursts.limit(at);
+          sdkBursts.limit(at);
         }
         errors[e.code] = (errors[e.code] || 0) + 1;
       });
@@ -372,12 +392,15 @@ export async function trial(
       start,
       joinMs,
       join,
+      interruptions: joins.interruptions(),
       scheduled,
       accepted,
       writes,
       held,
       relayLimits,
       bursts: bursts.report(),
+      sdkBursts: sdkBursts.report(),
+      streamPings: !!config.streamPings,
       compactFrames,
       bindingFrames,
       rejected: scheduled - accepted,
@@ -397,12 +420,12 @@ export async function trial(
       frames,
       schedule: stats(schedule),
       queue: stats(queue),
-      local: stats(local),
-      remote: stats(remote),
-      transit: stats(transit),
-      crossTransit: stats(crossTransit),
-      gaps: stats(gaps),
-      crossGaps: stats(crossGaps),
+      local: local.stats(),
+      remote: remote.stats(),
+      transit: transit.stats(),
+      crossTransit: crossTransit.stats(),
+      gaps: gaps.stats(),
+      crossGaps: crossGaps.stats(),
       rtt: stats(rtt),
       pingRtt: stats(pingRtt),
       pingReplies: pingRtt.length,
@@ -438,6 +461,7 @@ export function compare(a, b) {
     b.runners !== 2 ||
     hold(a) !== hold(b) ||
     !!a.exposeHold !== !!b.exposeHold ||
+    !!a.streamPings !== !!b.streamPings ||
     ["room", "n", "hz", "seconds", "start", "stall"].some(
       (k) => a[k] !== b[k],
     ) ||
@@ -461,6 +485,7 @@ export function compare(a, b) {
     stall: a.stall,
     holdMs: hold(a),
     exposeHold: !!a.exposeHold,
+    streamPings: !!a.streamPings,
     offsetMs: round(clock.offset),
     uncertaintyMs: round(clock.uncertainty),
     forwardP95: round(b.remote[2] - clock.offset),

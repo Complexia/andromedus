@@ -91,3 +91,31 @@ export function trackBursts() {
     },
   };
 }
+
+// Delay *all* frames in wire order, including a ping behind a held position.
+// Release on a timer even if a paced sender has stopped writing.
+export function transportHold(until, clock, write) {
+  const queue = [];
+  let timer;
+  function clear() {
+    clearTimeout(timer);
+    timer = undefined;
+    queue.length = 0;
+  }
+  function flush() {
+    for (const frame of queue) write(frame);
+    clear();
+  }
+  return {
+    clear,
+    send(frame, holding) {
+      if (holding) {
+        queue.push(typeof frame === "string" ? frame : frame.slice());
+        timer ??= setTimeout(flush, Math.ceil(until - clock()));
+      } else {
+        if (queue.length) flush();
+        write(frame);
+      }
+    },
+  };
+}

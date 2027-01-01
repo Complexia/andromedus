@@ -3020,3 +3020,35 @@ test("paired positions are ordered and closing during the older callback cancels
     expect(received).toEqual([1, 2, 3, 4]);
   } finally { client.disconnect(); }
 });
+
+test("a 1006 close drops pending movement and waits for the new socket's subscription", async () => {
+  resetMocks();
+  const client = createLiveClient({
+    url: "https://example.com", project: "acme", WebSocket: MockWebSocket,
+    token: makeUnsignedJwt({ sub: "alice" }), baseBackoffMs: 1, streamPings: true,
+  });
+  const stream = client.stream("race", { hz: 30, onBatch() {} });
+  const open = (ws: MockWebSocket, connId: string) => {
+    ws.simulateOpen();
+    ws.simulateServerMessage({ type: "hello", connId, project: "acme", hub: "global", user: { id: "alice" }, expiresAt: null });
+    expect(stream.send(Uint8Array.of(0))).toBe(false);
+    ws.simulateServerMessage({ type: "subscribed", topic: "auth:stream:race", seq: 0, peers: [], streamVersion: 2 });
+  };
+  try {
+    await flushMicrotasks();
+    const first = MockWebSocket.instances[0]!;
+    open(first, "a");
+    expect(stream.send(Uint8Array.of(1))).toBe(true);
+    expect(stream.send(Uint8Array.of(2))).toBe(true);
+    first.simulateDrop();
+    for (let i = 0; i < 100 && MockWebSocket.instances.length < 2; i++) await Bun.sleep(5);
+    const second = MockWebSocket.instances[1]!;
+    open(second, "b");
+    await Bun.sleep(60);
+    expect(second.sent.filter(item => typeof item !== "string")).toHaveLength(0);
+    expect(stream.send(Uint8Array.of(3))).toBe(true);
+    expect(second.sent.filter(item => typeof item !== "string")).toHaveLength(1);
+  } finally {
+    client.dispose();
+  }
+});

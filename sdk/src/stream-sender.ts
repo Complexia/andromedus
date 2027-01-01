@@ -13,11 +13,47 @@ export function nextStreamDeadline(due: number, now: number, interval: number) {
 
 const clock = () => globalThis.performance?.now() ?? Date.now();
 
+// Optional transport feedback shared by every stream on the socket.
+// A text pong indicates transport progress only. It is neither a receipt
+// for a particular update nor evidence that the server admitted it.
+export class StreamPacing {
+  private sockets = new WeakMap<StreamSocket, { writes: number; sent?: number }>();
+
+  blocked(socket: StreamSocket, now: number) {
+    const state = this.sockets.get(socket);
+    if (state?.sent === undefined) return false;
+    // Bound the pause even on transports without automatic pongs.
+    if (now - state.sent >= 1000) {
+      this.sockets.delete(socket);
+      return false;
+    }
+    return state.writes >= 7;
+  }
+
+  wrote(socket: StreamSocket, now: number) {
+    let state = this.sockets.get(socket);
+    if (!state) {
+      state = { writes: 0 };
+      this.sockets.set(socket, state);
+    }
+    if (++state.writes < 7 || state.sent !== undefined) return;
+    state.writes = 0;
+    state.sent = now;
+    try { socket.send("ping"); } catch { this.sockets.delete(socket); }
+  }
+
+  pong(socket: StreamSocket) {
+    const state = this.sockets.get(socket);
+    if (state) state.sent = undefined;
+  }
+}
+
 export function streamSender(
   header: Uint8Array,
   hz: number,
   ready: () => StreamSocket | null,
   credential: () => string | null,
+  pacing?: StreamPacing,
 ) {
   const interval = 1000 / hz;
   // The transport cannot retract a write. Keep one replaceable position
@@ -40,7 +76,7 @@ export function streamSender(
 
   function transmit(socket: StreamSocket, frame: Uint8Array, now: number) {
     due = nextStreamDeadline(due, now, interval);
-    try { socket.send(frame); } catch { /* Best effort. */ }
+    try { socket.send(frame); pacing?.wrote(socket, now); } catch { /* Best effort. */ }
   }
 
   function flush() {
@@ -49,7 +85,7 @@ export function streamSender(
     const now = clock();
     if (!socket || !frame || ready() !== socket || credential() !== token ||
         now - scheduled > expiryMs) return clear();
-    if (socket.bufferedAmount) {
+    if (socket.bufferedAmount || pacing?.blocked(socket, now)) {
       retrying = true;
       timer = setTimeout(flush, pollMs);
       return;
@@ -83,7 +119,7 @@ export function streamSender(
     pendingToken = credential();
     const now = clock();
     scheduled = Math.max(now, due);
-    if (now >= due && socket.bufferedAmount) {
+    if (now >= due && (socket.bufferedAmount || pacing?.blocked(socket, now))) {
       if (timer === undefined) {
         retrying = true;
         timer = setTimeout(flush, pollMs);

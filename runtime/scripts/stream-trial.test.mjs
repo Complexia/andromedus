@@ -52,6 +52,7 @@ test("paired trials keep separate clock correction, client loss and post-write g
   assert.equal(compare(stalled, { ...b, stall: true, holdMs: 400 }).holdMs, 400);
   assert.throws(() => compare(stalled, { ...b, stall: true, holdMs: 700 }));
   assert.throws(() => compare(stalled, { ...b, stall: true, exposeHold: true }));
+  assert.throws(() => compare(a, { ...b, streamPings: true }));
 });
 test("matrix alternates order and covers all combinations", () => {
   const rows = matrix();
@@ -64,4 +65,5 @@ test("matrix alternates order and covers all combinations", () => {
   assert.equal(rows[2].stall, true);
   assert.equal(stats([]), null);
   assert.deepEqual(stats([3, 4, 2, 1]), [1, 3, 4, 4]);
+  assert.deepEqual(stats(Float64Array.of(3, 40, -2, 1)), [-2, 3, 40, 40]);
 });

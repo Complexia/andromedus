@@ -123,6 +123,18 @@ already handed to the WebSocket cannot be withdrawn.
 No sequence cursor, replay or persistence applies. Standard message and
 connection metering still applies.
 
+For opt-in transport feedback set `streamPings: true` on the client.
+After seven stream writes per socket it sends a text ping. After seven
+more writes without a text pong, it treats the socket as buffered using
+the same replacement and expiry rules. A pong or a one-second deadline
+from the probe releases the pause. Probes need active writes and use no
+extra timer. This option is independent of periodic keepalives. A
+keepalive pong can also release a pause because the replies carry no ID.
+At 30 Hz the option adds about 4.3 round trips per second. Long RTTs
+can coalesce samples even without congestion. Automatic pongs can precede
+account checks and do not indicate relay acceptance. Server rate limits
+and metering are unchanged.
+
 Full batches leave immediately. Partial batches use shared timers of 6 ms
 for 2–4 sockets, 12 ms for 5–8 and 16 ms for 9–32. The adaptive relay
 measures room traffic over intervals of at least half a second. Above

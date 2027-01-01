@@ -1,5 +1,5 @@
 import { parseComputeJob, watchComputeJob, type ComputeJob, type ComputeJobId } from "./compute-jobs.js";
-import { streamSender } from "./stream-sender.js";
+import { StreamPacing, streamSender } from "./stream-sender.js";
 import { readStreamBatch, STREAM_PREFIX, streamHeader, type StreamSample, type StreamDictionary } from "./stream.js";
 import {
   getFunctionPath, snapshotQuery, type SnapshotRefs, type SnapshotArgs, type SnapshotResult,
@@ -216,6 +216,9 @@ export interface AndromedusClientOptions {
   pingIntervalMs?: number;
   /** Negotiate compact server-assigned sender slots. Defaults to true. */
   compactStreams?: boolean;
+  /** Probe the transport with a text ping every seven stream writes and
+   * coalesce positions during delayed pongs. Adds traffic. Default false. */
+  streamPings?: boolean;
   /** Initial reconnect backoff in ms (default `500`). */
   baseBackoffMs?: number;
   /** Maximum reconnect backoff in ms (default `30_000`). */
@@ -929,6 +932,7 @@ export class AndromedusClient {
   private readonly allowQuietIdle: boolean;
   private quietIdleUntil = 0;
   private readonly compactStreams: boolean;
+  private readonly streamPacing?: StreamPacing;
   private readonly pingIntervalMs: number;
   private readonly baseBackoffMs: number;
   private readonly maxBackoffMs: number;
@@ -1065,6 +1069,7 @@ export class AndromedusClient {
     this.allowQuietIdle = options.idleCloseMs === undefined &&
       typeof window !== "undefined" && typeof document !== "undefined";
     this.compactStreams = options.compactStreams !== false;
+    if (options.streamPings) this.streamPacing = new StreamPacing();
     this.pingIntervalMs = options.pingIntervalMs ?? DEFAULT_PING_INTERVAL_MS;
     this.baseBackoffMs = options.baseBackoffMs ?? DEFAULT_BASE_BACKOFF_MS;
     this.maxBackoffMs = options.maxBackoffMs ?? DEFAULT_MAX_BACKOFF_MS;
@@ -1484,7 +1489,7 @@ export class AndromedusClient {
           !this.streamSessionReady() || socket.readyState !== WS_OPEN || this.awaitingHello ||
           this.awaitingInitialMessageAuth || (socket.bufferedAmount ?? 0) > 16384) return null;
       return socket;
-    }, () => this.currentToken);
+    }, () => this.currentToken, this.streamPacing);
     const close = () => {
       if (closed) return;
       closed = true;
@@ -3233,6 +3238,7 @@ export class AndromedusClient {
         if (typeof event.data !== "string" && swapped && this.ws === nextWs) this.receiveStream(event.data);
         if (swapped && this.ws === nextWs) {
           this.clearPongTimer();
+          if (event.data === "pong") this.streamPacing?.pong(nextWs);
         }
         const raw = typeof event.data === "string" ? event.data : "";
         if (!raw || raw === "pong") return;
@@ -3575,6 +3581,7 @@ export class AndromedusClient {
       ws.addEventListener("message", (event) => {
         if (this.ws !== ws) return;
         this.clearPongTimer();
+        if (event.data === "pong") this.streamPacing?.pong(ws);
         if (typeof event.data !== "string") return this.receiveStream(event.data);
         const raw = typeof event.data === "string" ? event.data : "";
         if (!raw || raw === "pong") return;
