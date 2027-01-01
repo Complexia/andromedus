@@ -506,6 +506,9 @@ export interface CdcStatusResult {
 }
 
 export interface CreateHostedClientTokenInput {
+  /** Server-verified membership. Available as ctx.auth.requireUser().claims.room.
+   * Application metadata stays in claims.app and cannot replace token grants. */
+  claims?: { room?: string; app?: Record<string, unknown> };
   user: { id: string; name?: string; email?: string };
   /** Exact topics the user may subscribe to (`topics` claim). */
   topics?: readonly string[];
@@ -1248,6 +1251,7 @@ export class AndromedusServer {
         }
         return this.request<HostedClientToken>("POST", "/tokens", {
           user: input.user,
+          claims: input.claims,
           topics: input.topics,
           topicPrefixes: input.topicPrefixes,
           docs: input.docs,

@@ -33,9 +33,10 @@ Hit the yellow pads and dodge oil. The leaderboard ranks verified times.
 
 - The driver runs [fixed 60 Hz steps](circuit.mjs) immediately. Six-byte
   absolute samples travel on a restricted stream at up to 20 Hz. Other
-  clients interpolate for 50 ms, predict up to 50 ms of forward travel
-  during a gap and forget silent peers. Parked cars
-  send a heartbeat. Motion produces no database calls.
+  clients advance from the last displayed position and predict up to
+  50 ms of travel. The high 15 bits of the progress word identify the lap.
+  Delayed packets cannot rewind a driver. Keep both players on the same
+  example version. Parked cars send a heartbeat. Motion makes no database calls.
 - Start and finish are the only writes per completed lap. The server checks
   the driver and course, replays at most 5,400 commands, requires the last
   command to be the first crossing, then closes the run and records a best
@@ -56,11 +57,16 @@ reconnect. Try moving the same note on both screens during the gap.
 - The cursor stream sends four bytes at up to 15 Hz. A stroke is rendered
   locally as you draw. Lifting the pointer commits a single mark of up
   to 36 simplified points. Notes support 80 characters.
-- A local queue retries with stable mutation IDs. Each mark has its own
-  revision. Independent changes merge. The first accepted move wins a
+- Up to three independent edits can be in flight. Edits to one mark
+  stay ordered. Creates retry with the same permanent mark key. The unique
+  index and revision check make an extra mutation receipt unnecessary.
+  Moves and deletes retain stable mutation IDs. The first accepted move wins a
   same-revision race. The other editor sees a conflict notice. Only the
   creator can remove a mark. A deletion leaves a tombstone to prevent
   accidental revival by a delayed create.
+- The query exposes each mark key as `_id`. A supporting hosted runtime
+  sends small changes as row operations. Clients also accept full snapshots
+  on initial load, reconnect, reordering or cache eviction.
 - Each room allows 100 marks including tombstones to bound snapshot size.
   Start another room for a fresh board. Queue persistence requires browser
   storage. Use separate seats for concurrent editing.
@@ -95,3 +101,19 @@ Keep `.andromedus/` private. To host an adaptation, replace the local
 launcher with trusted sign-in, issue room grants after checking membership
 and deploy the backend functions and shared modules together. Local room
 names and browser seeds are unsuitable for production authentication.
+
+With a runtime and SDK that support room claims, the trusted server can
+issue the same grants after verifying the user and room membership.
+
+```js
+const { token } = await server.tokens.create({
+  user: { id },
+  claims: { room },
+  topics: ["race", "board"].map((app) => "auth:stream:locked:" + app + "-" + room),
+  expiresInSeconds: 900,
+});
+```
+
+The pinned 0.23.3 local demo signs directly. Upgrade both the token issuer
+and edge runtime before using the hosted call. Older versions omit the claim
+and the example refuses access.

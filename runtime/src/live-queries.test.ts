@@ -1595,3 +1595,37 @@ describe("Track 1 Bugs 5 & 6: IS NULL invalidation, delta ordering, projection s
     expect(wsB.messages().some((m) => m.type === "query_delta" || m.type === "query_data")).toBe(true);
   });
 });
+
+test("authorized array projections only emit smaller, order-preserving patches", () => {
+  const reg = new LiveQueryRegistry();
+  const subscribe = (connId: string) => reg.subscribe({
+    connId, subId: "q", ws: new MockSocket(null), release: "v1", path: "board:list",
+    args: {}, serializedArgs: "{}", user: null, dependencies: [],
+  });
+  const group = subscribe("alice");
+  const a = { _id: "a", body: "a".repeat(200) };
+  const b = { _id: "b", x: 2 };
+  const moved = { ...b, x: 3 };
+  const diff = (rows: unknown[]) => reg.resultDelta(group, JSON.stringify(rows))?.ops;
+  reg.initialSnapshot(group, JSON.stringify([a]));
+  expect(diff([a,b])).toEqual([{ op: "upsert", id: "b", row: b }]);
+  expect(diff([a,moved])).toEqual([{ op: "upsert", id: "b", row: moved }]);
+  expect(diff([moved,a])).toBeUndefined();
+  expect(diff([a])).toEqual([{ op: "delete", id: "b" }]);
+  expect(diff([a,a])).toBeUndefined();
+  expect(diff([a,b])).toBeUndefined();
+  expect(diff([a,{}])).toBeUndefined();
+  expect(diff([a])).toBeUndefined();
+  expect(diff([b])).toBeUndefined();
+  expect(diff([a,b])).toBeUndefined();
+  reg.initialSnapshot(subscribe("bob"), JSON.stringify([a]));
+  expect(diff([a,b])).toBeUndefined();
+  reg.invalidateSnapshot(group);
+  expect(diff([a])).toBeUndefined();
+  expect(diff([{...a, body:"x".repeat(65536)}])).toBeUndefined();
+  expect(diff([a,b])).toBeUndefined();
+  reg.disconnect("alice");
+  reg.disconnect("bob");
+  expect(reg.activeGroupCount).toBe(0);
+  expect(diff([a])).toBeUndefined();
+});

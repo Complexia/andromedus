@@ -9,7 +9,8 @@ export const list = query({
     const rows = await ctx.db.query("marks").where({ room }).collect();
     return rows
       .filter((r) => !r.removed)
-      .map(({ key, owner, ink, body, x, y, rev }) => ({ key, owner, ink, body, x, y, rev }));
+      .sort((a, b) => a._creationTime - b._creationTime || a.key.localeCompare(b.key))
+      .map(({ key, owner, ink, body, x, y, rev }) => ({ _id: key, key, owner, ink, body, x, y, rev }));
   },
 });
 
@@ -61,7 +62,7 @@ export const apply = mutation({
     const row = await ctx.db.query("marks").where({ room, key }).first();
     if (!row) {
       if (removed || rev) return "conflict";
-      if ((await ctx.db.query("marks").where({ room }).collect()).length >= 100) return "full";
+      if ((await ctx.db.query("marks").where({ room }).count()) >= 100) return "full";
       await ctx.db.insert("marks", { ...mark, owner, rev: 1 });
     } else {
       if (

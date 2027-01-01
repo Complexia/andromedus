@@ -45,3 +45,26 @@ export function replay(inputs) {
   }
   return false;
 }
+
+// A frame advances from the last displayed position, never the previous
+// packet. This is a forward-only course. A new lap resets the display state.
+export function follow(shown, target, received, now) {
+  const dt = Math.max(0, now - shown.time);
+  shown.time = Math.max(shown.time, now);
+  const speed = target.speed * 0.06;
+  const age = Math.max(0, now - received);
+  const horizon = target.at + speed * Math.min(50, age);
+  const desired = horizon - speed * 45;
+  const step = speed * dt + (desired - shown.at) * (1 - Math.exp(-dt / 60));
+  const next = Math.min(distance, horizon, shown.at + Math.max(0, step));
+  shown.at = Math.max(shown.at, next);
+  shown.lane += (target.lane - shown.lane) * (1 - Math.exp(-dt / 28));
+}
+
+// The course fits in 17 bits. Compare the remaining 15 bits as a wrapping
+// lap counter so stale movement cannot reset a rival's progress.
+export function acceptPosition(before, next) {
+  if (!before) return true;
+  if (before.lap === next.lap) return next.at >= before.at;
+  return ((next.lap - before.lap) & 0x7fff) < 0x4000;
+}

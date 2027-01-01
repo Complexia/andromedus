@@ -98,6 +98,8 @@ async function boot() {
     ready: (f) => listeners.push(f),
     stream: (hz, onBatch) => client.stream(app + "-" + room, { restricted: true, hz, onBatch }),
     watch: (path, fn) => client.watchQuery(ref(app + ":" + path), { room }, fn, (e) => say(e.message)),
+    // Pinboard creates use their permanent unique mark key as the receipt.
+    createMark: (data) => client.mutation(ref("board:apply"), { ...data, room }),
     mutate: (path, data, op = crypto.randomUUID()) =>
       client.mutationWithId(op, ref(app + ":" + path), { ...data, room }),
   });

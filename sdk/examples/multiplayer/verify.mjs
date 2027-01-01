@@ -7,7 +7,7 @@ import { testApp } from "andromedus/test";
 import { startLocalDevServer } from "andromedus/dev";
 import { createClientToken } from "andromedus/server";
 import { AndromedusClient, makeFunctionReference as ref } from "andromedus";
-import { grid, advance, distance, replay, limit } from "./circuit.mjs";
+import { grid, advance, distance, replay, limit, follow, acceptPosition } from "./circuit.mjs";
 
 const room = "river";
 const app = await testApp();
@@ -75,8 +75,9 @@ try {
   await Promise.all([apply(a, note), apply(b, stroke)]);
   await until(() => board.length === 2);
   assert.equal(await apply(a, note), "saved");
-  const { owner, ...view } = board.find((m) => m.key === note.key);
+  const { owner, _id, ...view } = board.find((m) => m.key === note.key);
   assert.equal(owner, "driver1");
+  assert.equal(_id, note.key);
   assert.equal(await apply(b, { room, ...view, removed: false, x: 40 }), "saved");
   assert.equal(await apply(a, { ...note, rev: 1, x: 50 }), "conflict");
   assert.equal(await apply(b, { ...note, rev: 2, removed: true }), "conflict");
@@ -163,6 +164,25 @@ try {
 } finally {
   await rm(dir, { recursive: true, force: true });
 }
-console.log(
-  "Verified lap replay, rival delivery, board conflicts and reconnect, resource contention, rescue and restart.",
-);
+
+assert.equal(acceptPosition({ lap: 4, at: 300 }, { lap: 4, at: 200 }), false);
+assert.equal(acceptPosition({ lap: 4, at: 300 }, { lap: 5, at: 0 }), true);
+assert.equal(acceptPosition({ lap: 5, at: 0 }, { lap: 4, at: distance }), false);
+assert.equal(acceptPosition({ lap: 32767, at: distance }, { lap: 0, at: 0 }), true);
+
+// Delayed samples arrive behind a projected rival. The next frame must not
+// rewind, and a long silence must not permit extrapolation without bound.
+const shown = { at: 0, lane: 0, time: 0 };
+let target = { at: 0, lane: 0, speed: 100 };
+let received = 0;
+for (let t = 10; t <= 1200; t += 10) {
+  if ([50, 100, 260, 270, 280, 400].includes(t)) {
+    target = { at: target.at + 300, lane: 12, speed: 100 };
+    received = t;
+  }
+  const prior = shown.at;
+  follow(shown, target, received, t);
+  assert.ok(shown.at >= prior && shown.at <= target.at + 300);
+}
+assert.ok(shown.at >= target.at && shown.lane > 11);
+console.log("Verified rival motion, lap replay, board conflicts and reconnect, resource contention, rescue and restart.");

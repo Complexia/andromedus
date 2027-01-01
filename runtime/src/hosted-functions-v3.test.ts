@@ -1943,3 +1943,29 @@ describe("function update writes", () => {
     expect(sql.exec("SELECT run FROM laps WHERE _id='a'")).toEqual([{ run: 1 }]);
   });
 });
+
+test("new receipt stores use a single primary tree and retain replay and conflict checks", async () => {
+  let calls = 0;
+  const h = createHostedHarness({
+    schema: benchSchema,
+    entrypoint: {
+      describe: async () => JSON.stringify([["counter:next", "mutation", "public"]]),
+      run: async () => JSON.stringify({ value: ++calls }),
+    },
+    manifest: {
+      queries: [], actions: [],
+      mutations: [{ path: "counter:next", kind: "mutation", visibility: "public" }],
+    },
+  });
+  await h.deploy();
+  expect(h.sql.exec<{sql:string}>("SELECT sql FROM sqlite_master WHERE name='_live_fn_receipts'")[0]?.sql)
+    .toContain("WITHOUT ROWID");
+  const invoke = (n: number) => h.hosted.invoke("mutation", {
+    path: "counter:next", args: { n }, idempotencyKey: "same-op",
+  }, null, false, "", makeTrace());
+  expect((await invoke(1)).value).toBe(1);
+  h.hosted.init();
+  expect((await invoke(1)).value).toBe(1);
+  await expect(invoke(2)).rejects.toThrow(/different mutation/);
+  expect(calls).toBe(1);
+});

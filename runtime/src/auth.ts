@@ -19,7 +19,7 @@ function canonicalizeCacheValue(value: unknown, depth = 0): unknown {
   }
   const obj = value as Record<string, unknown>;
   const keys = Object.keys(obj).sort();
-  const out: Record<string, unknown> = {};
+  const out: Record<string, unknown> = Object.create(null);
   for (let i = 0; i < keys.length; i++) {
     const k = keys[i]!;
     const v = obj[k];

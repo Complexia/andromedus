@@ -219,7 +219,7 @@ export interface AndromedusClientOptions {
   /** Probe the transport with a text ping every seven stream writes and
    * coalesce positions during delayed pongs. Adds traffic. Default false. */
   streamPings?: boolean;
-  /** Initial reconnect backoff in ms (default `500`). */
+  /** Initial backoff in ms. Overrides the default short recovery window after a successful connection. */
   baseBackoffMs?: number;
   /** Maximum reconnect backoff in ms (default `30_000`). */
   maxBackoffMs?: number;
@@ -934,6 +934,7 @@ export class AndromedusClient {
   private readonly compactStreams: boolean;
   private readonly streamPacing?: StreamPacing;
   private readonly pingIntervalMs: number;
+  private readonly useRecoveryBackoff: boolean;
   private readonly baseBackoffMs: number;
   private readonly maxBackoffMs: number;
   private readonly authTimeoutMs: number;
@@ -1071,6 +1072,7 @@ export class AndromedusClient {
     this.compactStreams = options.compactStreams !== false;
     if (options.streamPings) this.streamPacing = new StreamPacing();
     this.pingIntervalMs = options.pingIntervalMs ?? DEFAULT_PING_INTERVAL_MS;
+    this.useRecoveryBackoff = options.baseBackoffMs === undefined;
     this.baseBackoffMs = options.baseBackoffMs ?? DEFAULT_BASE_BACKOFF_MS;
     this.maxBackoffMs = options.maxBackoffMs ?? DEFAULT_MAX_BACKOFF_MS;
     this.authTimeoutMs = options.authTimeoutMs ?? DEFAULT_AUTH_TIMEOUT_MS;
@@ -4030,7 +4032,15 @@ export class AndromedusClient {
       return;
     }
     this.setStatus("reconnecting");
-    const base = Math.min(this.maxBackoffMs, this.baseBackoffMs * 2 ** this.reconnectAttempt);
+    // Established sessions often lose the socket without an offline event.
+    // Bound just the first few retries, then resume the original exponential
+    // schedule. Initial joins and explicitly configured backoff stay intact.
+    const attempt = this.reconnectAttempt;
+    const recovering = this.hasConnectedOnce && this.useRecoveryBackoff;
+    const delay = recovering && attempt < 5
+      ? Math.min(800, 200 * 2 ** attempt)
+      : this.baseBackoffMs * 2 ** (recovering ? attempt - 3 : attempt);
+    const base = Math.min(this.maxBackoffMs, delay);
     const jitter = Math.floor(Math.random() * Math.min(1_000, base * 0.3));
     this.reconnectAttempt += 1;
     this.clearReconnectTimer();

@@ -11,6 +11,19 @@ server-verified laps, a collaborative whiteboard with offline edits and a
 cooperative survival game with persistent inventories. All three run
 locally with the public SDK and no account.
 
+### Realtime behavior
+
+After a successful connection the client makes a short series of jittered
+retries starting at 200 ms, then returns to exponential backoff. An explicit
+`baseBackoffMs` keeps the configured exponential schedule. A browser online
+event can resume the connection immediately.
+
+For small reactive arrays, return a unique, stable string `_id` on every
+row. The hosted runtime can send changed rows after evaluating the query
+with the subscriber’s permissions. It falls back to a snapshot when the
+order cannot be preserved or a patch would cost more. The callback still
+receives the complete result. Treat query results as immutable.
+
 ## Add persistence to an existing game
 
 Run `andromedus inspect storage --json` from a source checkout with this
@@ -672,6 +685,14 @@ export async function GET(req: Request) {
   return Response.json({ token, expiresAt });
 }
 ```
+
+For room membership verified by your server, pass `claims: { room, app: { team } }`
+to `live.tokens.create`. Read the signed values from `ctx.auth.requireUser().claims`.
+Room names can contain up to 128 characters. The optional `app` object is
+limited to 1,024 JSON bytes. Keep sensitive data out of tokens. These values
+do not grant topics or documents. Use the dedicated grant fields for those.
+Scoped credentials cannot issue application claims. Upgrade the runtime
+and SDK together and require the expected claims in your backend.
 
 Self-hosted runtimes can also sign locally with `createClientToken({ secret, user,
 claims: { topics } })` using the project's signing secret.

@@ -1,6 +1,5 @@
-import { sampleStreamValue } from "andromedus";
 import { $, canvas, ctx as c, box, oval, label, pine, color, name, say } from "./ui.mjs";
-import { grid, advance, limit, distance, pads, gravel, course } from "./circuit.mjs";
+import { grid, advance, limit, distance, pads, gravel, course, follow, acceptPosition } from "./circuit.mjs";
 
 function landscape() {
   const bg = document.createElement("canvas");
@@ -131,13 +130,16 @@ export default function race({ id, online, watch, mutate, stream, ready }) {
     for (const { userId, data } of samples) {
       if (userId === id || data.length !== 6) continue;
       const view = new DataView(data.buffer, data.byteOffset, data.length);
-      const at = view.getUint32(0),
+      const packed = view.getUint32(0),
+        lap = packed >>> 17,
+        at = packed & 0x1ffff,
         lane = view.getInt8(4);
       if (at > distance || Math.abs(lane) > 34) continue;
       const before = peers.get(userId);
-      const to = { at, lane, speed: data[5] };
+      const to = { lap, at, lane, speed: data[5] };
+      if (!acceptPosition(before?.to, to)) continue;
       peers.set(userId, {
-        from: before && before.to.at <= at ? before.to : to,
+        shown: before?.to.lap === lap ? before.shown : { at, lane, time: performance.now() },
         to,
         when: performance.now(),
       });
@@ -146,7 +148,7 @@ export default function race({ id, online, watch, mutate, stream, ready }) {
   function send() {
     const msg = new Uint8Array(6),
       v = new DataView(msg.buffer);
-    v.setUint32(0, Math.min(distance, car.at));
+    v.setUint32(0, ((run ?? 0) << 17) | Math.min(distance, car.at));
     v.setInt8(4, car.lane);
     msg[5] = driving ? car.speed : 0;
     wire.send(msg);
@@ -265,19 +267,15 @@ export default function race({ id, online, watch, mutate, stream, ready }) {
       previous = now;
     }
     c.drawImage(bg, 0, 0);
-    for (const [uid, { from, to, when }] of peers) {
+    for (const [uid, { shown, to, when }] of peers) {
       if (now - when > 2600) {
         peers.delete(uid);
         continue;
       }
-      // Render one send interval behind. Bridge at most one additional
-      // missing interval, and never project a parked car or cross the line.
-      const mix = (k) =>
-        sampleStreamValue({ timeMs: when, value: from[k] }, { timeMs: when + 50, value: to[k] }, now);
-      const lead = (Math.min(50, Math.max(0, now - when - 50)) * to.speed * 60) / 1000;
+      follow(shown, to, when, now);
       const parked =
         !driving && !to.speed && (car.at === 0 || car.at >= distance) && to.at % distance === 0;
-      draw(uid, parked ? distance - 2500 : Math.min(distance, mix("at") + lead), mix("lane"));
+      draw(uid, parked ? distance - 2500 : shown.at, shown.lane);
     }
     draw(id, car.at, car.lane);
     $("output").textContent = time(inputs.length);

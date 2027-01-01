@@ -9,9 +9,8 @@ import { LiveError, type LiveProjectConfig } from "./types";
 // topics it may read (`topics` / `topicPrefixes` claims, checked against
 // `authConfig.scopedTopicPrefixes`) without ever handling that secret.
 // `docs`, `docsRead` and `docPrefixes` grant live documents (doc-engine.ts).
-// Only identity and these grants are accepted: callers cannot set issuer,
-// audience or other claims, and cannot mint managed (Andromedus Auth)
-// identities.
+// Ordinary server tokens may include a room and namespaced app metadata.
+// Callers cannot override reserved claims or mint managed identities.
 
 export const CLIENT_TOKEN_DEFAULT_TTL_SECONDS = 15 * 60;
 export const CLIENT_TOKEN_MAX_TTL_SECONDS = 24 * 60 * 60;
@@ -116,6 +115,24 @@ export async function mintClientToken(
   }
   if (name !== undefined) payload.name = name;
   if (email !== undefined) payload.email = email;
+  // Copy only application data. Never merge arbitrary JWT fields.
+  const custom = body.claims as Record<string, unknown> | undefined;
+  if (custom !== undefined) {
+    if (!custom || typeof custom !== "object" || Array.isArray(custom))
+      throw new LiveError("invalid", "claims must be an object.");
+    if (scope) throw new LiveError("invalid", "Scoped tokens cannot grant application claims.");
+    if (custom.room !== undefined) {
+      if (typeof custom.room !== "string" || !custom.room.trim() || custom.room.length > 128)
+        throw new LiveError("invalid", "claims.room must be a non-empty string of at most 128 characters.");
+      payload.room = custom.room;
+    }
+    if (custom.app !== undefined) {
+      if (!custom.app || typeof custom.app !== "object" || Array.isArray(custom.app) ||
+          new TextEncoder().encode(JSON.stringify(custom.app)).byteLength > 1024)
+        throw new LiveError("invalid", "claims.app must be an object of at most 1024 JSON bytes.");
+      payload.app = custom.app;
+    }
+  }
   if (topics) payload.topics = topics;
   if (topicPrefixes) payload.topicPrefixes = topicPrefixes;
   if (docs) payload.docs = docs;

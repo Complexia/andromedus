@@ -3178,3 +3178,26 @@ test("a failed overlap after a room handoff reclaims the stream on the primary s
     client.dispose();
   }
 });
+
+test("a previously ready socket recovers quickly without an online event, disconnect cancels retries", async () => {
+  resetMocks();
+  const client = createAndromedusClient({
+    url: "https://api.andromedus.dev", project: "acme", WebSocket: MockWebSocket, pingIntervalMs: 0,
+  });
+  try {
+    client.connect();
+    await flushMicrotasks();
+    const first = MockWebSocket.instances[0]!;
+    first.simulateOpen();
+    first.simulateServerMessage({ type: "hello", connId:"a", project:"acme", hub:"global", user:null, expiresAt:null });
+    first.simulateDrop();
+    await new Promise(r => setTimeout(r, 350));
+    expect(MockWebSocket.instances).toHaveLength(2);
+    MockWebSocket.instances[1]!.simulateDrop();
+    client.disconnect();
+    await new Promise(r => setTimeout(r, 550));
+    expect(MockWebSocket.instances).toHaveLength(2);
+  } finally {
+    client.dispose();
+  }
+});

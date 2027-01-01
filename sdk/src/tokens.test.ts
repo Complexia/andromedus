@@ -11,6 +11,7 @@ describe("live.tokens.create", () => {
       const before = Date.now();
       const { token, expiresAt } = await live.tokens.create({
         user: { id: "user_1", name: "Ada" },
+        claims: { room: "garden", app: { team: "blue" } },
         topics: ["todos:list:a", "todos:list:a"],
         topicPrefixes: ["todos:team:1:"],
         expiresInSeconds: 60,
@@ -20,6 +21,8 @@ describe("live.tokens.create", () => {
       expect(sig).toBe(expected);
       const claims = JSON.parse(Buffer.from(payload, "base64url").toString("utf8"));
       expect(claims).toMatchObject({ sub: "user_1", name: "Ada", topics: ["todos:list:a"], topicPrefixes: ["todos:team:1:"] });
+      expect(claims).toMatchObject({ room: "garden", app: { team: "blue" } });
+      await expect(live.tokens.create({ user: { id: "a" }, claims: { room: " " } })).rejects.toThrow(/room/);
       expect(claims.exp - claims.iat).toBe(60);
       expect(expiresAt).toBeGreaterThanOrEqual(before);
 

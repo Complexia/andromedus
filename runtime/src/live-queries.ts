@@ -435,6 +435,43 @@ export function serializeDeltaSuffix(
   return suffix;
 }
 
+// Only diff the serialized result of an authorized query. This also covers
+// user-specific projections that cannot use the SQL change fast path.
+function keyedRows(json: string) {
+  const values: unknown = JSON.parse(json);
+  if (!Array.isArray(values) || !values.length || values.length > 512) return;
+  const rows = new Map<string, Record<string, unknown>>();
+  for (const row of values) {
+    const id = row?._id;
+    if (typeof id !== "string" || !id || rows.has(id)) return;
+    rows.set(id, row);
+  }
+  return rows;
+}
+
+function diffRows(previous: string, current: string): LiveQueryDeltaResult | undefined {
+  const before = keyedRows(previous);
+  const after = keyedRows(current);
+  if (!before || !after) return;
+  const ops: QueryDeltaOp[] = [];
+  const retained: string[] = [];
+  for (const id of before.keys()) {
+    if (after.has(id)) retained.push(id);
+    else ops.push({ op: "delete", id });
+  }
+  let index = 0;
+  for (const [id, row] of after) {
+    // Existing clients update in place and append new rows. Never infer a
+    // sort order, or materialize a different array than the query returned.
+    if (index < retained.length && retained[index] !== id) return;
+    index++;
+    if (!before.has(id) || JSON.stringify(before.get(id)) !== JSON.stringify(row))
+      ops.push({ op: "upsert", id, row });
+    if (ops.length > 32) return;
+  }
+  return { kind: "delta", ops };
+}
+
 /**
  * Server-managed reactive query fanout registry.
  * Groups sockets sharing identical (release, path, canonicalArgs, principal) so
@@ -442,6 +479,37 @@ export function serializeDeltaSuffix(
  * JSON frame directly over WebSocket to every authorized subscriber in O(N).
  */
 export class LiveQueryRegistry {
+  // Bound retained JSON to 2 Mi code units per hub. A cold start or eviction
+  // just sends a snapshot. Never persist this cache in socket attachments.
+  private readonly snapshots = new Map<LiveQueryGroup, string>();
+
+  private rememberSnapshot(group: LiveQueryGroup, json: string): void {
+    this.snapshots.delete(group);
+    if (group.deltaSpec?.eligible || json.length > 65536 || !json.startsWith("[{") ||
+        !json.includes('"_id":') || this.groups.get(group.key) !== group) return;
+    if (this.snapshots.size >= 32) this.snapshots.delete(this.snapshots.keys().next().value!);
+    this.snapshots.set(group, json);
+  }
+
+  initialSnapshot(group: LiveQueryGroup, json: string): void {
+    // A concurrent subscriber can see a different value. Rebase everyone
+    // with a full result on the next refresh in that case.
+    if (group.subscribers.size === 1) this.rememberSnapshot(group, json);
+    else if (this.snapshots.get(group) !== json) this.snapshots.delete(group);
+  }
+
+  invalidateSnapshot(group: LiveQueryGroup): void {
+    this.snapshots.delete(group);
+  }
+
+  resultDelta(group: LiveQueryGroup, json: string): LiveQueryDeltaResult | undefined {
+    const previous = this.snapshots.get(group);
+    this.rememberSnapshot(group, json);
+    if (!previous || !this.snapshots.has(group)) return;
+    const delta = diffRows(previous, json);
+    return delta && serializeDeltaSuffix(group.version + 1, delta).length < json.length ? delta : undefined;
+  }
+
   private readonly groups = new Map<string, LiveQueryGroup>();
   private readonly eqIndex = new Map<string, Set<string>>();
   private readonly tableWide = new Map<string, Set<string>>();
@@ -461,6 +529,7 @@ export class LiveQueryRegistry {
   }
 
   clear(): void {
+    this.snapshots.clear();
     this.groups.clear();
     this.eqIndex.clear();
     this.tableWide.clear();
@@ -677,6 +746,7 @@ export class LiveQueryRegistry {
       group.subscribers.delete(connId + "\0" + subId);
       if (group.subscribers.size === 0) {
         this.unindexGroup(group);
+        this.snapshots.delete(group);
         this.groups.delete(key);
       }
     }
@@ -692,6 +762,7 @@ export class LiveQueryRegistry {
         group.subscribers.delete(connId + "\0" + subId);
         if (group.subscribers.size === 0) {
           this.unindexGroup(group);
+          this.snapshots.delete(group);
           this.groups.delete(key);
         }
       }

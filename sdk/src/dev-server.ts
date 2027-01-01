@@ -777,6 +777,23 @@ function mintLocalClientToken(
   const payload: Record<string, unknown> = { sub: id, iat, exp };
   if (typeof user?.name === "string") payload.name = user.name;
   if (typeof user?.email === "string") payload.email = user.email;
+  // Copy only application data. Never merge arbitrary JWT fields.
+  const custom = body.claims as Record<string, unknown> | undefined;
+  if (custom !== undefined) {
+    if (!custom || typeof custom !== "object" || Array.isArray(custom))
+      throw new DurangoLiveError("invalid", "claims must be an object.");
+    if (custom.room !== undefined) {
+      if (typeof custom.room !== "string" || !custom.room.trim() || custom.room.length > 128)
+        throw new DurangoLiveError("invalid", "claims.room must be a non-empty string of at most 128 characters.");
+      payload.room = custom.room;
+    }
+    if (custom.app !== undefined) {
+      if (!custom.app || typeof custom.app !== "object" || Array.isArray(custom.app) ||
+          new TextEncoder().encode(JSON.stringify(custom.app)).byteLength > 1024)
+        throw new DurangoLiveError("invalid", "claims.app must be an object of at most 1024 JSON bytes.");
+      payload.app = custom.app;
+    }
+  }
   if (topics) payload.topics = topics;
   if (topicPrefixes) payload.topicPrefixes = topicPrefixes;
   if (granted) payload.docs = granted;

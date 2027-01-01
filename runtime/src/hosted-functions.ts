@@ -893,9 +893,11 @@ export class HostedFunctions {
     this.deps.sql.exec(`CREATE TABLE IF NOT EXISTS _live_fn_pair (
       id INTEGER PRIMARY KEY CHECK (id = 1), pending TEXT, operation TEXT, active TEXT, previous TEXT, version TEXT
     )`);
+    // New stores avoid maintaining a second B-tree for the receipt key.
+    // Existing tables keep their original layout and replay window.
     this.deps.sql.exec(`CREATE TABLE IF NOT EXISTS _live_fn_receipts (
       key TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, result TEXT NOT NULL, expires INTEGER NOT NULL
-    )`);
+    ) WITHOUT ROWID`);
     this.deps.sql.exec("CREATE INDEX IF NOT EXISTS _live_fn_expiry ON _live_fn_receipts(expires)");
   }
 

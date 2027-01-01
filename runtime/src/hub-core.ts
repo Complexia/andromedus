@@ -4208,6 +4208,7 @@ export class StandaloneLiveHubCore {
       const pre = "_preSerialized" in result ? result._preSerialized : undefined;
       const valueJson = pre ? pre.valueJson : JSON.stringify(result.value ?? null);
       try {
+        this.liveQueries.initialSnapshot(group, valueJson);
         ws.send(`{"type":"query_data","subId":${JSON.stringify(subId)},"value":${valueJson},"version":${group.version}}`);
       } catch {
         this.liveQueries.unsubscribe(att.connId, subId);
@@ -4308,6 +4309,7 @@ export class StandaloneLiveHubCore {
 
       // Row-delta fast path: zero isolate/SQLite re-query!
       if (delta?.kind === "delta") {
+        this.liveQueries.invalidateSnapshot(group);
         this.liveQueries.broadcastDelta(group, delta, liveTargets);
         continue;
       }
@@ -4348,9 +4350,22 @@ export class StandaloneLiveHubCore {
             "deltaSpec" in result ? (result.deltaSpec as LiveQueryDeltaSpec | undefined) : null;
           this.liveQueries.updateDependencies(group, result.dependencies, nextDeltaSpec);
         }
-        group.version += 1;
         const pre = "_preSerialized" in result ? result._preSerialized : undefined;
         const valueJson = pre ? pre.valueJson : JSON.stringify(result.value ?? null);
+        // Invocation can yield. A replacement subscription may have a
+        // different principal and a new subscriber missed this refresh.
+        for (let j = liveTargets.length - 1; j >= 0; j--) {
+          const target = liveTargets[j]!;
+          if (group.subscribers.get(target.connId + "\0" + target.subId) !== target) liveTargets.splice(j, 1);
+        }
+        const complete = liveTargets.length === group.subscribers.size;
+        if (!complete) this.liveQueries.invalidateSnapshot(group);
+        const patch = complete && this.liveQueries.resultDelta(group, valueJson);
+        if (patch) {
+          this.liveQueries.broadcastDelta(group, patch, liveTargets);
+          continue;
+        }
+        group.version += 1;
         // Most viewers in a room use the same subId (e.g. "q1"), so cache the encoded frame per subId.
         let cachedSubId: string | undefined;
         let cachedFrame: string | undefined;

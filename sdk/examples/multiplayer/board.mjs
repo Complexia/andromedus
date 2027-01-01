@@ -1,9 +1,9 @@
 import { $, canvas, ctx as c, box, oval, label, color, name, point, palette, say, ask } from "./ui.mjs";
 
-export default function board({ id, room, stream, watch, mutate, online, ready }) {
+export default function board({ id, room, stream, watch, mutate, createMark, online, ready }) {
   const key = "pinboard:" + room + ":" + id;
   let queue = JSON.parse(localStorage.getItem(key) || "[]"),
-    saving = false,
+    saving = new Set(),
     remote = [],
     active,
     tool = "pen",
@@ -60,35 +60,44 @@ export default function board({ id, room, stream, watch, mutate, online, ready }
     paint();
   }
   let retry;
-  async function flush() {
-    if (saving || !online()) return;
-    saving = true;
+  function flush() {
+    if (!online()) return;
+    clearTimeout(retry);
+    // Preserve order for edits to one mark. Other strokes need not wait for
+    // a slow acknowledgment. Never send two copies of an outstanding edit.
+    for (const item of queue) {
+      if (saving.size >= 3) break;
+      if (saving.has(item.edit.key)) continue;
+      saving.add(item.edit.key);
+      void submit(item);
+    }
+  }
+  async function submit(item) {
+    const { op, edit } = item;
+    let done = false;
     try {
-      while (queue.length && online()) {
-        const { op, edit } = queue[0];
-        const status = await mutate("apply", { removed: false, ...edit }, op);
-        queue.shift();
-        if (status === "conflict") say("That mark changed on another screen. Kept the newer version.");
-        if (status === "full") say("Board full. Choose another room to keep drawing.");
-        persist();
-      }
+      const data = { removed: false, ...edit };
+      const status = !edit.rev && !edit.removed ? await createMark(data) : await mutate("apply", data, op);
+      done = true;
+      if (status === "conflict") say("That mark changed on another screen. Kept the newer version.");
+      if (status === "full") say("Board full. Choose another room to keep drawing.");
     } catch (e) {
-      if (["invalid", "forbidden", "limit_exceeded"].includes(e.code)) {
-        queue.shift();
-        persist();
-        say(e.message);
-        retry = setTimeout(flush, 0);
-        return;
-      }
-      say("Edits queued. Retrying when connected.");
-      clearTimeout(retry);
-      retry = setTimeout(flush, 3000);
+      done = ["invalid", "forbidden", "limit_exceeded"].includes(e.code);
+      say(done ? e.message : "Edits queued. Retrying when connected.");
     } finally {
-      saving = false;
+      saving.delete(edit.key);
+      if (done) {
+        queue.splice(queue.indexOf(item), 1);
+        persist();
+        flush();
+      } else {
+        clearTimeout(retry);
+        retry = setTimeout(flush, 3000);
+      }
     }
   }
   function save(mark) {
-    const { owner, ...edit } = mark;
+    const { owner, _id, ...edit } = mark;
     queue.push({ edit, op: crypto.randomUUID() });
     persist();
     flush();

@@ -79,3 +79,19 @@ describe("mintClientToken", () => {
     expect(payload).toEqual({ sub: "u", iat: nowSec, exp: nowSec + 900 });
   });
 });
+
+test("hosted application claims cannot override identity or grants", async () => {
+  const project = { authConfig, signingSecret: secret };
+  const user = { id: "driver" };
+  const claims = { room: "meadow", app: { team: "red" }, sub: "other", topics: ["forbidden"], andromedusScoped: true };
+  const { token } = await mintClientToken(project, { user, claims }, nowMs);
+  const verified = await verifyJwt(token, project, { nowSec });
+  expect(verified.user.id).toBe(user.id);
+  expect(verified.user.claims).toMatchObject({ room: "meadow", app: { team: "red" } });
+  expect(verified.user.claims?.topics).toBeUndefined();
+  expect(verified.user.claims?.andromedusScoped).toBeUndefined();
+  for (const bad of [{room:" "}, {room:7}, {app:[]}, {app:{s:"é".repeat(512)}}]) {
+    await expect(mintClientToken(project, { user, claims:bad }, nowMs)).rejects.toThrow(/claims/);
+  }
+  await expect(mintClientToken(project, { user, claims }, nowMs, "scoped")).rejects.toThrow(/Scoped/);
+});
