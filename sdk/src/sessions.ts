@@ -40,6 +40,9 @@ export interface SessionRules<State, Input> {
   maxBatch?: number;
   /** "finish" allows losing the entire active round on restart. */
   checkpointEvery?: number | "finish";
+  /** Untimed reducers only. During continuous edits, defer ordinary
+   * checkpoints up to these explicit recovery limits. */
+  adaptiveCheckpoint?: { maxEdits: number; maxMs: number };
 }
 
 interface Frame<S> {
@@ -53,6 +56,7 @@ interface Frame<S> {
   clock: number;
   savedAt: number;
   savedRevision: number;
+  lastEdit?: number;
 }
 
 interface Bridge {
@@ -99,6 +103,10 @@ export function defineSession<S, I>(rules: SessionRules<S, I>) {
   const every = rules.checkpointEvery === "finish" ? Infinity : range(rules.checkpointEvery ?? 128, 1, 1024);
   if (finishOnly && rules.checkpointMs !== undefined)
     throw Error("Cannot combine finish-only and timed checkpoints");
+  const adaptive = rules.adaptiveCheckpoint;
+  if (adaptive && (finishOnly || rules.step)) throw Error("Adaptive checkpoints require periodic, untimed sessions");
+  const maxEdits = adaptive ? range(adaptive.maxEdits, every, 8192) : every;
+  const maxMs = adaptive ? range(adaptive.maxMs, interval, 300_000) : interval;
   const maxBatch = range(rules.maxBatch ?? 1, 1, 32);
   if (maxBatch > 1 && rules.step) throw Error("Timed sessions require individual inputs");
   if (!/^[\w.-]{1,64}$/.test(rules.version)) throw Error("Invalid rules version");
@@ -228,6 +236,7 @@ export function defineSession<S, I>(rules: SessionRules<S, I>) {
         }
         if (due > 0) frame.clock += (due * 1000) / hz;
       }
+      const before = frame.revision;
       if (command.type === "batch") {
         const end = command.seq + command.inputs.length - 1;
         // Only whole batches can be replayed. Never splice a stale prefix
@@ -249,14 +258,17 @@ export function defineSession<S, I>(rules: SessionRules<S, I>) {
         frame.revision++;
         done = rules.finished(frame.state, clock);
       }
-      const save =
-        !row ||
-        recovering ||
-        done ||
-        frame.revision - frame.savedRevision >= every ||
-        (!finishOnly &&
-          now - frame.savedAt >= interval &&
-          (rules.step || frame.revision !== frame.savedRevision));
+      const dirty = frame.revision - frame.savedRevision;
+      const age = now - frame.savedAt;
+      // A gap, sync, duplicate or new opener ends the burst. There is no
+      // idle timer. The next command checks the normal thresholds again.
+      const editing = adaptive && frame.revision > before;
+      const burst = editing && frame.lastEdit !== undefined && now - frame.lastEdit < 1000;
+      if (editing && !done) frame.lastEdit = now;
+      else if (frame.lastEdit !== undefined) delete frame.lastEdit;
+      const save = !row || recovering || done ||
+        dirty >= (burst ? maxEdits : every) ||
+        (!finishOnly && age >= (burst ? maxMs : interval) && (rules.step || dirty > 0));
       if (save) {
         frame.savedAt = now;
         frame.savedRevision = frame.revision;

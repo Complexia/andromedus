@@ -1098,8 +1098,8 @@ describe("BufferedHubBudget, deferred observability, and ReadCheckpoint stride",
     for (let i = 0; i < 100; i++) {
       budget.charge(project, "attempts", now);
     }
-    // Only 1st attempt + 64th attempt flushed so far (2 writes instead of 100)
-    expect(writes.length).toBeLessThanOrEqual(2);
+    // First attempt, a short burst and two bounded reservations on this small tier.
+    expect(writes.length).toBe(4);
     budget.flush();
 
     const row = origExec<{ value: string }>("SELECT value FROM _live_meta WHERE key = 'hosted_daily:attempts'")[0];

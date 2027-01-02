@@ -180,7 +180,7 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
   private readonly checkpoint: ReadCheckpoint;
   private batch = new UsageBatch(
     async (account, source, op) => await meter(this.env, account, op, source) ?? {},
-    async (account, source, report, coldRead) => { await this.settle(account, source, report, coldRead); },
+    async (account, source, report, coldRead, hasReadRow) => { await this.settle(account, source, report, coldRead, hasReadRow); },
     // Let armReads() durable alarms settle idle windows so the DO can hibernate immediately ($0 idle GB-s).
     () => {},
     Date.now,
@@ -240,7 +240,7 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
     }
   }
 
-  private async settle(account: UsageAccount, source: string, op: Extract<Operation, { kind: "report" }>, coldRead = false) {
+  private async settle(account: UsageAccount, source: string, op: Extract<Operation, { kind: "report" }>, coldRead = false, hasReadRow = false) {
     if (account.mode === "shadow") return meter(this.env, account, op, source);
     // Unchanged reads can settle with the window itself as a one-use receipt.
     // Persist on failure only. A crash before delivery loses the unbilled tail.
@@ -260,7 +260,7 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
     outbox.queue.push({ account, source, op: { ...op, sequence } });
     this.ctx.storage.transactionSync(() => {
       kv.put("outbox", outbox);
-      if (op.window && op.releases?.length) this.checkpoint.discard(op.window);
+      if (op.window && hasReadRow) this.checkpoint.discard(op.window);
     });
     this.pending = true;
     // The output gate commits the existing FIFO write before delivering the
@@ -644,7 +644,7 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
       ? 0 : 1;
     try {
       const units = release ? null : { requests: 1, hubRequests: 1 };
-      return await this.measured(context, units, growth, () => this.execute(request), freeing);
+      return await this.measured(context, units, growth, () => this.execute(request), freeing, false, undefined, path === "/__live/ws");
     } catch (err) {
       if (err instanceof LiveError) return Response.json({ error: err.code, message: err.message }, { status: err.status });
       throw err;
@@ -652,7 +652,7 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
   }
 
   protected async measured<T>(context: LiveHubRuntimeContext, units: Counters | null, growth: number,
-    run: () => Promise<T>, freeing = false, query = false, socketRead?: string): Promise<T> {
+    run: () => Promise<T>, freeing = false, query = false, socketRead?: string, upgrade = false): Promise<T> {
     const { account, projectId, hub, unmetered } = context;
     if (!account || unmetered) {
       try {
@@ -671,7 +671,7 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
     const preview = account.mode === "shadow";
     // Releases still require admission, storage capacity and a fresh size
     // snapshot. They neither start a billable interval nor drain other calls.
-    const batch = freeing ? undefined : await this.batch.begin(account, source, units ?? {}, growth, socketRead);
+    const batch = freeing ? undefined : await this.batch.begin(account, source, units ?? {}, growth, socketRead, upgrade);
     // Cursor totals belong to the hub. Drain once across interleaved requests,
     // counting overlapping active time just once.
     if (units && !this.active++) this.activeSince = Date.now();

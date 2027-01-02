@@ -2,7 +2,7 @@
 // and a hard restart between commands. No provider credentials are used.
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
-import { cpSync, mkdtempSync, rmSync } from "node:fs";
+import { appendFileSync, cpSync, mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
@@ -19,12 +19,14 @@ const slug = "sessions";
 const key = randomUUID(),
   pk = randomUUID();
 const hash = (token) => createHash("sha256").update(token).digest("hex");
-const modes = ["--rounds", "--settlement", "--slow", "--coarse", "--steady", "--batches"].filter((flag) =>
+const modes = ["--rematches", "--rounds", "--settlement", "--slow", "--coarse", "--steady", "--batches"].filter((flag) =>
   process.argv.includes(flag),
 );
 assert.ok(modes.length <= 1, "choose one Sessions measurement mode");
 const cwd = mkdtempSync(join(root, ".smoke-sessions-"));
 const [mode] = modes;
+const adaptive = process.argv.includes("--adaptive");
+assert.ok(!adaptive || mode === "--rematches", "--adaptive requires --rematches");
 const settlement = mode === "--settlement";
 const steady = mode && mode !== "--batches";
 const countUsage = Boolean(mode);
@@ -44,7 +46,7 @@ const config = {
 };
 const source = await build({
   // Instrument only the local comparison. Include hub bookkeeping writes
-  // visible to SQL cursors. Other objects and billed GB-s need hosted metrics.
+  // visible to SQL cursors. Billed GB-s still need hosted metrics.
   ...(countUsage
     ? {
         stdin: {
@@ -53,6 +55,30 @@ const source = await build({
     import worker from "./index";
     export * from "./index";
     import { DurangoLiveHub } from "./hub-do";
+    import { LiveUsage } from "./index";
+    export class AccountProbe extends LiveUsage {
+      constructor(ctx, env) {
+        super(ctx, env);
+        // The ledger can hibernate between rematches. Keep the test-only
+        // count in its transaction and exclude the probe's own writes.
+        const kv = ctx.storage.kv;
+        this.save = kv.put.bind(kv, "probe:writes");
+        this.read = () => kv.get("probe:writes") ?? 0;
+        for (const name of ["put", "delete"]) {
+          const fn = ctx.storage.kv[name].bind(ctx.storage.kv);
+          Object.defineProperty(ctx.storage.kv, name, {value: (...args) => {
+            const result = fn(...args);
+            if (name === "put" || result) this.save(this.read() + 1);
+            return result;
+          }});
+        }
+      }
+      counts() {
+        const writes = this.read();
+        this.save(0);
+        return { accountWrites: writes, settled: this.ctx.storage.kv.get("live")?.units?.messages ?? 0 };
+      }
+    }
     export class SessionProbe extends DurangoLiveHub {
       constructor(ctx, env) {
         // Count storage calls invisible to SQL cursors. Native methods
@@ -89,8 +115,9 @@ const source = await build({
         this.alarms = (this.alarms ?? 0) + 1;
         return super.alarm();
       }
-      counts() {
-        this.core.flushDeferredObservability();
+      async counts(settle) {
+        if (settle) await this.recordEdgeHitsRpc(this.core.getRuntimeContext(), 0, true);
+        else this.core.flushDeferredObservability();
         const result = { ...this.counters, messages: this.messages, alarms: this.alarms,
           reads: this.readCount, writes: this.writeCount };
         for (const key of Object.keys(this.counters)) this.counters[key] = 0;
@@ -101,7 +128,8 @@ const source = await build({
     export default { async fetch(request, env, ctx) {
       if (new URL(request.url).pathname === "/counts") {
         const hub = env.LIVE_HUB.get(env.LIVE_HUB.idFromName("proj:one:hub:global"));
-        return Response.json(await hub.counts());
+        const ledger = env.LIVE_USAGE.get(env.LIVE_USAGE.idFromName("account:bench"));
+        return Response.json({ ...await hub.counts(new URL(request.url).searchParams.has("settle")), ...await ledger.counts() });
       }
       return worker.fetch(request, env, ctx);
     }};
@@ -125,7 +153,7 @@ function boot() {
       resourcePersistencePath: join(cwd, ".sqlite"),
       durableObjects: {
         LIVE_HUB: { className: countUsage ? "SessionProbe" : "DurangoLiveHub", useSQLite: true },
-        LIVE_USAGE: { className: "LiveUsage", useSQLite: true },
+        LIVE_USAGE: { className: countUsage ? "AccountProbe" : "LiveUsage", useSQLite: true },
       },
     }),
   );
@@ -165,6 +193,15 @@ const red = { cell: 1, ink: "#ff0000" };
 const blue = { cell: 1, ink: "#0000ff" };
 try {
   cpSync(join(root, "../sdk/examples/sessions/andromedus"), join(cwd, "andromedus"), { recursive: true });
+  if (adaptive) {
+    appendFileSync(join(cwd, "andromedus/play.mjs"), `
+      export const adaptive = defineSession({
+        ...boardRules, version: "sketch-1", maxBatch: 32,
+        checkpointEvery: 1024, checkpointMs: 30_000,
+        adaptiveCheckpoint: { maxEdits: 2048, maxMs: 90_000 },
+      });
+    `);
+  }
   const io = {
     cwd,
     stdout: () => {},
@@ -272,13 +309,16 @@ try {
     const end = await second.flush();
     assert.equal(end.status, "finished");
     assert.equal(end.checkpoint, 5);
-    const stats = async () => (await mf.dispatchFetch(api + "/counts")).json();
-    if (mode === "--rounds") {
+    const stats = async () => (await mf.dispatchFetch(api + "/counts" + (mode === "--rematches" ? "?settle" : ""))).json();
+    if (mode === "--rounds" || mode === "--rematches") {
+      const long = mode === "--rematches";
       for (const peer of peers) peer.disconnect();
-      const rounds = 4, edits = 80;
-      for (const reuse of [false, true]) {
+      const play = adaptive ? anyApi.play.adaptive : anyApi.play.sketch;
+      const rounds = long ? 3 : 4, edits = long ? 700 : 80;
+      for (const reuse of long ? [true] : [false, true]) {
+        if (long) await new Promise(r => setTimeout(r, 10_000));
         let sockets, writers;
-        await stats();
+        const before = await stats();
         const start = performance.now();
         for (let round = 0; round < rounds; round++) {
           const room = (reuse ? "reuse_" : "fresh_") + round;
@@ -287,7 +327,7 @@ try {
           } else {
             sockets = await connectPeers();
             writers = await Promise.all(sockets.map(p =>
-              openOptimisticSession(p, anyApi.play.sketch, { ...options, room }),
+              openOptimisticSession(p, play, { ...options, room }),
             ));
           }
           const at = performance.now();
@@ -315,6 +355,10 @@ try {
           }
         }
         const measured = await stats();
+        if (long) {
+          measured.settled -= before.settled;
+          assert.equal(measured.settled, measured.messages);
+        } else delete measured.settled;
         assert.equal(measured.upgrades, reuse ? 2 : 2 * rounds);
         assert.equal(measured.messages, rounds * (2 * edits / 5 + 3) + measured.upgrades);
         console.log({ reuse, rounds, edits: edits * 2 * rounds, ...measured, ms: Math.round(performance.now() - start) });

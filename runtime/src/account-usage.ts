@@ -25,7 +25,10 @@ export const rates = {
 export type Counters = Partial<Record<keyof typeof rates, number>>;
 export type Snapshot = { openedAt?: number; database?: number; files?: number; sockets?: number };
 export type Permit = { cycle: number; epoch: number; paid: boolean };
-export type AdmissionResult = { grant?: number; permit?: Permit };
+export const GRANT_MS = 180_000;
+export const INTERACTIVE_GRANT_MS = 600_000;
+const SETTLEMENT_GRACE_MS = 5_000;
+export type AdmissionResult = { grant?: number; permit?: Permit; canGrow?: boolean; extended?: boolean };
 export type Operation =
   | { kind: "summary" }
   | { kind: "restore" }
@@ -39,7 +42,7 @@ export type Operation =
   | { kind: "enable"; token: string; method: string }
   | { kind: "disable" }
   | { kind: "authorize"; id: string }
-  | { kind: "admit"; project?: string; window?: string; connect?: boolean; growth?: number; units?: Counters }
+  | { kind: "admit"; project?: string; window?: string; connect?: boolean; interactive?: boolean; growth?: number; units?: Counters }
   | { kind: "sockets"; active: string[]; before: number }
   | { kind: "reserve"; bytes: number; id: string }
   | { kind: "report"; direct?: boolean; permit?: Permit; window?: string; units: Counters; snapshot?: Snapshot; releases?: (string | { day: number; id: string })[]; sequence?: number; settled?: string[] }
@@ -509,7 +512,8 @@ export function accountOperation(kv: SyncKvStorage, input: MeterRequest, now: nu
     if (hold.until <= now) delete s.holds[id];
     else reserved += hold.bytes;
   }
-  let grant = 0, socketsPending = false;
+  let grant = 0, socketsPending = false, extended = false;
+  const growthHeadroom = maxStorageBytes - s.database - s.files - reserved > 4 * 1024 ** 2;
   if (op.kind === "admit" && !shadow && s.subscription && now >= s.end)
     throw new LiveError("unavailable", "Waiting for subscription renewal.", 503);
   if (!shadow && protection?.idle && s.tier === "free" && s.paused &&
@@ -627,11 +631,15 @@ export function accountOperation(kv: SyncKvStorage, input: MeterRequest, now: nu
       update(id, { sockets: 1, openedAt: now });
     }
     // Reserve at most one tenth of a cent. Near exhaustion use exact admission.
-    if (source && op.window && !shadow && s.end - now > 185_000 &&
-        (!op.growth || maxStorageBytes - s.database - s.files - reserved > 4 * 1024 ** 2) &&
+    if (source && op.window && !shadow && s.end - now > GRANT_MS + SETTLEMENT_GRACE_MS &&
+        (!op.growth || growthHeadroom) &&
         remaining >= 2_000_000 && price(op.units ?? {}) <= 1_000_000 && Object.keys(s.windows).length < 256) {
       grant = 1_000_000;
-      s.windows[source + ":" + op.window] = { amount: grant, until: now + 185_000 };
+      // Amortize admission across rematches. Keep the same monetary cap,
+      // leave near-limit accounts alone and never extend across a reset.
+      extended = !!op.interactive && growthHeadroom && remaining >= 10 * grant &&
+        Math.min(s.end, (Math.floor(now / day) + 1) * day) - now > INTERACTIVE_GRANT_MS + SETTLEMENT_GRACE_MS;
+      s.windows[source + ":" + op.window] = { amount: grant, until: now + (extended ? INTERACTIVE_GRANT_MS : GRANT_MS) + SETTLEMENT_GRACE_MS };
       s.held += grant;
     } else if (op.units) record(s, op.units, prepaid, project);
 
@@ -756,6 +764,10 @@ export function accountOperation(kv: SyncKvStorage, input: MeterRequest, now: nu
     return { ok: true, items, ...(selected !== undefined && { periodStart: s.start, periodEnd: s.end, asOf: s.at }), after: rows.length > 100 ? rows[99]![0].slice(prefix.length) : undefined };
   }
   if (op.kind !== "summary" && op.kind !== "limit" && op.kind !== "restore" && op.kind !== "project") return { ok: true, grant,
+    // An upgrade can borrow a write-capable grant without making a
+    // read-only connection depend on storage headroom.
+    ...(grant && growthHeadroom && op.kind === "admit" && op.interactive && { canGrow: true }),
+    ...(extended && { extended: true }),
     permit: op.kind === "admit" ? { cycle: s.cycle, epoch: s.epoch,
       paid: prepaid && s.tier !== "free" && s.cap > s.paid && s.balance > 0 } : undefined };
   const last = kv.get<Pick<State, "start" | "used" | "paid">>(key + ":last");

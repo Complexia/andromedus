@@ -230,3 +230,24 @@ describe("Phase 2 cost & scale optimizations", () => {
     expect(shardSyncCalls).toBe(1);
   });
 });
+
+test("a socket write after a long pause settles before hibernation", async () => {
+  let now = 1_000_000;
+  const account = { owner: "example", tier: "free", mode: "enforce", revision: 1 } as const;
+  const reports: number[] = [];
+  const batch = new UsageBatch(async () => ({ grant: 1_000_000, canGrow: true }),
+    async (_, __, report) => { reports.push(report.units.messages ?? 0); }, () => {}, () => now);
+  const request = async (upgrade: boolean) => {
+    const units = upgrade ? { requests: 1 } : { messages: 1 };
+    const ticket = await batch.begin(account, "p", units, upgrade ? 0 : 1, undefined, upgrade);
+    await batch.finish(ticket, { kind: "report", units: {} });
+  };
+  await request(true);
+  now += 12_000;
+  await request(true);
+  await request(false);
+  expect(batch.nextFlushAt()).toBe(now + 8000);
+  now += 8000;
+  expect(await batch.flushIfDue()).toBeTrue();
+  expect(reports).toEqual([0, 1]);
+});

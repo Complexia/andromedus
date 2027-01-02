@@ -127,7 +127,9 @@ export class FunctionAnalytics {
     // Keep the 64-call recovery boundary. For hot, low-cardinality workloads
     // one cumulative row replaces repeated upserts to all three rollups.
     if (this.pendingCount % 64 !== 0) return;
-    if (!this.sql.transactionSync || names.size > 16 || this.pendingCount >= 512 ||
+    // The checkpoint is cumulative and bounded by target count, not calls.
+    // Fold it into the hourly tables on idle, read or rollover.
+    if (!this.sql.transactionSync || names.size > 16 ||
         (names.size === 1 && !item.measured)) return this.flush();
     this.sql.exec(`INSERT INTO _live_meta (key, value) VALUES (?, ?)
       ON CONFLICT(key) DO UPDATE SET value = excluded.value`,

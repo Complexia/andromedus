@@ -573,9 +573,9 @@ test("hot read recovery bills the latest cumulative grant once without replaying
   const callbacks: (() => Promise<void>)[] = [];
   let clock = 0, reports = 0;
   const batch = new UsageBatch(async (_, source, op) => run(op, source) as AdmissionResult,
-    async (a, source, op) => {
+    async (a, source, op, _cold, hasReadRow) => {
       run({ ...op, sequence: ++reports }, source);
-      if (op.window) checkpoint.discard(op.window);
+      if (op.window && hasReadRow) checkpoint.discard(op.window);
       checkpoint.ack(a, source, op);
     }, cb => callbacks.push(cb), () => clock, (a, source, op) => checkpoint.save(a, source, op, 100));
   const read = async (id: string, day = 1) => {
@@ -1126,9 +1126,9 @@ test("one socket query can resume on its remaining grant after eviction, then se
       const batch = new UsageBatch(async (_, src, op) => {
         admissions++;
         return run(op, src, now) as AdmissionResult;
-      }, async (_, src, op) => {
+      }, async (_, src, op, _cold, hasReadRow) => {
         run({...op, sequence: ++reports}, src, now);
-        if (op.window) cp.discard(op.window);
+        if (op.window && hasReadRow) cp.discard(op.window);
       }, () => {}, () => now, undefined, undefined, {
         park: read => cp.park(read, 100), consume: read => cp.consume(read),
       });
@@ -1190,9 +1190,9 @@ test("warm upgrades and cold socket queries keep one wake read without splitting
       const batch = new UsageBatch(async (_, src, op) => {
         admissions++;
         return run(op, src, now) as AdmissionResult;
-      }, async (_, src, op) => {
+      }, async (_, src, op, _cold, hasReadRow) => {
         run({ ...op, sequence: ++reports }, src, now);
-        if (op.window) cp.discard(op.window);
+        if (op.window && hasReadRow) cp.discard(op.window);
       }, () => {}, () => now, (a, s, op) => cp.save(a, s, op, 100),
       (a, s, op) => cp.isAcknowledged(a, s, op), {
         park: read => cp.park(read, 100), consume: read => cp.consume(read),
@@ -1295,4 +1295,137 @@ test("a speculative hold cannot cross a revision, survive idle, or bypass a deni
     expect(billed).toBe(events);
     expect(batch.hasOpen()).toBeFalse();
   }
+});
+
+test("a hot upgrade and three rematches share one bounded grant and settle once even on lost ack", async () => {
+  const { run, account, summary, writes } = ledger();
+  let now = start;
+  const reports: Operation[] = [];
+  const batch = new UsageBatch(async (_, src, op) => run(op, src, now) as AdmissionResult,
+    async (_, src, op) => {
+      const receipt = { ...op, sequence: reports.length + 1 };
+      reports.push(receipt);
+      run(receipt, src, now);
+      run(receipt, src, now);
+    }, () => {}, () => now);
+  const source = "first:global";
+  const warm = await batch.begin(account, source, { requests: 1 }, 0);
+  await batch.finish(warm, { kind: "report", units: {} });
+  const before = writes();
+  const ws = await batch.begin(account, source, { requests: 1 }, 0, undefined, true);
+  await batch.finish(ws, { kind: "report", units: {} });
+  for (let i = 0; i < 840; i++) {
+    if (i % 2 === 0) now += 500;
+    const edit = await batch.begin(account, source, { messages: 1 }, 1);
+    expect(edit).toBe(ws);
+    await batch.finish(edit, { kind: "report", units: { calls: 1 } });
+  }
+  expect(writes() - before).toBe(1);
+  expect(reports).toHaveLength(1);
+  now = batch.nextFlushAt()!;
+  await batch.flushIfDue();
+  expect(writes() - before).toBe(4);
+  expect(reports).toHaveLength(2);
+  expect(summary(now).units).toMatchObject({ requests: 2, messages: 840, calls: 840 });
+});
+
+test("interactive grants expire on crash, cannot cross a reset or skip storage admission", async () => {
+  const op = { kind: "admit", interactive: true, window: "game", units: { requests: 1 } } as const;
+  const { run, summary } = ledger();
+  expect(run(op)).toMatchObject({ extended: true, canGrow: true });
+  expect(summary(start + 600_000).availableCents).toBeCloseTo(499.9);
+  expect(summary(start + 605_001).availableCents).toBe(500);
+  const late = { kind: "report", window: "game", sequence: 12, units: { calls: 20 } } as const;
+  run(late, "first:global", start + 606_000);
+  run(late, "first:global", start + 607_000);
+  expect(summary(start + 608_000).units?.calls).toBe(20);
+  expect(ledger().run(op, "first:global", start + day - 300_000)).not.toHaveProperty("extended");
+  const full = ledger();
+  full.run({ kind: "report", units: {}, snapshot: { database: 2 * 1024 ** 3 } });
+  expect(full.run(op)).not.toHaveProperty("canGrow");
+  expect(() => full.run({ ...op, window: "write", growth: 1 })).toThrow("storage limit");
+});
+
+test("reserved attempt blocks survive a crash, respect the cap and return unused capacity on clean idle", () => {
+  const db = new Database(":memory:");
+  db.run("CREATE TABLE _live_meta (key TEXT PRIMARY KEY, value TEXT)");
+  const sql: LiveSql = { exec: (q: string, ...p: unknown[]) => db.query(q).all(...(p as never[])) as never[] };
+  const project = { tier: "free" as const, hub: "global" };
+  const used = () => JSON.parse((db.query("SELECT value FROM _live_meta").get() as {value:string}).value).count;
+  const first = new BufferedHubBudget(sql);
+  for (let i = 0; i < 850; i++) first.charge(project, "attempts", start);
+  expect(used()).toBeGreaterThanOrEqual(850);
+  expect(db.query("SELECT total_changes() AS n").get()).toEqual({ n: 5 });
+  first.flush();
+  expect(used()).toBe(850);
+  first.charge(project, "attempts", start);
+  first.charge(project, "attempts", start);
+  const reserved = used();
+  expect(reserved).toBeGreaterThan(852);
+  const cold = new BufferedHubBudget(sql);
+  for (let i = reserved; i < 25_000; i++) cold.charge(project, "attempts", start);
+  expect(() => cold.charge(project, "attempts", start)).toThrow("Daily function attempts");
+  expect(used()).toBe(25_000);
+  cold.charge(project, "attempts", start + day);
+  expect(used()).toBe(1);
+  cold.charge(project, "attempts", start);
+  cold.flush();
+  expect(used()).toBe(2);
+  db.close();
+});
+
+test("an older ledger or a full database requires a fresh admission on the first write", async () => {
+  for (const legacy of [true, false]) {
+    const { run, account } = ledger();
+    if (!legacy) run({ kind: "report", units: {}, snapshot: { database: 2 * 1024 ** 3 } });
+    let admissions = 0;
+    const batch = new UsageBatch(async (_, src, op) => {
+      admissions++;
+      return run(legacy ? { ...op, interactive: undefined } : op, src) as AdmissionResult;
+    }, async (_, src, op) => { run(op, src); }, () => {}, () => start);
+    for (let i = 0; i < 2; i++) {
+      const ticket = await batch.begin(account, "first:global", { requests: 1 }, 0, undefined, true);
+      await batch.finish(ticket, { kind: "report", units: {} });
+    }
+    expect(batch.hasOpen()).toBeTrue();
+    const attempt = batch.begin(account, "first:global", { messages: 1 }, 1);
+    if (legacy) {
+      const ticket = await attempt;
+      expect(ticket.deadline).toBe(start + 180_000);
+      await batch.finish(ticket, { kind: "report", units: {} });
+      await batch.flushOpen();
+    } else {
+      await expect(attempt).rejects.toThrow("storage limit");
+    }
+    expect(admissions).toBe(3);
+  }
+});
+
+test("a failed reservation never authorizes the next attempt and an idle flush is retryable", () => {
+  let stored = 0, reject = true;
+  const sql: LiveSql = {
+    exec(query, ...args) {
+      if (query.startsWith("INSERT")) {
+        if (reject) throw Error("storage unavailable");
+        stored = JSON.parse(String(args[1])).count;
+      }
+      return [];
+    },
+  };
+  const budget = new BufferedHubBudget(sql);
+  const charge = () => budget.charge({ tier: "free", hub: "global" }, "attempts", start);
+  expect(charge).toThrow("storage unavailable");
+  expect(charge).toThrow("storage unavailable");
+  reject = false;
+  charge();
+  expect(stored).toBe(1);
+  charge();
+  expect(stored).toBeGreaterThan(2);
+  reject = true;
+  expect(() => budget.flush()).toThrow("storage unavailable");
+  reject = false;
+  budget.flush();
+  expect(stored).toBe(2);
+  reject = true;
+  budget.flush();
 });

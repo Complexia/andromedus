@@ -158,10 +158,15 @@ authenticated WebSockets and edit at the specified rate per player.
 | `--slow` | 120 s | 2 | Sketch 1 |
 | `--steady` | 120 s | 10 | Sketch 5 |
 | `--coarse` | 120 s | 10 | Sketch 10 |
-| `--settlement` | 210 s | 10 | Sketch 5, crossing a usage grant deadline |
+| `--settlement` | 210 s | 10 | Sketch 5, sustained usage |
+| `--rematches` | 3 × 70 s | 10 | Sketch 5, reusing sockets |
+| `--rematches --adaptive` | 3 × 70 s | 10 | Same workload with adaptive saves |
 
 The rounds test counts handshakes, messages, reads and writes across four
 completed games per variant. It verifies both final boards in each game.
+The rematch tests settle outstanding usage before reading the counters,
+check that the ledger received every message and count account writes
+separately. The `--adaptive` variant uses the recovery limits below.
 The other tests estimate request and row cost during play.
 The board and sketch comparison changes both batching and checkpoint
 policy. The p95 includes time spent waiting for the group to fill. At ten
@@ -207,6 +212,16 @@ is unsupported. Local development uses the global hub.
   (100–60000). With an interval of eight inputs, a crash can lose up to seven
   accepted edits. Use one for edits that must survive acknowledgement. There
   is no timer flushing the final idle tail.
+- For disposable, untimed edits, opt into `adaptiveCheckpoint` to postpone
+  intermediate saves while inputs arrive less than one second apart. For
+  example, combine `checkpointEvery: 1024` and `checkpointMs: 30000` with
+  `adaptiveCheckpoint: { maxEdits: 2048, maxMs: 90000 }`. A burst can now
+  lose up to 2,047 accepted edits in a crash. The first command at either
+  extended threshold saves immediately. A pause of at least a second, sync,
+  duplicate or open uses the ordinary thresholds on that command. No timer
+  runs while idle. Both limits must be at least their ordinary thresholds,
+  up to 8,192 edits and 300,000 ms. Timed games and finish-only sessions
+  reject this option. Recovery and final results always commit immediately.
 - After a lost response, reconnect or conflict, await `resume()` and reconcile
   its snapshot before issuing another command. Recovery increments the epoch
   and restores only the trusted checkpoint. Compare `lastSeq` with the sequence

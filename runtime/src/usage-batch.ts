@@ -1,5 +1,5 @@
 import type { WakeRead } from "./read-checkpoint";
-import { price, type AdmissionResult, type Counters, type Operation, type UsageAccount } from "./account-usage";
+import { GRANT_MS, INTERACTIVE_GRANT_MS, price, type AdmissionResult, type Counters, type Operation, type UsageAccount } from "./account-usage";
 
 type Report = Extract<Operation, { kind: "report" }>;
 type Admission = Extract<Operation, { kind: "admit" }>;
@@ -21,6 +21,9 @@ type Window = {
   account: UsageAccount; source: string; report: Report; deadline: number; checkpointed?: boolean;
   wake?: WakeRead;
   warmIdle?: number;
+  canGrow?: boolean;
+  // Stays true after consuming a parked read or dirtying a checkpoint.
+  hasReadRow?: boolean;
   next?: Window;
   unused?: boolean;
   last: number; idle: number; remaining: number; count: number; active: number; closed: boolean; growth: number;
@@ -43,7 +46,7 @@ export class UsageBatch {
 
   constructor(
     private admit: (account: UsageAccount, source: string, op: Admission) => Promise<AdmissionResult>,
-    private send: (account: UsageAccount, source: string, report: Report, coldRead?: boolean) => Promise<void>,
+    private send: (account: UsageAccount, source: string, report: Report, coldRead?: boolean, hasReadRow?: boolean) => Promise<void>,
     private schedule: (callback: () => Promise<void>, delay: number) => void,
     private now = Date.now,
     private checkpoint?: (account: UsageAccount, source: string, report: Report) => boolean,
@@ -63,7 +66,7 @@ export class UsageBatch {
     const { account, source, op, remaining } = read;
     this.current = { account, source, report: op, remaining, deadline: read.until,
       last: now, idle: read.until - now, active: 0, count: 1, growth: 0,
-      closed: false, checkpointed: true, wake: read };
+      closed: false, checkpointed: true, hasReadRow: true, wake: read };
     return true;
   }
 
@@ -143,7 +146,7 @@ export class UsageBatch {
       return;
     }
     batch.next = {
-      account, source, report, remaining: result.grant, deadline: started + 180_000,
+      account, source, report, remaining: result.grant, deadline: started + GRANT_MS,
       last: started, idle: batch.idle, active: 0, count: 0, growth: 0, closed: false, unused: true,
     };
   }
@@ -165,7 +168,7 @@ export class UsageBatch {
         // Checkpointed reads observed an already-acknowledged size. A later
         // deletion can bypass admission. Never restore the old gauge on idle.
         const report = batch.checkpointed ? { ...batch.report, snapshot: undefined } : batch.report;
-        await this.send(batch.account, batch.source, report, coldRead);
+        await this.send(batch.account, batch.source, report, coldRead, batch.hasReadRow);
       }
     } finally {
       // An unused hold must never delay recording actual work.
@@ -173,7 +176,7 @@ export class UsageBatch {
     }
   }
 
-  async begin(account: UsageAccount, source: string, units: Counters, growth: number, socket?: string): Promise<Window> {
+  async begin(account: UsageAccount, source: string, units: Counters, growth: number, socket?: string, upgrade = false): Promise<Window> {
     const base = price(units);
     const nowMs = this.now();
     const gap = nowMs - this.last;
@@ -195,7 +198,7 @@ export class UsageBatch {
         if ((batch.wake && batch.wake.socket !== socket) || batch.source !== source || batch.account.owner !== account.owner ||
             batch.account.mode !== account.mode || batch.account.revision !== account.revision ||
             batch.deadline <= this.now() || batch.remaining < base || batch.count >= maxEvents ||
-            batch.active >= maxInFlight || (growth && !batch.growth)) {
+            batch.active >= maxInFlight || (growth && !batch.growth && (!batch.canGrow || batch.hasReadRow))) {
           await this.close(batch, false, batch.count >= maxEvents && !growth &&
             batch.source === source && batch.account.owner === account.owner &&
             batch.account.mode === account.mode && batch.account.revision === account.revision);
@@ -216,14 +219,19 @@ export class UsageBatch {
           }
           batch.wake = undefined;
         }
+        // The account checked storage at grant time. A parked read is never
+        // promotable: its on-disk receipt is strictly read-only.
+        if (growth && !batch.growth) batch.growth = growth;
         batch.idle = Math.min(MAX_IDLE_MS, Math.max(batch.idle, gap * 1.5));
         batch.last = this.now();
         batch.count++;
         batch.active++;
         batch.remaining -= base;
         merge(batch.report.units, units);
-        if (growth && units.messages && (batch.report.units.messages ?? 0) >= 8)
-          batch.idle = Math.max(batch.idle, SOCKET_IDLE_MS);
+        // A reconnect after a long gap can inherit the HTTP idle window.
+        // Settle before hibernation even if the socket stops sending.
+        if (batch.growth && batch.report.units.messages)
+          batch.idle = batch.report.units.messages >= 8 ? SOCKET_IDLE_MS : Math.min(batch.idle, SOCKET_IDLE_MS);
         if (batch.count === maxEvents - 500 && this.defer && !batch.growth &&
             batch.report.window && account.mode !== "shadow" &&
             (batch.report.units.messages ?? 0) >= 9_000 && batch.deadline - batch.last > 1_000) {
@@ -240,20 +248,23 @@ export class UsageBatch {
       const started = this.now();
       let opened: Window | undefined;
       const open = async () => {
-        const { grant = 0, permit } = preview ? { grant: window ? 1_000_000 : 0, permit: undefined }
-          : await this.admit(account, source, { kind: "admit", units, growth: windowGrowth, window });
+        const { grant = 0, permit, canGrow, extended }: AdmissionResult = preview
+          ? { grant: window ? 1_000_000 : 0, permit: undefined }
+          : await this.admit(account, source, { kind: "admit", units, growth: windowGrowth, window,
+              ...(upgrade || (growth && units.messages) ? { interactive: true } : {}) });
         // Exact admission already collected the base cost. The trailing report
         // carries only measured execution, tied to this admission's permit.
         // Promote a cold window to open when concurrent waiters queued behind
         // this admission so bursts coalesce into one RPC instead of two.
         const keepOpen = (hot || this.waiters > 0 || (!!socket && !!this.wake && !windowGrowth)) && !!grant;
         opened = {
-          account, source, remaining: grant - base, deadline: started + 180_000,
+          account, source, remaining: grant - base, deadline: started + (extended ? INTERACTIVE_GRANT_MS : GRANT_MS),
           last: started, idle: keepOpen ? Math.min(MAX_IDLE_MS, Math.max(MIN_IDLE_MS, hot ? gap * 1.5 : 0)) : 0,
-          active: 1, count: 1, closed: !keepOpen, growth: windowGrowth,
+          active: 1, count: 1, closed: !keepOpen, growth: windowGrowth, canGrow: upgrade && canGrow,
           report: { kind: "report", window: grant ? window : undefined, permit,
             units: grant || preview ? { ...units } : {} },
         };
+        if (windowGrowth && units.messages) opened.idle = Math.min(opened.idle, SOCKET_IDLE_MS);
         if (!opened.closed) this.watch(this.current = opened);
       };
       this.opening = open().finally(() => { this.opening = undefined; });
@@ -270,6 +281,7 @@ export class UsageBatch {
       socket, until, remaining: batch.remaining };
     if (!this.wake.park(read)) return false;
     if (this.isReleaseAcknowledged?.(batch.account, batch.source, batch.report)) batch.warmIdle = batch.idle;
+    batch.hasReadRow = true;
     batch.wake = read;
     batch.checkpointed = true;
     batch.deadline = until;
@@ -303,6 +315,7 @@ export class UsageBatch {
         batch.count >= maxEvents && !changed && !delta.settled?.length && delta.snapshot?.files === undefined);
     } else if (report.releases?.length) {
       batch.checkpointed = !batch.growth && !!this.checkpoint?.(batch.account, batch.source, report);
+      if (batch.checkpointed) batch.hasReadRow = true;
       if (!batch.checkpointed && !(batch.growth && this.isReleaseAcknowledged?.(batch.account, batch.source, report))) {
         await this.close(batch);
       }

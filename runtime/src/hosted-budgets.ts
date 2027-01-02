@@ -130,21 +130,19 @@ export function chargeHub(
   );
 }
 
-/**
- * Buffered per-hub daily attempt budget tracker for live Durable Objects.
- * Preserves exact daily limits while amortizing _live_meta SQLite writes across
- * hot reads. Always persists immediately on deploys, downloads, near-limit
- * headroom, first increment, periodic batch intervals, or explicit flush.
- */
+// The persisted count is an upper bound. Only this live hub may spend the
+// unused part. A restart forfeits that headroom rather than minting quota.
+// Reservations affect the daily safety limit only, never billable usage.
 export class BufferedHubBudget {
   private attempts?: DailyUsage;
-  private dirtyAttempts = 0;
+  private reserved = 0;
+  private run = 0;
 
   constructor(private readonly sql: LiveSql) {}
 
   reset(): void {
     this.attempts = undefined;
-    this.dirtyAttempts = 0;
+    this.reserved = this.run = 0;
   }
 
   charge(
@@ -158,28 +156,35 @@ export class BufferedHubBudget {
       chargeHub(this.sql, project, kind, now, bytes, shardCount);
       return;
     }
-    const key = "hosted_daily:attempts";
     if (!this.attempts) {
-      const row = this.sql.exec<{ value: string }>("SELECT value FROM _live_meta WHERE key = ?", key)[0];
-      this.attempts = row ? (JSON.parse(row.value) as DailyUsage) : undefined;
+      const row = this.sql.exec<{ value: string }>("SELECT value FROM _live_meta WHERE key = ?", "hosted_daily:attempts")[0];
+      this.attempts = row ? JSON.parse(row.value) as DailyUsage : undefined;
     }
-    const cap = hubDailyLimits(project, shardCount);
-    const next = reserve(this.attempts, now, cap.attempts, 0, 0, "function attempts");
+    const limit = hubDailyLimits(project, shardCount).attempts;
+    const next = reserve(this.attempts, now, limit, 0, 0, "function attempts");
+    const run = next.day === this.attempts?.day ? this.run + 1 : 1;
+    if (run === 1 || next.count > this.reserved) {
+      // No speculative capacity for one-off calls. Ramp up only under
+      // sustained load. Even at the ceiling never reserve past the cap.
+      const target = run === 1 ? 1 : run < 10 ? 8 : run < 138 ? 128 : 512;
+      const size = Math.min(target, Math.max(1, Math.floor(limit / 64)));
+      this.persist({ ...next, count: Math.min(limit, next.count + size - 1) });
+    }
     this.attempts = next;
-    this.dirtyAttempts++;
-    const remaining = cap.attempts - next.count;
-    if (this.dirtyAttempts >= 64 || remaining <= 64 || next.count === 1) {
-      this.flush();
-    }
+    this.run = run;
   }
 
-  flush(): void {
-    if (!this.dirtyAttempts || !this.attempts) return;
+  private persist(usage: DailyUsage) {
     this.sql.exec(
       "INSERT INTO _live_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
       "hosted_daily:attempts",
-      JSON.stringify(this.attempts),
+      JSON.stringify(usage),
     );
-    this.dirtyAttempts = 0;
+    this.reserved = usage.count;
+  }
+
+  flush(): void {
+    if (this.attempts && this.run && this.reserved !== this.attempts.count) this.persist(this.attempts);
+    this.run = 0;
   }
 }

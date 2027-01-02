@@ -2440,3 +2440,59 @@ test("hosted session batches use one callback and still run against legacy hubs"
     expect(calls).toEqual(inline ? ["sessionRead"] : ["sessionRead", "read", "sessionWrite"]);
   }
 });
+
+test("adaptive sessions defer only continuous edits, fence lost tails and always commit the final result", async () => {
+  let now = 10_000, writes = 0, commits = 0;
+  let data: string | null = null;
+  let row: object | undefined;
+  const save = (fields: object) => { writes++; row = { ...fields, _id: "id" }; };
+  const ctx = {
+    auth: { requireUser: () => ({ id: "me" }) },
+    db: {
+      insert: async (_: string, fields: object) => { save(fields); return "id"; },
+      replace: async (_: string, id: string, fields: object) => { expect(id).toBe("id"); save(fields); },
+    },
+    __session: {
+      read: async () => ({ path: "test:paint", hub: "global", now, data, rows: row ? [row] : [] }),
+      write: async (next: string | null) => { data = next; },
+    },
+  };
+  const rules = {
+    version: "v", players: () => ["me"], input: v.int(), initial: () => 0,
+    apply: (n: number, delta: number) => n + delta, finished: (n: number) => n >= 100,
+    commit: () => { commits++; }, checkpointEvery: 2, checkpointMs: 1000,
+    adaptiveCheckpoint: { maxEdits: 4, maxMs: 2000 },
+  };
+  expect(() => defineSession({ ...rules, step: n => n })).toThrow("untimed");
+  expect(() => defineSession({ ...rules, adaptiveCheckpoint: { maxEdits: 1, maxMs: 2000 } })).toThrow();
+  const play = defineSession(rules);
+  const send = (command: Parameters<typeof play.handler>[1]["command"]) =>
+    play.handler(ctx, { version: "v", room: "r", command });
+  const edit = (seq: number, epoch = 1, input = 1) => send({ type: "input", seq, epoch, input });
+  const open = { type: "open" } as const;
+  await send(open);
+  for (let i = 1; i <= 3; i++) expect((await edit(i)).checkpoint).toBe(0);
+  expect(writes).toBe(1);
+  expect((await edit(4)).checkpoint).toBe(4);
+  now += 800;
+  await edit(5);
+  now += 800;
+  expect((await edit(6)).checkpoint).toBe(4);
+  now += 400;
+  expect((await edit(7)).checkpoint).toBe(7);
+  await edit(8);
+  await edit(9);
+  expect((await send({ type: "sync", epoch: 1 })).checkpoint).toBe(9);
+  await edit(10);
+  now += 1000;
+  expect((await edit(11)).checkpoint).toBe(11);
+  await edit(12);
+  await edit(13);
+  data = null;
+  await expect(edit(14)).rejects.toThrow("Session changed");
+  expect(await send(open)).toMatchObject({ epoch: 2, state: 11, lastSeq: 11 });
+  const final = await edit(12, 2, 90);
+  expect(final).toMatchObject({ status: "finished", state: 101, checkpoint: 12 });
+  expect(await send(open)).toEqual(final);
+  expect(commits).toBe(1);
+});
