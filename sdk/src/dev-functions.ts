@@ -1933,6 +1933,7 @@ export class BackendRuntime {
 
   private revision = 0;
   private rooms = new Map<string, { data: string; until: number }>();
+  private votes = new Map<string, { data: string; until: number }>();
   private activeRevDir: string | null = null;
   private computeTargets = new Map<string, ComputeTarget>();
 
@@ -2023,6 +2024,7 @@ export class BackendRuntime {
     }
 
     this.rooms = new Map();
+    this.votes = new Map();
     this.currentSchema = loaded.schema;
     this.currentHttpRouter = loaded.httpRouter;
     this.functions = loaded.functions;
@@ -2086,6 +2088,7 @@ export class BackendRuntime {
     }
 
     this.rooms = new Map();
+    this.votes = new Map();
     this.currentHttpRouter = reg.http ?? null;
     this.functions = new Map();
     this.computeTargets.clear();
@@ -2705,15 +2708,18 @@ export class BackendRuntime {
       // The storage transaction serializes room commands too. Install the
       // new volatile state only after commit, before releasing its lock.
       const rooms = this.rooms;
+      const votes = this.votes;
+      let pool = rooms;
       let roomKey: string | undefined;
       let publishRoom: (() => void) | undefined;
       Object.assign(ctx, {
         __session: {
           digest: (claim: string) => createHash("sha256").update(claim).digest("hex"),
-          read: async (room: string) => {
+          read: async (room: string, _hub: string, receipt?: boolean | "batch") => {
             if (roomKey || !user) throw Error("Invalid session invocation");
+            if (receipt === "batch") pool = votes;
             roomKey = JSON.stringify([path, room]);
-            const slot = rooms.get(roomKey);
+            const slot = pool.get(roomKey);
             const now = Date.now();
             return { now, path, hub: "global", data: slot && slot.until > now ? slot.data : null };
           },
@@ -2721,11 +2727,12 @@ export class BackendRuntime {
             const key = roomKey;
             if (!key || publishRoom) throw Error("Invalid session write");
             if (until && until <= Date.now()) throw Error("Session expired");
-            if (data && !rooms.has(key) && rooms.size >= 128) {
-              for (const [id, entry] of rooms) if (entry.until <= Date.now()) rooms.delete(id);
-              if (rooms.size >= 128) throw Error("Session capacity exhausted");
+            const capacity = pool === votes ? 256 : 128;
+            if (data && !pool.has(key) && pool.size >= capacity) {
+              for (const [id, entry] of pool) if (entry.until <= Date.now()) pool.delete(id);
+              if (pool.size >= capacity) throw Error("Session capacity exhausted");
             }
-            publishRoom = () => { if (data === null) rooms.delete(key); else rooms.set(key, { data, until }); };
+            publishRoom = () => { if (data === null) pool.delete(key); else pool.set(key, { data, until }); };
           },
         },
       });

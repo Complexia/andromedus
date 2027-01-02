@@ -67,6 +67,7 @@ export class FunctionAnalytics {
   private pending = new Map<number, Hour>();
   private pendingCount = 0;
   private checkpointed = 0;
+  private checkpointQueued = false;
   private named = new Map<number, Map<string, FunctionCount>>();
   private knownHour?: number;
   private knownNames = new Set<string>();
@@ -91,7 +92,7 @@ export class FunctionAnalytics {
     if (!names) this.named.set(hour, names = new Map());
     const item = names.get(target) ?? { target, calls: 0, failures: 0, durationMs: 0 };
     item.calls++;
-    const trace = detail as { rowsRead?: number; rowsWritten?: number } | undefined;
+    const trace = detail as { rowsRead?: number; rowsWritten?: number; batchWaitMs?: number } | undefined;
     if (typeof trace?.rowsRead === "number" && typeof trace.rowsWritten === "number") {
       item.measured = (item.measured ?? 0) + 1;
       item.rowsRead = (item.rowsRead ?? 0) + trace.rowsRead;
@@ -125,7 +126,18 @@ export class FunctionAnalytics {
     bucket.durationMs += durationMs;
     if (authenticated) bucket.authenticatedCalls++;
     this.pendingCount++;
-    if (this.pendingCount % 64 === 0) this.checkpoint();
+    if (this.pendingCount % 64 === 0) {
+      if (trace?.batchWaitMs === undefined) this.checkpoint();
+      // Up to 256 final replies can resolve in the same turn. Checkpoint
+      // their cumulative counters once, before yielding to the next event.
+      else if (!this.checkpointQueued) {
+        this.checkpointQueued = true;
+        queueMicrotask(() => {
+          this.checkpointQueued = false;
+          try { this.checkpoint(); } catch { /* Retain the counters for the next flush. */ }
+        });
+      }
+    }
   }
 
   // Ordinary idle periods and hibernation do not end a reporting hour.

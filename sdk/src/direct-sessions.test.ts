@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { createDirectSession, defineDirectSettlement, replayDirectSession, type DirectGame } from "./sessions.js";
+import { createDirectSession, defineDirectSettlement, directBatchRoom, replayDirectSession, type DirectGame } from "./sessions.js";
 import { v } from "./values.js";
 
 const options = { room: "pair_1", players: ["a", "b"], actor: "a" };
@@ -18,6 +18,26 @@ function pair(rules = game) {
 }
 
 describe("direct sessions", () => {
+  test("batch rooms are canonical, bounded and distinct from legacy room IDs", () => {
+    expect(directBatchRoom("cup", 0)).toBe("cup:0");
+    expect(directBatchRoom("g".repeat(92), 255)).toHaveLength(96);
+    for (const slot of [-1, 256, 0.5, NaN]) expect(() => directBatchRoom("g", slot)).toThrow();
+    for (const id of ["", "other:0", "g".repeat(93)]) expect(() => directBatchRoom(id, 0)).toThrow();
+    for (const room of [":0", "cup:01", "cup:256", "cup:1:0", "cup:-1", "cup:0.0"])
+      expect(() => createDirectSession(game, { ...options, room })).toThrow();
+    const room = directBatchRoom("cup", 255);
+    const a = createDirectSession(game, { ...options, room });
+    const b = createDirectSession(game, { ...options, actor: "b", room });
+    b.receive(a.push(9));
+    a.receive(b.seal());
+    b.receive(a.seal());
+    expect(replayDirectSession(game, a.proposal())).toEqual(["1a9"]);
+    const rules = { ...game, players: () => options.players };
+    for (const maxWaitMs of [-1, 0, 1.5, 2001, Infinity])
+      expect(() => defineDirectSettlement({ ...rules, batch: { maxWaitMs } })).toThrow();
+    expect(() => defineDirectSettlement({ ...rules, batch: {}, commit() {} } as never)).toThrow();
+  });
+
   test("simultaneous edits, crossed finishes, portable replay and rematches", () => {
     const { a, b } = pair();
     const x = a.push(1), y = b.push(2);

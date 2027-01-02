@@ -473,6 +473,8 @@ export async function openOptimisticSession<State, Input>(
 export {
   createDirectSession,
   defineDirectSettlement,
+  directBatchResult,
+  directBatchRoom,
   directReceiptTable,
   replayDirectSession,
   type DirectGame,

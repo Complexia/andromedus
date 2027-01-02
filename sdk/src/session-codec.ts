@@ -2,11 +2,12 @@ import { AppError } from "./functions.js";
 
 export interface SessionBridge {
   digest?(claim: string): string;
-  read(room: string, expectedHub: string, receipt?: boolean): Promise<{
+  read(room: string, expectedHub: string, receipt?: boolean | "batch"): Promise<{
     path: string; now: number; hub: string; data: string | null;
     rows?: Record<string, unknown>[];
+    slot?: [string, unknown[]] | null;
   }>;
-  write(data: string | null, until: number): Promise<void>;
+  write(data: string | null, until: number, waitMs?: number): Promise<void>;
 }
 
 const encoder = new TextEncoder();

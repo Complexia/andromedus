@@ -3102,6 +3102,11 @@ describe("Track 2 Hardening: WS frame decoding, WITHOUT ROWID snapshots, interna
         SELECT ts FROM _live_exec_logs`),
     ).toBe(true);
     expect(isInternalBookkeepingSql(`DELETE FROM _live_exec_logs WHERE id <= 10`)).toBe(true);
+    expect(isInternalBookkeepingSql(`INSERT INTO _live_table_versions (table_name, seq, commit_seq, updated_at)
+      VALUES (?, ?, ?, ?) ON CONFLICT(table_name) DO UPDATE SET seq = excluded.seq`)).toBe(true);
+    expect(isInternalBookkeepingSql(`SELECT table_name, seq FROM _live_table_versions`)).toBe(true);
+    expect(isInternalBookkeepingSql(`INSERT INTO "sessionReceipts" (_id, checkpoint) VALUES (?, ?)`)).toBe(false);
+    expect(isInternalBookkeepingSql(`SELECT * FROM messages WHERE body = 'FROM _live_table_versions'`)).toBe(false);
     expect(isInternalBookkeepingSql(`SELECT value\n FROM _live_meta WHERE key = ?`)).toBe(true);
 
     // Customer queries MUST remain metered (return false)

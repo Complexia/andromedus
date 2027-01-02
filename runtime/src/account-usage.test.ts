@@ -1491,10 +1491,50 @@ function growthBurst() {
     expect(allocations).toBe(1);
   }
   return {
-    kv, run, write, hot, batch, fail() { fail = true; }, summary: () => summary(clock),
+    kv, run, write, hot, batch, account, fail() { fail = true; }, summary: () => summary(clock),
     advance(ms:number) { clock += ms; }, reports: () => reports, allocations: () => allocations,
   };
 }
+
+test("concurrent acknowledgments share one growth checkpoint and only charge measured work", async () => {
+  const burst = growthBurst();
+  await burst.hot();
+  const { batch, account } = burst;
+  const replies = await Promise.all(Array.from({ length: 32 }, () =>
+    batch.begin(account, "first:global", { requests: 1 }, 1)));
+  for (const reply of replies) expect(reply).toBe(replies[0]!);
+  await batch.finish(replies[0]!, { kind: "report", units: { calls: 1, rowsWritten: 1 }, snapshot: { database: 16384 } });
+  expect(burst.allocations()).toBe(2);
+  expect(batch.hasOpen()).toBe(true);
+  expect(burst.kv.list({prefix:"readWindow:"})).toHaveLength(1);
+  for (const reply of replies.slice(1)) {
+    await batch.finish(reply, { kind: "report", units: { calls: 1 }, snapshot: { database: 16384 } });
+  }
+  expect(burst.allocations()).toBe(2);
+  expect(burst.reports()).toBe(2);
+  await batch.flushOpen();
+  expect(burst.reports()).toBe(3);
+  expect(burst.summary()).toMatchObject({databaseBytes:16384, units:{requests:36, calls:32, rowsWritten:5}});
+  expect(burst.kv.list({prefix:"readWindow:"})).toHaveLength(0);
+});
+
+test("a restart between replies recovers all admissions and the one actual write without projecting sibling calls", async () => {
+  const burst = growthBurst();
+  await burst.hot();
+  const { batch, account } = burst;
+  const first = await batch.begin(account, "first:global", {requests:1}, 1);
+  await batch.begin(account, "first:global", {requests:1}, 1);
+  await batch.finish(first, {kind:"report", units:{rowsWritten:1, calls:1}, snapshot:{database:16384}});
+  const recover = () => new ReadCheckpoint(burst.kv).recover(undefined, (_, src, op) => {
+    expect(op.snapshot?.database).toBe(16384);
+    const recovered = {...op, direct:false, sequence:10};
+    burst.run(recovered, src);
+    burst.run(recovered, src);
+  });
+  recover();
+  recover();
+  expect(burst.summary()).toMatchObject({databaseBytes:16384, units:{requests:6, rowsWritten:5, calls:1}});
+});
 
 test("hot storage growth coalesces exact counters until idle with no write for a stable gauge", async () => {
   const burst = growthBurst();

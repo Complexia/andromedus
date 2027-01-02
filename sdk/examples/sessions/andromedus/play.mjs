@@ -1,5 +1,5 @@
-import { paint } from "./direct-rules.mjs";
-import { defineDirectSettlement, defineSession } from "andromedus/sessions";
+import { packBoard, paint, unpackBoard } from "./direct-rules.mjs";
+import { defineDirectSettlement, defineSession, directBatchResult } from "andromedus/sessions";
 import { AppError, query } from "andromedus/functions";
 import { v } from "andromedus/values";
 
@@ -81,4 +81,23 @@ export const saveArt = defineDirectSettlement({
   players,
   // Keep 64 cells per finished board. Discard inputs and temporary signatures.
   result: ({ cells }) => cells,
+});
+
+// Assign rooms with directBatchRoom(groupId, slot) during matchmaking.
+// Each series has its own roster, replay and approvals. The same two test
+// identities are used for every room in this example.
+export const saveGallery = defineDirectSettlement({
+  ...paint,
+  players,
+  batch: { maxWaitMs: 50 },
+  result: ({ cells }) => packBoard(cells),
+});
+
+export const artwork = query({
+  args: { room: v.string() },
+  async handler(ctx, { room }) {
+    if (!players().includes(ctx.auth.requireUser().id)) throw new AppError("Not a player");
+    const boards = await directBatchResult(ctx.db, room);
+    return boards?.map(unpackBoard) ?? null;
+  },
 });

@@ -10,7 +10,7 @@ import { validateArgs, validateReturn } from "./values.js";
 type Data = Record<string, any>;
 type Call = (request: string) => Promise<string>;
 
-export function hostedServices(call: Call, stage?: (data: string | null, until: number) => void) {
+export function hostedServices(call: Call, stage?: (data: string | null, until: number, waitMs?: number) => void) {
   let inline = false;
   async function invoke(op: string, data: Data) {
     return JSON.parse(await call(JSON.stringify({ ...data, op })));
@@ -20,14 +20,21 @@ export function hostedServices(call: Call, stage?: (data: string | null, until: 
   }
   return {
     __session: {
-      async read(room: string, expectedHub: string, receipt = false) {
+      async read(room: string, expectedHub: string, receipt: boolean | "batch" = false) {
+        if (receipt === "batch") {
+          const frame = await invoke("sessionRead", { room, expectedHub, inline: true, batch: true });
+          if (!stage || !frame.inline || frame.slot === undefined) throw Error("Upgrade the session runtime");
+          inline = true;
+          return frame;
+        }
         // Older Workers inline only the authoritative sessions table.
         const frame = await invoke("sessionRead", { room, expectedHub, inline: !!stage && !receipt });
         inline = frame.inline === true;
         return frame;
       },
-      async write(data: string | null, until: number) {
-        if (inline && stage) return stage(data, until);
+      async write(data: string | null, until: number, waitMs?: number) {
+        if (inline && stage) return stage(data, until, waitMs);
+        if (waitMs !== undefined) throw Error("Upgrade the session runtime");
         await invoke("sessionWrite", { data, until });
       },
     },

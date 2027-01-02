@@ -1,4 +1,5 @@
 import { SessionMemory } from "./session-memory";
+import { SessionBatches } from "./session-batches";
 import { workerModules } from "./compute-wasm";
 import { HostedCompute } from "./compute";
 import type { CapabilityRequest } from "./capabilities";
@@ -503,6 +504,8 @@ export interface ReleaseFence {
 type Handler = [string, string, string, number?];
 export interface FunctionTrace {
   traceId: string;
+  /** Wall time deliberately spent collecting verified session receipts. */
+  batchWaitMs?: number;
   release?: string;
   parentTraceId?: string;
   enqueuedIds?: string[];
@@ -674,6 +677,7 @@ export class HostedFunctions {
   private generation = 0;
   private readonly slots = new InvocationSlots();
   private sessionMemory?: SessionMemory;
+  private sessionBatches?: SessionBatches;
   private readonly keyLocks = new KeyLockManager();
   private readonly cache = new ReadCache();
   private readonly queryCache = new QueryResultCache();
@@ -739,13 +743,25 @@ export class HostedFunctions {
     }
     if (replaced) {
       this.generation++;
+      this.sessionBatches?.clear();
       this.sessionMemory?.clear();
       this.invalidateMetadata();
     }
   }
 
-  private isReadConflict(startRevision: number, db: FunctionDatabase): boolean {
+  private batches() {
+    const { sql, read, now, assertActive, search } = this.deps;
+    return this.sessionBatches ??= new SessionBatches({
+      now, assertActive,
+      stale: (revision, deps) => this.dependenciesInvalidatedSince(revision, deps),
+      database: () => new FunctionDatabase(sql, read, this.getActiveSchema(), true, this.deps.maxPayload(), search),
+      commit: db => this.deps.commit(db, () => {}),
+    });
+  }
+
+  private isReadConflict(startRevision: number, db: FunctionDatabase, batch?: ReturnType<SessionBatches["observe"]>): boolean {
     if (this.revision === startRevision) return false;
+    if (batch?.changed(this.revision)) return true;
     if (db.reads.size === 0) return false;
     // Conservatively treat any read without tracked dependencies as conflicting
     if (db.dependencies.length === 0) return true;
@@ -1370,6 +1386,7 @@ export class HostedFunctions {
       : undefined;
     let admitted = false;
     let db: FunctionDatabase | undefined;
+    let batchRead: ReturnType<SessionBatches["observe"]> | undefined;
     let settledFlight = false;
     const finishFlight = (entry: QueryCacheEntry | null) => {
       if (settledFlight || !ownFlight) return;
@@ -1384,6 +1401,7 @@ export class HostedFunctions {
       trace.sqlStatements += db.sqlStatements;
       trace.rowsRead += db.rowsRead;
       trace.readTables = [...db.reads];
+      if (batchRead && !db.reads.has(batchRead.table)) trace.readTables.push(batchRead.table);
       trace.writtenTables = [...new Set(db.writes.map((w) => w.table.name))];
     };
     try {
@@ -1445,6 +1463,7 @@ export class HostedFunctions {
           }
           trace.retries = attempt;
           measure();
+          batchRead = undefined;
           const session = (db = new FunctionDatabase(
             sql,
             this.deps.read,
@@ -1469,6 +1488,7 @@ export class HostedFunctions {
           let failed = false;
           let room: ReturnType<SessionMemory["begin"]> | undefined;
           let inlineSession = false;
+          let batchApproval: { waitMs: number; until: number } | undefined;
           let storageWrite = false;
           let pendingCompute = 0;
           let queuedCompute: AbortController | undefined;
@@ -1514,8 +1534,17 @@ export class HostedFunctions {
                         if (room) throw Error("One session per invocation.");
                         sessionCommand = true;
                         const at = now();
-                        room = (this.sessionMemory ??= new SessionMemory()).begin(path, operation.room, at);
+                        room = (this.sessionMemory ??= new SessionMemory()).begin(path, operation.room, at, operation.batch === true);
                         const hub = this.deps.context().hub;
+                        if (room.batch) {
+                          if (operation.inline !== true || operation.room !== (args as Input).room)
+                            throw Error("Batch approval requires a matching inline session.");
+                          if (operation.expectedHub !== hub)
+                            return JSON.stringify({ data: null, now: at, path, hub, inline: true, slot: null });
+                          inlineSession = true;
+                          batchRead = this.batches().observe(session, this.revision, room.batch);
+                          return JSON.stringify({ data: room.data, now: at, path, hub, inline: true, slot: batchRead.value });
+                        }
                         if (operation.inline === true && operation.expectedHub === hub) {
                           // Same budget, dependencies and conflict detection as
                           // query("sessions").where({path, room}).first().
@@ -1530,7 +1559,7 @@ export class HostedFunctions {
                         }
                         return JSON.stringify({ data: room.data, now: at, path, hub });
                       }
-                      if (!room) throw Error("Read session before staging a change.");
+                      if (!room || room.batch) throw Error("Read session before staging a change.");
                       room.stage(operation.data, operation.until);
                       return "null";
                     }
@@ -1646,7 +1675,7 @@ export class HostedFunctions {
             if (err instanceof LiveError) throw err;
             // A conflicting write can change an intermediate read and cause the
             // application to throw before we reach the normal revision check.
-            if (!storageWrite && this.isReadConflict(revision, db)) {
+            if (!storageWrite && this.isReadConflict(revision, db, batchRead)) {
               lastConflictLockKeys = extractLockKeys(db.dependencies, db.reads);
               continue;
             }
@@ -1662,7 +1691,7 @@ export class HostedFunctions {
           check();
           const replay = receipt();
           if (replay) return replay;
-          if ((!pure || split) && this.isReadConflict(revision, db)) {
+          if ((!pure || split) && this.isReadConflict(revision, db, batchRead)) {
             if (storageWrite)
               throw new LiveError("conflict", "Database changed during action. External effects may have completed.");
             lastConflictLockKeys = extractLockKeys(db.dependencies, db.reads);
@@ -1678,7 +1707,11 @@ export class HostedFunctions {
                 throw new LiveError("limit_exceeded", "Session write limit exceeded.");
               try {
                 const update = JSON.parse(result.slice(boundary + 1));
-                room.stage(update.data, update.until);
+                if (update.waitMs !== undefined) {
+                  if (!room.batch || update.data !== null) throw Error("Invalid batch approval.");
+                  batchApproval = { waitMs: update.waitMs, until: update.until };
+                }
+                room.stage(update.data, update.until, user?.id);
               } catch {
                 throw new LiveError("invalid", "Invalid session update.");
               }
@@ -1739,6 +1772,20 @@ export class HostedFunctions {
           if (room && !room.ready(now())) {
             lastConflictLockKeys = ["room:" + room.key];
             continue;
+          }
+          if (room?.batch) {
+            if (!user || db.writes.length || intents.length || enqueued.length || acknowledge || key)
+              throw new LiveError("invalid", "Batch approvals cannot include other effects.");
+            if (batchApproval) {
+              // Return the promise directly. The isolate slot and retry locks
+              // must be released while this response waits for the checkpoint.
+              measure();
+              db = undefined;
+              return this.batches().submit({
+                room, actor: user.id, ...batchApproval, value: parsed.value, revision,
+                dependencies: session.dependencies, argumentBytes: serialized.length * 2, trace,
+              });
+            }
           }
           // A speculative frame with no durable effects needs no SQLite
           // transaction. All authorization, dependency and generation checks

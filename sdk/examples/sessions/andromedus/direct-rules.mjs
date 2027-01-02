@@ -20,3 +20,19 @@ export const paint = {
   },
   finished: state => state.signed.length === 2,
 };
+
+// Two cells per character. Three 64-cell boards fit one batch slot.
+export function packBoard(cells) {
+  const colors = ".rb";
+  let packed = "";
+  for (let i = 0; i < cells.length; i += 2)
+    packed += String(colors.indexOf(cells[i]) * 3 + colors.indexOf(cells[i + 1]));
+  return packed;
+}
+
+export function unpackBoard(packed) {
+  const colors = ".rb";
+  let cells = "";
+  for (const pair of packed) cells += colors[Math.floor(Number(pair) / 3)] + colors[Number(pair) % 3];
+  return cells;
+}

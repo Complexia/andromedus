@@ -10,8 +10,8 @@ import { Miniflare, convertV4MiniflareOptions } from "miniflare";
 import { createClientToken } from "../../sdk/dist/server.js";
 import { createAndromedusClient } from "../../sdk/dist/client.js";
 import { anyApi } from "../../sdk/dist/functions.js";
-import { paint } from "../../sdk/examples/sessions/andromedus/direct-rules.mjs";
-import { createDirectSession, replayDirectSession, openOptimisticSession, openSession } from "../../sdk/dist/sessions.js";
+import { paint, unpackBoard } from "../../sdk/examples/sessions/andromedus/direct-rules.mjs";
+import { createDirectSession, directBatchRoom, replayDirectSession, openOptimisticSession, openSession } from "../../sdk/dist/sessions.js";
 import { runCli } from "../../sdk/dist/cli.js";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
@@ -20,14 +20,22 @@ const slug = "sessions";
 const key = randomUUID(),
   pk = randomUUID();
 const hash = (token) => createHash("sha256").update(token).digest("hex");
-const modes = ["--direct", "--rematches", "--rounds", "--settlement", "--slow", "--coarse", "--steady", "--batches"].filter((flag) =>
+const modes = ["--direct-batches", "--direct", "--rematches", "--rounds", "--settlement", "--slow", "--coarse", "--steady", "--batches"].filter((flag) =>
   process.argv.includes(flag),
 );
 assert.ok(modes.length <= 1, "choose one Sessions measurement mode");
-const cwd = mkdtempSync(join(root, ".smoke-sessions-"));
 const [mode] = modes;
+const batched = mode === "--direct-batches";
+const batchArgs = batched ? process.argv.slice(process.argv.indexOf(mode) + 1) : [];
+const batchSize = Number(batchArgs[0] ?? 32);
+const batchWait = Number(batchArgs[1] ?? 50); // Zero selects the ordinary per-room control.
+if (batched) {
+  assert.ok(Number.isInteger(batchSize) && batchSize > 0 && batchSize <= 256);
+  assert.ok(Number.isInteger(batchWait) && batchWait >= 0 && batchWait <= 2000);
+}
 const adaptive = process.argv.includes("--adaptive");
 assert.ok(!adaptive || mode === "--rematches", "--adaptive requires --rematches");
+const cwd = mkdtempSync(join(root, ".smoke-sessions-"));
 const settlement = mode === "--settlement";
 const steady = mode && mode !== "--batches";
 const countUsage = Boolean(mode);
@@ -109,7 +117,7 @@ const source = await build({
       }
       measure(query, cursor) {
         if (cursor.rowsWritten && (query.startsWith('INSERT INTO "sessions"') ||
-            query.startsWith('INSERT INTO "sessionReceipts"'))) this.counters.receipts++;
+            query.startsWith('INSERT INTO "sessionReceipts"') || query.startsWith('UPDATE "sessionReceipts"'))) this.counters.receipts++;
         this.readCount = (this.readCount ?? 0) + cursor.rowsRead;
         this.writeCount = (this.writeCount ?? 0) + cursor.rowsWritten;
         super.measure(query, cursor);
@@ -133,7 +141,7 @@ const source = await build({
         return null;
       }
       analytics() {
-        return this.core.getObsAnalytics().functions[0].rows.find(row => row.target === "play:saveArt")?.calls;
+        return this.core.getObsAnalytics().functions[0].rows.find(row => row.target === "${batched ? 'play:bulk' : 'play:saveArt'}")?.calls;
       }
       async counts(settle) {
         if (settle) await this.recordEdgeHitsRpc(this.core.getRuntimeContext(), 0, true);
@@ -215,6 +223,103 @@ const input = (seq, input, epoch = 1) => ({ type: "input", epoch, seq, input });
 const red = { cell: 1, ink: "#ff0000" };
 const blue = { cell: 1, ink: "#0000ff" };
 
+// Submit independent board series with distinct rosters. Use the same
+// workload per room but vary eight cells to catch swapped or leaked results.
+async function testBatches(dispatch, proposal, board) {
+  const players = room => ["red_" + room, "blue_" + room];
+  const counts = async () => (await mf.dispatchFetch(api + "/counts?settle")).json();
+  const usage = async () => (await mf.dispatchFetch(api + "/counts?usage")).json();
+  let requests = 0;
+  const clients = [];
+  const make = async (id) => {
+    const client = createAndromedusClient({
+      url: api, project: slug, publishableKey: pk, transport: "http",
+      fetch: (...args) => { requests++; return dispatch(...args); },
+      token: await createClientToken({ secret: config.signingSecret, user: { id } }),
+    });
+    clients.push(client);
+    return client;
+  };
+  async function series(i) {
+    const room = batchWait ? directBatchRoom("cup", i) : "cup_" + i;
+    const ids = players(room);
+    const [first, second] = await Promise.all(ids.map(make));
+    const tape = JSON.parse(proposal.transcript);
+    const expected = board.split("");
+    for (let bit = 0; bit < 8; bit++) {
+      const n = 699 - bit;
+      const cell = (n + 1) % 32;
+      if (i & (1 << bit)) {
+        tape[0][4 * n + 1] = cell;
+        expected[cell] = "r";
+      }
+    }
+    const args = { ...proposal, room, players: ids, transcript: JSON.stringify(tape) };
+    const a = { ...args, actor: ids[0] }, b = { ...args, actor: ids[1] };
+    return {
+      room, expected: [expected.join(""), board, board],
+      one: () => first.mutation(anyApi.play.bulk, a),
+      two: (overrides = {}) => second.mutation(anyApi.play.bulk, { ...b, ...overrides }),
+      read: (target = room) => first.query(anyApi.play.saved, { room: target }),
+    };
+  }
+  try {
+    const matches = await Promise.all(Array.from({ length: batchSize }, (_, i) => series(i)));
+    await counts();
+    const before = await usage();
+    // Same arrival schedule for the receipt-per-room control and every
+    // window. Simulate cohorts of up to 32 pairs finishing 100 ms apart.
+    const start = performance.now();
+    const latency = [];
+    await Promise.all(matches.map(async (match, index) => {
+      if (index >= 32) await new Promise(r => setTimeout(r, 100 * Math.floor(index / 32)));
+      const t = performance.now();
+      assert.equal((await match.one()).status, "pending");
+      const reply = await match.two();
+      latency.push(performance.now() - t);
+      assert.equal(reply.status, "committed");
+      assert.deepEqual(reply.results.map(unpackBoard), match.expected);
+    }));
+    const elapsedMs = Math.round(performance.now() - start);
+    const counters = await counts();
+    const after = await usage();
+    assert.equal(after.pending, null);
+    assert.equal(after.reservations, 0);
+    assert.equal(after.calls - before.calls, 2 * batchSize);
+    assert.equal(after.written - before.written, counters.receipts);
+    assert.equal(requests, 2 * batchSize);
+    assert.ok(counters.receipts > 0 && counters.receipts <= batchSize);
+    if (!batchWait) assert.equal(counters.receipts, batchSize);
+    latency.sort((a, b) => a - b);
+    console.log("Direct settlements", JSON.stringify({
+      matches: batchSize, rounds: batchSize * 3, requests, maxWaitMs: batchWait, elapsedMs,
+      calls: after.calls - before.calls, billedRows: after.written - before.written,
+      p50Ms: Math.round(latency[Math.ceil(batchSize * 0.5) - 1]),
+      p95Ms: Math.round(latency[Math.ceil(batchSize * 0.95) - 1]), ...counters,
+    }));
+    await mf.dispose();
+    mf = boot();
+    await counts();
+    assert.equal(await (await mf.dispatchFetch(api + "/counts?analytics")).json(), 2 * batchSize);
+    const first = matches[0], last = matches.at(-1);
+    for (let i = 0; i < matches.length; i += 16) {
+      await Promise.all(matches.slice(i, i + 16).map(async m => assert.deepEqual(await m.read(), m.expected)));
+    }
+    for (const match of [last, first]) {
+      for (const reply of [await match.one(), await match.two()]) {
+        assert.equal(reply.status, "committed");
+        assert.deepEqual(reply.results.map(unpackBoard), match.expected);
+      }
+    }
+    await assert.rejects(first.read(first === last ? directBatchRoom("foreign", 0) : last.room));
+    await assert.rejects(first.two({ transcript: "[[0,128,1,128]]" }));
+    assert.equal((await counts()).receipts, 0);
+    console.log("Verified every room after restart. Duplicate approvals made no receipt writes.");
+  } finally {
+    for (const client of clients) client.disconnect();
+  }
+}
+
 // Exercise the same logical edits as --rematches at full speed. The peers
 // exchange strings locally, then each sends one real HTTP mutation to workerd.
 async function testDirect(dispatch) {
@@ -249,6 +354,7 @@ async function testDirect(dispatch) {
     const gameplay = await counts();
     assert.equal(requests, 0);
     for (const [key, value] of Object.entries(gameplay)) if (key !== "settled") assert.equal(value, 0, key);
+    if (batched) return await testBatches(dispatch, a, results[0].cells);
     const begin = performance.now();
     const first = await approve(0, a);
     assert.equal(first.status, "pending");
@@ -343,6 +449,24 @@ async function testDirect(dispatch) {
 
 try {
   cpSync(join(root, "../sdk/examples/sessions/andromedus"), join(cwd, "andromedus"), { recursive: true });
+  if (batched) {
+    appendFileSync(join(cwd, "andromedus/play.mjs"), `
+      const roster = (_, room) => ["red_" + room, "blue_" + room];
+      export const bulk = defineDirectSettlement({
+        ...paint, players: roster, ${batchWait ? `batch: { maxWaitMs: ${batchWait} },` : ""}
+        result: ({ cells }) => packBoard(cells),
+      });
+      export const saved = query({
+        args: { room: v.string() },
+        async handler(ctx, { room }) {
+          if (!roster(ctx, room).includes(ctx.auth.requireUser().id)) throw new AppError("Not a player");
+          const boards = ${batchWait ? "await directBatchResult(ctx.db, room)" :
+            'JSON.parse((await ctx.db.get("sessionReceipts", room)).checkpoint).results'};
+          return boards?.map(unpackBoard) ?? null;
+        },
+      });
+    `);
+  }
   if (adaptive) {
     appendFileSync(join(cwd, "andromedus/play.mjs"), `
       export const adaptive = defineSession({
@@ -434,8 +558,8 @@ try {
       });
     }),
   );
-  const peers = mode === "--direct" ? [] : await connectPeers();
-  if (mode === "--direct") await testDirect(io.fetch);
+  const peers = batched || mode === "--direct" ? [] : await connectPeers();
+  if (batched || mode === "--direct") await testDirect(io.fetch);
   else try {
     const options = {
       room: "sketch_trial",

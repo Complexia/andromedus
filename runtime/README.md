@@ -43,6 +43,27 @@ Handlers can perform indexed queries, filtered reads, full-text and vector searc
 
 Use a high-entropy `idempotencyKey` on a mutation for a 24-hour receipt scoped to the verified caller and project. Retrying with different arguments or a different path returns HTTP 409. A queued mutation can include `expectedSubject` to reject playback under another identity. Restoring a data snapshot clears receipts.
 
+[Batched Direct Sessions](../sdk/examples/sessions/README.md#share-a-checkpoint-across-matches)
+use their own immutable room receipts. Deploy a compatible runtime before
+enabling `batch` in the SDK. A hub holds up to 256 pending first approvals
+for 30 seconds each, separate from its live session rooms. Final approvals
+release their execution slots while waiting. A group flushes at its earliest
+deadline or when the hub reaches 256 waiting replies or 12 MiB of estimated
+arguments and read dependencies. The hub checks each room's eligibility
+again before one synchronous commit. Redeploying discards pending approvals.
+Committed slots survive retries and restarts.
+
+The runtime attributes a shared write to one trace and counts every call.
+It tracks the projected slot independently so a sibling's save does not
+force a replay. An explicit application read of the entire row still
+conflicts with any update to that row. Internal table-version checkpoints
+count toward physical infrastructure writes and stay out of customer row counts.
+Elapsed time includes the collection window. The slow-success log threshold
+excludes only the measured wait, capped at the configured window. Failed
+calls and slow execution still persist. To compare receipt writes and
+account overhead, build the sibling SDK and run
+`node scripts/smoke-sessions.mjs --direct-batches 256 50` here.
+
 The runtime caps bundles at 768 KiB, variables at 64 KiB and concurrent calls at 16 per hub. Each standard attempt gets 50 ms of isolate CPU time and a five-second response deadline. Database access is limited to 100 calls, four searches and 4 MiB of aggregate RPC data per attempt. Project payload, storage and event quotas also apply. Paginate long queries with non-null scalar sort keys. Search and post-filter expressions cannot be combined with pagination.
 
 The guest receives no platform bindings and outbound networking is disabled. Use signed upload URLs for large files. Actions can also read, store or delete files directly up to 256 KiB per inline transfer. Storage writes occur separately from database commits, can survive a failed action, and disable automatic conflict retries. A call has at most eight shared storage, scheduling and integration operations. Raw SQL, multipart storage, hot state and custom realtime messages remain outside the hosted handler API.
@@ -191,6 +212,11 @@ The optional `LIVE_USAGE` binding uses a SQLite Durable Object for each account.
 Usage counts application SQL cursor rows, elapsed active hub time, function attempts, file operations, hosting and socket messages. Distinct release-days are tracked for operational reporting at zero cost. Compute measurements exclude hibernation. SQL storage tracks allocated bytes and files track retained bytes. A hub can complete an operation that crosses a threshold. The ledger clips charges at the budget and blocks subsequent work. Hub reports use durable sequence numbers. Hosted reads and authentication sends are charged on admission. The control plane can read usage and apply payment receipts through the authenticated `POST /v1/internal/usage` route. Never forward client-provided account identities, prices or counters to it.
 
 Run `node scripts/smoke-usage.mjs` locally after installing runtime dependencies. It exercises the Worker, SQLite objects, WebSockets and file storage in workerd with no provider account.
+
+When concurrent responses observe the same database growth within an
+existing reservation, the first increase checkpoints the new size and
+usage observed so far. The reservation remains held until the last
+completion. This avoids reporting the same increase for every response.
 
 Busy hubs aggregate for up to 180 seconds, 10,000 events or $0.001. With storage headroom, a WebSocket upgrade can share a grant with the first mutation. For interactive traffic the ledger can extend the time limit to 600 seconds if there is enough credit and time before the next UTC day and billing reset. The monetary and event limits stay fixed. Older ledgers use the shorter window. Active windows normally settle after 1.5 to 15 seconds without traffic. Cold requests settle immediately. Near exhaustion the ledger admits individual requests. An unreported tail can be lost on restart. Its reservation expires five seconds after the grant deadline. Unchanged reads settle once against the reservation and queue only on delivery failure. Other reports share one durable sequence and queue checkpoint. Failed deliveries share the existing hub alarm. File reservations and socket capacity checks remain synchronous.
 

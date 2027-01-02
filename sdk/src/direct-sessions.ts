@@ -1,7 +1,7 @@
 import { AppError, mutation, type MutationCtx, type QueryCtx } from "./functions.js";
 import { defineTable } from "./schema.js";
 import { encode, type SessionBridge } from "./session-codec.js";
-import { v, type Validator } from "./values.js";
+import { v, type Id, type Validator } from "./values.js";
 
 type Match = Readonly<{ room: string; players: readonly [string, string] }>;
 type Round = Match & { readonly round: number };
@@ -37,8 +37,23 @@ const MAX_PROPOSAL = 48 * 1024;
 const MAX_PACKET = 4096;
 const APPROVAL_MS = 30_000;
 
+// The colon is outside the original room alphabet. Neither a match nor
+// its page can alias a room from the single-receipt API.
+function batchAddress(room: string) {
+  const parsed = /^([a-zA-Z0-9_-]{1,92}):(0|[1-9]\d{0,2})$/.exec(room);
+  if (parsed && Number(parsed[2]) < 256) return { id: ":" + parsed[1], slot: Number(parsed[2]) };
+}
+
+/** Assign a permanent, unique position within a group on one hub. */
+export function directBatchRoom(group: string, slot: number): string {
+  if (typeof group !== "string" || !/^[a-zA-Z0-9_-]{1,92}$/.test(group) ||
+      !Number.isInteger(slot) || slot < 0 || slot >= 256)
+    throw new AppError("Expected a batch ID and a slot from 0 to 255.");
+  return group + ":" + slot;
+}
+
 function match(room: string, players: readonly string[]): Match {
-  if (typeof room !== "string" || !/^[a-zA-Z0-9_-]{1,96}$/.test(room) ||
+  if (typeof room !== "string" || (!/^[a-zA-Z0-9_-]{1,96}$/.test(room) && !batchAddress(room)) ||
       !Array.isArray(players) || players.length !== 2 || players[0] === players[1] ||
       [players[0], players[1]].some(id => typeof id !== "string" || !id || id.length > 256))
     throw new AppError("Expected a room ID and two distinct players.");
@@ -256,9 +271,15 @@ type DirectSettlement<S, I, Result> = DirectGame<S, I> & {
   hub?(room: string): string;
   /** Keep only the public outcome (for example, a score) in the durable receipt. */
   result?(state: S, round: Round): Result;
+} & ({
+  /** Pack small receipts from independent rooms. No per-room writes or rewards. */
+  batch: { maxWaitMs?: number };
+  commit?: never;
+} | {
+  batch?: never;
   /** Runs once in the transaction that inserts the final receipt. */
   commit?(db: MutationCtx["db"], results: readonly Result[], match: Match): void | Promise<void>;
-};
+});
 
 function replay<S, I>(game: DirectGame<S, I>, group: Match, text: string): S[] {
   let rounds: unknown;
@@ -298,9 +319,30 @@ export function replayDirectSession<S, I>(game: DirectGame<S, I>, proposal: Dire
   return replay(game, group, proposal.transcript);
 }
 
-/** One immutable receipt per room in a hub. The room ID is the primary key. */
+/** One immutable receipt per room. Batched rooms share a row keyed by group. */
 export function directReceiptTable() {
   return defineTable({ checkpoint: v.string() }).clustered(["_id"]);
+}
+
+type Page = ([string, unknown[]] | null)[];
+
+async function readPage(db: QueryCtx["db"], id: string): Promise<Page | null> {
+  // A projected null on a missing row must not look like a direct get()
+  // subscription. Even the first insert must only invalidate this query,
+  // never send other rooms' results as a raw row delta.
+  const [row] = await db.query("sessionReceipts").where({ _id: id as Id<"sessionReceipts"> }).take(1);
+  if (!row) return null;
+  const page = JSON.parse(String(row.checkpoint));
+  if (!Array.isArray(page) || page.length > 256) throw new AppError("Invalid batch checkpoint.");
+  return page;
+}
+
+/** Call from a backend query after checking access to this specific room. */
+export async function directBatchResult<Result = unknown>(db: QueryCtx["db"], room: string): Promise<Result[] | null> {
+  const address = batchAddress(room);
+  if (!address) throw new AppError("Expected a batched room.");
+  const page = await readPage(db, address.id);
+  return (page?.[address.slot]?.[1] as Result[] | undefined) ?? null;
 }
 
 /**
@@ -310,6 +352,9 @@ export function directReceiptTable() {
  */
 export function defineDirectSettlement<S, I, Result = S>(rules: DirectSettlement<S, I, Result>) {
   checkGame(rules);
+  const waitMs = rules.batch ? rules.batch.maxWaitMs ?? 25 : undefined;
+  if (waitMs !== undefined && (!Number.isInteger(waitMs) || waitMs < 1 || waitMs > 2000 || rules.commit))
+    throw new AppError("Batched settlement requires a 1–2000 ms window and no commit callback.");
   return mutation({
     args: { room: v.string(), actor: v.string(), players: v.array(v.string()), version: v.string(), transcript: v.string() },
     handler: async (ctx, args): Promise<DirectReceipt<Result>> => {
@@ -319,25 +364,38 @@ export function defineDirectSettlement<S, I, Result = S>(rules: DirectSettlement
       if (version !== rules.version) conflict();
       encode(args, MAX_PROPOSAL);
       const group = match(room, players);
+      const address = batchAddress(room);
+      if (!!address !== (waitMs !== undefined)) throw new AppError("Wrong settlement mode for this room.");
       const roster = await rules.players(ctx, room);
       if (!group.players.includes(actor) || roster.length !== 2 || roster[0] !== players[0] || roster[1] !== players[1])
         throw new AppError("Session membership required", { code: "forbidden" });
       const bridge = (ctx as MutationCtx & { __session?: SessionBridge }).__session;
       if (!bridge) throw new AppError("Upgrade the session runtime", { code: "unavailable" });
       const expectedHub = rules.hub?.(room) ?? "global";
-      const { path, hub, now, data } = await bridge.read(room, expectedHub, true);
+      const { path, hub, now, data, slot } = await bridge.read(room, expectedHub, address ? "batch" : true);
       if (hub !== expectedHub) throw new AppError("Connect to the assigned session hub", { code: "forbidden" });
-      const row = await ctx.db.get("sessionReceipts", room);
       // The digest is a compact equality check. Only the runtime can grant
       // approval for a seat, and the final caller must provide the full replay.
       const claim = JSON.stringify([path, hub, room, version, players, transcript]);
       const fingerprint = bridge.digest ? bridge.digest(claim) :
         Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(claim))),
           b => b.toString(16).padStart(2, "0")).join("");
-      if (row) {
-        const receipt = JSON.parse(String(row.checkpoint));
-        if (receipt.fingerprint !== fingerprint) conflict();
-        return { status: "committed", results: receipt.results };
+      // The hosted runtime returns only this room's slot. Local dev already
+      // serializes mutations inside a transaction and merges the page there.
+      const page = address && slot === undefined ? await readPage(ctx.db, address.id) : null;
+      if (address) {
+        const saved = slot ?? page?.[address.slot];
+        if (saved) {
+          if (saved[0] !== fingerprint) conflict();
+          return { status: "committed", results: saved[1] as Result[] };
+        }
+      } else {
+        const row = await ctx.db.get("sessionReceipts", room);
+        if (row) {
+          const receipt = JSON.parse(String(row.checkpoint));
+          if (receipt.fingerprint !== fingerprint) conflict();
+          return { status: "committed", results: receipt.results };
+        }
       }
       if (!data) {
         const until = now + APPROVAL_MS;
@@ -351,10 +409,23 @@ export function defineDirectSettlement<S, I, Result = S>(rules: DirectSettlement
       const results = states.map((state, i) => rules.result
         ? rules.result(state, { ...group, round: i + 1 })
         : state as unknown as Result);
-      const checkpoint = encode({ fingerprint, results }, MAX_STATE);
-      await ctx.db.insert("sessionReceipts", { _id: room, checkpoint });
-      await rules.commit?.(ctx.db, copy(results), group);
-      await bridge.write(null, pending.until);
+      if (address) {
+        // Include escaping in the enclosing checkpoint string. Even 256 full
+        // slots must fit a 64 KiB database operation, including its envelope.
+        encode(encode([fingerprint, results], 240), 240);
+        if (slot === undefined) {
+          const slots = page ?? [];
+          slots[address.slot] = [fingerprint, results];
+          const checkpoint = JSON.stringify(slots);
+          if (page) await ctx.db.replace("sessionReceipts", address.id, { checkpoint });
+          else await ctx.db.insert("sessionReceipts", { _id: address.id, checkpoint });
+        }
+      } else {
+        const checkpoint = encode({ fingerprint, results }, MAX_STATE);
+        await ctx.db.insert("sessionReceipts", { _id: room, checkpoint });
+        await rules.commit?.(ctx.db, copy(results), group);
+      }
+      await bridge.write(null, pending.until, waitMs);
       return { status: "committed", results };
     },
   });

@@ -233,7 +233,7 @@ export function isBackendRelease(request: Request, path: string): boolean {
 }
 
 export function isInternalBookkeepingSql(query: string): boolean {
-  return /^\s*UPDATE\s+_live_compute_jobs\b/i.test(query) || /^\s*(?:SELECT\s+(?:(?!\bFROM\b)[\s\S])+\bFROM|INSERT\s+(?:OR\s+REPLACE\s+)?INTO|DELETE\s+FROM)\s+_live_(?:meta|exec_logs|function_hours|function_names|function_usage|compute_jobs|compute_budget)\b/i.test(
+  return /^\s*UPDATE\s+_live_compute_jobs\b/i.test(query) || /^\s*(?:SELECT\s+(?:(?!\bFROM\b)[\s\S])+\bFROM|INSERT\s+(?:OR\s+REPLACE\s+)?INTO|DELETE\s+FROM)\s+_live_(?:meta|table_versions|exec_logs|function_hours|function_names|function_usage|compute_jobs|compute_budget)\b/i.test(
     query,
   );
 }
@@ -2497,11 +2497,14 @@ export class StandaloneLiveHubCore {
       if (this.deferObservability) {
         const id = this.allocateExecLogId();
         const { detail, detailJson } = this.serializeExecLogDetail(entry.detail);
-        // Keep ordinary fast successes in memory only (0 DO SQLite writes).
-        // Persist errors, slow calls (>=100ms), and durable lifecycle events.
+        // Preserve actual elapsed time in the ring and analytics. A deliberate
+        // receipt collection window isn't slow execution. Persist failures,
+        // overruns and slow work outside that window as usual.
+        const wait = kind === "mutation" ? (entry.detail as FunctionTrace | undefined)?.batchWaitMs : undefined;
+        const intentional = typeof wait === "number" && wait > 0 && wait <= 2000 ? wait : 0;
         const persist =
           !entry.ok ||
-          durationMs >= 100 ||
+          durationMs - intentional >= 100 ||
           kind === "workflow" ||
           kind === "queue" ||
           kind === "httpRouter" ||

@@ -66,6 +66,31 @@ function makeCore(sql: LiveSql, now: () => number) {
 }
 
 describe("Phase 1 cost optimizations", () => {
+  test("a settlement window retains observed latency without persisting a slow log per waiting match", async () => {
+    const tracker = createSqliteTracker();
+    const now = () => 1_700_000_000_000;
+    const core = makeCore(tracker.sql, now);
+    const call = { kind: "mutation", target: "game:save", durationMs: 550, ok: true, detail: { batchWaitMs: 500 } };
+    tracker.resetExecLogWrites();
+    const changes = () => tracker.sql.exec<{ n: number }>("SELECT total_changes() AS n")[0]!.n;
+    const before = changes();
+    for (let i = 0; i < 256; i++) core.recordExecLog(call);
+    await Promise.resolve();
+    expect(changes() - before).toBe(1);
+    core.flushDeferredObservability("idle");
+    expect(tracker.getExecLogWrites()).toBe(0);
+    expect(core.getObsLogs({ limit: 1 }).logs[0]).toMatchObject({ durationMs: 550, detail: call.detail });
+    core.recordExecLog({ ...call, target: "game:error", ok: false });
+    core.recordExecLog({ ...call, target: "game:slow", durationMs: 600 });
+    core.recordExecLog({ ...call, target: "game:invalid", detail: { batchWaitMs: 2001 } });
+    core.flushDeferredObservability("idle");
+    const restarted = makeCore(tracker.sql, now);
+    expect(restarted.getObsLogs({ limit: 10 }).logs.map(l => l.target))
+      .toEqual(["game:invalid", "game:slow", "game:error"]);
+    expect(restarted.getObsAnalytics().functions[0]!.rows.find(r => r.target === call.target))
+      .toMatchObject({ calls: 256, durationMs: 550 * 256 });
+  });
+
   test("fast successful exec logs stay in memory with zero SQLite writes while errors and slow calls persist across restarts", async () => {
     const tracker = createSqliteTracker();
     let nowMs = 1_700_000_000_000;

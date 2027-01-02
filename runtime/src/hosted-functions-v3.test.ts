@@ -65,6 +65,8 @@ function createHostedHarness(opts: {
   maxPayload?: number;
   onSql?: (query: string) => void;
   onCommit?: (changes: RowChange[]) => void;
+  beforeSave?: () => void;
+  now?: () => number;
 }) {
   const baseSql = createSqlite();
   const sql: LiveSql = opts.onSql
@@ -124,7 +126,7 @@ function createHostedHarness(opts: {
       );
     },
     maxPayload: () => opts.maxPayload ?? 1024 * 1024,
-    now: () => Date.now(),
+    now: opts.now ?? (() => Date.now()),
     assertActive: () => {},
     charge: (kind) => {
       if (kind === "attempts") attemptsCharged++;
@@ -135,6 +137,7 @@ function createHostedHarness(opts: {
     commit: (db, save) => {
       const changes: RowChange[] = sql.transactionSync!(() => {
         const applied = db.apply();
+        opts.beforeSave?.();
         save();
         return applied;
       });
@@ -199,6 +202,196 @@ const benchSchema: SchemaSnapshot = {
     },
   ],
 };
+
+describe("hosted batched settlements", () => {
+  async function fixture() {
+    let now = 100;
+    let rollback = false;
+    let afterRead: (() => Promise<unknown>) | undefined;
+    const commits: RowChange[][] = [];
+    const path = "game:save";
+    const entrypoint: MockEntrypoint = {
+      describe: async () => JSON.stringify([[path, "mutation", "public"]]),
+      async run(input, db, storage) {
+        const { room, mode, result, waitMs } = input.args as {
+          room: string; mode: string; result: string; waitMs: number;
+        };
+        const actor = (input.user as { id: string }).id;
+        // Each replay has its own authorization dependency.
+        db(JSON.stringify({ op: "read", table: "counters", where: { _id: room }, limit: 1 }));
+        if (mode === "whole")
+          db(JSON.stringify({ op: "read", table: "sessionReceipts", where: { _id: ":cup" }, limit: 1 }));
+        const frame = JSON.parse(await storage(JSON.stringify({
+          op: "sessionRead", batch: true, inline: true, expectedHub: "global", room,
+        })));
+        const interleave = afterRead;
+        afterRead = undefined;
+        if (interleave) await interleave();
+        if (frame.slot) return JSON.stringify({ value: { status: "committed", results: frame.slot[1] } });
+        const until = frame.data ? JSON.parse(frame.data).until : frame.now + 30_000;
+        if (!frame.data) {
+          const data = JSON.stringify({ actor, fingerprint: "a".repeat(64), until });
+          return JSON.stringify({ value: { status: "pending" } }) + "\n" + JSON.stringify({ data, until });
+        }
+        if (mode === "write")
+          db(JSON.stringify({ op: "insert", table: "counters", value: { key: "reward", value: 1 } }));
+        if (mode === "extra")
+          await storage(JSON.stringify({ op: "sessionWrite", data: "other", until }));
+        return JSON.stringify({ value: { status: "committed", results: [result] } }) +
+          "\n" + JSON.stringify({ data: null, until, waitMs });
+      },
+    };
+    const h = createHostedHarness({
+      entrypoint, now: () => now, maxPayload: 64 * 1024,
+      schema: { version: 1, tables: [...benchSchema.tables, {
+        name: "sessionReceipts", indexes: [],
+        columns: [{ name: "checkpoint", sqlType: "TEXT", optional: false, nullable: false }],
+      }] },
+      manifest: { queries: [], mutations: [{ path, kind: "mutation", visibility: "public" }], actions: [] },
+      onCommit: changes => commits.push(changes),
+      beforeSave() { if (rollback) throw new LiveError("storage_quota_exceeded", "Storage full"); },
+    });
+    await h.deploy();
+    const invoke = (room: string, id = "b", result = room, mode = "", waitMs = 20, trace = makeTrace()) =>
+      h.hosted.invoke("mutation", { path, args: { room, mode, result, waitMs } }, { id }, false, "", trace);
+    const vote = async (room: string) => expect((await invoke(room, "a")).value).toEqual({ status: "pending" });
+    const page = (id = ":cup") => {
+      const row = h.sql.exec<{checkpoint:string}>("SELECT checkpoint FROM sessionReceipts WHERE _id = ?", id)[0];
+      return row ? JSON.parse(row.checkpoint) : [];
+    };
+    return { ...h, invoke, vote, commits, page,
+      onNextRead: (fn: () => Promise<unknown>) => { afterRead = fn; },
+      setTime: (n: number) => { now = n; },
+      setRollback: (flag: boolean) => { rollback = flag; },
+    };
+  }
+
+  test("another slot can finish mid-replay without a retry, but explicit whole-row and own-slot reads are fenced", async () => {
+    const { onNextRead, vote, invoke, getAttemptsCharged, page } = await fixture();
+    await vote("cup:0");
+    await vote("cup:1");
+    await vote("cup:2");
+    const attempts = getAttemptsCharged();
+    onNextRead(() => invoke("cup:1"));
+    await invoke("cup:0");
+    expect(getAttemptsCharged() - attempts).toBe(2);
+    expect(page().map((item: unknown[]) => item[1])).toEqual([["cup:0"], ["cup:1"]]);
+    const whole = makeTrace();
+    onNextRead(() => invoke("cup:2"));
+    await invoke("cup:0", "a", "cup:0", "whole", 20, whole);
+    expect(whole.retries).toBe(1);
+    const own = makeTrace();
+    onNextRead(async () => {
+      await vote("cup:3");
+      await invoke("cup:3");
+    });
+    const result = await invoke("cup:3", "a", "cup:3", "", 20, own);
+    expect(own.retries).toBe(1);
+    expect(result.value).toEqual({ status: "committed", results: ["cup:3"] });
+  });
+
+  test("joins distinct rooms and duplicate finals without sharing answers or accounting a write twice", async () => {
+    const { invoke, vote, page, commits, hosted } = await fixture();
+    const ids = Array.from({ length: 40 }, (_, i) => "cup:" + i);
+    await Promise.all(ids.map(vote));
+    const traces = [...ids, ids[0]!].map(() => makeTrace());
+    const replies = await Promise.all([...ids, ids[0]!].map((room, i) => invoke(room, "b", room, "", 20, traces[i])));
+    expect(new Set(replies.map(r => "commitSeq" in r ? r.commitSeq : null)).size).toBe(1);
+    expect(commits).toHaveLength(1);
+    expect(commits[0]).toHaveLength(1);
+    expect(traces.reduce((n, t) => n + t.rowsWritten, 0)).toBe(1);
+    for (const [index, id] of ids.entries()) {
+      expect(replies[index]!.value).toEqual({ status: "committed", results: [id] });
+      expect(page()[index][1]).toEqual([id]);
+    }
+    hosted.changed(true);
+    expect((await invoke("cup:3")).value).toEqual({ status: "committed", results: ["cup:3"] });
+    expect(commits).toHaveLength(1);
+    await vote("cup:255");
+    await vote("else:0");
+    await Promise.all([invoke("cup:255"), invoke("else:0")]);
+    expect(page()[255][1]).toEqual(["cup:255"]);
+    expect(page()[3][1]).toEqual(["cup:3"]);
+    expect(page(":else")[0][1]).toEqual(["else:0"]);
+    expect(commits).toHaveLength(3);
+  });
+
+  test("invalid or oversized finals cannot poison adjacent results or perform extra effects", async () => {
+    const { invoke, vote, commits, sql, page } = await fixture();
+    for (const id of ["cup:00", "other", "cup:256", "cup:-1", "cup:1:2"]) await expect(invoke(id)).rejects.toThrow();
+    await vote("cup:0");
+    await vote("cup:1");
+    await expect(invoke("cup:0", "a")).rejects.toThrow();
+    await expect(invoke("cup:0", "b", "big".repeat(90))).rejects.toThrow();
+    await expect(invoke("cup:0", "b", "ok", "write")).rejects.toThrow();
+    await expect(invoke("cup:0", "b", "ok", "extra")).rejects.toThrow();
+    await expect(invoke("cup:0", "b", "ok", "", 2001)).rejects.toThrow();
+    expect(sql.exec("SELECT * FROM counters")).toHaveLength(0);
+    expect(commits).toHaveLength(0);
+    const conflicts = await Promise.allSettled([invoke("cup:0"), invoke("cup:0", "b", "changed"), invoke("cup:1")]);
+    expect(conflicts.map(r => r.status)).toEqual(["fulfilled", "rejected", "fulfilled"]);
+    expect(page().map((entry: unknown[]) => entry[1])).toEqual([["cup:0"], ["cup:1"]]);
+    expect(commits).toHaveLength(1);
+  });
+
+  test("rechecks independent roster dependencies and approval expiry at the write boundary", async () => {
+    const { vote, invoke, page, setTime, hosted } = await fixture();
+    await vote("cup:0");
+    setTime(200);
+    await vote("cup:1");
+    await vote("cup:2");
+    const pending = Promise.allSettled([invoke("cup:0"), invoke("cup:1"), invoke("cup:2")]);
+    await Bun.sleep(1);
+    expect(page()).toEqual([]);
+    setTime(30_100);
+    hosted.changed(false, [{ table: "counters", id: "cup:1", op: "insert", before: null,
+      after: { _id: "cup:1" }, decoded: true, source: "function" }]);
+    expect((await pending).map(r => r.status)).toEqual(["rejected", "rejected", "fulfilled"]);
+    expect(page()[0]).toBeNull();
+    expect(page()[1]).toBeNull();
+    expect(page()[2][1]).toEqual(["cup:2"]);
+  });
+
+  test("a failed SQLite commit rolls back all slots, frees no approvals and permits one retry", async () => {
+    const { vote, invoke, page, commits, setRollback } = await fixture();
+    await Promise.all([vote("cup:1"), vote("cup:2")]);
+    setRollback(true);
+    const failed = await Promise.allSettled([invoke("cup:1"), invoke("cup:2")]);
+    for (const result of failed) expect(result).toMatchObject({ status: "rejected", reason: { code: "storage_quota_exceeded" } });
+    expect(page()).toEqual([]);
+    setRollback(false);
+    await Promise.all([invoke("cup:2"), invoke("cup:1")]);
+    expect(commits).toHaveLength(1);
+    expect(page().slice(1).map((entry: unknown[]) => entry[1])).toEqual([["cup:1"], ["cup:2"]]);
+  });
+
+  test("deployment fences discard outstanding approvals, including those already waiting to commit", async () => {
+    const { vote, invoke, hosted, page } = await fixture();
+    await vote("cup:0");
+    const pending = invoke("cup:0", "b", "result", "", 1000);
+    await Bun.sleep(1);
+    hosted.changed(true);
+    await expect(pending).rejects.toMatchObject({ code: "conflict" });
+    expect(page()).toEqual([]);
+    expect((await invoke("cup:0")).value).toEqual({ status: "pending" });
+  });
+
+  test("all 256 slots fit a single 64 KiB operation, including escaped projections", async () => {
+    const { vote, invoke, commits, page } = await fixture();
+    const ids = Array.from({ length: 256 }, (_, i) => "cup:" + i);
+    for (let i = 0; i < ids.length; i += 32) await Promise.all(ids.slice(i, i+32).map(vote));
+    const result = '"'.repeat(39);
+    const pending = [];
+    for (let i = 0; i < ids.length; i += 32) {
+      pending.push(...ids.slice(i, i+32).map(room => invoke(room, "b", result, "", 1500)));
+      await Bun.sleep(0);
+    }
+    await Promise.all(pending);
+    expect(commits).toHaveLength(1);
+    expect(page()).toHaveLength(256);
+    expect(page()[255][1]).toEqual([result]);
+  });
+});
 
 // ---------------------------------------------------------------------------
 // 1. Predicate-Level OCC + Per-Key Micro-Mutex Queuing

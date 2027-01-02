@@ -321,8 +321,12 @@ export class UsageBatch {
     // The ledger supplied this hub's acknowledged base and reserved the
     // entire range. Only fold monotonically growing pages during a burst.
     // Persist each new gauge with its counters before returning to the app.
+    // Several responses can observe one shared commit. Snapshot on the
+    // first increase even while its siblings are active. The reservation
+    // stays held until the last completion, and admissions and measured
+    // work are already cumulative. Never project unobserved execution.
     if (changed && !closing && batch.database && after !== undefined && after > before &&
-        after <= batch.database.ceiling && !batch.active && this.checkpointGrowth) {
+        after <= batch.database.ceiling && this.checkpointGrowth) {
       try {
         if (this.checkpointGrowth(batch.account, batch.source, report)) {
           batch.hasCheckpoint = true;

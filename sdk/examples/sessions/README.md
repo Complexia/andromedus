@@ -37,6 +37,7 @@ suffix. A prediction can change when an earlier edit arrives.
 | A practice session while both players are present | `createDirectSession` with `ephemeral: true` | None |
 | A portable replay kept by the players | `createDirectSession`, `proposal`, `replayDirectSession` | None |
 | A shared cloud result | Both players approve the same series with `defineDirectSettlement` | Typically two authenticated mutations per series, plus any retries or app reads |
+| Many small results that finish together | `directBatchRoom` and `defineDirectSettlement` with `batch` | Same approvals, one receipt write per group per flush |
 | Progress after a disconnect, server time or server-controlled ordering | `defineSession` with `openSession` or `openOptimisticSession` | Commands and checkpoints during play |
 
 ### Send inputs between two players
@@ -136,6 +137,57 @@ its fingerprint, within 15 KiB. The byte limits can bind before the count
 limits. Prefer small commands and short, inexpensive reducers. Starting a
 new series requires a new room ID. The host's execution limits still apply.
 
+### Share a checkpoint across matches
+
+Use this for a tournament or a gallery where many independent pairs finish
+around the same time. The server still authenticates both players and
+replays each series. It can save up to 256 verified results in one database
+row. A lone match still needs a write and waits for the collection window.
+Keep ordinary settlement for sparse traffic, large results, or a `commit`
+callback that updates other tables.
+
+1. Assign a permanent room with `directBatchRoom("cup_47", 3)` on the
+   backend. Use 1–92 letters, digits, underscores or hyphens for the group
+   and a slot from 0 through 255. Keep the group on one hub. Allocate each
+   slot once across all handlers and releases. Give both clients the same
+   room and ordered roster before they call `createDirectSession`.
+2. Use the same `directReceiptTable()` schema. Export a separate handler
+   like [saveGallery](andromedus/play.mjs). Resolve the assigned players
+   from the specific room on every call. The example's fixed players are
+   for local testing.
+3. Each player calls `client.mutation(api.play.saveGallery, board.proposal())`
+   using their own authenticated client. Send the original proposal on
+   retry. The receipt already identifies the series. Omit `idempotencyKey`.
+
+```js
+import { defineDirectSettlement } from "andromedus/sessions";
+import { packBoard, paint } from "./andromedus/direct-rules.mjs";
+
+export const saveGallery = defineDirectSettlement({
+  ...paint,
+  players: lookupAssignedPlayers, // (ctx, room) => ordered pair from your roster
+  batch: { maxWaitMs: 50 },
+  result: ({ cells }) => packBoard(cells),
+});
+```
+
+Keep results small. The complete slot, including its fingerprint and the
+results of all rounds, must fit 240 UTF-8 bytes after JSON string escaping
+inside the checkpoint. A score or three packed boards fit. To read a saved
+result, authorize that exact room in a backend query, then call
+`directBatchResult(ctx.db, room)` from `andromedus/sessions`. It returns
+the room's results or `null`. Never expose the underlying row to a player.
+The [artwork query](andromedus/play.mjs) unpacks the example boards.
+
+On a compatible Worker, `batch: {}` collects final approvals for up to
+25 ms by default. Set `maxWaitMs` from 1 to 2,000. A full queue can flush
+early. Later arrivals merge into the same row without replacing earlier
+results. A longer window can reduce writes for staggered finishes, at the
+cost of a later confirmation. Only `committed` means the save succeeded.
+After a restart or a 30-second approval expiry, both players may need to
+resubmit. Local development merges each result immediately so you can
+test the data format and retries. Use workerd to measure coalescing.
+
 ### Measure direct play
 
 Run from the public repository root after building the SDK.
@@ -143,6 +195,10 @@ Run from the public repository root after building the SDK.
 ```sh
 (cd sdk && node --max-old-space-size=96 examples/sessions/benchmark-direct.mjs 1)
 (cd runtime && node scripts/smoke-sessions.mjs --direct)
+(cd runtime && node scripts/smoke-sessions.mjs --direct-batches 256 0)
+(cd runtime && node scripts/smoke-sessions.mjs --direct-batches 256 25)
+(cd runtime && node scripts/smoke-sessions.mjs --direct-batches 256 50)
+(cd runtime && node scripts/smoke-sessions.mjs --direct-batches 256 1500)
 ```
 
 The first argument is simulated player-hours at 10 edits per second per
@@ -150,8 +206,19 @@ player. The process sends strings directly between two SDK instances.
 The second command tests three 70-second-equivalent boards at full speed,
 two authenticated HTTP approvals in a disposable Worker, retries, conflicting
 votes, restarts and a burst of 32 series. It counts SQL row writes, hub KV
-operations, account writes and alarm schedules separately. Neither command
-estimates a hosted bill or simulates a real internet connection.
+operations, account writes and alarm schedules separately.
+
+`--direct-batches` takes the number of independent pairs (1–256) and the
+collection window in milliseconds. Zero selects the ordinary per-room
+control for this benchmark only. Up to 32 pairs start submitting every
+100 ms. Each series contains three boards. The harness times both approvals
+together, restarts the Worker, checks every result, rejects unauthorized
+reads and verifies that retries write no new receipts. The `receipts` count
+is a subset of `writes` (hub SQL rows). The local account ledger must report
+one execution per approval and one billed row per receipt write for this
+workload. KV writes, account writes and alarm schedules are separate.
+These tests use local processes and loopback
+networking. They do not measure a hosted bill.
 
 ## Use with your own backend
 

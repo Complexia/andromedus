@@ -305,10 +305,10 @@ export async function runHosted(
 ): Promise<string> {
   const auth = createFunctionAuthCtx(input.user);
   let allDeterministic = input.kind === "query";
-  let sessionUpdate: { data: string | null; until: number } | undefined;
-  function stageSession(data: string | null, until: number) {
+  let sessionUpdate: { data: string | null; until: number; waitMs?: number } | undefined;
+  function stageSession(data: string | null, until: number, waitMs?: number) {
     if (sessionUpdate) throw Error("Only one session update per mutation");
-    sessionUpdate = { data, until };
+    sessionUpdate = { data, until, waitMs };
   }
   async function execute(kind: typeof input.kind, path: string, args: unknown, depth: number): Promise<unknown> {
     if (depth > 8) throw new Error("Nested function limit exceeded.");

@@ -53,6 +53,9 @@ For casual two-player games, [direct play](examples/sessions/README.md#direct-pl
 runs untimed rules on both devices over your own ordered channel. Practice
 uses no Andromedus requests or writes. For a cloud save, both players approve
 one replay and the server verifies the series before committing a receipt.
+When many matches finish together, [batched settlement](examples/sessions/README.md#share-a-checkpoint-across-matches)
+lets up to 256 independent series share a checkpoint. Each series still
+requires two authenticated approvals. Existing games keep their current behavior.
 Use authoritative Sessions for timing, hidden state and competitive play.
 
 ### Stream positions and save replays

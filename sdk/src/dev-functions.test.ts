@@ -42,7 +42,7 @@ import { defineSchema, defineTable } from "./schema.js";
 import { AndromedusError } from "./types.js";
 import { v } from "./values.js";
 import {
-  defineDirectSettlement, directReceiptTable, defineSession, sessionTable, openSession, openOptimisticSession,
+  defineDirectSettlement, directBatchRoom, directBatchResult, directReceiptTable, defineSession, sessionTable, openSession, openOptimisticSession,
   type DirectReceipt, type SessionSnapshot,
 } from "./sessions.js";
 
@@ -2502,6 +2502,79 @@ test("adaptive sessions defer only continuous edits, fence lost tails and always
 
 describe("direct settlements", () => {
   for (const backend of ["sqlite", "json"] as const) {
+    test(`${backend}: independent approvals pack sparse slots, survive reload and never overwrite siblings`, async () => {
+      const storage = await createDevStorage({ dbPath: ":memory:", backend });
+      const { bridge, published } = createMockLiveBridge();
+      const runtime = createBackendRuntime({
+        cwd: process.cwd(), functionsDir: "andromedus", storage, liveBridge: bridge,
+      });
+      const players = (room: string) => [room + "_a", room + "_b"];
+      const game = {
+        version: "v1", players: (_: unknown, room: string) => players(room),
+        input: v.int(), initial: () => 0,
+        apply: (n: number, input: number) => n + input, finished: (n: number) => n > 1,
+      };
+      const save = defineDirectSettlement({ ...game, batch: {} });
+      const big = defineDirectSettlement({ ...game, batch: {}, result: () => "🙂".repeat(60) });
+      const original = defineDirectSettlement(game);
+      const read = query({
+        args: { room: v.string() },
+        handler(ctx, { room }) {
+          if (!players(room).includes(ctx.auth.requireUser().id)) throw Error("Foreign room");
+          return directBatchResult<number>(ctx.db, room);
+        },
+      });
+      const deploy = () => runtime.registerModulesInMemory({
+        schema: defineSchema({ sessionReceipts: directReceiptTable() }),
+        modules: { test: { save, original, big, read } },
+      });
+      deploy();
+      const submit = async (room: string, seat: number, n: number, path = "save", actor = players(room)[seat]!) =>
+        runtime.runMutation<DirectReceipt<number>>("test:" + path,
+          { room, players: players(room), actor, version: "v1", transcript: JSON.stringify([[0, n]]) },
+          { user: { id: actor } });
+      const result = async (room: string, user = players(room)[0]!) =>
+        (await runtime.runQuery("test:read", { room }, { user: { id: user } })).value;
+      const first = directBatchRoom("cup", 0), last = directBatchRoom("cup", 255);
+      try {
+        await expect(submit(first, 0, 2, "original")).rejects.toThrow("mode");
+        await expect(submit("cup", 0, 2)).rejects.toThrow("mode");
+        await expect(submit(last, 0, 2, "save", players(first)[0])).rejects.toThrow("membership");
+        const empty = await runtime.runQuery("test:read", { room: first }, { user: { id: players(first)[0]! } });
+        expect(empty.value).toBeNull();
+        expect(empty.reactivity.mode).toBe("invalidate");
+        expect((await submit(first, 0, 2)).value.status).toBe("pending");
+        await expect(submit(first, 1, 3)).rejects.toThrow("disagreement");
+        expect((await submit(last, 1, 3)).value.status).toBe("pending");
+        expect(storage.appQuery("sessionReceipts").items).toHaveLength(0);
+        expect((await submit(last, 0, 3)).value).toEqual({ status: "committed", results: [3] });
+        expect(published).toHaveLength(0);
+        expect(await result(first)).toBeNull();
+        expect(await result(last)).toEqual([3]);
+        await expect(result(last, players(first)[0])).rejects.toThrow("Foreign room");
+        expect((await submit(first, 1, 2)).value).toEqual({ status: "committed", results: [2] });
+        const middle = directBatchRoom("cup", 5);
+        await submit(middle, 1, 9, "big");
+        await expect(submit(middle, 0, 9, "big")).rejects.toThrow("large");
+        await submit(middle, 0, 1);
+        await expect(submit(middle, 1, 1)).rejects.toThrow("terminal");
+        expect(await result(middle)).toBeNull();
+        deploy();
+        expect((await submit(last, 0, 3)).invalidatedTables).toEqual([]);
+        await expect(submit(first, 0, 5)).rejects.toThrow("disagreement");
+        expect(await result(first)).toEqual([2]);
+        expect(await result(last)).toEqual([3]);
+        expect(storage.appQuery("sessionReceipts").items).toHaveLength(1);
+        expect((await submit(middle, 1, 7)).value.status).toBe("pending");
+        expect((await submit(middle, 0, 7)).value.status).toBe("committed");
+        expect(await result(middle)).toEqual([7]);
+        expect(storage.appQuery("sessionReceipts").items).toHaveLength(1);
+      } finally {
+        runtime.close();
+        storage.close();
+      }
+    });
+
     test(`${backend}: two distinct current players must agree on one complete replay, with atomic rewards`, async () => {
       const storage = await createDevStorage({ dbPath: ":memory:", backend });
       const runtime = createBackendRuntime({
