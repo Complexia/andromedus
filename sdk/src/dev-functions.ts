@@ -2709,6 +2709,7 @@ export class BackendRuntime {
       let publishRoom: (() => void) | undefined;
       Object.assign(ctx, {
         __session: {
+          digest: (claim: string) => createHash("sha256").update(claim).digest("hex"),
           read: async (room: string) => {
             if (roomKey || !user) throw Error("Invalid session invocation");
             roomKey = JSON.stringify([path, room]);

@@ -1,6 +1,9 @@
 # Andromedus Sessions (prototype)
 
-A room has one server authority, a fixed roster and a rules version. Players send
+For [direct play](#direct-play-and-optional-settlement), two players run
+the rules themselves and choose whether to save the result.
+
+An authoritative room has a fixed roster and a rules version. Players send
 commands. The backend orders them and returns the resulting shared state.
 A sprint accepts throttle changes and awards the winner in SQLite. A shared
 pixel board resolves conflicting edits in server order and seals the board
@@ -20,6 +23,135 @@ two players, tests concurrent commands, restarts the Worker twice with SQLite
 preserved, and checks the final result. The optional benchmark drives two writers
 at 30 commands per second each for three seconds. It measures local request
 latency, including validation and persistence. It excludes internet latency.
+
+## Direct play and optional settlement
+
+For two-player practice, a cooperative puzzle or shared art, both peers can
+apply the same untimed rules locally. No account or backend is required to
+run the rules. Each player sees their own edits immediately. Both peers
+order crossed edits by logical clock, then seat, and replay the affected
+suffix. A prediction can change when an earlier edit arrives.
+
+| What should survive? | API | Andromedus traffic |
+| --- | --- | --- |
+| A practice session while both players are present | `createDirectSession` with `ephemeral: true` | None |
+| A portable replay kept by the players | `createDirectSession`, `proposal`, `replayDirectSession` | None |
+| A shared cloud result | Both players approve the same series with `defineDirectSettlement` | Typically two authenticated mutations per series, plus any retries or app reads |
+| Progress after a disconnect, server time or server-controlled ordering | `defineSession` with `openSession` or `openOptimisticSession` | Commands and checkpoints during play |
+
+### Send inputs between two players
+
+Both peers must agree on the rules version, a fresh room ID and the same
+ordered player IDs. Bind each endpoint to the expected peer through your
+own authenticated pairing flow. Use a dedicated reliable, ordered channel.
+The example takes an already open WebRTC data channel. It does not supply
+matchmaking, signaling or a TURN relay. Include those services in your cost
+and privacy assessment. Direct connections can reveal network addresses to
+the other player. Use a relay when players need that protection.
+
+```js
+import { connectBoard } from "./direct-browser.mjs";
+
+const board = connectBoard(channel, {
+  room: matchId, players: [firstId, secondId], actor: myId,
+}, render, showDisconnect);
+
+board.draw(5);     // red cell 5
+board.draw(64+6);  // blue cell 6
+board.draw(128);   // approve the board locally
+```
+
+The [browser adapter](direct-browser.mjs) passes `render(state, sealed)` a
+board with 64 cells and the players who have signed. Retry a rejected busy
+draw (`false`) when the channel is writable and the round is open. An edit
+clears the signatures. When both players have signed, wait for `sealed`
+before keeping a result. To include rematches in one save, coordinate
+`board.nextRound()` with the other player before sending the next input.
+Call `board.stop()` to remove the listeners. The caller owns the channel.
+
+With another transport, send every string returned by `push(input)` or
+`seal()` exactly once. Pass each peer packet to `receive(packet)`. After
+each local or remote input, send `seal()` whenever `needsSeal` is true.
+Pause input while `paused` is true. A crossed input can invalidate a
+predicted finish, in which case both peers resume after confirmation.
+Discard the active round after a dropped connection, invalid packet or
+reducer failure. There is no server copy of an unfinished direct game.
+
+Set `ephemeral: true` on both peers for long practice. The SDK drops confirmed
+history in blocks of 64 inputs. When only one player is active, an ordered
+confirmation bounds the retained history after 512 outstanding inputs.
+Ephemeral play cannot produce a replay or a cloud save.
+
+### Keep a replay or submit one result
+
+In the default mode, each player can keep a sealed series locally.
+
+```js
+import { replayDirectSession } from "andromedus/sessions";
+import { paint } from "./andromedus/direct-rules.mjs";
+
+const proposal = board.proposal();
+const json = JSON.stringify(proposal);  // keep locally if desired
+const boards = replayDirectSession(paint, JSON.parse(json));
+```
+
+A local replay contains player IDs and inputs. Treat it as private,
+untrusted data. To save a result in the cloud, add
+`sessionReceipts: directReceiptTable()` to the schema and export a mutation
+like [saveArt](andromedus/play.mjs). Both helpers come from
+`andromedus/sessions`. Keep existing session tables unchanged. The example
+uses fixed test identities. In production the backend must assign each
+series a unique room ID, verify the room is eligible, and look up the
+ordered roster on **each** approval. Pin the hub and rules version for the
+whole series. Keep receipts for as long as the room can be submitted.
+
+```js
+// Run on each player's own authenticated client, using their local proposal.
+const reply = await client.mutation(api.play.saveArt, board.proposal());
+if (reply.status === "committed") showSaved(reply.results);
+```
+
+The first vote is held in memory for 30 seconds. A pending reply has an
+`until` timestamp in milliseconds. Only a matching vote from the other
+identity can finish. The server validates and replays all inputs, verifies
+each round ends at the first terminal input, and stores one receipt keyed
+by room. Use `result(state, round)` to retain just the score or artwork.
+The default stores the terminal states. Optional `commit(db, results, match)`
+writes run atomically with the receipt. Keep this callback limited to
+database effects. A retry with the same proposal returns the saved results.
+If the pending vote expires or the hub restarts, both players can resubmit
+their own copies. Wait for a committed response before treating a result
+as saved. Use an authenticated query if another player needs to read it.
+
+Use deterministic JSON rules without timestamps, randomness, hidden state
+or side effects. Increment `version` when rules or result formats change.
+The two approvals establish agreement on a legal replay. They cannot prove
+elapsed time, human play or fair play between colluding players. Choose
+server authority for competitive timing, prizes or private information.
+
+A replayable series allows up to 32 rounds and 8,192 input events, including
+crossed edits. The encoded proposal must fit in 48 KiB. Keep each input
+within 2 KiB, state within 15 KiB and the **combined** receipt, including
+its fingerprint, within 15 KiB. The byte limits can bind before the count
+limits. Prefer small commands and short, inexpensive reducers. Starting a
+new series requires a new room ID. The host's execution limits still apply.
+
+### Measure direct play
+
+Run from the public repository root after building the SDK.
+
+```sh
+(cd sdk && node --max-old-space-size=96 examples/sessions/benchmark-direct.mjs 1)
+(cd runtime && node scripts/smoke-sessions.mjs --direct)
+```
+
+The first argument is simulated player-hours at 10 edits per second per
+player. The process sends strings directly between two SDK instances.
+The second command tests three 70-second-equivalent boards at full speed,
+two authenticated HTTP approvals in a disposable Worker, retries, conflicting
+votes, restarts and a burst of 32 series. It counts SQL row writes, hub KV
+operations, account writes and alarm schedules separately. Neither command
+estimates a hosted bill or simulates a real internet connection.
 
 ## Use with your own backend
 

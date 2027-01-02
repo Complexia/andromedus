@@ -41,7 +41,10 @@ import {
 import { defineSchema, defineTable } from "./schema.js";
 import { AndromedusError } from "./types.js";
 import { v } from "./values.js";
-import { defineSession, sessionTable, openSession, openOptimisticSession, type SessionSnapshot } from "./sessions.js";
+import {
+  defineDirectSettlement, directReceiptTable, defineSession, sessionTable, openSession, openOptimisticSession,
+  type DirectReceipt, type SessionSnapshot,
+} from "./sessions.js";
 
 function createMockLiveBridge() {
   const published: Array<{ topic: string; event: string; payload: unknown }> = [];
@@ -2495,4 +2498,91 @@ test("adaptive sessions defer only continuous edits, fence lost tails and always
   expect(final).toMatchObject({ status: "finished", state: 101, checkpoint: 12 });
   expect(await send(open)).toEqual(final);
   expect(commits).toBe(1);
+});
+
+describe("direct settlements", () => {
+  for (const backend of ["sqlite", "json"] as const) {
+    test(`${backend}: two distinct current players must agree on one complete replay, with atomic rewards`, async () => {
+      const storage = await createDevStorage({ dbPath: ":memory:", backend });
+      const runtime = createBackendRuntime({
+        cwd: process.cwd(), functionsDir: "andromedus", storage, liveBridge: createMockLiveBridge().bridge,
+      });
+      let roster = ["a", "b"];
+      let fail = true;
+      let runs = 0;
+      const settle = defineDirectSettlement({
+        version: "v1",
+        players: () => roster,
+        input: v.int(),
+        initial: () => 0,
+        apply: (n, action) => { runs++; return n + action; },
+        finished: n => n >= 3,
+        async commit(db, results) {
+          await db.insert("rewards", { total: results.reduce((a, b) => a + b, 0) });
+          if (fail) throw Error("Cannot pay");
+        },
+      });
+      const schema = defineSchema({
+        sessionReceipts: directReceiptTable(), rewards: defineTable({ total: v.int() }),
+      });
+      const deploy = () => runtime.registerModulesInMemory({ schema, modules: { test: { settle } } });
+      deploy();
+      const proposal = { room: "r", version: "v1", players: ["a", "b"], transcript: "[[0,1,1,2],[1,4]]" };
+      const send = (actor: string, extra: object = {}, id = actor) => runtime.runMutation<DirectReceipt<number>>(
+        "test:settle", { ...proposal, actor, ...extra }, { user: id ? { id } : null },
+      );
+      try {
+        await expect(send("a", {}, "")).rejects.toThrow();
+        await expect(send("b", {}, "a")).rejects.toThrow();
+        await expect(send("c")).rejects.toThrow();
+        await expect(send("a", { version: "v2" })).rejects.toThrow();
+        await expect(send("a", { players: ["b", "a"] })).rejects.toThrow();
+        const pending = await send("a");
+        expect(pending.invalidatedTables).toEqual([]);
+        expect(pending.value.status).toBe("pending");
+        expect((await send("a")).value).toEqual(pending.value);
+        await expect(send("b", { transcript: "[[1,3]]" })).rejects.toThrow();
+        roster = ["a", "c"];
+        await expect(send("b")).rejects.toThrow();
+        await expect(send("c", { players: roster })).rejects.toThrow();
+        roster = ["a", "b"];
+        expect(runs).toBe(0);
+        expect(storage.appQuery("sessionReceipts").items).toHaveLength(0);
+        await expect(send("b")).rejects.toThrow("Cannot pay");
+        expect(storage.appQuery("sessionReceipts").items).toHaveLength(0);
+        expect(storage.appQuery("rewards").items).toHaveLength(0);
+        fail = false;
+        const result: DirectReceipt<number> = { status: "committed", results: [3, 4] };
+        expect((await send("b")).value).toEqual(result);
+        expect(runs).toBe(6);
+        deploy();
+        for (const actor of roster) {
+          const retry = await send(actor);
+          expect(retry.invalidatedTables).toEqual([]);
+          expect(retry.value).toEqual(result);
+        }
+        expect(runs).toBe(6);
+        await expect(send("b", { transcript: "[[1,3]]" })).rejects.toThrow();
+        roster = ["b", "a"];
+        await expect(send("a")).rejects.toThrow();
+        roster = ["a", "b"];
+        for (const [i, transcript] of ["[[1,2]]", "[[0,3,1,1]]", "[[0,2.5]]", "[[2,3]]"].entries()) {
+          const bad = { room: "invalid" + i, transcript };
+          expect((await send("a", bad)).value.status).toBe("pending");
+          await expect(send("b", bad)).rejects.toThrow();
+        }
+        expect(storage.appQuery("rewards").items.map(r => r.total)).toEqual([7]);
+        expect(storage.appQuery("sessionReceipts").items).toHaveLength(1);
+        const cold = { room: "cold" };
+        expect((await send("a", cold)).value.status).toBe("pending");
+        deploy();
+        expect((await send("b", cold)).value.status).toBe("pending");
+        expect((await send("a", cold)).value).toEqual(result);
+        expect(storage.appQuery("rewards").items.map(r => r.total)).toEqual([7, 7]);
+      } finally {
+        runtime.close();
+        storage.close();
+      }
+    });
+  }
 });

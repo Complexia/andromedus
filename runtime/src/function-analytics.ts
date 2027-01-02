@@ -61,12 +61,12 @@ function startOfWindow(now: number) {
   return now - now % HOUR - (HOURS - 1) * HOUR;
 }
 
-/** Deferred counters are flushed together on read, batch or alarm. */
+/** Keep one cumulative checkpoint for the active hour, then archive it atomically. */
 export class FunctionAnalytics {
   private lastPruneHour?: number;
   private pending = new Map<number, Hour>();
   private pendingCount = 0;
-  private checkpointed = false;
+  private checkpointed = 0;
   private named = new Map<number, Map<string, FunctionCount>>();
   private knownHour?: number;
   private knownNames = new Set<string>();
@@ -77,9 +77,10 @@ export class FunctionAnalytics {
     if (kind !== "query" && kind !== "mutation" && kind !== "action") return;
     const hour = ts - ts % HOUR;
     if (hour !== this.knownHour) {
-      if (this.pending.size) this.flush();
+      if (this.pending.size && !this.pending.has(hour)) this.flush();
       const names = this.sql.exec<{target: string}>("SELECT target FROM _live_function_names WHERE ts = ?", hour);
       this.knownNames = new Set(names.map(row => row.target).filter(Boolean));
+      for (const target of this.named.get(hour)?.keys() ?? []) if (target) this.knownNames.add(target);
       this.knownHour = hour;
     }
     // Bound cardinality even if many distinct unknown paths are requested.
@@ -124,27 +125,32 @@ export class FunctionAnalytics {
     bucket.durationMs += durationMs;
     if (authenticated) bucket.authenticatedCalls++;
     this.pendingCount++;
-    // Keep the 64-call recovery boundary. For hot, low-cardinality workloads
-    // one cumulative row replaces repeated upserts to all three rollups.
-    if (this.pendingCount % 64 !== 0) return;
-    // The checkpoint is cumulative and bounded by target count, not calls.
-    // Fold it into the hourly tables on idle, read or rollover.
-    if (!this.sql.transactionSync || names.size > 16 ||
-        (names.size === 1 && !item.measured)) return this.flush();
+    if (this.pendingCount % 64 === 0) this.checkpoint();
+  }
+
+  // Ordinary idle periods and hibernation do not end a reporting hour.
+  // Reuse the existing recovery format so older Workers can still fold it.
+  checkpoint() {
+    if (this.pendingCount === this.checkpointed) return;
+    const bucket = this.pending.values().next().value;
+    if (!bucket) return;
+    const names = this.named.get(bucket.ts)!;
+    if (!this.sql.transactionSync || names.size > 16) return this.flush();
     this.sql.exec(`INSERT INTO _live_meta (key, value) VALUES (?, ?)
       ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
       CHECKPOINT, JSON.stringify([bucket, [...names.values()]]));
-    this.checkpointed = true;
+    this.checkpointed = this.pendingCount;
   }
 
   recover() {
+    if (this.pending.size) return;
     const row = this.sql.exec<{value:string}>("SELECT value FROM _live_meta WHERE key = ?", CHECKPOINT)[0];
     if (!row) return;
     const [bucket, counts]: [Hour, FunctionCount[]] = JSON.parse(row.value);
     this.pending.set(bucket.ts, bucket);
     this.named.set(bucket.ts, new Map(counts.map(item => [item.target, item])));
-    this.checkpointed = true;
-    this.flush();
+    this.pendingCount = this.checkpointed = bucket.queries + bucket.mutations + bucket.actions;
+    if (!this.deferred || !this.sql.transactionSync) this.flush();
   }
 
   private writeBucket(b: Hour) {
@@ -185,13 +191,13 @@ export class FunctionAnalytics {
     if (this.sql.transactionSync) this.sql.transactionSync(write);
     else write();
     this.named.clear();
-    this.checkpointed = false;
+    this.checkpointed = 0;
     this.pending.clear();
     this.pendingCount = 0;
   }
 
   clearPending() {
-    this.checkpointed = false;
+    this.checkpointed = 0;
     this.named.clear();
     this.knownHour = undefined;
     this.knownNames.clear();
@@ -200,7 +206,11 @@ export class FunctionAnalytics {
   }
 
   read(now: number) {
-    this.flush();
+    // Include the active checkpoint before ranking functions. A dashboard
+    // read must not expand a single durable counter set into three tables.
+    this.checkpoint();
+    const active = this.pending.values().next().value;
+    const counts = active && JSON.stringify([...this.named.get(active.ts)!.values()]);
     const start = startOfWindow(now);
     const coverage = this.sql.exec<{ value: string }>(
       "SELECT value FROM _live_meta WHERE key = ?", SINCE,
@@ -209,6 +219,13 @@ export class FunctionAnalytics {
       "SELECT * FROM _live_function_hours WHERE ts BETWEEN ? AND ?", start, now,
     );
     const byTime = new Map(rows.map((h) => [h.ts, h]));
+    if (active) {
+      const previous = byTime.get(active.ts);
+      if (previous) {
+        for (const field of ["queries", "mutations", "actions", "failures", "durationMs", "authenticatedCalls"] as const)
+          previous[field] += active[field];
+      } else byTime.set(active.ts, active);
+    }
     const buckets = Array.from({ length: HOURS }, (_, i) => {
       const ts = start + i * HOUR;
       const hour = byTime.get(ts) ?? {
@@ -219,11 +236,18 @@ export class FunctionAnalytics {
     const namedSince = this.sql.exec<{value: string}>("SELECT value FROM _live_meta WHERE key = ?", NAMED_SINCE)[0];
     const functions = [6, 24, HOURS].map(hours => {
       const from = now - now % HOUR - (hours - 1) * HOUR;
+      const include = active && active.ts >= from && active.ts <= now;
       const rows = this.sql.exec<FunctionCount>(
         `SELECT target, SUM(calls) AS calls, SUM(failures) AS failures, SUM(durationMs) AS durationMs,
                 SUM(measured) AS measured, SUM(rowsRead) AS rowsRead, SUM(rowsWritten) AS rowsWritten
-         FROM _live_function_names LEFT JOIN _live_function_usage USING (ts, target) WHERE ts BETWEEN ? AND ?
-         GROUP BY target ORDER BY calls DESC, target LIMIT 101`, from, now);
+         FROM (
+           SELECT target, calls, failures, durationMs, measured, rowsRead, rowsWritten
+           FROM _live_function_names LEFT JOIN _live_function_usage USING (ts, target) WHERE ts BETWEEN ? AND ?
+           ${include ? `UNION ALL
+             SELECT json_extract(value, '$.target'), json_extract(value, '$.calls'), json_extract(value, '$.failures'),
+                    json_extract(value, '$.durationMs'), json_extract(value, '$.measured'),
+                    json_extract(value, '$.rowsRead'), json_extract(value, '$.rowsWritten') FROM json_each(?)` : ""}
+         ) GROUP BY target ORDER BY calls DESC, target LIMIT 101`, from, now, ...(include ? [counts] : []));
       return { hours, since: Math.max(from, Number(namedSince?.value ?? now)),
         truncated: rows.length > 100, rows: rows.slice(0, 100).map(({measured, rowsRead, rowsWritten, ...row}) =>
           measured ? { ...row, measured, rowsRead, rowsWritten } : row) };

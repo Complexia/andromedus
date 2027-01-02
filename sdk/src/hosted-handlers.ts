@@ -20,8 +20,9 @@ export function hostedServices(call: Call, stage?: (data: string | null, until: 
   }
   return {
     __session: {
-      async read(room: string, expectedHub: string) {
-        const frame = await invoke("sessionRead", { room, expectedHub, inline: !!stage });
+      async read(room: string, expectedHub: string, receipt = false) {
+        // Older Workers inline only the authoritative sessions table.
+        const frame = await invoke("sessionRead", { room, expectedHub, inline: !!stage && !receipt });
         inline = frame.inline === true;
         return frame;
       },

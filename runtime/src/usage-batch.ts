@@ -22,8 +22,9 @@ type Window = {
   wake?: WakeRead;
   warmIdle?: number;
   canGrow?: boolean;
-  // Stays true after consuming a parked read or dirtying a checkpoint.
-  hasReadRow?: boolean;
+  database?: AdmissionResult["database"];
+  // A durable read or growth record must retire atomically with the report.
+  hasCheckpoint?: boolean;
   next?: Window;
   unused?: boolean;
   last: number; idle: number; remaining: number; count: number; active: number; closed: boolean; growth: number;
@@ -43,10 +44,11 @@ export class UsageBatch {
   private waiters = 0;
   private last = -Infinity;
   private lastGrowthAt = -Infinity;
+  private lastAllocation = -Infinity;
 
   constructor(
     private admit: (account: UsageAccount, source: string, op: Admission) => Promise<AdmissionResult>,
-    private send: (account: UsageAccount, source: string, report: Report, coldRead?: boolean, hasReadRow?: boolean) => Promise<void>,
+    private send: (account: UsageAccount, source: string, report: Report, coldRead?: boolean, hasCheckpoint?: boolean) => Promise<void>,
     private schedule: (callback: () => Promise<void>, delay: number) => void,
     private now = Date.now,
     private checkpoint?: (account: UsageAccount, source: string, report: Report) => boolean,
@@ -56,6 +58,7 @@ export class UsageBatch {
       consume(read: WakeRead): void;
     },
     private defer?: (work: Promise<void>) => void,
+    private checkpointGrowth?: (account: UsageAccount, source: string, report: Report) => boolean,
   ) {}
 
   // One follow-up read may spend the unused portion of the original
@@ -66,7 +69,7 @@ export class UsageBatch {
     const { account, source, op, remaining } = read;
     this.current = { account, source, report: op, remaining, deadline: read.until,
       last: now, idle: read.until - now, active: 0, count: 1, growth: 0,
-      closed: false, checkpointed: true, hasReadRow: true, wake: read };
+      closed: false, checkpointed: true, hasCheckpoint: true, wake: read };
     return true;
   }
 
@@ -168,7 +171,7 @@ export class UsageBatch {
         // Checkpointed reads observed an already-acknowledged size. A later
         // deletion can bypass admission. Never restore the old gauge on idle.
         const report = batch.checkpointed ? { ...batch.report, snapshot: undefined } : batch.report;
-        await this.send(batch.account, batch.source, report, coldRead, batch.hasReadRow);
+        await this.send(batch.account, batch.source, report, coldRead, batch.hasCheckpoint);
       }
     } finally {
       // An unused hold must never delay recording actual work.
@@ -198,7 +201,7 @@ export class UsageBatch {
         if ((batch.wake && batch.wake.socket !== socket) || batch.source !== source || batch.account.owner !== account.owner ||
             batch.account.mode !== account.mode || batch.account.revision !== account.revision ||
             batch.deadline <= this.now() || batch.remaining < base || batch.count >= maxEvents ||
-            batch.active >= maxInFlight || (growth && !batch.growth && (!batch.canGrow || batch.hasReadRow))) {
+            batch.active >= maxInFlight || (growth && !batch.growth && (!batch.canGrow || batch.hasCheckpoint))) {
           await this.close(batch, false, batch.count >= maxEvents && !growth &&
             batch.source === source && batch.account.owner === account.owner &&
             batch.account.mode === account.mode && batch.account.revision === account.revision);
@@ -248,10 +251,12 @@ export class UsageBatch {
       const started = this.now();
       let opened: Window | undefined;
       const open = async () => {
-        const { grant = 0, permit, canGrow, extended }: AdmissionResult = preview
+        const { grant = 0, permit, canGrow, extended, database }: AdmissionResult = preview
           ? { grant: window ? 1_000_000 : 0, permit: undefined }
           : await this.admit(account, source, { kind: "admit", units, growth: windowGrowth, window,
-              ...(upgrade || (growth && units.messages) ? { interactive: true } : {}) });
+              ...(upgrade || (growth && units.messages) ? { interactive: true } : {}),
+              ...(windowGrowth && window && this.checkpointGrowth && nowMs - this.lastAllocation < HOT_GAP_MS
+                ? { bufferGrowth: true } : {}) });
         // Exact admission already collected the base cost. The trailing report
         // carries only measured execution, tied to this admission's permit.
         // Promote a cold window to open when concurrent waiters queued behind
@@ -260,7 +265,7 @@ export class UsageBatch {
         opened = {
           account, source, remaining: grant - base, deadline: started + (extended ? INTERACTIVE_GRANT_MS : GRANT_MS),
           last: started, idle: keepOpen ? Math.min(MAX_IDLE_MS, Math.max(MIN_IDLE_MS, hot ? gap * 1.5 : 0)) : 0,
-          active: 1, count: 1, closed: !keepOpen, growth: windowGrowth, canGrow: upgrade && canGrow,
+          active: 1, count: 1, closed: !keepOpen, growth: windowGrowth, canGrow: upgrade && canGrow, database,
           report: { kind: "report", window: grant ? window : undefined, permit,
             units: grant || preview ? { ...units } : {} },
         };
@@ -281,7 +286,7 @@ export class UsageBatch {
       socket, until, remaining: batch.remaining };
     if (!this.wake.park(read)) return false;
     if (this.isReleaseAcknowledged?.(batch.account, batch.source, batch.report)) batch.warmIdle = batch.idle;
-    batch.hasReadRow = true;
+    batch.hasCheckpoint = true;
     batch.wake = read;
     batch.checkpointed = true;
     batch.deadline = until;
@@ -292,7 +297,10 @@ export class UsageBatch {
   async finish(batch: Window, delta: Report, query = false, socket?: string) {
     const { report } = batch;
     merge(report.units, delta.units);
-    const changed = report.snapshot && report.snapshot.database !== delta.snapshot?.database;
+    const before = report.snapshot?.database ?? batch.database?.base;
+    const after = delta.snapshot?.database;
+    const changed = before !== undefined && before !== after;
+    if (changed && after !== undefined && after > before && batch.growth) this.lastAllocation = this.now();
     report.snapshot = { ...report.snapshot, ...delta.snapshot };
     for (const release of delta.releases ?? []) {
       const releases = report.releases ??= [];
@@ -308,14 +316,28 @@ export class UsageBatch {
     if (socket && !changed && report.units.messages === 1 &&
         (batch.count === 1 || (batch.count === 2 && report.units.requests === 1)) &&
         this.park(batch, socket)) return;
-    if (batch.closed || batch.count >= maxEvents || batch.remaining <= 0 ||
-        delta.settled?.length || changed || delta.snapshot?.files !== undefined || batch.deadline <= this.now()) {
+    const closing = batch.closed || batch.count >= maxEvents || batch.remaining <= 0 ||
+      !!delta.settled?.length || delta.snapshot?.files !== undefined || batch.deadline <= this.now();
+    // The ledger supplied this hub's acknowledged base and reserved the
+    // entire range. Only fold monotonically growing pages during a burst.
+    // Persist each new gauge with its counters before returning to the app.
+    if (changed && !closing && batch.database && after !== undefined && after > before &&
+        after <= batch.database.ceiling && !batch.active && this.checkpointGrowth) {
+      try {
+        if (this.checkpointGrowth(batch.account, batch.source, report)) {
+          batch.hasCheckpoint = true;
+          batch.deadline = Math.min(batch.deadline, this.now() + 5000);
+          return;
+        }
+      } catch { /* Fall back to the normal, immediate durable report. */ }
+    }
+    if (closing || changed) {
       // Only a single, cold read may return once the outbox is durable.
       await this.close(batch, query && batch.closed && batch.count === 1 && !batch.growth,
         batch.count >= maxEvents && !changed && !delta.settled?.length && delta.snapshot?.files === undefined);
     } else if (report.releases?.length) {
       batch.checkpointed = !batch.growth && !!this.checkpoint?.(batch.account, batch.source, report);
-      if (batch.checkpointed) batch.hasReadRow = true;
+      if (batch.checkpointed) batch.hasCheckpoint = true;
       if (!batch.checkpointed && !(batch.growth && this.isReleaseAcknowledged?.(batch.account, batch.source, report))) {
         await this.close(batch);
       }

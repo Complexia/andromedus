@@ -2023,6 +2023,68 @@ describe("project function analytics", () => {
     expect(final.buckets.at(-1)?.queries).toBe(1);
   });
 
+  test("idle and dashboard reads reuse one current-hour checkpoint across restarts", () => {
+    const sql = createSqliteBackend();
+    const opts = { sql, deferObservability: true, nowStart: Date.UTC(2026, 9, 2, 0, 5) };
+    const entry = { kind: "mutation", target: "game:save", durationMs: 3, ok: true,
+      userId: "a", detail: { rowsRead: 3, rowsWritten: 2 } };
+    const started = createHarness(opts);
+    // Exercise a mixed hour with both archived and current counters.
+    started.core.recordExecLog(entry);
+    started.core.flushDeferredObservability();
+    started.core.recordExecLog(entry);
+    started.core.recordExecLog({ ...entry, ok: false, target: "game:other", detail: undefined });
+    started.core.flushDeferredObservability("idle");
+    const changes = () => sql.exec("SELECT total_changes() AS n")[0]!.n;
+    const before = changes();
+    const stats = started.core.getObsAnalytics();
+    expect(stats.buckets.at(-1)).toMatchObject({ calls: 3, mutations: 3, failures: 1, authenticatedCalls: 3 });
+    expect(stats.functions[0]!.rows).toMatchObject([
+      {target:"game:save", calls:2, measured:2, rowsRead:6, rowsWritten:4},
+      {target:"game:other", calls:1, failures:1},
+    ]);
+    expect(started.core.getObsAnalytics()).toEqual(stats);
+    started.core.flushDeferredObservability("idle");
+    expect(changes()).toBe(before);
+    const resumed = createHarness(opts);
+    expect(resumed.core.getObsAnalytics()).toEqual(stats);
+    expect(sql.exec("SELECT mutations FROM _live_function_hours")).toEqual([{mutations:1}]);
+    for (let i=0; i<63; i++) resumed.core.recordExecLog(entry);
+    const crashed = createHarness(opts);
+    // Two records from the previous idle checkpoint plus 62 reach the
+    // existing cumulative 64-call boundary. Only the last call is volatile.
+    expect(crashed.core.getObsAnalytics().buckets.at(-1)?.calls).toBe(65);
+    crashed.advance(hour);
+    crashed.core.recordExecLog(entry);
+    const next = crashed.core.getObsAnalytics();
+    expect(next.buckets.at(-2)?.calls).toBe(65);
+    expect(next.buckets.at(-1)?.calls).toBe(1);
+    expect(next.functions[0]!.rows[0]).toMatchObject({target:"game:save", calls:65, measured:65, rowsWritten:130});
+    expect(sql.exec("SELECT mutations FROM _live_function_hours")).toEqual([{mutations:65}]);
+    crashed.advance(6 * hour);
+    expect(crashed.core.getObsAnalytics().functions[0]!.rows).toHaveLength(0);
+    expect(crashed.core.getObsAnalytics().functions[1]!.rows).toEqual(next.functions[1]!.rows);
+  });
+
+  test("checkpoint recovery keeps the per-hour target limit and ranks active counts before pagination", () => {
+    const sql = createSqliteBackend();
+    const opts = { sql, deferObservability: true };
+    const { core } = createHarness(opts);
+    const call = { kind: "query", durationMs: 1, ok: true };
+    for (let i=0; i<127; i++) core.recordExecLog({...call, target:"a"+i});
+    core.flushDeferredObservability();
+    core.recordExecLog({...call, target:"z"});
+    core.flushDeferredObservability("idle");
+    const resumed = createHarness(opts);
+    resumed.core.recordExecLog({...call, target:"z"});
+    for (let i=0; i<3; i++) resumed.core.recordExecLog({...call, target:"extra"+i});
+    const result = resumed.core.getObsAnalytics().functions[0]!;
+    expect(result.truncated).toBe(true);
+    expect(result.rows.slice(0, 2)).toMatchObject([{target:"",calls:3},{target:"z",calls:2}]);
+    resumed.core.flushDeferredObservability();
+    expect(resumed.core.getObsAnalytics().functions[0]).toEqual(result);
+  });
+
   test("a failed rollup leaves the checkpoint retryable", () => {
     const sql = createSqliteBackend();
     const opts = {sql, deferObservability:true};

@@ -10,7 +10,8 @@ import { Miniflare, convertV4MiniflareOptions } from "miniflare";
 import { createClientToken } from "../../sdk/dist/server.js";
 import { createAndromedusClient } from "../../sdk/dist/client.js";
 import { anyApi } from "../../sdk/dist/functions.js";
-import { openOptimisticSession, openSession } from "../../sdk/dist/sessions.js";
+import { paint } from "../../sdk/examples/sessions/andromedus/direct-rules.mjs";
+import { createDirectSession, replayDirectSession, openOptimisticSession, openSession } from "../../sdk/dist/sessions.js";
 import { runCli } from "../../sdk/dist/cli.js";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
@@ -19,7 +20,7 @@ const slug = "sessions";
 const key = randomUUID(),
   pk = randomUUID();
 const hash = (token) => createHash("sha256").update(token).digest("hex");
-const modes = ["--rematches", "--rounds", "--settlement", "--slow", "--coarse", "--steady", "--batches"].filter((flag) =>
+const modes = ["--direct", "--rematches", "--rounds", "--settlement", "--slow", "--coarse", "--steady", "--batches"].filter((flag) =>
   process.argv.includes(flag),
 );
 assert.ok(modes.length <= 1, "choose one Sessions measurement mode");
@@ -73,6 +74,14 @@ const source = await build({
           }});
         }
       }
+      usage() {
+        const saved = this.ctx.storage.kv.get("live");
+        return {
+          calls: saved?.units?.calls ?? 0,
+          written: saved?.units?.rowsWritten ?? 0,
+          reservations: Object.keys(saved?.holds ?? {}).filter(key => key.includes(":db:")).length,
+        };
+      }
       counts() {
         const writes = this.read();
         this.save(0);
@@ -83,7 +92,7 @@ const source = await build({
       constructor(ctx, env) {
         // Count storage calls invisible to SQL cursors. Native methods
         // require their original receiver, including the context itself.
-        const counters = { upgrades: 0, alarmSets: 0, kvWrites: 0, kvReads: 0 };
+        const counters = { receipts: 0, upgrades: 0, alarmSets: 0, kvWrites: 0, kvReads: 0 };
         const count = (obj, name, key) => {
           const fn = obj[name].bind(obj);
           Object.defineProperty(obj, name, {value(...args) {
@@ -99,6 +108,8 @@ const source = await build({
         this.counters = counters;
       }
       measure(query, cursor) {
+        if (cursor.rowsWritten && (query.startsWith('INSERT INTO "sessions"') ||
+            query.startsWith('INSERT INTO "sessionReceipts"'))) this.counters.receipts++;
         this.readCount = (this.readCount ?? 0) + cursor.rowsRead;
         this.writeCount = (this.writeCount ?? 0) + cursor.rowsWritten;
         super.measure(query, cursor);
@@ -115,6 +126,15 @@ const source = await build({
         this.alarms = (this.alarms ?? 0) + 1;
         return super.alarm();
       }
+      unfinished() {
+        for (const [, item] of this.ctx.storage.kv.list({prefix:"readWindow:"})) {
+          if (item.op.snapshot?.database !== undefined) return item.op.units;
+        }
+        return null;
+      }
+      analytics() {
+        return this.core.getObsAnalytics().functions[0].rows.find(row => row.target === "play:saveArt")?.calls;
+      }
       async counts(settle) {
         if (settle) await this.recordEdgeHitsRpc(this.core.getRuntimeContext(), 0, true);
         else this.core.flushDeferredObservability();
@@ -128,7 +148,10 @@ const source = await build({
     export default { async fetch(request, env, ctx) {
       if (new URL(request.url).pathname === "/counts") {
         const hub = env.LIVE_HUB.get(env.LIVE_HUB.idFromName("proj:one:hub:global"));
+        if (new URL(request.url).searchParams.has("analytics")) return Response.json((await hub.analytics()) ?? null);
         const ledger = env.LIVE_USAGE.get(env.LIVE_USAGE.idFromName("account:bench"));
+        if (new URL(request.url).searchParams.has("usage"))
+          return Response.json({ pending: await hub.unfinished(), ...await ledger.usage() });
         return Response.json({ ...await hub.counts(new URL(request.url).searchParams.has("settle")), ...await ledger.counts() });
       }
       return worker.fetch(request, env, ctx);
@@ -191,6 +214,133 @@ const open = { type: "open" };
 const input = (seq, input, epoch = 1) => ({ type: "input", epoch, seq, input });
 const red = { cell: 1, ink: "#ff0000" };
 const blue = { cell: 1, ink: "#0000ff" };
+
+// Exercise the same logical edits as --rematches at full speed. The peers
+// exchange strings locally, then each sends one real HTTP mutation to workerd.
+async function testDirect(dispatch) {
+  let requests = 0;
+  const fetch = (...args) => { requests++; return dispatch(...args); };
+  const players = ["alice", "bob"];
+  const clients = await Promise.all(players.map(async id => createAndromedusClient({
+    url: api, project: slug, publishableKey: pk, transport: "http", fetch,
+    token: await createClientToken({ secret: config.signingSecret, user: { id } }),
+  })));
+  const counts = async () => (await mf.dispatchFetch(api + "/counts?settle")).json();
+  const [left, right] = players.map(actor => createDirectSession(paint, { players, room: "series", actor }));
+  const approve = (seat, proposal) => clients[seat].mutation(anyApi.play.saveArt, proposal);
+  try {
+    await counts();
+    const results = [];
+    const cross = (x, y) => { left.receive(y); right.receive(x); };
+    const start = performance.now();
+    for (let round = 0; round < 3; round++) {
+      if (round) { left.nextRound(); right.nextRound(); }
+      for (let i = 1; i <= 700; i++) cross(left.push(64 + i % 32), right.push(32 + i % 32));
+      cross(left.push(128), right.push(128));
+      cross(left.seal(), right.seal());
+      assert.deepEqual(left.state, right.state);
+      assert.equal(left.state.cells, "b".repeat(32) + "r".repeat(32));
+      results.push(left.state);
+    }
+    const a = left.proposal(), b = right.proposal();
+    assert.equal(a.transcript, b.transcript);
+    const playMs = Math.round(performance.now() - start);
+    assert.deepEqual(replayDirectSession(paint, JSON.parse(JSON.stringify(a))), results);
+    const gameplay = await counts();
+    assert.equal(requests, 0);
+    for (const [key, value] of Object.entries(gameplay)) if (key !== "settled") assert.equal(value, 0, key);
+    const begin = performance.now();
+    const first = await approve(0, a);
+    assert.equal(first.status, "pending");
+    const final = await approve(1, b);
+    const board = "b".repeat(32) + "r".repeat(32);
+    assert.deepEqual(final, { status: "committed", results: [board, board, board] });
+    const settleMs = Math.round(performance.now() - begin);
+    const settlement = await counts();
+    assert.equal(requests, 2);
+    assert.equal(settlement.receipts, 1);
+    console.log("Direct series", { edits: 4200, rounds: 3, playMs, gameplay, settleMs, requests, settlement,
+      proposalBytes: Buffer.byteLength(JSON.stringify(a)) });
+    const analytics = async () => (await mf.dispatchFetch(api + "/counts?analytics")).json();
+    assert.equal(await analytics(), 2);
+    assert.equal((await counts()).writes, 0);
+    await mf.dispose();
+    mf = boot();
+    await counts();
+    const cold = performance.now();
+    assert.equal((await approve(0, { ...a, room: "cold" })).status, "pending");
+    assert.deepEqual(await approve(1, { ...b, room: "cold" }), final);
+    const coldMs = Math.round(performance.now() - cold);
+    const coldSettle = await counts();
+    assert.equal(coldSettle.receipts, 1);
+    console.log("After restart", { coldMs, ...coldSettle });
+    assert.equal(await analytics(), 4);
+    // Cold replay, forged identity, conflicting approvals, invalid terminal
+    // inputs and retries must never create a second receipt.
+    assert.deepEqual(await approve(0, a), final);
+    assert.equal((await counts()).receipts, 0);
+    await assert.rejects(approve(1, a));
+    await assert.rejects(approve(0, { ...a, transcript: "[]" }));
+    const newA = { ...a, room: "restart" }, newB = { ...b, room: "restart" };
+    const extra = JSON.stringify([[0, 128, 1, 128, 1, 0]]);
+    assert.equal((await approve(0, { ...a, room: "bad", transcript: extra })).status, "pending");
+    await assert.rejects(approve(1, { ...b, room: "bad", transcript: extra }));
+    const pending = await approve(0, newA);
+    assert.equal(pending.status, "pending");
+    assert.deepEqual(await approve(0, newA), pending);
+    await assert.rejects(approve(1, { ...newB, transcript: "[[0,128,1,128]]" }));
+    assert.equal((await counts()).receipts, 0);
+    await mf.dispose();
+    mf = boot();
+    assert.equal((await approve(1, newB)).status, "pending");
+    assert.equal((await counts()).receipts, 0);
+    assert.deepEqual(await approve(0, newA), final);
+    assert.equal((await counts()).receipts, 1);
+    // Many independent boards can share the same accounting window.
+    const series = 32;
+    const before = requests;
+    const latency = [];
+    for (let i = 0; i < series; i++) {
+      const room = "board_" + i;
+      const t = performance.now();
+      const pair = await Promise.all([approve(0, { ...a, room }), approve(1, { ...b, room })]);
+      assert.deepEqual(pair.map(x => x.status).sort(), ["committed", "pending"]);
+      assert.deepEqual(pair.find(x => x.status === "committed"), final);
+      latency.push(performance.now() - t);
+    }
+    const burst = await counts();
+    assert.equal(burst.receipts, series);
+    assert.equal(requests - before, 2 * series);
+    latency.sort((a, b) => a - b);
+    console.log("Shared window", { series, requests: requests - before, ...burst,
+      p50Ms: Math.round(latency[15]), p95Ms: Math.round(latency[30]) });
+    const usage = async () => (await mf.dispatchFetch(api + "/counts?usage")).json();
+    let current;
+    for (let i = 0; i < 96; i++) {
+      const room = "pause_" + i;
+      await approve(0, { ...a, room });
+      assert.deepEqual(await approve(1, { ...b, room }), final);
+      current = await usage();
+      if (current.pending) break;
+    }
+    assert.ok(current?.pending?.rowsWritten > 0 && current.pending.calls > 0, JSON.stringify(current));
+    assert.equal(current.reservations, 1);
+    await mf.dispose();
+    mf = boot();
+    await counts();
+    const recovered = await usage();
+    assert.deepEqual(recovered, { pending: null, calls: current.calls + current.pending.calls,
+      written: current.written + current.pending.rowsWritten, reservations: 0 });
+    await mf.dispose();
+    mf = boot();
+    await counts();
+    assert.deepEqual(await usage(), recovered);
+    console.log("Recovered once", { calls: current.pending.calls, writes: current.pending.rowsWritten });
+  } finally {
+    for (const client of clients) client.disconnect();
+  }
+}
+
 try {
   cpSync(join(root, "../sdk/examples/sessions/andromedus"), join(cwd, "andromedus"), { recursive: true });
   if (adaptive) {
@@ -284,8 +434,9 @@ try {
       });
     }),
   );
-  const peers = await connectPeers();
-  try {
+  const peers = mode === "--direct" ? [] : await connectPeers();
+  if (mode === "--direct") await testDirect(io.fetch);
+  else try {
     const options = {
       room: "sketch_trial",
       version: "sketch-1",

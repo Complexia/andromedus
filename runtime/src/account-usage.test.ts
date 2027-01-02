@@ -1429,3 +1429,127 @@ test("a failed reservation never authorizes the next attempt and an idle flush i
   reject = true;
   budget.flush();
 });
+
+test("growth windows reserve real headroom, expire and release without billing unused bytes", () => {
+  const { run, summary } = ledger();
+  const source = "first:global";
+  const other = "other:global";
+  const gib = 1024 ** 3;
+  const admit = { kind: "admit", growth: 1, window: "batch", bufferGrowth: true } as const;
+  run({kind: "report", units: {}, snapshot: {database: 8192}});
+  const first = run(admit, source) as AdmissionResult;
+  expect(first.database).toEqual({base: 8192, ceiling: 8192 + 256 * 1024});
+  expect(summary().databaseBytes).toBe(8192);
+  const file = {kind:"reserve", id:"upload", bytes:2 * gib - 8192 - 128 * 1024} as const;
+  expect(() => run(file, other)).toThrow("storage limit");
+  // Reporting for a different hub cannot release this one.
+  run({kind:"report", units:{}, window:"batch"}, other);
+  expect(() => run(file, other)).toThrow("storage limit");
+  run({kind:"report", units:{}, window:"batch", snapshot:{database:16384}, sequence:1}, source);
+  expect(summary().databaseBytes).toBe(16384);
+  run(file, other);
+  expect((run({...admit, window:"low"}, source) as AdmissionResult).database).toBeUndefined();
+  const cold = ledger();
+  cold.run(admit);
+  const full = { ...file, bytes: 2 * gib };
+  expect(() => cold.run(full, other)).toThrow("storage limit");
+  cold.run(full, other, start + 185001);
+  expect(cold.summary(start + 185001).databaseBytes).toBe(0);
+  expect((ledger("free","shadow").run(admit) as AdmissionResult).database).toBeUndefined();
+  expect((ledger().run({...admit, bufferGrowth:undefined}) as AdmissionResult).database).toBeUndefined();
+});
+
+function growthBurst() {
+  const {account, run, summary, kv} = ledger();
+  const cp = new ReadCheckpoint(kv);
+  let reports = 0, allocations = 0, clock = start, fail = false;
+  const batch = new UsageBatch(
+    async (_, src, op) => run(op, src, clock) as AdmissionResult,
+    async (a, src, report, _cold, checkpoint) => {
+      if (checkpoint && report.window) cp.discard(report.window);
+      run({...report, sequence:++reports}, src, clock);
+      cp.ack(a, src, report);
+    },
+    () => {}, () => clock, undefined, undefined, undefined, undefined,
+    (a, src, report) => {
+      if (fail) throw Error("write failed");
+      allocations++;
+      return cp.saveGrowth(a, src, report);
+    },
+  );
+  async function write(database: number, files?: number) {
+    const w = await batch.begin(account, "first:global", {requests:1}, 1);
+    await batch.finish(w, {kind:"report", units:{rowsWritten:1}, snapshot:files === undefined ? {database} : {database, files}});
+    return w;
+  }
+  async function hot() {
+    await write(4096); // Cold admission.
+    await write(4096);
+    await write(8192); // First growth report signals a hot writer.
+    expect(reports).toBe(2);
+    expect((await write(12288)).database?.base).toBe(8192);
+    expect(allocations).toBe(1);
+  }
+  return {
+    kv, run, write, hot, batch, fail() { fail = true; }, summary: () => summary(clock),
+    advance(ms:number) { clock += ms; }, reports: () => reports, allocations: () => allocations,
+  };
+}
+
+test("hot storage growth coalesces exact counters until idle with no write for a stable gauge", async () => {
+  const burst = growthBurst();
+  await burst.hot();
+  for (let n = 4; n <= 34; n++) {
+    await burst.write(n * 4096);
+    await burst.write(n * 4096);
+  }
+  expect(burst.allocations()).toBe(32);
+  expect(burst.reports()).toBe(2);
+  expect(burst.kv.list({prefix:"readWindow:"})).toHaveLength(1);
+  burst.advance(1600);
+  expect(await burst.batch.flushIfDue()).toBe(true);
+  await burst.batch.flushOpen();
+  expect(burst.reports()).toBe(3);
+  expect(burst.summary()).toMatchObject({databaseBytes:34 * 4096, units:{requests:66, rowsWritten:66}});
+  expect(burst.kv.list({prefix:"readWindow:"})).toHaveLength(0);
+});
+
+test("growth, shrink, file writes, checkpoint failure and the hard deadline close the right window", async () => {
+  for (const reason of ["cap", "shrink", "file", "error", "deadline"]) {
+    const burst = growthBurst();
+    await burst.hot();
+    if (reason === "error") burst.fail();
+    if (reason === "deadline") {
+      for (let i=0; i<4; i++) {
+        burst.advance(1000);
+        await burst.write((4+i) * 4096);
+      }
+      expect(burst.reports()).toBe(2);
+      burst.advance(1000);
+      expect(await burst.batch.flushIfDue()).toBe(true);
+    } else {
+      await burst.write(reason === "cap" ? 300000 : reason === "shrink" ? 4096 : 16384,
+        reason === "file" ? 512 : undefined);
+    }
+    expect(burst.reports()).toBe(3);
+    expect(burst.kv.list({prefix:"readWindow:"})).toHaveLength(0);
+  }
+});
+
+test("restart consumes a growing window once, even when the final acknowledgement is lost", async () => {
+  const burst = growthBurst();
+  await burst.hot();
+  await burst.write(16384);
+  const cp = new ReadCheckpoint(burst.kv);
+  const recover = () => cp.recover(() => { throw Error("writer cannot resume as a read"); }, (_, src, op) => {
+    expect(op.snapshot?.database).toBe(16384);
+    // A concurrent removal shrank storage before activation.
+    const recovered = {...op, direct:false, sequence:10, snapshot:{database:8192}};
+    burst.run(recovered, src);
+    burst.run(recovered, src);
+  });
+  recover();
+  recover();
+  expect(burst.summary()).toMatchObject({databaseBytes:8192, units:{requests:5, rowsWritten:5}});
+  expect(burst.kv.list({prefix:"readWindow:"})).toHaveLength(0);
+});

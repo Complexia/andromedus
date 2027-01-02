@@ -2664,10 +2664,11 @@ export class StandaloneLiveHubCore {
     this.recoveredFromColdStart = false;
   }
 
-  flushDeferredObservability(): void {
+  flushDeferredObservability(mode: "archive" | "idle" = "archive"): void {
     this.flushDirtyTableVersions();
     this.flushPendingExecLogs();
-    this.analytics.flush();
+    if (mode === "idle") this.analytics.checkpoint();
+    else this.analytics.flush();
     this.hubBudget?.flush();
     this.hasDirtyHubBudget = false;
   }

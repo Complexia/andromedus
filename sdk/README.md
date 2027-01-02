@@ -49,6 +49,12 @@ predict locally and send a group of inputs for server validation with one call.
 Use [nextRound](examples/sessions/README.md#play-another-round) to keep the
 connection open and send the first edits with the next round's join.
 
+For casual two-player games, [direct play](examples/sessions/README.md#direct-play-and-optional-settlement)
+runs untimed rules on both devices over your own ordered channel. Practice
+uses no Andromedus requests or writes. For a cloud save, both players approve
+one replay and the server verifies the series before committing a receipt.
+Use authoritative Sessions for timing, hidden state and competitive play.
+
 ### Stream positions and save replays
 
 Use Andromedus 0.18.0 or newer. The client waits for the server to

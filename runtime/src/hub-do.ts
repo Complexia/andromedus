@@ -135,7 +135,7 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
       if (!alarm || alarm > at) await this.ctx.storage.setAlarm(at);
     } catch {
       this.readWake = 0;
-      this.core.flushDeferredObservability();
+      this.core.flushDeferredObservability("idle");
       await this.batch.flushOpen();
     }
   }
@@ -180,7 +180,7 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
   private readonly checkpoint: ReadCheckpoint;
   private batch = new UsageBatch(
     async (account, source, op) => await meter(this.env, account, op, source) ?? {},
-    async (account, source, report, coldRead, hasReadRow) => { await this.settle(account, source, report, coldRead, hasReadRow); },
+    async (account, source, report, coldRead, hasCheckpoint) => { await this.settle(account, source, report, coldRead, hasCheckpoint); },
     // Let armReads() durable alarms settle idle windows so the DO can hibernate immediately ($0 idle GB-s).
     () => {},
     Date.now,
@@ -191,6 +191,7 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
       consume: read => this.checkpoint.consume(read),
     },
     work => this.ctx.waitUntil(work),
+    (account, source, report) => !this.pending && this.checkpoint.saveGrowth(account, source, report),
   );
 
   // One FIFO per hub. Keep a report until the account acknowledges its
@@ -240,11 +241,11 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
     }
   }
 
-  private async settle(account: UsageAccount, source: string, op: Extract<Operation, { kind: "report" }>, coldRead = false, hasReadRow = false) {
+  private async settle(account: UsageAccount, source: string, op: Extract<Operation, { kind: "report" }>, coldRead = false, hasCheckpoint = false) {
     if (account.mode === "shadow") return meter(this.env, account, op, source);
     // Unchanged reads can settle with the window itself as a one-use receipt.
     // Persist on failure only. A crash before delivery loses the unbilled tail.
-    if (op.window && !this.pending && !op.settled?.length && !op.releases?.length &&
+    if (op.window && !hasCheckpoint && !this.pending && !op.settled?.length && !op.releases?.length &&
         !op.units.rowsWritten && !op.units.fileWrites && !op.units.calls &&
         op.snapshot?.files === undefined && op.snapshot?.database === this.reportedDatabase) {
       op = { ...op, direct: true, snapshot: undefined };
@@ -253,14 +254,11 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
         return;
       } catch { /* Queue the same single-use receipt for recovery. */ }
     }
-    const kv = this.ctx.storage.kv;
-    // Checkpoint the sequence in the same row as the queued counters.
-    const outbox = kv.get<Outbox>("outbox") ?? { last: kv.get<number>("lastSequence") ?? 0, queue: [] };
-    const sequence = outbox.last = Math.max(Date.now() * 1000, outbox.last + 1);
-    outbox.queue.push({ account, source, op: { ...op, sequence } });
     this.ctx.storage.transactionSync(() => {
-      kv.put("outbox", outbox);
-      if (op.window && hasReadRow) this.checkpoint.discard(op.window);
+      if (hasCheckpoint && op.snapshot?.database !== undefined)
+        op = { ...op, snapshot: { ...op.snapshot, database: this.ctx.storage.sql.databaseSize } };
+      this.enqueueReport(account, source, op);
+      if (op.window && hasCheckpoint) this.checkpoint.discard(op.window);
     });
     this.pending = true;
     // The output gate commits the existing FIFO write before delivering the
@@ -272,6 +270,15 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
       await this.flush();
     }
   }
+  // Run inside the same transaction as retiring any previous checkpoint.
+  private enqueueReport(account: UsageAccount, source: string, op: Extract<Operation, { kind: "report" }>) {
+    const kv = this.ctx.storage.kv;
+    const outbox = kv.get<Outbox>("outbox") ?? { last: kv.get<number>("lastSequence") ?? 0, queue: [] };
+    const sequence = outbox.last = Math.max(Date.now() * 1000, outbox.last + 1);
+    outbox.queue.push({ account, source, op: { ...op, sequence } });
+    kv.put("outbox", outbox);
+  }
+
   private releases = new Map<string, { day: number; id: string }>();
 
   private measure(query: string, cursor: { rowsRead: number; rowsWritten: number }) {
@@ -387,7 +394,14 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
           ![...ctx.storage.kv.list({ limit: 1 })].length && !ctx.getWebSockets().length &&
           await ctx.storage.getAlarm() === null) return;
       const core = this.core;
-      this.ctx.storage.transactionSync(() => this.checkpoint.recover(read => this.batch.resume(read)));
+      this.ctx.storage.transactionSync(() => this.checkpoint.recover(
+        read => this.batch.resume(read),
+        // A delete can bypass admission. Queue a fresh measurement after
+        // any older reports instead of reviving a stale size on restart.
+        (account, source, op) => this.enqueueReport(account, source, {
+          ...op, direct: false, snapshot: { database: this.ctx.storage.sql.databaseSize },
+        }),
+      ));
       if (this.batch.hasOpen()) await this.armReads();
       const kv = this.ctx.storage.kv;
       this.socketCheck = kv.get<SocketCheck>("socketCheck");
@@ -561,7 +575,7 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
       );
     }
     if (flush) {
-      this.core.flushDeferredObservability();
+      this.core.flushDeferredObservability("idle");
       await this.batch.flushOpen();
       if (this.pending) {
         try {
@@ -688,7 +702,7 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
       }
       try {
         const databaseSize =
-          growth === 0 && this.writes === 0 && !this.filesDirty && this.reportedDatabase !== undefined
+          growth === 0 && !batch?.database && this.writes === 0 && !this.filesDirty && this.reportedDatabase !== undefined
             ? this.reportedDatabase
             : this.ctx.storage.sql.databaseSize;
         const snapshot = {
@@ -984,7 +998,7 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
           this.readWake = 0;
           const batchClosed = await this.batch.flushIfDue();
           if (batchClosed) {
-            this.core.flushDeferredObservability();
+            this.core.flushDeferredObservability("idle");
           } else {
             const nextDue = this.batch.nextFlushAt();
             if (nextDue !== null) {
@@ -996,7 +1010,7 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
         const due = await this.core.syncAlarm();
         if (due === null || due > Date.now()) return;
       }
-      this.core.flushDeferredObservability();
+      this.core.flushDeferredObservability("idle");
       const context = await this.backgroundContext();
       await this.measured(context, { hubRequests: 1 }, 0, async () => {
         this.core.assertSameAccess(context);

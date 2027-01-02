@@ -1,3 +1,4 @@
+import { encode, serialize, type SessionBridge } from "./session-codec.js";
 import type { AndromedusClient } from "./client.js";
 import { AppError, mutation, type FunctionReference, type MutationCtx, type QueryCtx } from "./functions.js";
 import { defineTable } from "./schema.js";
@@ -59,30 +60,6 @@ interface Frame<S> {
   lastEdit?: number;
 }
 
-interface Bridge {
-  read(room: string, expectedHub: string): Promise<{
-    path: string; now: number; hub: string; data: string | null;
-    rows?: Record<string, unknown>[];
-  }>;
-  write(data: string | null, until: number): Promise<void>;
-}
-
-const encoder = new TextEncoder();
-const serialize = (value: unknown, max: number) => {
-  const data = JSON.stringify(value, (_, x) => {
-    if (
-      (typeof x === "number" && !Number.isFinite(x)) ||
-      ["undefined", "function", "symbol", "bigint"].includes(typeof x)
-    )
-      throw new AppError("Expected JSON session data");
-    return x;
-  });
-  const bytes = encoder.encode(data).length;
-  if (bytes > max)
-    throw new AppError("Session payload too large", { code: "payload_too_large" });
-  return { data, bytes };
-};
-const encode = (value: unknown, max: number) => serialize(value, max).data;
 function range(n: number, min: number, max: number) {
   if (!Number.isSafeInteger(n) || n < min || n > max) throw new AppError("Invalid session limit");
   return n;
@@ -155,7 +132,7 @@ export function defineSession<S, I>(rules: SessionRules<S, I>) {
         new Set(members).size !== members.length
       )
         throw new AppError("Invalid session roster");
-      const bridge = (ctx as MutationCtx & { __session?: Bridge }).__session;
+      const bridge = (ctx as MutationCtx & { __session?: SessionBridge }).__session;
       if (!bridge) throw new AppError("Upgrade the session runtime", { code: "unavailable" });
       const expectedHub = rules.hub?.(room) ?? "global";
       const { path, hub, now, data, rows } = await bridge.read(room, expectedHub);
@@ -492,3 +469,13 @@ export async function openOptimisticSession<State, Input>(
     resume: () => submit("resume"),
   };
 }
+
+export {
+  createDirectSession,
+  defineDirectSettlement,
+  directReceiptTable,
+  replayDirectSession,
+  type DirectGame,
+  type DirectProposal,
+  type DirectReceipt,
+} from "./direct-sessions.js";

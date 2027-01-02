@@ -1,4 +1,5 @@
-import { defineSession } from "andromedus/sessions";
+import { paint } from "./direct-rules.mjs";
+import { defineDirectSettlement, defineSession } from "andromedus/sessions";
 import { AppError, query } from "andromedus/functions";
 import { v } from "andromedus/values";
 
@@ -72,4 +73,12 @@ export const sketch = defineSession({
   maxBatch: 32,
   checkpointEvery: 1024,
   checkpointMs: 30_000,
+});
+
+// Each player approves their own copy. One receipt covers the whole series.
+export const saveArt = defineDirectSettlement({
+  ...paint,
+  players,
+  // Keep 64 cells per finished board. Discard inputs and temporary signatures.
+  result: ({ cells }) => cells,
 });

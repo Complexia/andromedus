@@ -55,6 +55,17 @@ export class ReadCheckpoint {
     return true;
   }
 
+  // The hot writer has its own bounded storage reservation. Reuse the
+  // recovery queue, never the read stride or the read resume privilege.
+  saveGrowth(account: UsageAccount, source: string, report: Report) {
+    if (!report.window || !report.permit || account.mode === "shadow" ||
+        report.settled?.length || report.units.fileWrites || report.snapshot?.files !== undefined ||
+        report.snapshot?.database === undefined ||
+        (report.releases?.length && !this.isAcknowledged(account, source, report))) return false;
+    this.kv.put(prefix + report.window, { account, source, op: { ...report, direct: true } });
+    return true;
+  }
+
   // Only a settled database gauge can be omitted on crash recovery. Keep
   // the same one-use account receipt as a conventional read checkpoint.
   park(read: WakeRead, database?: number) {
@@ -82,10 +93,13 @@ export class ReadCheckpoint {
   }
 
   // Only at activation, before any new admissions. Never drain a live window.
-  recover(resume?: (read: WakeRead) => boolean) {
+  recover(resume?: (read: WakeRead) => boolean,
+    restoreGrowth?: (account: UsageAccount, source: string, op: Report) => void) {
     for (const [key, item] of this.kv.list<MeterRequest>({ prefix })) {
       if ("socket" in item && resume?.(item as WakeRead)) continue;
-      this.kv.put("usage:" + key, item);
+      if (restoreGrowth && item.source && item.op.kind === "report" && item.op.snapshot?.database !== undefined)
+        restoreGrowth(item.account, item.source, item.op);
+      else this.kv.put("usage:" + key, item);
       this.kv.delete(key);
     }
   }

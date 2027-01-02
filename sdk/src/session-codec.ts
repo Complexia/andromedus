@@ -1,0 +1,27 @@
+import { AppError } from "./functions.js";
+
+export interface SessionBridge {
+  digest?(claim: string): string;
+  read(room: string, expectedHub: string, receipt?: boolean): Promise<{
+    path: string; now: number; hub: string; data: string | null;
+    rows?: Record<string, unknown>[];
+  }>;
+  write(data: string | null, until: number): Promise<void>;
+}
+
+const encoder = new TextEncoder();
+export const serialize = (value: unknown, max: number) => {
+  const data = JSON.stringify(value, (_, x) => {
+    if (
+      (typeof x === "number" && !Number.isFinite(x)) ||
+      ["undefined", "function", "symbol", "bigint"].includes(typeof x)
+    )
+      throw new AppError("Expected JSON session data");
+    return x;
+  });
+  const bytes = encoder.encode(data).length;
+  if (bytes > max)
+    throw new AppError("Session payload too large", { code: "payload_too_large" });
+  return { data, bytes };
+};
+export const encode = (value: unknown, max: number) => serialize(value, max).data;
