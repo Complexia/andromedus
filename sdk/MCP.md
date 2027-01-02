@@ -23,11 +23,11 @@ and set the server working directory to your project or its parent.
 ```toml
 [mcp_servers.andromedus]
 command = "bunx"
-args = ["andromedus@0.27.0", "mcp", "--allow-local"]
+args = ["andromedus@0.28.0", "mcp", "--allow-local"]
 ```
 
 For Claude Code or Cursor use the JSON configuration above with command
-`bunx` and args `["andromedus@0.27.0", "mcp", "--allow-local"]`.
+`bunx` and args `["andromedus@0.28.0", "mcp", "--allow-local"]`.
 The flag permits installing dependencies, executing project code including Vite
 plugins and writing local files. It grants no preview publishing tools.
 Leave it off in untrusted projects. No account is required.
