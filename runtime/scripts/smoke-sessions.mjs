@@ -10,7 +10,7 @@ import { Miniflare, convertV4MiniflareOptions } from "miniflare";
 import { createClientToken } from "../../sdk/dist/server.js";
 import { createAndromedusClient } from "../../sdk/dist/client.js";
 import { anyApi } from "../../sdk/dist/functions.js";
-import { openSession } from "../../sdk/dist/sessions.js";
+import { openOptimisticSession, openSession } from "../../sdk/dist/sessions.js";
 import { runCli } from "../../sdk/dist/cli.js";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
@@ -20,7 +20,10 @@ const slug = "sessions";
 const key = randomUUID(),
   pk = randomUUID();
 const hash = (token) => createHash("sha256").update(token).digest("hex");
+const steady = process.argv.includes("--steady");
+const countUsage = steady || process.argv.includes("--batches");
 const config = {
+  ...(countUsage && { ownerId: "bench", usageMode: "enforce", updatedAt: new Date().toISOString() }),
   id: "one",
   slug,
   limits: { maxShards: 4 },
@@ -34,7 +37,49 @@ const config = {
   ],
 };
 const source = await build({
-  entryPoints: [join(root, "src/index.ts")],
+  // Instrument only the local comparison. Include hub bookkeeping writes
+  // visible to SQL cursors. KV, other objects and billed GB-s need hosted metrics.
+  ...(countUsage
+    ? {
+        stdin: {
+          resolveDir: join(root, "src"),
+          contents: `
+    import worker from "./index";
+    export * from "./index";
+    import { DurangoLiveHub } from "./hub-do";
+    export class SessionProbe extends DurangoLiveHub {
+      measure(query, cursor) {
+        this.readCount = (this.readCount ?? 0) + cursor.rowsRead;
+        this.writeCount = (this.writeCount ?? 0) + cursor.rowsWritten;
+        super.measure(query, cursor);
+      }
+      async webSocketMessage(ws, message) {
+        this.messages = (this.messages ?? 0) + 1;
+        return super.webSocketMessage(ws, message);
+      }
+      async alarm() {
+        this.alarms = (this.alarms ?? 0) + 1;
+        return super.alarm();
+      }
+      counts() {
+        this.core.flushDeferredObservability();
+        const result = { messages: this.messages, alarms: this.alarms,
+          reads: this.readCount, writes: this.writeCount };
+        this.messages = this.alarms = this.readCount = this.writeCount = 0;
+        return result;
+      }
+    }
+    export default { async fetch(request, env, ctx) {
+      if (new URL(request.url).pathname === "/counts") {
+        const hub = env.LIVE_HUB.get(env.LIVE_HUB.idFromName("proj:one:hub:global"));
+        return Response.json(await hub.counts());
+      }
+      return worker.fetch(request, env, ctx);
+    }};
+  `,
+        },
+      }
+    : { entryPoints: [join(root, "src/index.ts")] }),
   write: false,
   bundle: true,
   format: "esm",
@@ -50,7 +95,7 @@ function boot() {
       workerLoaders: { FUNCTION_LOADER: {} },
       resourcePersistencePath: join(cwd, ".sqlite"),
       durableObjects: {
-        LIVE_HUB: { className: "DurangoLiveHub", useSQLite: true },
+        LIVE_HUB: { className: countUsage ? "SessionProbe" : "DurangoLiveHub", useSQLite: true },
         LIVE_USAGE: { className: "LiveUsage", useSQLite: true },
       },
     }),
@@ -134,13 +179,13 @@ try {
   assert.equal((await a("board", open)).state.cells[1], red.ink);
   await a("board", input(8, "sign", 2));
   assert.equal((await b("board", input(2, "sign", 2))).status, "finished");
-  await a("sprint", input(1, true, 2));
+  const throttle = await a("sprint", input(1, true, 2));
   await new Promise((resolve) => setTimeout(resolve, 1100));
   const finish = { type: "sync", epoch: 2 };
   const times = await Promise.all([a("sprint", finish), b("sprint", finish)]);
   for (const t of times) {
     assert.equal(t.status, "finished");
-    assert.equal(t.tick, 30);
+    assert.equal(t.tick - throttle.tick, 30);
   }
   assert.equal((await b("result")).winner, "alice");
   await mf.dispose();
@@ -160,6 +205,101 @@ try {
   assert.equal((await handle.sync()).state.cells[1], red.ink);
   assert.equal((await handle.resume()).lastSeq, 1);
   client.disconnect();
+  // Use real socket clients even in environments without window/document.
+  const peers = await Promise.all(
+    ["alice", "bob"].map(async (id) => {
+      const token = await createClientToken({ secret: config.signingSecret, user: { id } });
+      return createAndromedusClient({
+        url: (await mf.ready).origin,
+        project: slug,
+        transport: "ws",
+        publishableKey: pk,
+        token,
+      });
+    }),
+  );
+  try {
+    const options = {
+      room: "sketch_trial",
+      version: "sketch-1",
+      predict(state, input) {
+        if (input !== "sign") state.cells[input.cell] = input.ink;
+        return state;
+      },
+    };
+    const [first, second] = await Promise.all(
+      peers.map((p) => openOptimisticSession(p, anyApi.play.sketch, options)),
+    );
+    assert.equal(first.push(red).cells[1], red.ink);
+    first.push(blue);
+    second.push(red);
+    const both = await Promise.all([first.flush(), second.flush()]);
+    assert.equal(Math.max(...both.map((r) => r.revision)), 3);
+    assert.equal((await first.sync()).checkpoint, 0);
+    first.push("sign");
+    await first.flush();
+    second.push("sign");
+    const end = await second.flush();
+    assert.equal(end.status, "finished");
+    assert.equal(end.checkpoint, 5);
+    if (countUsage) {
+      const stats = async () => (await mf.dispatchFetch(api + "/counts")).json();
+      const seconds = steady ? 120 : 35,
+        hz = 10;
+      const trials = steady
+        ? [["sketch", 5]]
+        : [
+            ["board", 1],
+            ["sketch", 5],
+          ];
+      for (const [name, group] of trials) {
+        const writers = await Promise.all(
+          peers.map((p) =>
+            group === 1
+              ? openSession(p, anyApi.play.board, { room: "control", version: "board-1" })
+              : openOptimisticSession(p, anyApi.play.sketch, { ...options, room: "batched" }),
+          ),
+        );
+        await stats();
+        const started = performance.now();
+        const lag = [];
+        let requests = 0;
+        const saves = new Set();
+        await Promise.all(
+          writers.map(async (writer, id) => {
+            for (let i = 1; i <= seconds * hz; i++) {
+              const delay = started + (i * 1000) / hz - performance.now();
+              if (delay > 0) await new Promise((resolve) => setTimeout(resolve, delay));
+              const edit = { cell: (i % 32) + id * 32, ink: i % 2 ? red.ink : blue.ink };
+              if (group > 1) writer.push(edit);
+              if (i % group) continue;
+              const frame = group > 1 ? await writer.flush() : await writer.send(edit);
+              const ack = performance.now() - started;
+              for (let j = 0; j < group; j++) lag.push(ack - ((i - j) * 1000) / hz);
+              requests++;
+              assert.equal(frame.lastSeq, i);
+              if (frame.checkpoint) saves.add(frame.checkpoint);
+            }
+          }),
+        );
+        const measured = await stats();
+        lag.sort((a, b) => a - b);
+        const final = await writers[0].sync();
+        assert.equal(final.revision, seconds * hz * 2);
+        assert.equal(final.state.cells.filter(Boolean).length, 64);
+        console.log(name, {
+          edits: final.revision,
+          ...measured,
+          requests,
+          p95ScheduledToAckMs: Math.round(lag[Math.ceil(lag.length * 0.95) - 1]),
+          checkpoints: saves.size,
+          ms: Math.round(performance.now() - started),
+        });
+      }
+    }
+  } finally {
+    for (const peer of peers) peer.disconnect();
+  }
   if (process.argv.includes("--bench")) {
     const stats = [];
     const call = async (path, command, id) => {

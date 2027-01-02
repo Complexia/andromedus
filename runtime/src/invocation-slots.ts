@@ -6,10 +6,12 @@ import { LiveError } from "./types";
 export class InvocationSlots {
   private active = 0;
   private waitingBytes = 0;
-  private waiting = new Set<() => void>();
+  private waiting = new Map<() => void, string | undefined>();
+  private occupied = new Set<string>();
 
-  acquire(bytes: number, queueable: boolean): Promise<void> | undefined {
-    if (this.active < 16) {
+  acquire(bytes: number, queueable: boolean, room?: string): Promise<void> | undefined {
+    if (this.active < 16 && (!room || !this.occupied.has(room))) {
+      if (room) this.occupied.add(room);
       this.active++;
       return;
     }
@@ -29,13 +31,20 @@ export class InvocationSlots {
           reject(busy());
         }
       }, 1000);
-      this.waiting.add(grant);
+      this.waiting.set(grant, room);
     });
   }
 
-  release() {
-    const next = this.waiting.values().next().value;
-    if (next) next();
-    else this.active--;
+  release(room?: string) {
+    if (room) this.occupied.delete(room);
+    // Pass the active slot to the first runnable invocation. A hot room
+    // cannot consume all 16 slots with callers waiting on each other.
+    for (const [grant, key] of this.waiting) {
+      if (key && this.occupied.has(key)) continue;
+      if (key) this.occupied.add(key);
+      grant();
+      return;
+    }
+    this.active--;
   }
 }

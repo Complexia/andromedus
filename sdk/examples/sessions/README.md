@@ -52,6 +52,70 @@ to the caller. To observe peers, call `sync()` when needed, or use Streams
 for replaceable positions and cursors. A live query on the results table can
 notify observers of a durable finish. There is no background polling.
 
+## Predict and batch disposable edits
+
+Use this source build of the SDK and redeploy the rules before enabling batching.
+The original board checkpoints every eight edits. The separate `sketch`
+handler uses the same drawing rules with a longer recovery window. It accepts
+groups of up to 32 edits. A single client sends its inputs in order. Two
+artists can draw at once, and the server decides which group arrives first.
+
+```ts
+import { createAndromedusClient } from "andromedus";
+import { openOptimisticSession } from "andromedus/sessions";
+import { api } from "./andromedus/_generated/api";
+
+const client = createAndromedusClient({
+  url, project, publishableKey, getToken, transport: "ws",
+});
+const sketch = await openOptimisticSession(client, api.play.sketch, {
+  room: boardId, version: "sketch-1",
+  predict(state, edit) {
+    if (edit !== "sign") {
+      state.cells[edit.cell] = edit.ink;
+      state.signed = [];
+    }
+    return state;
+  },
+});
+
+for (const edit of stroke) render(sketch.push(edit));
+const receipt = await sketch.flush();
+render(sketch.predicted);
+console.log(receipt.revision, receipt.checkpoint);
+```
+
+- `push` only predicts on this device. The server never accepts a client
+  snapshot. Keep the predictor pure apart from its private state copy.
+  Only grant rewards from the server's terminal transaction.
+- Flush at a stroke boundary, before the buffer fills, and before leaving.
+  An empty flush sends nothing. At ten edits per second, flushing every five
+  edits adds up to 400 ms before submission. Stream the live cursor separately.
+  A persistent WebSocket avoids an HTTP request per batch, including in workers.
+- While one flush is in flight you can push the next group. The SDK reapplies
+  those edits on top of the server reply. Await one network operation at a time.
+  On error the SDK discards predictions. Call `resume()`, inspect `lastSeq`
+  and reconcile any edits you kept locally. Never replay blindly. Reopen after
+  switching identities. A terminal response drops any remaining predictions.
+- Use `maxBatch` (2–32) only for untimed reducers. A batch is limited to
+  8 KiB of JSON and each input to 2 KiB. Each input consumes a rate credit,
+  including repeats. Validation failure rolls back the batch. If the game
+  ends mid-batch, the server stops at the winning input. A batch commits at
+  most one checkpoint. Use individual commands for timing-sensitive decisions.
+- The sketch saves on the first active request after 30 seconds of changes
+  or 1,024 edits, whichever threshold it reaches first. A crash can lose up
+  to 1,023 accepted edits. Both signatures seal the board immediately.
+  `checkpointEvery: "finish"` skips all intermediate saves and can lose
+  the entire active round. Opening, recovery and finishing still write
+  durable state. Never enable this mode for valuable intermediate progress.
+
+Run `node scripts/smoke-sessions.mjs --batches` from the runtime directory
+for two 35-second WebSocket trials. Use `--steady` for a two-minute sketch
+trial. Each writer produces ten edits per second. The comparison changes
+both batching and checkpoint policy. Local hub SQL counts include deferred
+bookkeeping flushed at the end and exclude other objects, KV, open and
+teardown. Measure actual duration and charges separately on the host.
+
 ## Writing rules
 
 Use `defineSession({ version, players, initial, input, apply, finished })` as an

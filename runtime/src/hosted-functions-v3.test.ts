@@ -205,6 +205,36 @@ const benchSchema: SchemaSnapshot = {
 // ---------------------------------------------------------------------------
 
 describe("v3 upgrade 1: predicate-level OCC & KeyLockManager", () => {
+  test("active room scheduling orders a burst without retries or empty transactions", async () => {
+    const path = "game:play";
+    let commits = 0;
+    const entrypoint: MockEntrypoint = {
+      describe: async () => JSON.stringify([[path, "mutation", "public"]]),
+      run: async (input, _db, storage) => {
+        const { room } = input.args as { room: string };
+        const { data, now } = JSON.parse(await storage(JSON.stringify({ op: "sessionRead", room })));
+        const value = Number(data) + 1;
+        await storage(JSON.stringify({ op: "sessionWrite", data: String(value), until: now + 30000 }));
+        return JSON.stringify({ value });
+      },
+    };
+    const h = createHostedHarness({
+      schema: benchSchema,
+      entrypoint,
+      onCommit() { commits++; },
+      manifest: { queries: [], mutations: [{ path, kind: "mutation", visibility: "public" }], actions: [] },
+    });
+    await h.deploy();
+    const tick = (room: string) =>
+      h.hosted.invoke("mutation", { path, args: { room } }, { id: "a" }, false, "", makeTrace());
+    await Promise.all([tick("a"), tick("b")]);
+    const calls = Array.from({ length: 32 }, () => tick("a"));
+    expect((await tick("b")).value).toBe(2);
+    expect((await Promise.all(calls)).map(r => r.value)).toEqual(Array.from({ length: 32 }, (_, i) => i + 2));
+    expect(h.getAttemptsCharged()).toBe(35);
+    expect(commits).toBe(0);
+  });
+
   test("room contention returns a retryable conflict before exhausting storage calls", async () => {
     const path = "game:play";
     const entrypoint: MockEntrypoint = {

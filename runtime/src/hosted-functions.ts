@@ -1365,10 +1365,10 @@ export class HostedFunctions {
       this.inFlightQueries.set(queryCacheKey, ownFlight);
     }
 
-    const wait = this.slots.acquire(
-      (serialized.length + current.vars.length) * 2,
-      kind === "query" || kind === "mutation",
-    );
+    const roomKey = kind === "mutation" && user && !key
+      ? this.sessionMemory?.activeKey(path, (args as Input).room)
+      : undefined;
+    let admitted = false;
     let db: FunctionDatabase | undefined;
     let settledFlight = false;
     const finishFlight = (entry: QueryCacheEntry | null) => {
@@ -1387,8 +1387,14 @@ export class HostedFunctions {
       trace.writtenTables = [...new Set(db.writes.map((w) => w.table.name))];
     };
     try {
+      const wait = this.slots.acquire(
+        (serialized.length + current.vars.length) * 2,
+        kind === "query" || kind === "mutation",
+        roomKey,
+      );
+      if (wait) await wait;
+      admitted = true;
       if (wait) {
-        await wait;
         check();
         const replay = receipt();
         if (replay) return replay;
@@ -1703,6 +1709,13 @@ export class HostedFunctions {
             lastConflictLockKeys = ["room:" + room.key];
             continue;
           }
+          // A speculative frame with no durable effects needs no SQLite
+          // transaction. All authorization, dependency and generation checks
+          // above still apply. Publish in this same synchronous turn.
+          if (room && !db.writes.length && !intents.length && !enqueued.length && !acknowledge && !key) {
+            room.commit();
+            return { value: parsed.value, invalidatedTables: [] };
+          }
           const commitSeq = this.deps.commit(db, () => {
             // The delivery row itself is the durable receipt. A lost lease aborts
             // all writes, including any new work this delivery attempted to stage.
@@ -1742,7 +1755,7 @@ export class HostedFunctions {
     } finally {
       finishFlight(null);
       measure();
-      this.slots.release();
+      if (admitted) this.slots.release(roomKey);
     }
   }
 

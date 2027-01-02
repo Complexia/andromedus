@@ -41,7 +41,7 @@ import {
 import { defineSchema, defineTable } from "./schema.js";
 import { AndromedusError } from "./types.js";
 import { v } from "./values.js";
-import { defineSession, sessionTable, openSession, type SessionSnapshot } from "./sessions.js";
+import { defineSession, sessionTable, openSession, openOptimisticSession, type SessionSnapshot } from "./sessions.js";
 
 function createMockLiveBridge() {
   const published: Array<{ topic: string; event: string; payload: unknown }> = [];
@@ -2210,4 +2210,123 @@ describe("authoritative sessions", () => {
     await room.send(3);
     expect(calls.at(-1)).toMatchObject({ command: { type: "input", seq: 2, input: 3 } });
   });
+});
+
+describe("optimistic sessions", () => {
+  for (const backend of ["json", "sqlite"] as const) {
+    test(backend + ": batches retain per-input validation, sequence, fencing and commit once", async () => {
+      const storage = await createDevStorage({ dbPath: ":memory:", backend });
+      const runtime = createBackendRuntime({
+        cwd: process.cwd(), functionsDir: "andromedus", storage, liveBridge: createMockLiveBridge().bridge,
+      });
+      const play = defineSession({
+        version: "v1", players: () => ["a", "b"], maxBatch: 4, checkpointEvery: "finish",
+        input: v.int(), initial: () => 0,
+        apply(state, n) {
+          if (n < 0) throw Error("Invalid edit");
+          return state + n;
+        },
+        finished: score => score >= 10,
+        async commit(db, total) { await db.insert("rewards", { total }); },
+      });
+      const schema = defineSchema({ sessions: sessionTable(), rewards: defineTable({ total: v.number() }) });
+      const load = () => runtime.registerModulesInMemory({ schema, modules: { game: { play } } });
+      const send = (command: object, id = "a") => runtime.runMutation<SessionSnapshot<number>>(
+        "game:play", { room: "a", version: "v1", command }, { user: { id } },
+      );
+      const batch = (seq: number, inputs: unknown[], epoch = 1) => ({ type: "batch", actor: "a", seq, inputs, epoch });
+      const open = { type: "open" };
+      try {
+        load();
+        await send(open);
+        await expect(send(batch(1, [3]), "b")).rejects.toThrow();
+        for (const invalid of [[], [1, 2, 3, 4, 5], [1, -1], [1, "oops"]]) {
+          await expect(send(batch(1, invalid))).rejects.toThrow();
+        }
+        expect((await send(open)).value.revision).toBe(0);
+        const first = await send(batch(1, [1, 2, 3]));
+        expect(first.invalidatedTables).toEqual([]);
+        expect(first.value).toMatchObject({ state: 6, checkpoint: 0, lastSeq: 3 });
+        expect((await send(batch(1, [1, 2, 3]))).value).toEqual(first.value);
+        await expect(send(batch(3, [1, 2]))).rejects.toThrow();
+        await expect(send(batch(5, [1]))).rejects.toThrow();
+        load();
+        expect((await send(open)).value).toMatchObject({ epoch: 2, lastSeq: 0, state: 0 });
+        await expect(send(batch(1, [1]))).rejects.toThrow();
+        const finish = batch(1, [6, 4, 2], 2);
+        expect((await send(finish)).value).toMatchObject({ lastSeq: 2, checkpoint: 2, state: 10, status: "finished" });
+        load();
+        expect((await send(finish)).value.state).toBe(10);
+        expect(storage.appQuery("rewards").items.map(r => r.total)).toEqual([10]);
+      } finally {
+        runtime.close();
+        storage.close();
+      }
+    });
+  }
+
+  test("prediction never reaches the wire and in-flight edits rebase on server state", async () => {
+    const requests: unknown[] = [];
+    const client = {
+      async mutation(_ref: unknown, args?: unknown): Promise<any> {
+        requests.push(args);
+        if (requests.length === 3) throw Error("Lost reply");
+        const lastSeq = requests.length === 1 ? 0 : requests.length === 2 ? 2 : 3;
+        return { epoch: 1, lastSeq, batch: { actor: "a", limit: 2 }, status: "active", state: lastSeq * 10 };
+      },
+    };
+    const ref = makeFunctionReference<"mutation", any, SessionSnapshot<number>>("game:play");
+    const game = await openOptimisticSession(client, ref, {
+      room: "a", version: "v1", predict: (state: number, edit: number) => state + edit,
+    });
+    expect(game.push(1)).toBe(1);
+    expect(game.push(2)).toBe(3);
+    expect(() => game.push(1)).toThrow("full");
+    expect(requests.length).toBe(1);
+    const receipt = game.flush();
+    expect(game.push(4)).toBe(7);
+    expect((await receipt).state).toBe(20);
+    expect(game.predicted).toBe(24);
+    expect(requests[1]).toEqual({ room: "a", version: "v1",
+      command: { type: "batch", actor: "a", epoch: 1, seq: 1, inputs: [1, 2] } });
+    await expect(game.flush()).rejects.toThrow("Lost reply");
+    expect(() => game.push(1)).toThrow("resume");
+    await game.resume();
+    expect(game.predicted).toBe(30);
+    await game.flush();
+    expect(requests.length).toBe(4);
+  });
+});
+
+test("batches debit every logical edit, including replays, and retain size limits", async () => {
+  let data: string | null = null;
+  let row: object | null = null;
+  const ctx = {
+    auth: { requireUser: () => ({ id: "me" }) },
+    db: {
+      query: () => ({ where: () => ({ first: async () => row }) }),
+      insert: async (_: string, fields: object) => { row = { ...fields, _id: "id" }; return "id"; },
+    },
+    __session: {
+      read: async () => ({ path: "test:count", hub: "global", now: 500, data }),
+      write: async (next: string | null) => { data = next; },
+    },
+  };
+  const rules = {
+    version: "v", players: () => ["me"], input: v.string(), initial: () => 0, maxBatch: 32,
+    apply: (n: number) => n + 1, finished: () => false,
+  };
+  expect(() => defineSession({ ...rules, step: n => n })).toThrow("Timed sessions");
+  const handler = defineSession(rules).handler;
+  const args = { version: "v", room: "r" };
+  await handler(ctx, { ...args, command: { type: "open" } });
+  const run = (inputs: string[]) => handler(ctx, { ...args, command: {
+    type: "batch", actor: "me", epoch: 1, seq: 1, inputs,
+  } });
+  await expect(run(["x".repeat(2049)])).rejects.toThrow("too large");
+  await expect(run(Array(10).fill("x".repeat(900)))).rejects.toThrow("too large");
+  const batch = Array(20).fill("x");
+  expect((await run(batch)).revision).toBe(20);
+  expect((await run(batch)).revision).toBe(20);
+  await expect(run(batch)).rejects.toThrow("rate exceeded");
 });

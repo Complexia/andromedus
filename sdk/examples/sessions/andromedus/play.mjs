@@ -39,10 +39,8 @@ export const result = query({
 
 // Shared pixel board. Resolve conflicting cells in server order, save every
 // eight edits, and seal the final board when both artists sign off.
-export const board = defineSession({
-  version: "board-1",
+const boardRules = {
   players,
-  checkpointEvery: 8,
   input: v.union(v.object({ cell: v.number(), ink: v.string() }), v.literal("sign")),
   initial: () => ({ cells: Array(64).fill(""), signed: [] }),
   apply(state, input, { actor }) {
@@ -62,4 +60,16 @@ export const board = defineSession({
     return state;
   },
   finished: (state, { players }) => state.signed.length === players.length,
+};
+
+export const board = defineSession({ ...boardRules, version: "board-1", checkpointEvery: 8 });
+
+// Disposable sketches only. Crash recovery can lose up to 1,023 edits.
+// Each participant signs the final board to commit the result immediately.
+export const sketch = defineSession({
+  ...boardRules,
+  version: "sketch-1",
+  maxBatch: 32,
+  checkpointEvery: 1024,
+  checkpointMs: 30_000,
 });

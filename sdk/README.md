@@ -43,7 +43,9 @@ The client examples work without a game SDK.
 [Sessions](examples/sessions/README.md) let server rules order player inputs,
 advance a simulation on demand and commit one durable outcome. Try the sprint
 and shared pixel board with the matching development SDK and runtime. Use
-Streams for replaceable movement between snapshots.
+Streams for replaceable movement between snapshots. For untimed edits,
+[optimistic sessions](examples/sessions/README.md#predict-and-batch-disposable-edits)
+predict locally and send a group of inputs for server validation with one call.
 
 ### Stream positions and save replays
 

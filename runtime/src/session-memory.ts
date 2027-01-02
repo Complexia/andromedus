@@ -11,6 +11,13 @@ export class SessionMemory {
     this.rooms.clear();
   }
 
+  // A scheduling hint only. Do not create locks from arbitrary caller keys.
+  activeKey(path: string, room: unknown) {
+    if (typeof room !== "string" || room.length > 96) return;
+    const key = JSON.stringify([path, room]);
+    return this.rooms.has(key) ? key : undefined;
+  }
+
   begin(path: string, room: string, now: number) {
     if (typeof room !== "string" || !/^[a-zA-Z0-9_-]{1,96}$/.test(room)) throw Error("Invalid room");
     const key = JSON.stringify([path, room]);
