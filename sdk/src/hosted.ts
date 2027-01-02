@@ -305,6 +305,11 @@ export async function runHosted(
 ): Promise<string> {
   const auth = createFunctionAuthCtx(input.user);
   let allDeterministic = input.kind === "query";
+  let sessionUpdate: { data: string | null; until: number } | undefined;
+  function stageSession(data: string | null, until: number) {
+    if (sessionUpdate) throw Error("Only one session update per mutation");
+    sessionUpdate = { data, until };
+  }
   async function execute(kind: typeof input.kind, path: string, args: unknown, depth: number): Promise<unknown> {
     if (depth > 8) throw new Error("Nested function limit exceeded.");
     const fn = handlers.get(path);
@@ -320,7 +325,7 @@ export async function runHosted(
       (ref: Parameters<typeof getFunctionPath>[0], values: unknown = {}) =>
         execute(target, getFunctionPath(ref), values, depth + 1);
     const special = kind === "httpRouter" || kind === "queue" || kind === "workflow";
-    const services = kind === "query" ? {} : hostedServices(storage);
+    const services = kind === "query" ? {} : hostedServices(storage, stageSession);
     const ctx =
       kind === "action" || special
         ? {
@@ -356,7 +361,10 @@ export async function runHosted(
     if (allDeterministic && input.kind === "query") {
       return JSON.stringify({ value: value ?? null, cacheable: true });
     }
-    return JSON.stringify({ value: value ?? null });
+    const result = JSON.stringify({ value: value ?? null });
+    // A negotiated second JSON line keeps the public result byte limit
+    // independent of the private frame. Old hubs still get a separate write.
+    return sessionUpdate ? result + "\n" + JSON.stringify(sessionUpdate) : result;
   } catch (err) {
     if (isAppError(err)) {
       const appError: { message: string; code: string; data?: unknown } = {

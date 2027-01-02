@@ -70,6 +70,7 @@ const client = createAndromedusClient({
 });
 const sketch = await openOptimisticSession(client, api.play.sketch, {
   room: boardId, version: "sketch-1",
+  replaceKey: edit => edit === "sign" ? undefined : String(edit.cell),
   predict(state, edit) {
     if (edit !== "sign") {
       state.cells[edit.cell] = edit.ink;
@@ -109,6 +110,41 @@ console.log(receipt.revision, receipt.checkpoint);
   the entire active round. Opening, recovery and finishing still write
   durable state. Never enable this mode for valuable intermediate progress.
 
+The optional `replaceKey` keeps the last of consecutive unsent assignments
+to the same key. Painting cell 5 red and then blue before flushing sends
+only blue. A different key, an undefined key or a flush ends the run.
+Prediction rolls back the replaced edit. Only the transmitted inputs consume
+sequence numbers and rate credits. Use this only when dropping intermediate
+values is valid. Keep every relative movement, score increment and purchase.
+The server must validate every received edit even if clients compact them.
+
+### Play another round
+
+Use this source build on the client and redeploy the rules. Keep one client
+per signed-in player on the same hub. Once both players sign the board,
+each client needs a terminal snapshot. The first signer can call `sync()`
+after the second signature. Give both players the same fresh room ID.
+
+```ts
+if (sketch.snapshot.status === "finished") {
+  sketch.nextRound(nextBoardId, { cells: Array(64).fill(""), signed: [] });
+  render(sketch.push({ cell: 5, ink: "#00aa88" }));
+  await sketch.flush();
+  render(sketch.predicted);
+}
+```
+
+`nextRound` updates the current handle. The starting state is local and
+never sent. The first flush joins and submits the batch in one request.
+The server checks membership and creates the real state from the rules,
+or joins a peer who already started the room. This first batch becomes
+durable when it creates the room. Local edits made during the request
+are replayed on the returned state. While `starting` is true, use
+`predicted`. Reading `snapshot` requires a successful flush, sync or resume.
+An empty first flush or a sync opens the room without submitting edits.
+After a lost reply, call `resume()` and compare `lastSeq` before resending.
+Open a new handle when switching player, rules version or hub.
+
 ### Measuring the trade-off
 
 After building the SDK, run `node scripts/smoke-sessions.mjs --batches`
@@ -117,20 +153,24 @@ authenticated WebSockets and edit at the specified rate per player.
 
 | Flag | Duration | Edits per second | Edits per submission |
 | --- | ---: | ---: | ---: |
+| `--rounds` | 4 × 8 s each | 10 | Sketch 5, reconnect vs reuse |
 | `--batches` | 35 s each | 10 | Board 1, sketch 5 |
 | `--slow` | 120 s | 2 | Sketch 1 |
 | `--steady` | 120 s | 10 | Sketch 5 |
 | `--coarse` | 120 s | 10 | Sketch 10 |
 | `--settlement` | 210 s | 10 | Sketch 5, crossing a usage grant deadline |
 
+The rounds test counts handshakes, messages, reads and writes across four
+completed games per variant. It verifies both final boards in each game.
+The other tests estimate request and row cost during play.
 The board and sketch comparison changes both batching and checkpoint
 policy. The p95 includes time spent waiting for the group to fill. At ten
 edits per second the first edit in a group of ten waits 900 ms. Use a
 time limit as well as a count limit in applications with irregular inputs.
 
-The script estimates marginal USD per 1,000 player-hours using
+The single-round tests estimate marginal USD per 1,000 player-hours using
 [Durable Objects paid rates](https://developers.cloudflare.com/durable-objects/platform/pricing/).
-It counts one request per 20 incoming WebSocket messages and one per alarm
+The estimate counts one request per 20 incoming WebSocket messages and one per alarm
 at $0.15 per million, reads at $0.001 per million and writes at $1 per
 million. Hub counters include deferred SQL bookkeeping, KV get, put and
 delete calls, and one write for every `setAlarm()`. The test forces a

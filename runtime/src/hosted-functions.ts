@@ -1468,6 +1468,7 @@ export class HostedFunctions {
           let active = true;
           let failed = false;
           let room: ReturnType<SessionMemory["begin"]> | undefined;
+          let inlineSession = false;
           let storageWrite = false;
           let pendingCompute = 0;
           let queuedCompute: AbortController | undefined;
@@ -1514,7 +1515,20 @@ export class HostedFunctions {
                         sessionCommand = true;
                         const at = now();
                         room = (this.sessionMemory ??= new SessionMemory()).begin(path, operation.room, at);
-                        return JSON.stringify({ data: room.data, now: at, path, hub: this.deps.context().hub });
+                        const hub = this.deps.context().hub;
+                        if (operation.inline === true && operation.expectedHub === hub) {
+                          // Same budget, dependencies and conflict detection as
+                          // query("sessions").where({path, room}).first().
+                          const rows = session.call(JSON.stringify({
+                            op: "read", table: "sessions", where: { path, room: operation.room }, limit: 1,
+                          }));
+                          inlineSession = true;
+                          // FunctionDatabase already serialized the rows. Keep
+                          // the (potentially large) checkpoint opaque here.
+                          const meta = JSON.stringify({ data: room.data, now: at, path, hub, inline: true });
+                          return meta.slice(0, -1) + ',"rows":' + rows + '}';
+                        }
+                        return JSON.stringify({ data: room.data, now: at, path, hub });
                       }
                       if (!room) throw Error("Read session before staging a change.");
                       room.stage(operation.data, operation.until);
@@ -1653,6 +1667,23 @@ export class HostedFunctions {
               throw new LiveError("conflict", "Database changed during action. External effects may have completed.");
             lastConflictLockKeys = extractLockKeys(db.dependencies, db.reads);
             continue;
+          }
+          if (inlineSession && room) {
+            // Only this authenticated invocation can stage a private frame.
+            // Keep the normal caps for both halves, including logical writes.
+            bounded(result, maxPayload + 100 * 1024, "session result");
+            const boundary = result.indexOf("\n");
+            if (boundary >= 0) {
+              if (++trace.storageCalls > MAX_STORAGE_CALLS)
+                throw new LiveError("limit_exceeded", "Session write limit exceeded.");
+              try {
+                const update = JSON.parse(result.slice(boundary + 1));
+                room.stage(update.data, update.until);
+              } catch {
+                throw new LiveError("invalid", "Invalid session update.");
+              }
+              result = result.slice(0, boundary);
+            }
           }
           bounded(result, maxPayload, "function result");
           const parsed = JSON.parse(result);

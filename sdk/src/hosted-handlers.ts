@@ -10,7 +10,8 @@ import { validateArgs, validateReturn } from "./values.js";
 type Data = Record<string, any>;
 type Call = (request: string) => Promise<string>;
 
-export function hostedServices(call: Call) {
+export function hostedServices(call: Call, stage?: (data: string | null, until: number) => void) {
+  let inline = false;
   async function invoke(op: string, data: Data) {
     return JSON.parse(await call(JSON.stringify({ ...data, op })));
   }
@@ -19,8 +20,15 @@ export function hostedServices(call: Call) {
   }
   return {
     __session: {
-      read: (room: string) => invoke("sessionRead", { room }),
-      write: (data: string | null, until: number) => invoke("sessionWrite", { data, until }),
+      async read(room: string, expectedHub: string) {
+        const frame = await invoke("sessionRead", { room, expectedHub, inline: !!stage });
+        inline = frame.inline === true;
+        return frame;
+      },
+      async write(data: string | null, until: number) {
+        if (inline && stage) return stage(data, until);
+        await invoke("sessionWrite", { data, until });
+      },
     },
     scheduler: {
       runAt: (when: number | Date, ...args: ParametersAfterTime) => schedule(Number(when), ...args),

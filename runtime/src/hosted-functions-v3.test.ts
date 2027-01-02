@@ -205,6 +205,53 @@ const benchSchema: SchemaSnapshot = {
 // ---------------------------------------------------------------------------
 
 describe("v3 upgrade 1: predicate-level OCC & KeyLockManager", () => {
+  test("one room callback reads the checkpoint and only publishes a bounded successful result", async () => {
+    const path = "game:play";
+    let calls = 0;
+    let observed: any;
+    const entrypoint: MockEntrypoint = {
+      describe: async () => JSON.stringify([[path, "mutation", "public"]]),
+      run: async (input, _db, storage) => {
+        const { mode } = input.args as { mode: string };
+        calls++;
+        observed = JSON.parse(await storage(JSON.stringify({
+          op: "sessionRead", room: "match", inline: true,
+          expectedHub: mode === "wrong" ? "other" : "global",
+        })));
+        if (mode === "duplicate") await storage(JSON.stringify({
+          op: "sessionWrite", data: "duplicate", until: observed.now + 5000,
+        }));
+        const value = mode === "oversized" ? "x".repeat(4096) : observed.data;
+        const data = mode === "huge" ? "x".repeat(16385) : mode;
+        return JSON.stringify({ value }) + "\n" + JSON.stringify({ data, until: observed.now + 5000 });
+      },
+    };
+    const h = createHostedHarness({
+      schema: { version: 1, tables: [{
+        name: "sessions",
+        columns: ["path", "room"].map(name => ({ name, sqlType: "TEXT", optional: false, nullable: false })),
+        indexes: [{ name: "by_session", fields: ["path", "room"] }],
+      }] },
+      entrypoint, maxPayload: 1024,
+      manifest: { queries: [], mutations: [{ path, kind: "mutation", visibility: "public" }], actions: [] },
+    });
+    await h.deploy();
+    h.sql.exec('INSERT INTO sessions (_id, _creationTime, path, room) VALUES (?, ?, ?, ?)', "one", 1, path, "match");
+    const trace = makeTrace();
+    const invoke = (mode: string, user: { id: string } | null = { id: "alice" }) =>
+      h.hosted.invoke("mutation", { path, args: { mode } }, user, false, "", mode === "first" ? trace : makeTrace());
+    expect((await invoke("first")).value).toBeNull();
+    expect(calls).toBe(1);
+    expect(observed).toMatchObject({ inline: true, rows: [{ _id: "one", room: "match", path }] });
+    expect(trace.storageCalls).toBe(2);
+    expect(trace.readTables).toContain("sessions");
+    await expect(invoke("wrong")).rejects.toThrow();
+    expect(observed.inline).toBeUndefined();
+    await expect(invoke("anonymous", null)).rejects.toThrow();
+    for (const mode of ["oversized", "huge", "duplicate"]) await expect(invoke(mode)).rejects.toThrow();
+    expect((await invoke("final")).value).toBe("first");
+  });
+
   test("active room scheduling orders a burst without retries or empty transactions", async () => {
     const path = "game:play";
     let commits = 0;

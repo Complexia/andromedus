@@ -56,11 +56,15 @@ interface Frame<S> {
 }
 
 interface Bridge {
-  read(room: string): Promise<{ path: string; now: number; hub: string; data: string | null }>;
+  read(room: string, expectedHub: string): Promise<{
+    path: string; now: number; hub: string; data: string | null;
+    rows?: Record<string, unknown>[];
+  }>;
   write(data: string | null, until: number): Promise<void>;
 }
 
-const encode = (value: unknown, max: number): string => {
+const encoder = new TextEncoder();
+const serialize = (value: unknown, max: number) => {
   const data = JSON.stringify(value, (_, x) => {
     if (
       (typeof x === "number" && !Number.isFinite(x)) ||
@@ -69,10 +73,12 @@ const encode = (value: unknown, max: number): string => {
       throw new AppError("Expected JSON session data");
     return x;
   });
-  if (new TextEncoder().encode(data).length > max)
+  const bytes = encoder.encode(data).length;
+  if (bytes > max)
     throw new AppError("Session payload too large", { code: "payload_too_large" });
-  return data;
+  return { data, bytes };
 };
+const encode = (value: unknown, max: number) => serialize(value, max).data;
 function range(n: number, min: number, max: number) {
   if (!Number.isSafeInteger(n) || n < min || n > max) throw new AppError("Invalid session limit");
   return n;
@@ -110,6 +116,7 @@ export function defineSession<S, I>(rules: SessionRules<S, I>) {
           actor: v.string(),
           seq: v.number(),
           inputs: v.array(rules.input),
+          start: v.optional(v.boolean()),
         }),
       ),
     },
@@ -126,9 +133,12 @@ export function defineSession<S, I>(rules: SessionRules<S, I>) {
         if (maxBatch === 1) throw new AppError("Batching disabled");
         range(command.inputs.length, 1, maxBatch);
         range(command.seq, 1, Number.MAX_SAFE_INTEGER - command.inputs.length + 1);
-        encode(command.inputs, 8192);
-        for (const input of command.inputs) encode(input, 2048);
+        // Brackets and separators plus one serialization of each edit.
+        let remaining = 8192 - (command.inputs.length + 1);
+        for (const input of command.inputs) remaining -= serialize(input, Math.min(2048, remaining)).bytes;
       }
+      const start = command.type === "batch" && command.start === true;
+      if (start && (command.seq !== 1 || command.epoch !== 1)) stale();
       const members = [...(await rules.players(ctx, room))];
       if (!members.includes(actor)) throw new AppError("Session membership required", { code: "forbidden" });
       if (
@@ -139,10 +149,11 @@ export function defineSession<S, I>(rules: SessionRules<S, I>) {
         throw new AppError("Invalid session roster");
       const bridge = (ctx as MutationCtx & { __session?: Bridge }).__session;
       if (!bridge) throw new AppError("Upgrade the session runtime", { code: "unavailable" });
-      const { path, hub, now, data } = await bridge.read(room);
-      if (hub !== (rules.hub?.(room) ?? "global"))
+      const expectedHub = rules.hub?.(room) ?? "global";
+      const { path, hub, now, data, rows } = await bridge.read(room, expectedHub);
+      if (hub !== expectedHub)
         throw new AppError("Connect to the assigned session hub", { code: "forbidden" });
-      const row = await ctx.db.query("sessions").where({ path, room }).first();
+      const row = rows ? rows[0] : await ctx.db.query("sessions").where({ path, room }).first();
       if (row && row.version !== version) stale();
       const expiresAt = row ? Number(row.expiresAt) : now + lifetime;
       const finished = Boolean(row?.finished);
@@ -151,7 +162,11 @@ export function defineSession<S, I>(rules: SessionRules<S, I>) {
       const warm = cached && cached.epoch === row?.epoch && cached.id === row?._id;
       const recovering = !!row && !warm && !finished && !expired;
       const epoch = row ? Number(row.epoch) + Number(recovering) : 1;
-      if (command.type !== "open" && (!row || command.epoch !== epoch || recovering)) stale();
+      if (start) {
+        // A peer may already have started this fresh round. Never cross a
+        // restart fence or reopen a terminal room with speculative inputs.
+        if (epoch !== 1 || recovering || expired || finished) stale();
+      } else if (command.type !== "open" && (!row || command.epoch !== epoch || recovering)) stale();
       const frame: Frame<S> = warm
         ? cached.frame
         : row
@@ -175,6 +190,7 @@ export function defineSession<S, I>(rules: SessionRules<S, I>) {
         members.some((p) => !frame.players.includes(p))
       )
         stale();
+      if (start && frame.seq[index] !== 0) stale();
       const snapshot = (status: "active" | "finished" | "expired") => ({
         status,
         version,
@@ -185,7 +201,7 @@ export function defineSession<S, I>(rules: SessionRules<S, I>) {
         revision: frame.revision,
         checkpoint: frame.savedRevision,
         lastSeq: frame.seq[index]!,
-        ...(maxBatch > 1 ? { batch: { actor, limit: maxBatch } } : {}),
+        ...(maxBatch > 1 ? { batch: { actor, limit: maxBatch, canStart: true } } : {}),
       });
       if (finished || expired) {
         if (data) await bridge.write(null, 0);
@@ -272,14 +288,14 @@ export interface SessionSnapshot<State> {
   revision: number;
   checkpoint: number;
   lastSeq: number;
-  batch?: { actor: string; limit: number };
+  batch?: { actor: string; limit: number; canStart?: boolean };
 }
 
 type SessionCommand<Input> =
   | { type: "open" }
   | { type: "sync"; epoch: number }
   | { type: "input"; epoch: number; seq: number; input: Input }
-  | { type: "batch"; epoch: number; actor: string; seq: number; inputs: Input[] };
+  | { type: "batch"; epoch: number; actor: string; seq: number; inputs: Input[]; start?: boolean };
 
 /** Keep exactly one input in flight. After ambiguous failure, resume to
  * obtain the server's last accepted sequence before choosing what to resend. */
@@ -342,9 +358,13 @@ export async function openOptimisticSession<State, Input>(
     room: string;
     version: string;
     predict(state: State, input: Input): State;
+    /** Adjacent, unsent absolute assignments with the same key supersede each other. */
+    replaceKey?(input: Input): string | undefined;
   },
 ) {
-  const { room, version, predict } = options;
+  const { version, predict, replaceKey } = options;
+  let room = options.room;
+  let starting = false;
   const call = (command: SessionCommand<Input>) => client.mutation(ref, { room, version, command });
   let confirmed = await call({ type: "open" });
   if (!confirmed.batch) throw Error("Enable maxBatch on the server before using optimistic sessions.");
@@ -353,7 +373,9 @@ export async function openOptimisticSession<State, Input>(
   let predicted = copy(confirmed.state);
   let queue: Input[] = [];
   let queuedBytes = 2; // JSON brackets
-  const encoder = new TextEncoder();
+  let lastKey: string | undefined;
+  let lastSize = 0;
+  let beforeLast: State;
   let busy = false;
   let uncertain = false;
   const check = () => {
@@ -361,20 +383,27 @@ export async function openOptimisticSession<State, Input>(
   };
   function push(input: Input) {
     check();
-    if (confirmed.status !== "active") throw Error("Session ended.");
-    if (queue.length >= limit) throw Error("Session batch full. Await flush() before pushing more inputs.");
-    const json = encode(input, 2048);
-    const size = queuedBytes + encoder.encode(json).length + Number(queue.length > 0);
+    if (!starting && confirmed.status !== "active") throw Error("Session ended.");
+    const { data: json, bytes } = serialize(input, 2048);
+    const key = replaceKey?.(JSON.parse(json));
+    const replace = queue.length > 0 && typeof key === "string" && key === lastKey;
+    if (!replace && queue.length >= limit) throw Error("Session batch full. Await flush() before pushing more inputs.");
+    const size = queuedBytes + bytes + (replace ? -lastSize : Number(queue.length > 0));
     if (size > 8192) throw Error("Session batch too large. Await flush() before pushing more inputs.");
-    predicted = predict(copy(predicted), JSON.parse(json));
+    const base = replace ? beforeLast : predicted;
+    predicted = predict(copy(base), JSON.parse(json));
+    if (replace) queue.pop();
     queue.push(JSON.parse(json));
+    beforeLast = base;
+    lastKey = key;
+    lastSize = bytes;
     queuedBytes = size;
     return predicted;
   }
   async function submit(mode: "flush" | "sync" | "resume") {
     if (busy) throw Error("Await the previous session command first.");
     if (mode !== "resume") check();
-    if (mode === "flush" && !queue.length) return copy(confirmed);
+    if (mode === "flush" && !queue.length && !starting) return copy(confirmed);
     if (mode !== "flush" && queue.length) throw Error("Flush pending edits before syncing or resuming.");
     const inputs = queue;
     queue = [];
@@ -383,36 +412,63 @@ export async function openOptimisticSession<State, Input>(
     if (mode === "resume") uncertain = true;
     try {
       const result = await call(
-        mode === "resume"
+        mode === "resume" || (starting && !inputs.length)
           ? { type: "open" }
           : mode === "sync"
             ? { type: "sync", epoch: confirmed.epoch }
-            : { type: "batch", epoch: confirmed.epoch, seq: confirmed.lastSeq + 1, actor, inputs },
+            : starting
+              ? { type: "batch", epoch: 1, seq: 1, actor, inputs, start: true }
+              : { type: "batch", epoch: confirmed.epoch, seq: confirmed.lastSeq + 1, actor, inputs },
       );
       if (result.batch?.actor !== actor || result.batch.limit !== limit) {
         throw Error("Session identity or rules changed. Reopen the session.");
       }
       confirmed = copy(result);
-      if (result.status !== "active" || mode === "resume") queue = [];
+      starting = false;
+      if (result.status !== "active" || mode === "resume") {
+        queue = [];
+        queuedBytes = 2;
+      }
       // Rebase edits predicted during the round trip on the actual server state.
-      predicted = queue.reduce<State>((state, input) => predict(state, copy(input)), copy(result.state));
+      predicted = copy(result.state);
+      for (let i = 0; i < queue.length; i++) {
+        if (lastKey !== undefined && i === queue.length - 1) beforeLast = copy(predicted);
+        predicted = predict(predicted, copy(queue[i]!));
+      }
       uncertain = false;
       return result;
     } catch (error) {
       uncertain = true;
       queue = [];
       queuedBytes = 2;
-      predicted = copy(confirmed.state);
+      if (!starting) predicted = copy(confirmed.state);
       throw error;
     } finally {
       busy = false;
     }
   }
   return {
+    /** Predict another round on the same authenticated connection. The first
+     * flush joins the new room and submits its edits in a single request. */
+    nextRound(nextRoom: string, initial: State) {
+      check();
+      if (busy || starting || queue.length || confirmed.status === "active")
+        throw Error("Wait for the current round to end.");
+      if (!confirmed.batch?.canStart) throw Error("Redeploy the session rules to enable nextRound().");
+      if (nextRoom === room || !/^[a-zA-Z0-9_-]{1,96}$/.test(nextRoom)) throw Error("Choose a fresh room ID.");
+      predicted = JSON.parse(encode(initial, 15360));
+      room = nextRoom;
+      starting = true;
+    },
+    get starting() {
+      return starting;
+    },
     get snapshot() {
+      if (starting) throw Error("Await the new round's first flush or sync before reading its snapshot.");
       return copy(confirmed);
     },
     get predicted() {
+      if (starting) check();
       return predicted;
     },
     get pending() {

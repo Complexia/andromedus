@@ -2231,13 +2231,27 @@ describe("optimistic sessions", () => {
       });
       const schema = defineSchema({ sessions: sessionTable(), rewards: defineTable({ total: v.number() }) });
       const load = () => runtime.registerModulesInMemory({ schema, modules: { game: { play } } });
+      let room = "rematch";
       const send = (command: object, id = "a") => runtime.runMutation<SessionSnapshot<number>>(
-        "game:play", { room: "a", version: "v1", command }, { user: { id } },
+        "game:play", { room, version: "v1", command }, { user: { id } },
       );
       const batch = (seq: number, inputs: unknown[], epoch = 1) => ({ type: "batch", actor: "a", seq, inputs, epoch });
       const open = { type: "open" };
       try {
         load();
+        const start = { ...batch(1, [1]), start: true };
+        await expect(send(start, "b")).rejects.toThrow();
+        await expect(send({ ...start, seq: 2 })).rejects.toThrow();
+        await expect(send({ ...start, epoch: 2 })).rejects.toThrow();
+        await expect(send({ ...start, inputs: [1, -1] })).rejects.toThrow();
+        expect((await send(start)).value).toMatchObject({ state: 1, lastSeq: 1, checkpoint: 1 });
+        await expect(send(start)).rejects.toThrow();
+        expect((await send({ ...start, actor: "b" }, "b")).value.state).toBe(2);
+        load();
+        await expect(send(start)).rejects.toThrow();
+        expect((await send(open)).value).toMatchObject({ state: 1, epoch: 2 });
+        await expect(send(start)).rejects.toThrow();
+        room = "a";
         await send(open);
         await expect(send(batch(1, [3]), "b")).rejects.toThrow();
         for (const invalid of [[], [1, 2, 3, 4, 5], [1, -1], [1, "oops"]]) {
@@ -2329,4 +2343,100 @@ test("batches debit every logical edit, including replays, and retain size limit
   expect((await run(batch)).revision).toBe(20);
   expect((await run(batch)).revision).toBe(20);
   await expect(run(batch)).rejects.toThrow("rate exceeded");
+});
+
+test("rematches predict locally, replace adjacent assignments and reconcile ambiguous starts", async () => {
+  const commands: any[] = [];
+  const client = {
+    async mutation(_ref: unknown, args?: any): Promise<any> {
+      commands.push(args);
+      if (commands.length === 5) throw Error("Lost first response");
+      return {
+        epoch: 1, lastSeq: args.command.type === "batch" ? args.command.inputs.length : 0,
+        batch: { actor: "a", limit: 3, canStart: true },
+        status: ["first", "second"].includes(args.room) && args.command.inputs?.includes(10)
+          ? "finished" : "active",
+        state: commands.length === 3 ? 20 : 0,
+      };
+    },
+  };
+  const ref = makeFunctionReference<"mutation", any, SessionSnapshot<number>>("game:play");
+  const game = await openOptimisticSession(client, ref, {
+    room: "first", version: "v", predict: (state: number, edit: number) => state + edit,
+    replaceKey: edit => edit < 10 ? "position" : undefined,
+  });
+  expect(() => game.nextRound("second", 0)).toThrow("end");
+  game.push(10);
+  await game.flush();
+  expect(() => game.nextRound("first", 0)).toThrow("fresh");
+  game.nextRound("second", 100);
+  expect(game.starting).toBeTrue();
+  expect(() => game.snapshot).toThrow("first flush");
+  expect(game.push(2)).toBe(102);
+  expect(game.push(5)).toBe(105);
+  expect(game.pending).toBe(1);
+  expect(commands.length).toBe(2);
+  const reply = game.flush();
+  game.push(3);
+  await reply;
+  expect(commands[2]).toEqual({ room: "second", version: "v",
+    command: { type: "batch", actor: "a", epoch: 1, seq: 1, start: true, inputs: [5] } });
+  expect(game.predicted).toBe(23);
+  expect(game.push(4)).toBe(24);
+  game.push(10);
+  game.push(6);
+  game.push(7);
+  await game.flush();
+  expect(commands[3].command.inputs).toEqual([4, 10, 7]);
+  game.nextRound("third", 0);
+  game.push(3);
+  await expect(game.flush()).rejects.toThrow("Lost first response");
+  expect(() => game.predicted).toThrow("resume");
+  expect(() => game.push(4)).toThrow("resume");
+  await game.resume();
+  expect(commands[5]).toEqual({ room: "third", version: "v", command: { type: "open" } });
+  expect(game.snapshot.state).toBe(0);
+  expect(game.starting).toBeFalse();
+});
+
+test("hosted session batches use one callback and still run against legacy hubs", async () => {
+  const { runHosted } = await import("./hosted.js");
+  const path = "board:play";
+  const play = defineSession({
+    version: "v", players: () => ["me"], input: v.int(), maxBatch: 5,
+    initial: () => 0, apply: (n, edit) => n + edit, finished: () => false,
+  });
+  const frame = {
+    players: ["me"], state: 1, seq: [0], tick: 0, revision: 0, savedRevision: 0,
+    credit: [59], at: [5], clock: 5, savedAt: 5,
+  };
+  const rows = [{ _id: "one", version: "v", epoch: 1, expiresAt: 60_000, checkpoint: JSON.stringify(frame) }];
+  const args = { room: "round", version: "v", command: {
+    type: "batch", actor: "me", seq: 1, epoch: 1, inputs: [1, 2, 3, 4, 5],
+  } };
+  for (const inline of [false, true]) {
+    const calls: string[] = [];
+    let next: string | undefined;
+    const rpc = async (raw: string) => {
+      const req = JSON.parse(raw);
+      calls.push(req.op);
+      if (req.op === "read") return JSON.stringify(rows);
+      if (req.op === "sessionWrite") {
+        next = req.data;
+        return "null";
+      }
+      expect(req.op).toBe("sessionRead");
+      expect(req.expectedHub).toBe("global");
+      return JSON.stringify({ now: 10, path, hub: "global",
+        data: JSON.stringify({ id: "one", epoch: 1, frame }), ...(inline && { inline, rows }) });
+    };
+    const raw = await runHosted(new Map([[path, play]]), null,
+      { kind: "mutation", path, args, user: { id: "me" }, server: false, env: {} }, rpc, rpc);
+    const lines = raw.split("\n");
+    expect(JSON.parse(lines[0]!).value).toMatchObject({ state: 16, lastSeq: 5 });
+    expect(lines.length).toBe(inline ? 2 : 1);
+    if (inline) next = JSON.parse(lines[1]!).data;
+    expect(JSON.parse(next!).frame.state).toBe(16);
+    expect(calls).toEqual(inline ? ["sessionRead"] : ["sessionRead", "read", "sessionWrite"]);
+  }
 });

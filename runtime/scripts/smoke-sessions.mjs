@@ -19,7 +19,7 @@ const slug = "sessions";
 const key = randomUUID(),
   pk = randomUUID();
 const hash = (token) => createHash("sha256").update(token).digest("hex");
-const modes = ["--settlement", "--slow", "--coarse", "--steady", "--batches"].filter((flag) =>
+const modes = ["--rounds", "--settlement", "--slow", "--coarse", "--steady", "--batches"].filter((flag) =>
   process.argv.includes(flag),
 );
 assert.ok(modes.length <= 1, "choose one Sessions measurement mode");
@@ -57,7 +57,7 @@ const source = await build({
       constructor(ctx, env) {
         // Count storage calls invisible to SQL cursors. Native methods
         // require their original receiver, including the context itself.
-        const counters = { alarmSets: 0, kvWrites: 0, kvReads: 0 };
+        const counters = { upgrades: 0, alarmSets: 0, kvWrites: 0, kvReads: 0 };
         const count = (obj, name, key) => {
           const fn = obj[name].bind(obj);
           Object.defineProperty(obj, name, {value(...args) {
@@ -76,6 +76,10 @@ const source = await build({
         this.readCount = (this.readCount ?? 0) + cursor.rowsRead;
         this.writeCount = (this.writeCount ?? 0) + cursor.rowsWritten;
         super.measure(query, cursor);
+      }
+      async fetch(request) {
+        if (request.headers.get("upgrade")?.toLowerCase() === "websocket") this.counters.upgrades++;
+        return super.fetch(request);
       }
       async webSocketMessage(ws, message) {
         this.messages = (this.messages ?? 0) + 1;
@@ -231,7 +235,7 @@ try {
   assert.equal((await handle.resume()).lastSeq, 1);
   client.disconnect();
   // Use real socket clients even in environments without window/document.
-  const peers = await Promise.all(
+  const connectPeers = () => Promise.all(
     ["alice", "bob"].map(async (id) => {
       const token = await createClientToken({ secret: config.signingSecret, user: { id } });
       return createAndromedusClient({
@@ -243,6 +247,7 @@ try {
       });
     }),
   );
+  const peers = await connectPeers();
   try {
     const options = {
       room: "sketch_trial",
@@ -267,8 +272,54 @@ try {
     const end = await second.flush();
     assert.equal(end.status, "finished");
     assert.equal(end.checkpoint, 5);
-    if (countUsage) {
-      const stats = async () => (await mf.dispatchFetch(api + "/counts")).json();
+    const stats = async () => (await mf.dispatchFetch(api + "/counts")).json();
+    if (mode === "--rounds") {
+      for (const peer of peers) peer.disconnect();
+      const rounds = 4, edits = 80;
+      for (const reuse of [false, true]) {
+        let sockets, writers;
+        await stats();
+        const start = performance.now();
+        for (let round = 0; round < rounds; round++) {
+          const room = (reuse ? "reuse_" : "fresh_") + round;
+          if (round && reuse) {
+            for (const w of writers) w.nextRound(room, { cells: Array(64).fill(""), signed: [] });
+          } else {
+            sockets = await connectPeers();
+            writers = await Promise.all(sockets.map(p =>
+              openOptimisticSession(p, anyApi.play.sketch, { ...options, room }),
+            ));
+          }
+          const at = performance.now();
+          await Promise.all(writers.map(async (w, player) => {
+            for (let n = 1; n <= edits; n++) {
+              const delay = at + 100 * n - performance.now();
+              if (delay > 0) await new Promise(r => setTimeout(r, delay));
+              w.push({ cell: player * 32 + (n % 32), ink: player ? red.ink : blue.ink });
+              if (!(n % 5)) assert.equal((await w.flush()).lastSeq, n);
+            }
+          }));
+          for (const w of writers) {
+            w.push("sign");
+            await w.flush();
+          }
+          await writers[0].sync();
+          for (const w of writers) {
+            assert.equal(w.snapshot.status, "finished");
+            assert.equal(w.snapshot.checkpoint, edits * 2 + 2);
+            assert.deepEqual(w.snapshot.state.cells, [...Array(32).fill(blue.ink), ...Array(32).fill(red.ink)]);
+          }
+          if (!reuse || round === rounds - 1) {
+            for (const socket of sockets) socket.disconnect();
+            await new Promise(r => setTimeout(r, 50));
+          }
+        }
+        const measured = await stats();
+        assert.equal(measured.upgrades, reuse ? 2 : 2 * rounds);
+        assert.equal(measured.messages, rounds * (2 * edits / 5 + 3) + measured.upgrades);
+        console.log({ reuse, rounds, edits: edits * 2 * rounds, ...measured, ms: Math.round(performance.now() - start) });
+      }
+    } else if (countUsage) {
       const seconds = settlement ? 210 : steady ? 120 : 35,
         hz = mode === "--slow" ? 2 : 10;
       const trials = steady

@@ -46,6 +46,8 @@ and shared pixel board with the matching development SDK and runtime. Use
 Streams for replaceable movement between snapshots. For untimed edits,
 [optimistic sessions](examples/sessions/README.md#predict-and-batch-disposable-edits)
 predict locally and send a group of inputs for server validation with one call.
+Use [nextRound](examples/sessions/README.md#play-another-round) to keep the
+connection open and send the first edits with the next round's join.
 
 ### Stream positions and save replays
 
