@@ -14,14 +14,20 @@ import { openOptimisticSession, openSession } from "../../sdk/dist/sessions.js";
 import { runCli } from "../../sdk/dist/cli.js";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
-const cwd = mkdtempSync(join(root, ".smoke-sessions-"));
 const api = "https://api.andromedus.dev";
 const slug = "sessions";
 const key = randomUUID(),
   pk = randomUUID();
 const hash = (token) => createHash("sha256").update(token).digest("hex");
-const steady = process.argv.includes("--steady");
-const countUsage = steady || process.argv.includes("--batches");
+const modes = ["--settlement", "--slow", "--coarse", "--steady", "--batches"].filter((flag) =>
+  process.argv.includes(flag),
+);
+assert.ok(modes.length <= 1, "choose one Sessions measurement mode");
+const cwd = mkdtempSync(join(root, ".smoke-sessions-"));
+const [mode] = modes;
+const settlement = mode === "--settlement";
+const steady = mode && mode !== "--batches";
+const countUsage = Boolean(mode);
 const config = {
   ...(countUsage && { ownerId: "bench", usageMode: "enforce", updatedAt: new Date().toISOString() }),
   id: "one",
@@ -38,7 +44,7 @@ const config = {
 };
 const source = await build({
   // Instrument only the local comparison. Include hub bookkeeping writes
-  // visible to SQL cursors. KV, other objects and billed GB-s need hosted metrics.
+  // visible to SQL cursors. Other objects and billed GB-s need hosted metrics.
   ...(countUsage
     ? {
         stdin: {
@@ -48,6 +54,24 @@ const source = await build({
     export * from "./index";
     import { DurangoLiveHub } from "./hub-do";
     export class SessionProbe extends DurangoLiveHub {
+      constructor(ctx, env) {
+        // Count storage calls invisible to SQL cursors. Native methods
+        // require their original receiver, including the context itself.
+        const counters = { alarmSets: 0, kvWrites: 0, kvReads: 0 };
+        const count = (obj, name, key) => {
+          const fn = obj[name].bind(obj);
+          Object.defineProperty(obj, name, {value(...args) {
+            counters[key]++;
+            return fn(...args);
+          }});
+        };
+        count(ctx.storage, "setAlarm", "alarmSets");
+        count(ctx.storage.kv, "put", "kvWrites");
+        count(ctx.storage.kv, "delete", "kvWrites");
+        count(ctx.storage.kv, "get", "kvReads");
+        super(ctx, env);
+        this.counters = counters;
+      }
       measure(query, cursor) {
         this.readCount = (this.readCount ?? 0) + cursor.rowsRead;
         this.writeCount = (this.writeCount ?? 0) + cursor.rowsWritten;
@@ -63,8 +87,9 @@ const source = await build({
       }
       counts() {
         this.core.flushDeferredObservability();
-        const result = { messages: this.messages, alarms: this.alarms,
+        const result = { ...this.counters, messages: this.messages, alarms: this.alarms,
           reads: this.readCount, writes: this.writeCount };
+        for (const key of Object.keys(this.counters)) this.counters[key] = 0;
         this.messages = this.alarms = this.readCount = this.writeCount = 0;
         return result;
       }
@@ -244,10 +269,10 @@ try {
     assert.equal(end.checkpoint, 5);
     if (countUsage) {
       const stats = async () => (await mf.dispatchFetch(api + "/counts")).json();
-      const seconds = steady ? 120 : 35,
-        hz = 10;
+      const seconds = settlement ? 210 : steady ? 120 : 35,
+        hz = mode === "--slow" ? 2 : 10;
       const trials = steady
-        ? [["sketch", 5]]
+        ? [["sketch", mode === "--slow" ? 1 : mode === "--coarse" ? 10 : 5]]
         : [
             ["board", 1],
             ["sketch", 5],
@@ -255,7 +280,7 @@ try {
       for (const [name, group] of trials) {
         const writers = await Promise.all(
           peers.map((p) =>
-            group === 1
+            name === "board"
               ? openSession(p, anyApi.play.board, { room: "control", version: "board-1" })
               : openOptimisticSession(p, anyApi.play.sketch, { ...options, room: "batched" }),
           ),
@@ -271,9 +296,9 @@ try {
               const delay = started + (i * 1000) / hz - performance.now();
               if (delay > 0) await new Promise((resolve) => setTimeout(resolve, delay));
               const edit = { cell: (i % 32) + id * 32, ink: i % 2 ? red.ink : blue.ink };
-              if (group > 1) writer.push(edit);
+              if (name === "sketch") writer.push(edit);
               if (i % group) continue;
-              const frame = group > 1 ? await writer.flush() : await writer.send(edit);
+              const frame = name === "sketch" ? await writer.flush() : await writer.send(edit);
               const ack = performance.now() - started;
               for (let j = 0; j < group; j++) lag.push(ack - ((i - j) * 1000) / hz);
               requests++;
@@ -283,11 +308,25 @@ try {
           }),
         );
         const measured = await stats();
+        assert.equal(measured.messages, requests);
+        assert.ok(measured.alarmSets > 0 && measured.writes > 0);
+        if (settlement) assert.ok(measured.kvWrites > 0, "expected a usage grant to settle");
         lag.sort((a, b) => a - b);
         const final = await writers[0].sync();
         assert.equal(final.revision, seconds * hz * 2);
         assert.equal(final.state.cells.filter(Boolean).length, 64);
+        // Marginal USD per 1,000 player-hours, excluding duration, setup,
+        // storage rent, other objects and Workers. See the example README.
+        const millionScale = (3600 * 1000) / (seconds * writers.length * 1e6);
+        const subtotal = millionScale * (
+          (measured.messages / 20 + measured.alarms) * 0.15 +
+          (measured.reads + measured.kvReads) * 0.001 +
+          measured.writes + measured.alarmSets + measured.kvWrites
+        );
         console.log(name, {
+          requestAndRowUsdPer1000PlayerHours: Number(subtotal.toFixed(4)),
+          hz,
+          group,
           edits: final.revision,
           ...measured,
           requests,

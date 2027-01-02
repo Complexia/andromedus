@@ -71,6 +71,47 @@ describe("Phase 2 cost & scale optimizations", () => {
     expect(batch.hasOpen()).toBe(false);
   });
 
+  test("busy sockets rearm less often and settle every message by idle or grant expiry", async () => {
+    for (const continuous of [false, true]) {
+      let now = 1_000_000;
+      const settled: number[] = [];
+      const batch = new UsageBatch(
+        async () => ({ grant: 1_000_000 }),
+        async (_account, _source, report) => { settled.push(report.units.messages ?? 0); },
+        () => {}, () => now,
+      );
+      const account = { owner: "example", tier: "free", mode: "enforce", revision: 1 } as const;
+      async function message() {
+        const window = await batch.begin(account, "x", { messages: 1 }, 1);
+        await batch.finish(window, { kind: "report", units: {} });
+      }
+      await message();
+      now += 250;
+      const start = now;
+      for (let i = 0; i < 8; i++) {
+        now = start + i * 250;
+        await message();
+        expect(batch.nextFlushAt()).toBe(now + (i < 7 ? 1500 : 8000));
+      }
+      expect(settled).toEqual([1]);
+      let count = 8;
+      if (continuous) {
+        while (now + 1000 < start + 180_000) {
+          now += 1000;
+          await message();
+          count++;
+        }
+        expect(batch.nextFlushAt()).toBe(start + 180_000);
+      }
+      now = batch.nextFlushAt()! - 1;
+      expect(await batch.flushIfDue()).toBe(false);
+      now++;
+      expect(await batch.flushIfDue()).toBe(true);
+      expect(await batch.flushIfDue()).toBe(true);
+      expect(settled).toEqual([1, count]);
+    }
+  });
+
   test("half-second bursts share one hot grant and settle every request on idle", async () => {
     let now = 1_000_000;
     const counts: number[] = [];

@@ -13,6 +13,10 @@ const HOT_GAP_MS = 15_000;
 // per burst. Cold calls still settle immediately.
 const MIN_IDLE_MS = 1_500;
 const MAX_IDLE_MS = 15_000;
+// Repeatedly waking an active socket write grant costs a request and a storage
+// write per rearm. Keep short bursts quick to settle. After sustained traffic
+// allow a longer quiet period, still bounded by the original grant deadline.
+const SOCKET_IDLE_MS = 8_000;
 type Window = {
   account: UsageAccount; source: string; report: Report; deadline: number; checkpointed?: boolean;
   wake?: WakeRead;
@@ -218,6 +222,8 @@ export class UsageBatch {
         batch.active++;
         batch.remaining -= base;
         merge(batch.report.units, units);
+        if (growth && units.messages && (batch.report.units.messages ?? 0) >= 8)
+          batch.idle = Math.max(batch.idle, SOCKET_IDLE_MS);
         if (batch.count === maxEvents - 500 && this.defer && !batch.growth &&
             batch.report.window && account.mode !== "shadow" &&
             (batch.report.units.messages ?? 0) >= 9_000 && batch.deadline - batch.last > 1_000) {

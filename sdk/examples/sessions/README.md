@@ -109,12 +109,35 @@ console.log(receipt.revision, receipt.checkpoint);
   the entire active round. Opening, recovery and finishing still write
   durable state. Never enable this mode for valuable intermediate progress.
 
-Run `node scripts/smoke-sessions.mjs --batches` from the runtime directory
-for two 35-second WebSocket trials. Use `--steady` for a two-minute sketch
-trial. Each writer produces ten edits per second. The comparison changes
-both batching and checkpoint policy. Local hub SQL counts include deferred
-bookkeeping flushed at the end and exclude other objects, KV, open and
-teardown. Measure actual duration and charges separately on the host.
+### Measuring the trade-off
+
+After building the SDK, run `node scripts/smoke-sessions.mjs --batches`
+in the runtime directory. Choose one flag per run. The two writers use
+authenticated WebSockets and edit at the specified rate per player.
+
+| Flag | Duration | Edits per second | Edits per submission |
+| --- | ---: | ---: | ---: |
+| `--batches` | 35 s each | 10 | Board 1, sketch 5 |
+| `--slow` | 120 s | 2 | Sketch 1 |
+| `--steady` | 120 s | 10 | Sketch 5 |
+| `--coarse` | 120 s | 10 | Sketch 10 |
+| `--settlement` | 210 s | 10 | Sketch 5, crossing a usage grant deadline |
+
+The board and sketch comparison changes both batching and checkpoint
+policy. The p95 includes time spent waiting for the group to fill. At ten
+edits per second the first edit in a group of ten waits 900 ms. Use a
+time limit as well as a count limit in applications with irregular inputs.
+
+The script estimates marginal USD per 1,000 player-hours using
+[Durable Objects paid rates](https://developers.cloudflare.com/durable-objects/platform/pricing/).
+It counts one request per 20 incoming WebSocket messages and one per alarm
+at $0.15 per million, reads at $0.001 per million and writes at $1 per
+million. Hub counters include deferred SQL bookkeeping, KV get, put and
+delete calls, and one write for every `setAlarm()`. The test forces a
+flush of deferred SQL counters at both ends of the measurement window.
+The subtotal excludes connection setup, teardown, duration, storage rent,
+other objects, Workers and included allowances. Verify billed usage on the
+host before setting a budget.
 
 ## Writing rules
 
