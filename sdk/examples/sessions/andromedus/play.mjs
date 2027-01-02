@@ -86,9 +86,15 @@ export const saveArt = defineDirectSettlement({
 // Assign rooms with directBatchRoom(groupId, slot) during matchmaking.
 // Each series has its own roster, replay and approvals. The same two test
 // identities are used for every room in this example.
+function galleryPlayers(ctx, room) {
+  // The signed example owns this group, with separate per-room rosters.
+  if (room.startsWith("signed:")) throw new AppError("Reserved group");
+  return players();
+}
+
 export const saveGallery = defineDirectSettlement({
   ...paint,
-  players,
+  players: galleryPlayers,
   batch: { maxWaitMs: 50 },
   result: ({ cells }) => packBoard(cells),
 });
@@ -96,7 +102,7 @@ export const saveGallery = defineDirectSettlement({
 export const artwork = query({
   args: { room: v.string() },
   async handler(ctx, { room }) {
-    if (!players().includes(ctx.auth.requireUser().id)) throw new AppError("Not a player");
+    if (!galleryPlayers(ctx, room).includes(ctx.auth.requireUser().id)) throw new AppError("Not a player");
     const boards = await directBatchResult(ctx.db, room);
     return boards?.map(unpackBoard) ?? null;
   },

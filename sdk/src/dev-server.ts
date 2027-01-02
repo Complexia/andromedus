@@ -2656,6 +2656,7 @@ export async function startLocalDevServer(options: LocalDevServerOptions = {}): 
 
       backend = createBackendRuntime({
         cwd,
+        sessionIdentity: { projectId: credentials.projectId, signingSecret: credentials.signingSecret },
         functionsDir: resolvedFnDir,
         storage,
         env: options.functionEnv ?? process.env,

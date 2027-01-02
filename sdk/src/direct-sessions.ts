@@ -39,7 +39,7 @@ const APPROVAL_MS = 30_000;
 
 // The colon is outside the original room alphabet. Neither a match nor
 // its page can alias a room from the single-receipt API.
-function batchAddress(room: string) {
+export function batchAddress(room: string) {
   const parsed = /^([a-zA-Z0-9_-]{1,92}):(0|[1-9]\d{0,2})$/.exec(room);
   if (parsed && Number(parsed[2]) < 256) return { id: ":" + parsed[1], slot: Number(parsed[2]) };
 }
@@ -52,7 +52,7 @@ export function directBatchRoom(group: string, slot: number): string {
   return group + ":" + slot;
 }
 
-function match(room: string, players: readonly string[]): Match {
+export function match(room: string, players: readonly string[]): Match {
   if (typeof room !== "string" || (!/^[a-zA-Z0-9_-]{1,96}$/.test(room) && !batchAddress(room)) ||
       !Array.isArray(players) || players.length !== 2 || players[0] === players[1] ||
       [players[0], players[1]].some(id => typeof id !== "string" || !id || id.length > 256))
@@ -60,7 +60,7 @@ function match(room: string, players: readonly string[]): Match {
   return Object.freeze({ room, players: Object.freeze([players[0]!, players[1]!] as const) });
 }
 
-function checkGame({ version, step }: { version: string; step?: never }) {
+export function checkGame({ version, step }: { version: string; step?: never }) {
   if (step !== undefined) throw new AppError("Direct games must be untimed.");
   if (typeof version !== "string" || !/^[\w.-]{1,64}$/.test(version)) throw new AppError("Invalid rules version.");
 }
@@ -281,16 +281,22 @@ type DirectSettlement<S, I, Result> = DirectGame<S, I> & {
   commit?(db: MutationCtx["db"], results: readonly Result[], match: Match): void | Promise<void>;
 });
 
-function replay<S, I>(game: DirectGame<S, I>, group: Match, text: string): S[] {
+export function directRounds(text: string) {
   let rounds: unknown;
   try { rounds = JSON.parse(text); } catch { throw new AppError("Expected a direct session transcript."); }
   if (!Array.isArray(rounds) || !rounds.length || rounds.length > MAX_ROUNDS)
     throw new AppError("Invalid round count.");
   let count = 0;
-  return rounds.map((entries, index) => {
+  for (const entries of rounds) {
     if (!Array.isArray(entries) || !entries.length || entries.length % 2 ||
         (count += entries.length / 2) > MAX_TURNS)
       throw new AppError("Invalid direct session length.");
+  }
+  return { rounds: rounds as unknown[][], count };
+}
+
+export function replayRounds<S, I>(game: DirectGame<S, I>, group: Match, rounds: unknown[][]): S[] {
+  return rounds.map((entries, index) => {
     const round = Object.freeze({ ...group, round: index + 1 });
     let state = game.initial(round);
     for (let i = 0; i < entries.length; i += 2) {
@@ -316,7 +322,7 @@ export function replayDirectSession<S, I>(game: DirectGame<S, I>, proposal: Dire
   const group = match(proposal.room, proposal.players);
   if (proposal.version !== game.version || !group.players.includes(proposal.actor) ||
       typeof proposal.transcript !== "string") conflict();
-  return replay(game, group, proposal.transcript);
+  return replayRounds(game, group, directRounds(proposal.transcript).rounds);
 }
 
 /** One immutable receipt per room. Batched rooms share a row keyed by group. */
@@ -326,7 +332,7 @@ export function directReceiptTable() {
 
 type Page = ([string, unknown[]] | null)[];
 
-async function readPage(db: QueryCtx["db"], id: string): Promise<Page | null> {
+export async function readPage(db: QueryCtx["db"], id: string): Promise<Page | null> {
   // A projected null on a missing row must not look like a direct get()
   // subscription. Even the first insert must only invalidate this query,
   // never send other rooms' results as a raw row delta.
@@ -405,7 +411,7 @@ export function defineDirectSettlement<S, I, Result = S>(rules: DirectSettlement
       const pending = JSON.parse(data);
       if (pending.fingerprint !== fingerprint || pending.until <= now || !players.includes(pending.actor)) conflict();
       if (pending.actor === actor) return { status: "pending", until: pending.until };
-      const states = replay(rules, group, transcript);
+      const states = replayRounds(rules, group, directRounds(transcript).rounds);
       const results = states.map((state, i) => rules.result
         ? rules.result(state, { ...group, round: i + 1 })
         : state as unknown as Result);

@@ -38,6 +38,7 @@ suffix. A prediction can change when an earlier edit arrives.
 | A portable replay kept by the players | `createDirectSession`, `proposal`, `replayDirectSession` | None |
 | A shared cloud result | Both players approve the same series with `defineDirectSettlement` | Typically two authenticated mutations per series, plus any retries or app reads |
 | Many small results that finish together | `directBatchRoom` and `defineDirectSettlement` with `batch` | Same approvals, one receipt write per group per flush |
+| Many independent matches with an existing join and collector | `createDirectSigner` and `defineSignedDirectSettlement` | One authenticated mutation per packet of up to 64 series, plus joins and any retries |
 | Progress after a disconnect, server time or server-controlled ordering | `defineSession` with `openSession` or `openOptimisticSession` | Commands and checkpoints during play |
 
 ### Send inputs between two players
@@ -188,6 +189,123 @@ After a restart or a 30-second approval expiry, both players may need to
 resubmit. Local development merges each result immediately so you can
 test the data format and retries. Use workerd to measure coalescing.
 
+### Sign approvals locally
+
+If your game already has an authenticated join and an easy way to collect
+replays, each device can approve its own finished series locally. One
+collector can then submit many independent pairs together. No player sends
+their login token or private key to the collector. **The collector sees the
+replay and player IDs**, can delay a submission or withhold it, and needs
+its own authenticated account. Choose a collector the players agree to use.
+The SDK leaves the transport to you.
+
+Keep the two-call flow for a pair that needs no join or collector. Two
+standalone key registrations and one submission would take three calls.
+A grant can cover multiple eligible series while it remains valid. Budget
+for registration, renewals, collector traffic and any reads as well as saves.
+
+1. Deploy matching Worker and SDK builds. Keep `sessionReceipts` and
+   the shared checkpoint limits above. Give each match a permanent,
+   server-assigned slot on one hub. Reserve different groups for different
+   handlers. The [backend example](andromedus/signed.mjs) gives Alice and
+   Bob `signed:0`, Carol and Dave `signed:1`, and authorizes `curator` to submit.
+   The default hub is `global`. On sharded projects set `hub(room)` in
+   `defineSignedDirectSettlement` and create each player and collector client
+   with that `hub`. The SDK's `client.mutation(ref, args)` uses the client's
+   hub. A third argument cannot select a different hub.
+2. In your authenticated join mutation, check membership and call
+   `grantDirectKey(ctx, publicKey, "signed:submit")`. Choose the destination
+   on the server. Add this to the normal join to avoid an extra round trip.
+3. On each device, create a signer in a secure browser context (HTTPS or
+   localhost). For Node without global Web Crypto, pass `webcrypto.subtle`
+   from `node:crypto` to `createDirectSigner`. Keep the signer on that device.
+
+```js
+import { createDirectSigner, createDirectSession } from "andromedus/sessions";
+import { paint } from "./andromedus/direct-rules.mjs";
+
+const signer = await createDirectSigner();
+const { players, grant } = await client.mutation(api.signed.join, {
+  room, publicKey: signer.publicKey,
+});
+const board = createDirectSession(paint, { room, players, actor: grant.actor });
+// Play and exchange inputs and seals as above. Once the series is sealed,
+// sign only the local copy. Never sign a replay supplied by the collector.
+const proposal = board.proposal();
+const approval = await signer.approve(grant, proposal);
+```
+
+Send the collector both approvals and one matching proposal per series.
+The [client example](signed-gallery.mjs) includes `joinBoard` and
+`saveBoards`. On the collector, group finished games without waiting past
+their approval deadlines.
+
+```js
+import { packDirectApprovals } from "andromedus/sessions";
+
+const packets = await packDirectApprovals([
+  { proposal: firstBoard, approvals: [alice, bob] },
+  { proposal: secondBoard, approvals: [carol, dave] },
+]);
+for (let i = 0; i < packets.length; i += 8) {
+  const replies = await Promise.all(packets.slice(i, i + 8)
+    .map(packet => collector.mutation(api.signed.submit, packet)));
+  for (const { committed, rejected } of replies) {
+    // These are room IDs. Confirm only committed rooms and retry eligible failures.
+  }
+}
+```
+
+Packets that reach the same group inside the collection window can share
+a write. The gallery limits each wave to eight packets. Start with small
+waves for long replays and measure confirmation time under load. Send
+completed games promptly. Waiting for a full group can let approvals expire.
+If a request fails, siblings can still commit. Retrying the same games is safe.
+
+The backend's `rosters(ctx, rooms)` must authorize the collector and return
+the current ordered pair for every requested room, in order. Return `null`
+to deny one room. Check eligibility and bans here. Never trust a roster from
+the collector. Keep the lookup read-only. The server checks the grants and
+both signatures against the room, ordered players, rules version and exact
+transcript. It replays each accepted series and saves only the projection
+from `result`. The same 240-byte slot limit applies. Use an authorized query
+like `signed:saved` to read a board. No `commit` callback, reward writes or
+`idempotencyKey` are supported in this flow.
+
+- A grant is tied to one player, device key, project, hub, auth policy and
+  handler. It expires at `grant.expiresAt`, the earlier of 15 minutes or
+  the login token's expiry. Refresh through the authenticated join before
+  signing a long game. An existing grant can outlive sign-out until it expires.
+  Reauthenticate a socket after a signing key or authentication policy change,
+  then get new grants. Sockets opened on an older runtime also need to
+  reauthenticate before using this feature.
+- A local approval lasts up to 60 seconds, capped by the grant. Keep device
+  clocks synchronized. The server rejects expired approvals and deadlines
+  more than 90 seconds ahead. Re-sign the same sealed replay after expiry.
+- A malformed packet, duplicate slot, stale roster read or failed transaction
+  can fail the request. An invalid signature, illegal replay, expired approval
+  or conflicting saved result rejects only its room. Retry the original
+  packet on a lost response while valid. Identical committed results need
+  no new receipt write, even with fresh signatures. Never reuse a slot for
+  another match.
+- Pass up to 256 distinct series to the packer. It splits by group, up to
+  64 matches and 36,864 total inputs per packet, 63 KiB of encoded arguments
+  and 256 KiB of expanded rows. The per-series limits above still apply.
+  Gzip is automatic when available and useful. Set `compress: false` for
+  plain JSON or lower `maxMatches` and `maxInputs` for expensive rules.
+  A single oversized series must be made smaller. The usual Worker CPU
+  and database limits still apply.
+- Hosted `maxWaitMs` defaults to 25 ms (1–2,000). Longer waits can combine
+  more packets in a single write. Local development saves each packet
+  immediately. These signatures prove agreement on a legal replay and
+  cannot establish timing or prevent collusion.
+
+Keep the collector's existing authenticated socket open if it already has
+one. The default client can use an open RPC-capable connection, or set
+`transport: "ws"` on the collector. You still pay for the function calls
+and any writes. Include connection setup, connection time and any idle
+periods when comparing this with HTTP.
+
 ### Measure direct play
 
 Run from the public repository root after building the SDK.
@@ -199,6 +317,15 @@ Run from the public repository root after building the SDK.
 (cd runtime && node scripts/smoke-sessions.mjs --direct-batches 256 25)
 (cd runtime && node scripts/smoke-sessions.mjs --direct-batches 256 50)
 (cd runtime && node scripts/smoke-sessions.mjs --direct-batches 256 1500)
+(cd runtime && node scripts/smoke-sessions.mjs --direct-signed 256 25 full)
+(cd runtime && node scripts/smoke-sessions.mjs --direct-signed 256 1500 full)
+(cd runtime && node scripts/smoke-sessions.mjs --direct-signed 256 25 varied)
+(cd runtime && node scripts/smoke-sessions.mjs --direct-signed 256 25 plain)
+(cd runtime && node scripts/smoke-sessions.mjs --direct-signed 64 25 short 64)
+(cd runtime && node scripts/smoke-sessions.mjs --direct-signed 256 1500 full 32 warm)
+(cd runtime && node scripts/smoke-sessions.mjs --direct-signed 256 1500 full 32 cold)
+(cd runtime && node scripts/smoke-sessions.mjs --direct-signed 2048 1500 full 32 warm)
+(cd runtime && node scripts/smoke-sessions.mjs --direct-signed 2048 1500 long 32 warm)
 ```
 
 The first argument is simulated player-hours at 10 edits per second per
@@ -217,6 +344,27 @@ reads and verifies that retries write no new receipts. The `receipts` count
 is a subset of `writes` (hub SQL rows). The local account ledger must report
 one execution per approval and one billed row per receipt write for this
 workload. KV writes, account writes and alarm schedules are separate.
+
+`--direct-signed` takes 1–2,048 independent pairs and a 1–2,000 ms window.
+It measures joins with and without registering a key, then times signing,
+packing and saving independently of registration. The collector receives
+approvals in memory. One packet counts as one execution. Above 256 pairs,
+the local fixture uses Pro limits to handle four setup calls per pair.
+The optional fourth argument sets the number of pairs finishing every
+100 ms (default 32, maximum 64). Use at most 256 cohorts so retries fit
+the approval lifetime. `full` uses the same 4,200 edits
+and six finish inputs as the two-call comparison. `varied` changes earlier
+edits while keeping the final board reproducible. `plain` disables gzip.
+`short` uses 384 edits. `long` uses 8,184 varied edits plus six finish
+inputs, close to the 8,192-input limit. At 10 edits per second per player,
+divide the edit count by 36,000 to get equivalent player-hours per pair.
+`requestBytes` measures HTTP request bodies only. The optional fifth
+argument picks HTTP (default), a new collector socket (`cold`), or a socket
+connected before timing (`warm`). The latter reports setup separately.
+Compare `calls`, HTTP `requests`, socket `upgrades`, inbound `messages` and
+`socketBytes` separately. The harness also exercises the four-player
+gallery, read isolation and fresh approvals submitted on the wrong hub.
+
 These tests use local processes and loopback
 networking. They do not measure a hosted bill.
 

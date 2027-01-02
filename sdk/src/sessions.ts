@@ -481,3 +481,8 @@ export {
   type DirectProposal,
   type DirectReceipt,
 } from "./direct-sessions.js";
+export {
+  createDirectSigner, grantDirectKey, packDirectApprovals, defineSignedDirectSettlement,
+  type DirectAcknowledgment, type DirectApproval, type DirectPacket, type DirectSubmission,
+} from "./direct-approvals.js";
+export type { DirectGrant } from "./session-codec.js";

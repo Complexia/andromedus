@@ -1,4 +1,5 @@
 import { scopedStreamTimer } from "./stream-timing";
+import { sessionSocketStamp } from "./session-grants";
 import { canResumeConfig, REFRESH_MS, SocketRefresh } from "./socket-refresh";
 import { hubMetrics, type HubTiming } from "./preview-timing";
 import { payerName, updateBudget, type Reservation } from "./payer-budget";
@@ -752,6 +753,9 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
     const url = new URL(request.url);
     if (url.pathname === "/__live/ws") {
       let epoch: number | undefined;
+      let sessionStamp: string | undefined;
+      const { user, expiresAt } = parseUserHeader(request.headers.get(INTERNAL_USER_HEADER));
+      const consoleObserver = request.headers.get(INTERNAL_CONSOLE_OBSERVER_HEADER) === "1";
       try {
         const raw = request.headers.get(PREVIEW_HEADER);
         if (raw) {
@@ -762,6 +766,8 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
         }
         this.core.applyContextFromRequest(request);
         const access = this.core.getRuntimeContext();
+        if (user && !consoleObserver && !user.claims?.andromedusStream)
+          sessionStamp = await sessionSocketStamp(access);
         await this.core.ensureAnonymousExpiryAlarm();
         this.core.assertSameAccess(access);
       } catch (error) {
@@ -775,8 +781,6 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
           { status: 426, headers: { "cache-control": "no-store" } },
         );
       }
-
-      const consoleObserver = request.headers.get(INTERNAL_CONSOLE_OBSERVER_HEADER) === "1";
 
       if (!this.core.canAcceptConnection({ consoleObserver })) {
         const limit = this.core.getLimits().maxConnectionsPerProject;
@@ -793,9 +797,9 @@ export class DurangoLiveHub extends DurableObject<LiveEnv> {
 
       const pair = new WebSocketPair();
       const [client, server] = Object.values(pair) as [WebSocket, WebSocket];
-      const { user, expiresAt } = parseUserHeader(request.headers.get(INTERNAL_USER_HEADER));
       const baseUrl = request.headers.get(INTERNAL_BASE_URL_HEADER) ?? undefined;
       const attachment = this.core.createAttachment(user, expiresAt, baseUrl, { consoleObserver });
+      if (sessionStamp) attachment.sessionStamp = sessionStamp;
 
       const context = this.core.getRuntimeContext();
       const scope = context.projectId + ":ws:" + encodeURIComponent(context.hub);

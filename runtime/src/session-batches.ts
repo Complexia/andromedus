@@ -2,33 +2,37 @@ import type { FunctionDatabase } from "./function-db";
 import type { FunctionTrace } from "./hosted-functions";
 import type { ReadDependency } from "./reactivity";
 import type { SessionMemory } from "./session-memory";
-import { LiveError } from "./types";
+import { LiveError, type LiveHubRuntimeContext } from "./types";
 
 const table = "sessionReceipts";
 const encoder = new TextEncoder();
 type Room = ReturnType<SessionMemory["begin"]>;
 type Entry = [string, unknown[]];
 type Page = (Entry | null)[];
-type Reply = { value: unknown; invalidatedTables: string[]; commitSeq: number };
+type Reply = { value: unknown; invalidatedTables: string[]; commitSeq?: number };
 
-type Submission = {
+type Accounting = {
+  revision: number;
+  dependencies: ReadDependency[];
+  argumentBytes: number;
+  trace: FunctionTrace;
+  current?: (ctx: LiveHubRuntimeContext) => boolean;
+};
+type Submission = Accounting & {
   room: Room;
   actor: string;
   until: number;
   waitMs: number;
   value: unknown;
-  revision: number;
-  dependencies: ReadDependency[];
-  argumentBytes: number;
-  trace: FunctionTrace;
 };
 
+type Slot = { slot: number; entry?: Entry; until?: number };
 type Waiting = {
-  room: Room;
+  current?: Accounting["current"];
+  room?: Room;
+  slots: Slot[];
   queuedAt: number;
   waitMs: number;
-  slot: number;
-  entry: Entry;
   trace: FunctionTrace;
   revision: number;
   dependencies: ReadDependency[];
@@ -39,6 +43,7 @@ type Waiting = {
 type Group = {
   id: string;
   members: Waiting[];
+  count: number;
   bytes: number;
   deadline: number;
   timer?: ReturnType<typeof setTimeout>;
@@ -46,6 +51,7 @@ type Group = {
 
 type Dependencies = {
   now(): number;
+  context(): LiveHubRuntimeContext;
   assertActive(): void;
   stale(revision: number, dependencies: ReadDependency[]): boolean;
   database(): FunctionDatabase;
@@ -117,7 +123,7 @@ export class SessionBatches {
   }
 
   submit(input: Submission): Promise<Reply> {
-    const { room, until, actor, waitMs, revision, dependencies, trace } = input;
+    const { room, until, actor, waitMs } = input;
     const pending = room.data && JSON.parse(room.data);
     const value = input.value as { status?: unknown; results?: unknown[] } | null;
     const now = this.deps.now();
@@ -129,17 +135,54 @@ export class SessionBatches {
     const entry: Entry = [pending.fingerprint, value.results];
     if (!valid(entry)) throw new LiveError("payload_too_large", "Invalid batch result.");
     const { id, slot } = room.batch;
-    const deadline = Math.min(now + waitMs, until - 1);
+    return this.enqueue(input, id, [{ slot, entry, until }], waitMs, now, room);
+  }
+
+  // Only the deployed handler can produce these private projections. The
+  // collector receives room IDs and outcomes, never another player's results.
+  submitSigned(input: Accounting, group: unknown, submission: Record<string, unknown>,
+    deadlines: number[], current: (ctx: LiveHubRuntimeContext) => boolean): Promise<Reply> {
+    const { waitMs, slots } = submission;
+    const now = this.deps.now();
+    if (typeof group !== "string" || !/^[a-zA-Z0-9_-]{1,92}$/.test(group) ||
+        typeof waitMs !== "number" || !Number.isInteger(waitMs) || waitMs < 1 || waitMs > 2000 ||
+        !Array.isArray(slots) || !slots.length || slots.length > 64 || deadlines.length !== slots.length)
+      throw new LiveError("invalid", "Invalid signed session packet.");
+    const seen = new Set<number>();
+    const clean: Slot[] = slots.map((item, i) => {
+      const { slot, entry, until } = item ?? {};
+      if (!Number.isInteger(slot) || slot < 0 || slot > 255 || seen.has(slot))
+        throw new LiveError("invalid", "Invalid signed session slot.");
+      seen.add(slot);
+      if (entry === undefined || !valid(entry) || !Number.isSafeInteger(until) ||
+          until <= now || until > now + 90_000 || until > deadlines[i]!) return { slot };
+      return { slot, entry, until };
+    });
+    if (!clean.some(s => s.entry)) return Promise.resolve({
+      value: { committed: [], rejected: clean.map(s => group + ":" + s.slot) }, invalidatedTables: [],
+    });
+    return this.enqueue({ ...input, current }, ":" + group, clean, waitMs, now);
+  }
+
+  private enqueue(input: Accounting, id: string, slots: Slot[], waitMs: number, now: number, room?: Room) {
+    const { revision, dependencies, trace } = input;
+    let deadline = now + waitMs;
+    for (const s of slots) if (s.until) deadline = Math.min(deadline, s.until - 1);
     let group = this.groups.get(id);
+    if (group && group.count + slots.length > 256) {
+      this.flush(group);
+      group = undefined;
+    }
     if (!group) {
-      group = { id, deadline, members: [], bytes: 0 };
+      group = { id, deadline, members: [], count: 0, bytes: 0 };
       this.groups.set(id, group);
     }
     const bytes = input.argumentBytes + JSON.stringify(dependencies).length * 2;
     const reply = new Promise<Reply>((resolve, reject) => {
-      group.members.push({ room, slot, entry, revision, dependencies, trace, queuedAt: now, waitMs, resolve, reject });
+      group.members.push({ room, slots, current: input.current, revision, dependencies, trace, queuedAt: now, waitMs, resolve, reject });
     });
-    this.count++;
+    group.count += slots.length;
+    this.count += slots.length;
     this.bytes += bytes;
     group.bytes += bytes;
 
@@ -158,7 +201,7 @@ export class SessionBatches {
   private remove(group: Group) {
     clearTimeout(group.timer);
     this.groups.delete(group.id);
-    this.count -= group.members.length;
+    this.count -= group.count;
     this.bytes -= group.bytes;
   }
 
@@ -171,7 +214,8 @@ export class SessionBatches {
       // From the final roster/expiry checks through commit there is no
       // await. A single stale vote cannot block the other matches.
       const ready = group.members.filter(m => {
-        if (m.room.ready(now) && !this.deps.stale(m.revision, m.dependencies)) return true;
+        if ((!m.room || m.room.ready(now)) && (!m.current || m.current(this.deps.context())) &&
+            !this.deps.stale(m.revision, m.dependencies)) return true;
         m.reject(conflict());
         return false;
       });
@@ -179,33 +223,43 @@ export class SessionBatches {
       const db = this.deps.database();
       const stored = this.read(db, group.id);
       const page = stored ?? [];
-      const winners: Waiting[] = [];
+      const winners: { member: Waiting; value: unknown }[] = [];
+      let writer: Waiting | undefined;
       for (const member of ready) {
-        const previous = page[member.slot];
-        if (previous && JSON.stringify(previous) !== JSON.stringify(member.entry)) {
-          member.reject(conflict());
-          continue;
+        const committed: string[] = [], rejected: string[] = [];
+        for (const { slot, entry, until } of member.slots) {
+          const previous = page[slot];
+          if (!entry || !until || until <= now ||
+              (previous && JSON.stringify(previous) !== JSON.stringify(entry))) {
+            if (member.room) member.reject(conflict());
+            else rejected.push(group.id.slice(1) + ":" + slot);
+            continue;
+          }
+          if (!previous) { page[slot] = entry; writer ??= member; }
+          if (member.room) winners.push({ member, value: { status: "committed", results: entry[1] } });
+          else committed.push(group.id.slice(1) + ":" + slot);
         }
-        page[member.slot] = member.entry;
-        winners.push(member);
+        if (!member.room) winners.push({ member, value: { committed, rejected } });
       }
       if (!winners.length) return;
-      const checkpoint = JSON.stringify(page);
-      db.call(JSON.stringify({
-        op: stored ? "replace" : "insert", table, id: group.id, value: { checkpoint },
-      }));
-      const commitSeq = this.deps.commit(db);
-      // Charge the physical checkpoint only once. All waiters see the same
-      // commit sequence, and each receives only its own projection.
-      const leader = winners[0]!.trace;
+      let commitSeq: number | undefined;
+      if (writer) {
+        db.call(JSON.stringify({
+          op: stored ? "replace" : "insert", table, id: group.id, value: { checkpoint: JSON.stringify(page) },
+        }));
+        commitSeq = this.deps.commit(db);
+      }
+      // Retried packets can be entirely satisfied by an existing checkpoint.
+      // Attribute the real database work just once even with many replies.
+      const leader = (writer ?? winners[0]!.member).trace;
       leader.rowsRead += db.rowsRead;
       leader.sqlStatements += db.sqlStatements;
       leader.rowsWritten += db.rowsWritten;
-      leader.writtenTables = [table];
-      for (const m of winners) {
+      if (writer) leader.writtenTables = [table];
+      for (const { member: m, value } of winners) {
         m.trace.batchWaitMs = Math.max(0, Math.min(m.waitMs, now - m.queuedAt));
-        m.room.commit();
-        m.resolve({ value: { status: "committed", results: m.entry[1] }, invalidatedTables: [table], commitSeq });
+        m.room?.commit();
+        m.resolve({ value, invalidatedTables: writer ? [table] : [], commitSeq });
       }
     } catch (error) {
       const safe = error instanceof LiveError ? error : new LiveError("invalid", "Session checkpoint failed.");

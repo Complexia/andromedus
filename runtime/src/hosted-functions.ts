@@ -1,5 +1,6 @@
 import { SessionMemory } from "./session-memory";
 import { SessionBatches } from "./session-batches";
+import { grantSessionKey, sessionAdmitted, sessionPolicyGuard, verifySessionKeys, type SessionAdmission } from "./session-grants";
 import { workerModules } from "./compute-wasm";
 import { HostedCompute } from "./compute";
 import type { CapabilityRequest } from "./capabilities";
@@ -752,7 +753,7 @@ export class HostedFunctions {
   private batches() {
     const { sql, read, now, assertActive, search } = this.deps;
     return this.sessionBatches ??= new SessionBatches({
-      now, assertActive,
+      now, assertActive, context: this.deps.context,
       stale: (revision, deps) => this.dependenciesInvalidatedSince(revision, deps),
       database: () => new FunctionDatabase(sql, read, this.getActiveSchema(), true, this.deps.maxPayload(), search),
       commit: db => this.deps.commit(db, () => {}),
@@ -1161,6 +1162,7 @@ export class HostedFunctions {
     baseUrl: string,
     trace: FunctionTrace,
     acknowledge?: (value: unknown) => void,
+    admission: SessionAdmission = this.deps.context(),
   ) {
     const { sql, now } = this.deps;
     const generation = this.generation;
@@ -1489,6 +1491,11 @@ export class HostedFunctions {
           let room: ReturnType<SessionMemory["begin"]> | undefined;
           let inlineSession = false;
           let batchApproval: { waitMs: number; until: number } | undefined;
+          let grantedKey: ReturnType<typeof sessionPolicyGuard> | undefined;
+          let sessionAuthError: LiveError | undefined;
+          let verifying = false;
+          let verifiedKeys: Awaited<ReturnType<typeof verifySessionKeys>> | undefined;
+          let signedSubmission: Input | undefined;
           let storageWrite = false;
           let pendingCompute = 0;
           let queuedCompute: AbortController | undefined;
@@ -1528,8 +1535,34 @@ export class HostedFunctions {
                     const op = operation?.op;
                     if (op === "checkpoint" ? ++checkpoints > 65 : ++trace.storageCalls > MAX_STORAGE_CALLS)
                       throw new Error("Capability exhausted.");
+                    if (op === "sessionGrant" || op === "sessionVerify" || op === "sessionCollect") {
+                      if (kind !== "mutation" || !user || key || room)
+                        throw Error("Direct approvals require an authenticated mutation.");
+                      const access = this.deps.context();
+                      if (op !== "sessionCollect" && !await sessionAdmitted(access, admission)) {
+                        sessionAuthError = new LiveError("unauthorized", "Session access changed. Authenticate again.", 401);
+                        throw sessionAuthError;
+                      }
+                      if (op === "sessionGrant") {
+                        if (verifying) throw Error("Separate key registration from settlement.");
+                        grantedKey = sessionPolicyGuard(access);
+                        const grant = await grantSessionKey(access, operation.path, user, operation.publicKey, now());
+                        return JSON.stringify(grant);
+                      }
+                      if (op === "sessionVerify") {
+                        if (verifying) throw Error("One signed packet per invocation.");
+                        verifying = sessionCommand = true;
+                        verifiedKeys = await verifySessionKeys(access, path, operation.grants, now());
+                        return JSON.stringify(verifiedKeys.frame);
+                      }
+                      if (!verifiedKeys || signedSubmission || operation.group !== (args as Input).group)
+                        throw Error("Verify a matching packet before collecting.");
+                      signedSubmission = operation;
+                      return "null";
+                    }
                     if (op === "sessionRead" || op === "sessionWrite") {
                       if (kind !== "mutation" || !user || key) throw Error("Session requires a direct authenticated mutation.");
+                      if (verifying) throw Error("One session mode per invocation.");
                       if (op === "sessionRead") {
                         if (room) throw Error("One session per invocation.");
                         sessionCommand = true;
@@ -1671,6 +1704,7 @@ export class HostedFunctions {
               throw new Error("Database operation failed.");
           } catch (err) {
             check();
+            if (sessionAuthError) throw sessionAuthError;
             if (computeError) throw computeError;
             if (err instanceof LiveError) throw err;
             // A conflicting write can change an intermediate read and cause the
@@ -1689,6 +1723,8 @@ export class HostedFunctions {
             queuedCompute?.abort();
           }
           check();
+          if (grantedKey && !grantedKey(this.deps.context()))
+            throw new LiveError("unauthorized", "Session access changed. Authenticate again.", 401);
           const replay = receipt();
           if (replay) return replay;
           if ((!pure || split) && this.isReadConflict(revision, db, batchRead)) {
@@ -1773,6 +1809,15 @@ export class HostedFunctions {
             lastConflictLockKeys = ["room:" + room.key];
             continue;
           }
+          if (verifying) {
+            if (!verifiedKeys || !signedSubmission || db.writes.length || intents.length || enqueued.length || acknowledge)
+              throw new LiveError("invalid", "Signed settlement requires one packet and no other effects.");
+            measure();
+            db = undefined;
+            return this.batches().submitSigned({
+              revision, dependencies: session.dependencies, argumentBytes: serialized.length * 2, trace,
+            }, (args as Input).group, signedSubmission, verifiedKeys.deadlines, verifiedKeys.current);
+          }
           if (room?.batch) {
             if (!user || db.writes.length || intents.length || enqueued.length || acknowledge || key)
               throw new LiveError("invalid", "Batch approvals cannot include other effects.");
@@ -1787,11 +1832,11 @@ export class HostedFunctions {
               });
             }
           }
-          // A speculative frame with no durable effects needs no SQLite
+          // A key grant or speculative frame with no durable effects needs no SQLite
           // transaction. All authorization, dependency and generation checks
           // above still apply. Publish in this same synchronous turn.
-          if (room && !db.writes.length && !intents.length && !enqueued.length && !acknowledge && !key) {
-            room.commit();
+          if ((room || grantedKey) && !db.writes.length && !intents.length && !enqueued.length && !acknowledge && !key) {
+            room?.commit();
             return { value: parsed.value, invalidatedTables: [] };
           }
           const commitSeq = this.deps.commit(db, () => {

@@ -55,7 +55,11 @@ uses no Andromedus requests or writes. For a cloud save, both players approve
 one replay and the server verifies the series before committing a receipt.
 When many matches finish together, [batched settlement](examples/sessions/README.md#share-a-checkpoint-across-matches)
 lets up to 256 independent series share a checkpoint. Each series still
-requires two authenticated approvals. Existing games keep their current behavior.
+requires both players' approval. If players already join a match and can
+send their approvals to a collector, [sign locally](examples/sessions/README.md#sign-approvals-locally)
+and submit up to 64 short series in one authenticated request. The server
+checks both keys, the current roster and each replay before saving.
+This opt-in path requires matching SDK and Worker builds.
 Use authoritative Sessions for timing, hidden state and competitive play.
 
 ### Stream positions and save replays

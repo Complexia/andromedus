@@ -1,7 +1,8 @@
 // Local Andromedus Phase 2 backend function runtime, TypeScript transpiler/stager,
 // transactional mutation engine, HTTP router dispatcher, cron runner, and hot-reload watcher.
 
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, createHmac, randomUUID, timingSafeEqual, webcrypto } from "node:crypto";
+import type { DirectGrant } from "./session-codec.js";
 import {
   existsSync,
   lstatSync,
@@ -326,6 +327,7 @@ export interface BackendRuntimeOptions {
   storage: DevStorage;
   env?: Record<string, string | undefined>;
   liveBridge: BackendLiveBridge;
+  sessionIdentity?: { projectId: string; signingSecret: string };
   watch?: boolean;
   onReload?: (info: BackendReloadInfo) => void;
   fetch?: FetchLike;
@@ -1934,6 +1936,7 @@ export class BackendRuntime {
   private revision = 0;
   private rooms = new Map<string, { data: string; until: number }>();
   private votes = new Map<string, { data: string; until: number }>();
+  private readonly sessionIdentity: { projectId: string; signingSecret: string };
   private activeRevDir: string | null = null;
   private computeTargets = new Map<string, ComputeTarget>();
 
@@ -1962,6 +1965,7 @@ export class BackendRuntime {
     this.storage = options.storage;
     this.env = options.env ?? process.env;
     this.liveBridge = options.liveBridge;
+    this.sessionIdentity = options.sessionIdentity ?? { projectId: "local", signingSecret: randomUUID() };
     this.onReload = options.onReload;
     this.fetchImpl = options.fetch ?? globalThis.fetch.bind(globalThis);
     this.moduleAliases = options.moduleAliases;
@@ -2711,12 +2715,38 @@ export class BackendRuntime {
       const votes = this.votes;
       let pool = rooms;
       let roomKey: string | undefined;
+      let signed = false;
       let publishRoom: (() => void) | undefined;
+      const sessionProof = (target: string, g: Omit<DirectGrant, "proof">) =>
+        createHmac("sha256", this.sessionIdentity.signingSecret).update(JSON.stringify([
+          "andromedus/direct/key/v1", this.sessionIdentity.projectId, "global", target, g.actor, g.publicKey, g.expiresAt,
+        ])).digest("base64url");
       Object.assign(ctx, {
         __session: {
+          subtle: webcrypto.subtle,
+          grant: async (target: string, publicKey: string) => {
+            if (!user?.id || user.id.length > 256 || !target || target.length > 256 ||
+                !/^[A-Za-z0-9_-]{87}$/.test(publicKey)) throw Error("Invalid session key");
+            const exp = user.claims?.exp;
+            const expiresAt = Math.min(Date.now() + 900_000, typeof exp === "number" ? Math.floor(exp * 1000) : Infinity);
+            if (!Number.isSafeInteger(expiresAt) || expiresAt <= Date.now()) throw Error("Session expired");
+            const g = { actor: user.id, publicKey, expiresAt };
+            return { ...g, proof: sessionProof(target, g) };
+          },
+          verify: async (grants: (DirectGrant | null)[]) => {
+            if (signed || roomKey || !user || writtenTables.size || rawSqlMutatedTables.size ||
+                pendingSideEffects.length || !grants.length || grants.length > 128 || grants.length % 2)
+              throw Error("Invalid session grants");
+            signed = true;
+            const now = Date.now();
+            const valid = grants.map(g => !!g && g.expiresAt > now && g.expiresAt <= now + 900_000 &&
+              /^[A-Za-z0-9_-]{43}$/.test(g.proof) &&
+              timingSafeEqual(Buffer.from(g.proof), Buffer.from(sessionProof(path, g))));
+            return { valid, now, projectId: this.sessionIdentity.projectId, hub: "global", path };
+          },
           digest: (claim: string) => createHash("sha256").update(claim).digest("hex"),
           read: async (room: string, _hub: string, receipt?: boolean | "batch") => {
-            if (roomKey || !user) throw Error("Invalid session invocation");
+            if (signed || roomKey || !user) throw Error("Invalid session invocation");
             if (receipt === "batch") pool = votes;
             roomKey = JSON.stringify([path, room]);
             const slot = pool.get(roomKey);
@@ -2749,7 +2779,7 @@ export class BackendRuntime {
         } else {
           commitSeq = this.storage.appGetChangeLogStatus().latestSeq;
         }
-        if (roomKey && rooms !== this.rooms) throw Error("Session deployment changed");
+        if ((roomKey || signed) && rooms !== this.rooms) throw Error("Session deployment changed");
         return validated;
       }, () => publishRoom?.());
 

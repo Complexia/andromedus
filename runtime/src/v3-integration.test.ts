@@ -217,7 +217,18 @@ function createV3IsolateLoader(opts?: {
                 env: Record<string, string>;
               },
               database: (req: string) => string,
+              storage: (req: string) => Promise<string>,
             ) {
+              if (input.kind === "mutation" && input.path === "chat.send" && input.args.approval) {
+                if (input.args.approval === "register") {
+                  const grant = await storage(JSON.stringify({ op: "sessionGrant", path: input.path, publicKey: "A".repeat(87) }));
+                  return JSON.stringify({ value: JSON.parse(grant) });
+                }
+                // Even a no-op submission must go through collector admission.
+                await storage(JSON.stringify({ op: "sessionVerify", grants: [null, null] }));
+                await storage(JSON.stringify({ op: "sessionCollect", group: "cup", slots: [{ slot: 0 }], waitMs: 25 }));
+                return JSON.stringify({ value: null });
+              }
               if (input.kind === "query" && input.path === "chat.list") {
                 opts?.onQueryRun?.(input.path);
                 const room = String(input.args.room ?? "alpha");
@@ -764,6 +775,51 @@ afterEach(() => {
 // ---------------------------------------------------------------------------
 
 describe("V3 Integration: WebSocket RPC (rpc_req / rpc_res)", () => {
+  test("signed grants and submissions require the policy and keys that authenticated the socket", async () => {
+    const h = createCoreHarness({ enablePlans: false });
+    await h.deploy();
+    const { core } = h;
+    const ws = h.connect({ id: "alice" }, h.getNow() + 60_000);
+    const authenticate = async (secret: string) => {
+      const token = await signHs256Jwt({ sub: "alice", exp: Math.floor(h.getNow() / 1000) + 120 }, secret);
+      ws.clear();
+      await core.onMessage(ws, JSON.stringify({ type: "auth", token }));
+      return ws.messages()[0]!.type;
+    };
+    const attempt = async (approval: string) => {
+      ws.clear();
+      await core.onMessage(ws, JSON.stringify({
+        type: "rpc_req", id: "test", kind: "mutation", path: "chat.send", args: { approval, group: "cup" },
+      }));
+      return ws.messages()[0]!;
+    };
+    const stale = { ok: false, code: "unauthorized", status: 401 };
+    expect(await attempt("register")).toMatchObject(stale); // old socket with no stamp
+    expect(await authenticate(h.signingSecret)).toBe("auth_ok");
+    expect(await attempt("register")).toMatchObject({ ok: true, value: { actor: "alice" } });
+    expect(await attempt("collect")).toMatchObject({ ok: true, value: { rejected: ["cup:0"] } });
+    // A serialized attachment must survive a wake, without secrets or stamps sent to the client.
+    const saved = JSON.stringify(ws.getAttachment());
+    expect(saved).not.toContain(h.signingSecret);
+    expect(saved).toContain("sessionStamp");
+    ws.setAttachment(JSON.parse(saved));
+    expect(await attempt("register")).toMatchObject({ ok: true });
+    const rotated = crypto.randomUUID();
+    core.setRuntimeContext({ ...h.context, signingSecret: rotated });
+    expect(await attempt("register")).toMatchObject(stale);
+    expect(await attempt("collect")).toMatchObject(stale);
+    expect(await authenticate(h.signingSecret)).toBe("auth_error");
+    expect(await attempt("collect")).toMatchObject(stale);
+    expect(await authenticate(rotated)).toBe("auth_ok");
+    expect(JSON.stringify(ws.messages())).not.toContain("sessionStamp");
+    expect(await attempt("register")).toMatchObject({ ok: true });
+    const current = core.getRuntimeContext();
+    core.setRuntimeContext({ ...current, authConfig: { ...current.authConfig, allowAnonymous: false } });
+    expect(await attempt("collect")).toMatchObject(stale);
+    expect(await authenticate(rotated)).toBe("auth_ok");
+    expect(await attempt("collect")).toMatchObject({ ok: true });
+  });
+
   test("advertises rpc: true on hello, handles query/mutation/action RPC, idempotency, auth, validation, and scrubbed AppError details", async () => {
     const h = createCoreHarness({ allowAnonymous: false });
     const redactedEnvVal = ["top", "val", "xyz", "123"].join("-");

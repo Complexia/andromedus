@@ -67,6 +67,7 @@ function createHostedHarness(opts: {
   onCommit?: (changes: RowChange[]) => void;
   beforeSave?: () => void;
   now?: () => number;
+  context?: typeof defaultRuntimeContext;
 }) {
   const baseSql = createSqlite();
   const sql: LiveSql = opts.onSql
@@ -109,7 +110,7 @@ function createHostedHarness(opts: {
 
   let hosted!: HostedFunctions;
   hosted = new HostedFunctions({
-    context: defaultRuntimeContext,
+    context: opts.context ?? defaultRuntimeContext,
     sql,
     storage: async () => null,
     loader,
@@ -206,6 +207,7 @@ const benchSchema: SchemaSnapshot = {
 describe("hosted batched settlements", () => {
   async function fixture() {
     let now = 100;
+    const context = { ...defaultRuntimeContext(), signingSecret: crypto.randomUUID() };
     let rollback = false;
     let afterRead: (() => Promise<unknown>) | undefined;
     const commits: RowChange[][] = [];
@@ -217,8 +219,28 @@ describe("hosted batched settlements", () => {
           room: string; mode: string; result: string; waitMs: number;
         };
         const actor = (input.user as { id: string }).id;
+        if (mode === "register" || mode === "join") {
+          const grant = await storage(JSON.stringify({ op: "sessionGrant", path, publicKey: actor.repeat(87) }));
+          if (mode === "join")
+            db(JSON.stringify({ op: "insert", table: "counters", value: { key: "join", value: 1 } }));
+          return JSON.stringify({ value: JSON.parse(grant) });
+        }
         // Each replay has its own authorization dependency.
         db(JSON.stringify({ op: "read", table: "counters", where: { _id: room }, limit: 1 }));
+        if (mode.startsWith("signed")) {
+          const { grants, slots } = input.args as { grants: unknown[]; slots: unknown[] };
+          const verify = () => storage(JSON.stringify({ op: "sessionVerify", grants }));
+          const collect = () => storage(JSON.stringify({
+            op: "sessionCollect", group: mode === "signedWrong" ? "other" : "cup", waitMs, slots,
+          }));
+          if (mode !== "signedSkip") await verify();
+          if (mode === "signedVerifyTwice") await verify();
+          if (mode !== "signedEmpty") await collect();
+          if (mode === "signedCollectTwice") await collect();
+          if (mode === "signedEffects")
+            db(JSON.stringify({ op: "insert", table: "counters", value: { key: "reward", value: 1 } }));
+          return JSON.stringify({ value: "private" });
+        }
         if (mode === "whole")
           db(JSON.stringify({ op: "read", table: "sessionReceipts", where: { _id: ":cup" }, limit: 1 }));
         const frame = JSON.parse(await storage(JSON.stringify({
@@ -242,7 +264,7 @@ describe("hosted batched settlements", () => {
       },
     };
     const h = createHostedHarness({
-      entrypoint, now: () => now, maxPayload: 64 * 1024,
+      entrypoint, now: () => now, context: () => context, maxPayload: 64 * 1024,
       schema: { version: 1, tables: [...benchSchema.tables, {
         name: "sessionReceipts", indexes: [],
         columns: [{ name: "checkpoint", sqlType: "TEXT", optional: false, nullable: false }],
@@ -255,16 +277,100 @@ describe("hosted batched settlements", () => {
     const invoke = (room: string, id = "b", result = room, mode = "", waitMs = 20, trace = makeTrace()) =>
       h.hosted.invoke("mutation", { path, args: { room, mode, result, waitMs } }, { id }, false, "", trace);
     const vote = async (room: string) => expect((await invoke(room, "a")).value).toEqual({ status: "pending" });
+    const keys = () => Promise.all(["x", "y"].map(async id => (await invoke("cup:0", id, "", "register")).value));
+    const submit = (grants: unknown[], slots: unknown[], mode = "signed", trace = makeTrace(), waitMs = 20) =>
+      h.hosted.invoke("mutation", { path, args: { room: "roster", group: "cup", mode, grants, slots, waitMs } },
+        { id: "collector" }, false, "", trace);
     const page = (id = ":cup") => {
       const row = h.sql.exec<{checkpoint:string}>("SELECT checkpoint FROM sessionReceipts WHERE _id = ?", id)[0];
       return row ? JSON.parse(row.checkpoint) : [];
     };
-    return { ...h, invoke, vote, commits, page,
+    return { ...h, invoke, vote, commits, page, keys, submit, context,
       onNextRead: (fn: () => Promise<unknown>) => { afterRead = fn; },
       setTime: (n: number) => { now = n; },
       setRollback: (flag: boolean) => { rollback = flag; },
     };
   }
+
+  function signed(slot: number, until = 20_000, result = "board") {
+    return { slot, until, entry: ["b".repeat(64), [result]] };
+  }
+
+  test("key-only joins skip the transaction and ordinary join writes still commit", async () => {
+    const { keys, invoke, commits, sql } = await fixture();
+    await keys();
+    expect(commits).toHaveLength(0);
+    await invoke("cup:0", "x", "", "join");
+    expect(commits).toHaveLength(1);
+    expect(sql.exec("SELECT value FROM counters")).toEqual([{ value: 1 }]);
+  });
+
+  test("signed packets coalesce with ordinary votes, isolate slots and retry without writing", async () => {
+    const { keys, submit, vote, invoke, page, commits } = await fixture();
+    const pair = await keys();
+    await vote("cup:3");
+    const traces = [makeTrace(), makeTrace()];
+    const [reply, plain] = await Promise.all([
+      submit([...pair, null, null, ...pair], [signed(0), signed(1), signed(2)], "signed", traces[0]),
+      invoke("cup:3", "b", "ordinary", "", 20, traces[1]),
+    ]);
+    expect(reply.value).toEqual({ committed: ["cup:0", "cup:2"], rejected: ["cup:1"] });
+    expect(plain.value).toEqual({ status: "committed", results: ["ordinary"] });
+    expect(page().map((e: unknown[]) => e?.[1] ?? null)).toEqual([["board"], null, ["board"], ["ordinary"]]);
+    expect(commits).toHaveLength(1);
+    expect(traces.reduce((sum, t) => sum + t.rowsWritten, 0)).toBe(1);
+    const retry = await submit([...pair, ...pair], [signed(0), signed(2, 20_000, "different")]);
+    expect(retry.value).toEqual({ committed: ["cup:0"], rejected: ["cup:2"] });
+    expect(retry).toMatchObject({ invalidatedTables: [] });
+    expect(commits).toHaveLength(1);
+  });
+
+  test("signed settlement cannot skip verification, mix effects, or fill slots without valid grants", async () => {
+    const { keys, submit, sql, commits } = await fixture();
+    const pair = await keys();
+    for (const mode of ["signedSkip", "signedVerifyTwice", "signedCollectTwice", "signedWrong", "signedEmpty", "signedEffects"])
+      await expect(submit(pair, [signed(0)], mode)).rejects.toThrow();
+    await expect(submit(pair, [signed(0), signed(1)])).rejects.toThrow();
+    await expect(submit([...pair, ...pair], [signed(0), signed(0)])).rejects.toThrow();
+    await expect(submit(pair, [signed(256)])).rejects.toThrow();
+    expect((await submit([pair[0], pair[0], ...pair, ...pair], [
+      signed(0), signed(1, 100), signed(2, 90_101),
+    ])).value).toEqual({ committed: [], rejected: ["cup:0", "cup:1", "cup:2"] });
+    expect(commits).toHaveLength(0);
+    expect(sql.exec("SELECT * FROM counters")).toHaveLength(0);
+  });
+
+  test("signed slots recheck deadlines, membership, deployment and signing policy at flush", async () => {
+    const { keys, submit, page, setTime, context, hosted } = await fixture();
+    const pair = await keys();
+    const pending = submit([...pair, ...pair], [signed(1, 500), signed(2)]);
+    await Bun.sleep(2);
+    setTime(500);
+    expect((await pending).value).toEqual({ committed: ["cup:2"], rejected: ["cup:1"] });
+    const failPending = async (change: () => void) => {
+      const next = expect(submit(pair, [signed(1)], "signed", makeTrace(), 40)).rejects.toMatchObject({ code: "conflict" });
+      await Bun.sleep(2);
+      change();
+      await next;
+      expect(page()[1]).toBeNull();
+    };
+    await failPending(() => hosted.changed(false, [{ table: "counters", id: "roster", op: "insert", before: null,
+      after: { _id: "roster" }, decoded: true, source: "function" }]));
+    await failPending(() => hosted.changed(true));
+    await failPending(() => { context.signingSecret = crypto.randomUUID(); });
+    expect((await submit(pair, [signed(1)])).value).toEqual({ committed: [], rejected: ["cup:1"] });
+  });
+
+  test("a failed signed checkpoint acknowledges nothing until a successful retry", async () => {
+    const { keys, submit, setRollback, page, commits } = await fixture();
+    const pair = await keys();
+    setRollback(true);
+    await expect(submit(pair, [signed(5)])).rejects.toMatchObject({ code: "storage_quota_exceeded" });
+    expect(page()).toEqual([]);
+    setRollback(false);
+    expect((await submit(pair, [signed(5)])).value).toEqual({ committed: ["cup:5"], rejected: [] });
+    expect(commits).toHaveLength(1);
+  });
 
   test("another slot can finish mid-replay without a retry, but explicit whole-row and own-slot reads are fenced", async () => {
     const { onNextRead, vote, invoke, getAttemptsCharged, page } = await fixture();

@@ -1,5 +1,6 @@
 import { STREAM_FRAME, STREAM_PREFIX, STREAM_ROOM, streamAllowed, validStreamKey } from "./stream.js";
 import { StreamRelay, type StreamProbe } from "./stream-relay.js";
+import { sessionSocketStamp, type SessionAdmission } from "./session-grants";
 import { parseUploadMetadata, storageDownloadHeaders } from "./storage-http";
 import { Recovery } from "./recovery";
 import { linkedCalls } from "./trace-links";
@@ -877,6 +878,7 @@ export interface LiveSql {
 type StreamReader = { key?: string; compact: boolean; pairs: boolean };
 
 export interface StandaloneSocketAttachment {
+  sessionStamp?: string;
   streamReaders?: Record<string, StreamReader>;
   streamEpoch?: number;
   configCheck?: { at: number; version: number; revision: number };
@@ -3630,14 +3632,15 @@ export class StandaloneLiveHubCore {
       }
 
       try {
+        const access = this.context;
         const verified = await verifyJwt(
           msg.token,
           {
-            projectId: this.context.projectId,
-            authConfig: this.context.authConfig,
-            signingSecret: this.context.signingSecret,
-            protectedApp: this.context.protectedApp,
-            managedSigningSecret: this.context.managedSigningSecret,
+            projectId: access.projectId,
+            authConfig: access.authConfig,
+            signingSecret: access.signingSecret,
+            protectedApp: access.protectedApp,
+            managedSigningSecret: access.managedSigningSecret,
           },
           {
             nowSec: Math.floor(this.now() / 1000),
@@ -3645,6 +3648,9 @@ export class StandaloneLiveHubCore {
           },
         );
 
+        const stamp = await sessionSocketStamp(access);
+        this.assertSameAccess(access);
+        att.sessionStamp = stamp;
         att.user = verified.user;
         att.expiresAt = verified.expiresAt;
 
@@ -4101,6 +4107,7 @@ export class StandaloneLiveHubCore {
           user,
           false,
           att.baseUrl ?? "",
+          att.sessionStamp ?? null,
         );
         if (res.status === 200) {
           const timing = started === undefined ? "" : `"timing":${JSON.stringify({
@@ -12078,6 +12085,8 @@ export class StandaloneLiveHubCore {
       a.webhookUrl !== b.webhookUrl ||
       a.authConfig.mode !== b.authConfig.mode ||
       a.authConfig.allowAnonymous !== b.authConfig.allowAnonymous ||
+      (a.authConfig.managed !== b.authConfig.managed &&
+        JSON.stringify(a.authConfig.managed) !== JSON.stringify(b.authConfig.managed)) ||
       a.authConfig.jwksUrl !== b.authConfig.jwksUrl ||
       a.authConfig.issuer !== b.authConfig.issuer ||
       a.authConfig.audience !== b.authConfig.audience ||
@@ -12324,6 +12333,7 @@ export class StandaloneLiveHubCore {
     user: LiveUser | null,
     server: boolean,
     baseUrl: string,
+    admission: SessionAdmission = context,
   ): Promise<DirectInvokeResult> {
     this.applyRuntimeContextForRpc(context);
     const access = this.context;
@@ -12363,7 +12373,7 @@ export class StandaloneLiveHubCore {
         detail,
       });
     try {
-      const result = await this.hosted.invoke(kind, call, user, server === true, baseUrl, detail);
+      const result = await this.hosted.invoke(kind, call, user, server === true, baseUrl, detail, undefined, admission);
       const resultCommitSeq =
         "commitSeq" in result && typeof result.commitSeq === "number" ? result.commitSeq : undefined;
       const committedChanges = this.takeCommitChanges(resultCommitSeq);
@@ -12523,7 +12533,7 @@ export class StandaloneLiveHubCore {
             ok: status === 200, userId: user?.id ?? null, status, detail,
           });
           try {
-            const result = await this.hosted.invoke(kind, call, user, server === true, baseUrl, detail);
+            const result = await this.hosted.invoke(kind, call, user, server === true, baseUrl, detail, undefined, access);
             const resultCommitSeq =
               "commitSeq" in result && typeof result.commitSeq === "number" ? result.commitSeq : undefined;
             const committedChanges = this.takeCommitChanges(resultCommitSeq);

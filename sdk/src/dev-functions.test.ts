@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
+import { gzipSync } from "node:zlib";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -43,7 +44,8 @@ import { AndromedusError } from "./types.js";
 import { v } from "./values.js";
 import {
   defineDirectSettlement, directBatchRoom, directBatchResult, directReceiptTable, defineSession, sessionTable, openSession, openOptimisticSession,
-  type DirectReceipt, type SessionSnapshot,
+  createDirectSigner, grantDirectKey, defineSignedDirectSettlement, packDirectApprovals,
+  type DirectGrant, type DirectAcknowledgment, type DirectPacket, type DirectReceipt, type SessionSnapshot,
 } from "./sessions.js";
 
 function createMockLiveBridge() {
@@ -2498,6 +2500,123 @@ test("adaptive sessions defer only continuous edits, fence lost tails and always
   expect(final).toMatchObject({ status: "finished", state: 101, checkpoint: 12 });
   expect(await send(open)).toEqual(final);
   expect(commits).toBe(1);
+});
+
+describe("signed direct approvals", () => {
+  for (const backend of ["sqlite", "json"] as const) {
+    test(`${backend}: authenticate the key at join, verify peers independently and retain committed slots across reloads`, async () => {
+      const storage = await createDevStorage({ dbPath: ":memory:", backend });
+      const { bridge } = createMockLiveBridge();
+      const runtime = createBackendRuntime({ cwd: process.cwd(), functionsDir: "andromedus", storage, liveBridge: bridge });
+      const join = mutation({
+        args: { publicKey: v.string() },
+        handler: (ctx, { publicKey }) => grantDirectKey(ctx, publicKey, "cup:save"),
+      });
+      let roster: string[] | null = ["a", "b"];
+      let hub = "global";
+      const save = defineSignedDirectSettlement({
+        hub: () => hub,
+        version: "match-1", input: v.int(), initial: () => 0,
+        apply: (n: number, input: number) => n + input, finished: (n: number) => n >= 3,
+        rosters(ctx, rooms) {
+          if (ctx.auth.requireUser().id !== "collector") throw new AppError("Collector required");
+          return rooms.map(() => roster);
+        },
+        result: n => n,
+      });
+      const deploy = () => runtime.registerModulesInMemory({
+        schema: defineSchema({ sessionReceipts: directReceiptTable() }),
+        modules: { cup: { join, save, another: save } },
+      });
+      deploy();
+      const [alice, bob] = await Promise.all([createDirectSigner(), createDirectSigner()]);
+      const enroll = async (id: string, publicKey: string, exp?: number) =>
+        (await runtime.runMutation<DirectGrant>("cup:join", { publicKey }, {
+          user: { id, claims: exp ? { exp } : {} },
+        })).value;
+      const send = async (packet: DirectPacket, id = "collector", path = "cup:save") =>
+        (await runtime.runMutation<DirectAcknowledgment>(path, packet, { user: { id } })).value;
+      const a = await enroll("a", alice.publicKey);
+      const b = await enroll("b", bob.publicKey);
+      const make = async (slot: number, transcript = "[[0,1,1,2]]", version = "match-1") => {
+        const proposal = { room: directBatchRoom("cup", slot), actor: "a", version, players: ["a", "b"], transcript };
+        const approvals = [await bob.approve(b, { ...proposal, actor: "b" }), await alice.approve(a, proposal)];
+        return { proposal, approvals };
+      };
+      try {
+        await expect(runtime.runMutation("cup:join", { publicKey: alice.publicKey })).rejects.toThrow();
+        await expect(enroll("a", "A".repeat(87))).rejects.toThrow();
+        const exp = Math.floor(Date.now() / 1000) + 90;
+        expect((await enroll("a", alice.publicKey, exp)).expiresAt).toBe(exp * 1000);
+        expect(storage.appQuery("sessionReceipts").items).toHaveLength(0);
+        const first = await make(0);
+        await expect(bob.approve(a, first.proposal)).rejects.toThrow();
+        await expect(alice.approve({ ...a, expiresAt: Date.now() - 1 }, first.proposal)).rejects.toThrow();
+        await expect(packDirectApprovals([first, first])).rejects.toThrow();
+        await expect(packDirectApprovals([{ ...first, approvals: [first.approvals[0]!, first.approvals[0]!] }])).rejects.toThrow();
+        const [packet] = await packDirectApprovals([first]);
+        const row = JSON.parse(packet!.payload.slice(1))[0];
+        const raw = (rows: unknown[]) => ({ group: "cup", payload: "j" + JSON.stringify(rows) });
+        const zip = (text: string) => ({ group: "cup", payload: "z" + gzipSync(text).toString("base64url") });
+        const tape = JSON.stringify([Array(8192 * 2).fill(0)]);
+        const expensive = Array.from({ length: 5 }, (_, i) => [i, tape, row[2], row[3]]);
+        for (const bad of [
+          raw([]), raw([row, row]), raw([[256, ...row.slice(1)]]),
+          raw(Array.from({ length: 65 }, (_, i) => [i, ...row.slice(1)])),
+          zip(" ".repeat(256 * 1024) + "[]"), zip(JSON.stringify(expensive)),
+          { group: "cup", payload: "x[]" }, { group: "cup", payload: "znot-gzip" },
+          { group: "cup", payload: "j" + " ".repeat(63 * 1024) + "[]" },
+        ]) await expect(send(bad)).rejects.toThrow();
+        await expect(runtime.runMutation("cup:save", packet)).rejects.toThrow();
+        await expect(send(packet!, "a")).rejects.toThrow("Collector");
+        const refused = { committed: [], rejected: ["cup:0"] };
+        expect(await send(packet!, "collector", "cup:another")).toEqual(refused);
+        expect(await send({ ...packet!, group: "other" })).toEqual({ committed: [], rejected: ["other:0"] });
+        hub = "shard-1";
+        expect(await send(packet!)).toEqual(refused);
+        hub = "global";
+        roster = ["b", "a"];
+        expect(await send(packet!)).toEqual(refused);
+        roster = null;
+        expect(await send(packet!)).toEqual(refused);
+        roster = ["a", "b"];
+        expect(storage.appQuery("sessionReceipts").items).toHaveLength(0);
+        const broken = raw([[10, "not JSON", row[2], row[3]], [11, row[1], null, row[3]],
+          [12, row[1], [...row[2].slice(0, 4), "truncated"], row[3]], row]);
+        expect(await send(broken)).toEqual({ committed: ["cup:0"], rejected: ["cup:10", "cup:11", "cup:12"] });
+        const altered = await make(1);
+        altered.proposal.transcript = "[[1,4]]";
+        const forged = await make(2);
+        forged.approvals[0]!.proof = "A".repeat(43);
+        const replaced = await make(3);
+        replaced.approvals[1]!.signature = "A".repeat(86);
+        const deadline = await make(4);
+        deadline.approvals[1]!.until -= 1;
+        const nonterminal = await make(5, "[[1,1]]");
+        const wrongVersion = await make(6, "[[1,4]]", "match-2");
+        const complete = await make(255, "[[1,5]]");
+        const [compressed] = await packDirectApprovals([first, altered, forged, replaced, deadline, nonterminal, wrongVersion, complete]);
+        expect(compressed!.payload[0]).toBe("z");
+        const saved = { committed: ["cup:0", "cup:255"], rejected: ["cup:1", "cup:2", "cup:3", "cup:4", "cup:5", "cup:6"] };
+        expect(await send(compressed!)).toEqual(saved);
+        const page = () => JSON.parse(String(storage.appQuery("sessionReceipts").items[0]!.checkpoint));
+        expect(page()[0][1]).toEqual([3]);
+        expect(page()[1]).toBeNull();
+        expect(page()[255][1]).toEqual([5]);
+        deploy();
+        const retry = await runtime.runMutation("cup:save", compressed, { user: { id: "collector" } });
+        expect(retry.value).toEqual(saved);
+        expect(retry.invalidatedTables).toEqual([]);
+        const [again] = await packDirectApprovals([await make(0), await make(255, "[[1,7]]"), await make(1)]);
+        expect(await send(again!)).toEqual({ committed: ["cup:0", "cup:1"], rejected: ["cup:255"] });
+        expect(page()[255][1]).toEqual([5]);
+        expect(storage.appQuery("sessionReceipts").items).toHaveLength(1);
+      } finally {
+        runtime.close();
+        storage.close();
+      }
+    });
+  }
 });
 
 describe("direct settlements", () => {

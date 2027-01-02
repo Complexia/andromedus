@@ -6,6 +6,7 @@ import {
   type RegisteredQueue,
 } from "./functions.js";
 import { validateArgs, validateReturn } from "./values.js";
+import type { DirectGrant, SignedSlot } from "./session-codec.js";
 
 type Data = Record<string, any>;
 type Call = (request: string) => Promise<string>;
@@ -20,6 +21,10 @@ export function hostedServices(call: Call, stage?: (data: string | null, until: 
   }
   return {
     __session: {
+      grant: (path: string, publicKey: string) => invoke("sessionGrant", { path, publicKey }),
+      verify: (grants: (DirectGrant | null)[]) => invoke("sessionVerify", { grants }),
+      collect: (group: string, waitMs: number, slots: SignedSlot[]) =>
+        invoke("sessionCollect", { group, waitMs, slots }),
       async read(room: string, expectedHub: string, receipt: boolean | "batch" = false) {
         if (receipt === "batch") {
           const frame = await invoke("sessionRead", { room, expectedHub, inline: true, batch: true });

@@ -1,7 +1,17 @@
 import { AppError } from "./functions.js";
 
+/** Public, scoped proof of a signed-in player's temporary verification key. */
+export type DirectGrant = { actor: string; publicKey: string; expiresAt: number; proof: string };
+export type SignedSlot = { slot: number; entry?: [string, unknown[]]; until?: number };
+
 export interface SessionBridge {
   digest?(claim: string): string;
+  subtle?: SubtleCrypto;
+  grant?(path: string, publicKey: string): Promise<DirectGrant>;
+  verify?(grants: (DirectGrant | null)[]): Promise<{
+    valid: boolean[]; now: number; projectId: string; path: string; hub: string;
+  }>;
+  collect?(group: string, waitMs: number, slots: SignedSlot[]): Promise<void>;
   read(room: string, expectedHub: string, receipt?: boolean | "batch"): Promise<{
     path: string; now: number; hub: string; data: string | null;
     rows?: Record<string, unknown>[];

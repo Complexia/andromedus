@@ -48,7 +48,7 @@ use their own immutable room receipts. Deploy a compatible runtime before
 enabling `batch` in the SDK. A hub holds up to 256 pending first approvals
 for 30 seconds each, separate from its live session rooms. Final approvals
 release their execution slots while waiting. A group flushes at its earliest
-deadline or when the hub reaches 256 waiting replies or 12 MiB of estimated
+deadline or when the hub reaches 256 waiting slots or 12 MiB of estimated
 arguments and read dependencies. The hub checks each room's eligibility
 again before one synchronous commit. Redeploying discards pending approvals.
 Committed slots survive retries and restarts.
@@ -63,6 +63,30 @@ excludes only the measured wait, capped at the configured window. Failed
 calls and slow execution still persist. To compare receipt writes and
 account overhead, build the sibling SDK and run
 `node scripts/smoke-sessions.mjs --direct-batches 256 50` here.
+
+[Locally signed approvals](../sdk/examples/sessions/README.md#sign-approvals-locally)
+use the same receipt table and queue. Update the Worker before deploying
+handlers built with the new SDK. No migration or key table is needed.
+The authenticated join binds a public P-256 key to one player, project,
+hub, auth policy and settlement handler for up to 15 minutes, capped by
+the player's token expiry. Managed identities and JWKS-only projects need
+the platform's managed signing secret. Other external identities use the
+project signing secret. Keep these secrets on the server.
+Socket admission and in-band token refresh save a policy fingerprint in the
+attachment. A changed policy, rotated key or pre-upgrade socket requires
+fresh authentication before registration or submission. Rooms accept
+receipts only on the game-assigned hub, which defaults to `global`.
+
+The hub checks grants and the deployed game verifies both signatures
+and replays each match. One authenticated collector call carries up to 64
+series in a single group. It counts as one function call, and only a new
+checkpoint or a changed checkpoint counts as a receipt write. The queue
+rechecks grant deadlines, signing policy and read dependencies before
+commit. A stale roster read or a deployment change can abort the packet.
+Individual invalid approvals and conflicting results leave other valid
+slots eligible. Replies contain room IDs only. A retry never replaces an
+existing slot. To exercise the full path, including a Worker restart, run
+`node scripts/smoke-sessions.mjs --direct-signed 256 25 varied`.
 
 The runtime caps bundles at 768 KiB, variables at 64 KiB and concurrent calls at 16 per hub. Each standard attempt gets 50 ms of isolate CPU time and a five-second response deadline. Database access is limited to 100 calls, four searches and 4 MiB of aggregate RPC data per attempt. Project payload, storage and event quotas also apply. Paginate long queries with non-null scalar sort keys. Search and post-filter expressions cannot be combined with pagination.
 
