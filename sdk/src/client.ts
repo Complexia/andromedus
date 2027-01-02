@@ -327,7 +327,7 @@ function createDefaultBrowserLifecycle(): LiveLifecycleAdapter | null {
   };
 }
 
-function jwtPayload(token: string | null): { exp?: unknown; sub?: unknown } | null {
+function jwtPayload(token: string | null): { exp?: unknown; sub?: unknown; iss?: unknown; sid?: unknown } | null {
   if (!token) return null;
   const parts = token.split(".");
   if (parts.length !== 3 || !parts[1]) return null;
@@ -763,6 +763,10 @@ let nextCacheScope = 0;
 export class AndromedusClient {
   // Never place a credential (or even a hash of one) in a query key.
   private cacheScope = ++nextCacheScope;
+  // A local lifetime guard for device signers, never a credential. A
+  // reconnect or refresh within the same login does not renew a grant.
+  private directScope = 0;
+  readonly getDirectScope = () => this.directScope;
   private computeScope = 0;
   private readonly jobWatches = new Set<() => void>();
   readonly getComputeScope = () => this.computeScope;
@@ -797,10 +801,12 @@ export class AndromedusClient {
     if (prevToken !== token) this.streamSubject = undefined;
     this.hasResolvedToken = true;
     if (changed) {
-      const subject = jwtPayload(token)?.sub;
-      const sameSubject = subject === jwtPayload(prevToken)?.sub;
+      const previous = jwtPayload(prevToken), next = jwtPayload(token);
+      const subject = next?.sub;
+      const sameSubject = subject === previous?.sub;
       const preserve = opts?.preserveCursors && prevToken && token && sameSubject;
       const changedAccount = !sameSubject || typeof subject !== "string" || !subject;
+      if (changedAccount || previous?.iss !== next?.iss || previous?.sid !== next?.sid) this.directScope++;
       if (changedAccount) {
         this.resetCompute();
         this.closeStreams();
@@ -1162,6 +1168,7 @@ export class AndromedusClient {
   /** Replace the dynamic token provider without tearing down an active connection. */
   setTokenProvider(getToken: TokenProvider | undefined): void {
     if (getToken !== this.getTokenFn) {
+      this.directScope++;
       this.tokenEpoch++;
       this.pendingToken = undefined;
       this.getTokenFn = getToken;
@@ -1252,6 +1259,7 @@ export class AndromedusClient {
     this.rejectReadyWaiters(new AndromedusError("network", "WebSocket closed while waiting for RPC response."));
     this.setStatus("idle");
     if (options?.discardSession) {
+      this.directScope++;
       this.resetCompute();
       this.closeStreams();
       for (const doc of [...this.docs.values()]) doc.dispose();
@@ -1320,6 +1328,7 @@ export class AndromedusClient {
 
   /** Disconnect, abort any in-flight token fetch, and release all listeners and subscriptions. */
   dispose(): void {
+    this.directScope++;
     this.resetCompute();
     this.disconnect();
     for (const doc of [...this.docs.values()]) doc.dispose();
@@ -1366,6 +1375,7 @@ export class AndromedusClient {
   }
 
   async setToken(token: string | null): Promise<LiveAuthState> {
+    if (!this.hasResolvedToken || (!token && !this.currentToken)) this.directScope++;
     this.tokenEpoch++;
     this.pendingToken = undefined;
     this.stoppedByClose = false;
@@ -2135,6 +2145,8 @@ export class AndromedusClient {
     }
 
     if (!res.ok) {
+      // A late failure for a replaced token must not invalidate a newer login.
+      if (res.status === 401 && token && token === this.currentToken) this.directScope++;
       throw normalizeWireError(
         parsed,
         `Andromedus ${kind} "${path}" failed (${res.status}).`,
@@ -2408,6 +2420,8 @@ export class AndromedusClient {
   }
 
   private setAuthState(next: LiveAuthState): void {
+    if (this.authState.authenticated && next.authenticated && this.authState.user?.id !== next.user?.id)
+      this.directScope++;
     const same =
       this.authState.authenticated === next.authenticated &&
       this.authState.expiresAt === next.expiresAt &&
@@ -3004,6 +3018,7 @@ export class AndromedusClient {
       socketAuthErr,
     );
     if (classifiedAuth) {
+      this.directScope++;
       this.setAuthState(INITIAL_AUTH_STATE);
       if (!classifiedAuth.emitted) {
         this.emitError(classifiedAuth.error);
@@ -3735,6 +3750,7 @@ export class AndromedusClient {
       }
 
       case "auth_error": {
+        this.directScope++;
         const err = new AndromedusError(normalizeServerErrorCode(msg.code), msg.message, {
           status: msg.code === "limit_exceeded" ? 429 : 401,
         });

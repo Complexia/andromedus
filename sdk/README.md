@@ -59,6 +59,9 @@ requires both players' approval. If players already join a match and can
 send their approvals to a collector, [sign locally](examples/sessions/README.md#sign-approvals-locally)
 and submit up to 64 short series in one authenticated request. The server
 checks both keys, the current roster and each replay before saving.
+For [rematches](examples/sessions/README.md#reuse-a-join-for-rematches),
+`createDirectPlayer` lets each device join once and approve new games
+locally while its grant and server-assigned rooms last.
 This opt-in path requires matching SDK and Worker builds.
 Use authoritative Sessions for timing, hidden state and competitive play.
 

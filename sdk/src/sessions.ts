@@ -486,3 +486,4 @@ export {
   type DirectAcknowledgment, type DirectApproval, type DirectPacket, type DirectSubmission,
 } from "./direct-approvals.js";
 export type { DirectGrant } from "./session-codec.js";
+export { createDirectPlayer, type DirectRegistration, type DirectSeat } from "./direct-player.js";

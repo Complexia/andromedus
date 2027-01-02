@@ -39,6 +39,7 @@ suffix. A prediction can change when an earlier edit arrives.
 | A shared cloud result | Both players approve the same series with `defineDirectSettlement` | Typically two authenticated mutations per series, plus any retries or app reads |
 | Many small results that finish together | `directBatchRoom` and `defineDirectSettlement` with `batch` | Same approvals, one receipt write per group per flush |
 | Many independent matches with an existing join and collector | `createDirectSigner` and `defineSignedDirectSettlement` | One authenticated mutation per packet of up to 64 series, plus joins and any retries |
+| Repeated games with the same partner and a collector | [`createDirectPlayer`](#reuse-a-join-for-rematches) | One registration per player for up to 256 assigned rooms during the grant, plus collector submissions |
 | Progress after a disconnect, server time or server-controlled ordering | `defineSession` with `openSession` or `openOptimisticSession` | Commands and checkpoints during play |
 
 ### Send inputs between two players
@@ -208,7 +209,8 @@ for registration, renewals, collector traffic and any reads as well as saves.
    the shared checkpoint limits above. Give each match a permanent,
    server-assigned slot on one hub. Reserve different groups for different
    handlers. The [backend example](andromedus/signed.mjs) gives Alice and
-   Bob `signed:0`, Carol and Dave `signed:1`, and authorizes `curator` to submit.
+   Bob `signed:0` and `signed:2`, Carol and Dave `signed:1` and `signed:3`,
+   and authorizes `curator` to submit.
    The default hub is `global`. On sharded projects set `hub(room)` in
    `defineSignedDirectSettlement` and create each player and collector client
    with that `hub`. The SDK's `client.mutation(ref, args)` uses the client's
@@ -216,7 +218,8 @@ for registration, renewals, collector traffic and any reads as well as saves.
 2. In your authenticated join mutation, check membership and call
    `grantDirectKey(ctx, publicKey, "signed:submit")`. Choose the destination
    on the server. Add this to the normal join to avoid an extra round trip.
-3. On each device, create a signer in a secure browser context (HTTPS or
+3. For repeated games, [reuse the join](#reuse-a-join-for-rematches).
+   For a single game, create a signer in a secure browser context (HTTPS or
    localhost). For Node without global Web Crypto, pass `webcrypto.subtle`
    from `node:crypto` to `createDirectSigner`. Keep the signer on that device.
 
@@ -306,6 +309,81 @@ one. The default client can use an open RPC-capable connection, or set
 and any writes. Include connection setup, connection time and any idle
 periods when comparing this with HTTP.
 
+### Reuse a join for rematches
+
+If several rounds can share one save, use `board.nextRound()` between
+them. This avoids a separate receipt and collector request for each
+round. If every series needs its own save, the server can assign rooms
+in advance. Return the other room IDs in `rematches` on the authenticated
+join. Use up to 255 distinct additional slots with **the same ordered pair, hub
+and settlement handler**. Each room needs its own permanent slot. Keep the
+join safe to repeat for renewals. For example, the gallery gives Alice
+and Bob `signed:0` and `signed:2` in one call per player.
+
+```js
+// In the join mutation, after looking up this player's assignment on the server.
+const { players, rooms } = requireMember(ctx, room);
+const grant = await grantDirectKey(ctx, publicKey, "signed:submit");
+return { players, grant, rematches: rooms.filter(id => id !== room) };
+```
+
+Make one player per client and join handler, outside the game loop. Each
+device calls the same code. For Node without global Web Crypto, pass
+`{ subtle: webcrypto.subtle }` as the third argument to `createDirectPlayer`.
+
+```js
+import { createDirectPlayer, createDirectSession } from "andromedus/sessions";
+import { paint } from "./andromedus/direct-rules.mjs";
+
+const player = createDirectPlayer(client, api.signed.join);
+async function start(room) {
+  const seat = await player.join(room);
+  const board = createDirectSession(paint, seat);
+  return {
+    board, rooms: seat.rooms,
+    async approve() {
+      const proposal = board.proposal(); // after both players have sealed
+      return { proposal, approval: await seat.approve(proposal) };
+    },
+  };
+}
+
+const first = await start("signed:0");
+// Play, seal and submit this board. When both peers choose a rematch,
+// confirm the new room is in first.rooms and has never been played.
+const next = await start("signed:2");
+```
+
+While the grant is valid, joining an assigned rematch and approving its
+sealed replay need no server call. Each player signs again for that room.
+The collector still submits the result. The server checks both approvals
+and the **current** roster before saving. A removed player can finish
+playing locally and still be denied a save. Keep ordinary authenticated
+joins for games that need a fresh eligibility decision before play.
+
+- `seat.rooms` includes the requested room and any other rooms supplied at
+  registration. It can include completed games. Never infer assignments
+  from a slot number. Omitting `rematches` allows reuse only for that room.
+- The player keeps up to 256 room assignments in memory. An unlisted,
+  evicted or expired room needs a new join. Concurrent requests share a
+  pending registration when it covers their rooms. After expiry, even
+  `seat.approve()` can renew through the join. It refuses to approve a
+  different actor or ordered pair. `seat.expiresAt` is the deadline at join.
+  Use the returned approval's `until` when sending it to a collector.
+- Call `player.clear()` on exit or external account changes. The gallery's
+  `leaveGallery(client)` does this. Clearing invalidates issued seats and
+  pending work. A normal reconnect or token refresh for the same login
+  keeps the original deadline. Sign-out, changing the client's token
+  provider, discarding the session or disposing the client invalidates
+  local seats. Cached joins skip `getToken`, so tell the client about
+  account changes promptly. Clearing local state cannot revoke approvals
+  already sent. Enforce revocations at settlement.
+
+Use the same client as the lobby if it already has an authenticated
+connection to the right hub. Opening a new player socket solely for a
+join adds an upgrade and connection accounting. HTTP works for games
+that otherwise play over a peer connection.
+
 ### Measure direct play
 
 Run from the public repository root after building the SDK.
@@ -326,6 +404,10 @@ Run from the public repository root after building the SDK.
 (cd runtime && node scripts/smoke-sessions.mjs --direct-signed 256 1500 full 32 cold)
 (cd runtime && node scripts/smoke-sessions.mjs --direct-signed 2048 1500 full 32 warm)
 (cd runtime && node scripts/smoke-sessions.mjs --direct-signed 2048 1500 long 32 warm)
+(cd runtime && node scripts/smoke-sessions.mjs --direct-signed 256 1500 full 32 warm 4 fresh)
+(cd runtime && node scripts/smoke-sessions.mjs --direct-signed 256 1500 full 32 warm 4 reuse)
+(cd runtime && node scripts/smoke-sessions.mjs --direct-signed 256 1500 full 32 warm 4 fresh --player-sockets)
+(cd runtime && node scripts/smoke-sessions.mjs --direct-signed 256 1500 full 32 warm 4 reuse --player-sockets)
 ```
 
 The first argument is simulated player-hours at 10 edits per second per
@@ -348,8 +430,8 @@ workload. KV writes, account writes and alarm schedules are separate.
 `--direct-signed` takes 1–2,048 independent pairs and a 1–2,000 ms window.
 It measures joins with and without registering a key, then times signing,
 packing and saving independently of registration. The collector receives
-approvals in memory. One packet counts as one execution. Above 256 pairs,
-the local fixture uses Pro limits to handle four setup calls per pair.
+approvals in memory. One packet counts as one execution. Above 256 total
+series, the local fixture uses Pro limits for the accelerated workload.
 The optional fourth argument sets the number of pairs finishing every
 100 ms (default 32, maximum 64). Use at most 256 cohorts so retries fit
 the approval lifetime. `full` uses the same 4,200 edits
@@ -364,6 +446,27 @@ connected before timing (`warm`). The latter reports setup separately.
 Compare `calls`, HTTP `requests`, socket `upgrades`, inbound `messages` and
 `socketBytes` separately. The harness also exercises the four-player
 gallery, read isolation and fresh approvals submitted on the wrong hub.
+
+To compare repeated games, set the sixth argument to the number of series
+per pair. Use up to 256 pairs and 2,048 series total. Each wave uses a
+different group. The final argument selects a new registration per series
+(`fresh`) or one registration for the assigned rooms (`reuse`, the default).
+Both cases keep the same player clients and skip the keyless control.
+Sum all `Device registration` and `Direct settlements` rows, including
+the first join. `tokenReads` counts player credential lookups during joins.
+`pairP95Ms` times both players joining a room concurrently, with up to
+16 pairs at a time.
+The harness checks every room again after restart. Replays run at full
+speed. The edit time at 10 Hz must fit within 15 minutes, excluding any
+breaks. Shorter logins and idle time can require earlier renewal.
+
+Add `--player-sockets` for up to 256 pairs to measure joins on lobby
+sockets that are already open. The fixture uses Pro limits above 24 pairs
+in this mode. Each `Socket setup` row reports the corresponding group
+of player or collector upgrades separately. Add those rows once when
+modeling newly opened sockets. Include the cost of keeping connections
+alive and closing them separately. The `cold` collector already counts
+its upgrade in the first settlement.
 
 These tests use local processes and loopback
 networking. They do not measure a hosted bill.

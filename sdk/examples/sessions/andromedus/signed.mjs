@@ -3,25 +3,26 @@ import { defineSignedDirectSettlement, directBatchResult, grantDirectKey } from 
 import { v } from "andromedus/values";
 import { paint, packBoard, unpackBoard } from "./direct-rules.mjs";
 
-// Two test matches on the same hub. Use the server's current assignments
+// Two pairs with one rematch each on the same hub. Use the server's current assignments
 // and collector permissions in a real game. Never take the roster from a client.
-const assigned = new Map([
-  ["signed:0", ["alice", "bob"]],
-  ["signed:1", ["carol", "dave"]],
-]);
+const pairs = [
+  { players: ["alice", "bob"], rooms: ["signed:0", "signed:2"] },
+  { players: ["carol", "dave"], rooms: ["signed:1", "signed:3"] },
+];
+const assigned = new Map(pairs.flatMap(pair => pair.rooms.map(room => [room, pair])));
 
 function requireMember(ctx, room) {
-  const players = assigned.get(room);
-  if (!players?.includes(ctx.auth.requireUser().id)) throw new AppError("Not a player");
-  return players;
+  const pair = assigned.get(room);
+  if (!pair?.players.includes(ctx.auth.requireUser().id)) throw new AppError("Not a player");
+  return pair;
 }
 
 export const join = mutation({
   args: { room: v.string(), publicKey: v.string() },
   async handler(ctx, { room, publicKey }) {
-    const players = requireMember(ctx, room);
+    const { players, rooms } = requireMember(ctx, room);
     const grant = await grantDirectKey(ctx, publicKey, "signed:submit");
-    return { players, grant };
+    return { players, grant, rematches: rooms.filter(id => id !== room) };
   },
 });
 
@@ -29,7 +30,7 @@ export const submit = defineSignedDirectSettlement({
   ...paint,
   rosters(ctx, rooms) {
     if (ctx.auth.requireUser().id !== "curator") throw new AppError("Collector required");
-    return rooms.map(room => assigned.get(room) ?? null);
+    return rooms.map(room => assigned.get(room)?.players ?? null);
   },
   result: ({ cells }) => packBoard(cells),
 });

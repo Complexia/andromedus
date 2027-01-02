@@ -478,12 +478,14 @@ describe("DurangoLiveClient", () => {
     const errors: DurangoLiveError[] = [];
     client.onError((e) => errors.push(e));
     const badPromise = client.setToken("bad-token");
+    const beforeRejection = client.getDirectScope();
     ws.simulateServerMessage({
       type: "auth_error",
       code: "token_expired",
       message: "JWT has expired.",
     });
     await expect(badPromise).rejects.toThrow("JWT has expired.");
+    expect(client.getDirectScope()).not.toBe(beforeRejection);
     expect(errors).toHaveLength(1);
     expect(errors[0]!.code).toBe("unauthorized");
     expect(MockWebSocket.instances).toHaveLength(1);
@@ -1610,7 +1612,9 @@ describe("Track 5 hardening: AppError parity, WS RPC timeout, WS auth errors & s
       await flushMicrotasks();
       expect(client.getAuthState().authenticated).toBe(true);
 
+      const beforeClose = client.getDirectScope();
       ws.simulateDrop(closeCode, "Token expired");
+      expect(client.getDirectScope()).not.toBe(beforeClose);
       await expect(pRpc).rejects.toMatchObject({
         code: "unauthorized",
         status: 401,

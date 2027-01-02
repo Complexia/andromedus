@@ -12,7 +12,7 @@ import { createAndromedusClient } from "../../sdk/dist/client.js";
 import { anyApi } from "../../sdk/dist/functions.js";
 import { paint, unpackBoard } from "../../sdk/examples/sessions/andromedus/direct-rules.mjs";
 import { joinBoard, saveBoards } from "../../sdk/examples/sessions/signed-gallery.mjs";
-import { createDirectSession, createDirectSigner, packDirectApprovals, directBatchRoom, replayDirectSession, openOptimisticSession, openSession } from "../../sdk/dist/sessions.js";
+import { createDirectSession, createDirectPlayer, createDirectSigner, packDirectApprovals, directBatchRoom, replayDirectSession, openOptimisticSession, openSession } from "../../sdk/dist/sessions.js";
 import { runCli } from "../../sdk/dist/cli.js";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
@@ -28,8 +28,11 @@ assert.ok(modes.length <= 1, "choose one Sessions measurement mode");
 const [mode] = modes;
 const signed = mode === "--direct-signed";
 const batched = signed || mode === "--direct-batches";
-const batchArgs = batched ? process.argv.slice(process.argv.indexOf(mode) + 1) : [];
+const playerSockets = process.argv.includes("--player-sockets");
+const batchArgs = batched ? process.argv.slice(process.argv.indexOf(mode) + 1)
+  .filter(arg => arg !== "--player-sockets") : [];
 const batchSize = Number(batchArgs[0] ?? 32);
+assert.ok(!playerSockets || (signed && batchSize <= 256), "--player-sockets requires 1–256 signed pairs");
 const batchWait = Number(batchArgs[1] ?? 50); // Zero selects the ordinary per-room control.
 if (batched) {
   assert.ok(Number.isInteger(batchSize) && batchSize > 0 && batchSize <= (signed ? 2048 : 256));
@@ -44,6 +47,18 @@ if (signed) assert.ok(Math.ceil(batchSize / cohortSize) <= 256, "Use larger coho
 const transport = signed ? batchArgs[4] ?? "http" : "http";
 assert.ok(["http", "cold", "warm"].includes(transport));
 const socket = transport !== "http";
+const waves = signed ? Number(batchArgs[5] ?? 1) : 1;
+const strategy = batchArgs[6] ?? "reuse";
+const editsPerSeries = workload === "short" ? 384 : 6 * ticks;
+if (signed) {
+  assert.ok(["reuse", "fresh"].includes(strategy));
+  assert.ok(Number.isInteger(waves) && waves > 0 && waves * batchSize <= 2048);
+  if (waves > 1) {
+    assert.ok(batchSize <= 256, "One receipt group per wave");
+    // The accelerated test must fit a real 15-minute grant at 10 Hz per player.
+    assert.ok(waves * editsPerSeries < 900 * 20, "Too many series for one grant");
+  }
+}
 const adaptive = process.argv.includes("--adaptive");
 assert.ok(!adaptive || mode === "--rematches", "--adaptive requires --rematches");
 const cwd = mkdtempSync(join(root, ".smoke-sessions-"));
@@ -51,9 +66,9 @@ const settlement = mode === "--settlement";
 const steady = mode && mode !== "--batches";
 const countUsage = Boolean(mode);
 const config = {
-  // Each pair runs four setup calls. Use the standard Pro fixture for
-  // multi-group bursts that exceed the Free project's rate limit.
-  ...(signed && batchSize > 256 && { tier: "pro" }),
+  // Use the standard Pro fixture for multi-group bursts. Use the same
+  // limits on both sides of the repeated registration comparison.
+  ...(signed && (batchSize * waves > 256 || (playerSockets && batchSize > 24)) && { tier: "pro" }),
   ...(countUsage && { ownerId: "bench", usageMode: "enforce", updatedAt: new Date().toISOString() }),
   id: "one",
   slug,
@@ -240,12 +255,12 @@ const blue = { cell: 1, ink: "#0000ff" };
 // Submit independent board series with distinct rosters. Use the same
 // workload per room but vary eight cells to catch swapped or leaked results.
 async function testBatches(dispatch, proposal, board) {
-  const players = room => ["red_" + room, "blue_" + room];
   const counts = async () => (await mf.dispatchFetch(api + "/counts?settle")).json();
   const usage = async () => (await mf.dispatchFetch(api + "/counts?usage")).json();
   let requests = 0;
   let requestBytes = 0;
   let socketBytes = 0;
+  let tokenReads = 0;
   const clients = [];
   class CollectorSocket extends WebSocket {
     send(frame) {
@@ -253,7 +268,8 @@ async function testBatches(dispatch, proposal, board) {
       super.send(frame);
     }
   }
-  const make = async (id, viaSocket = false, hub = "global") => {
+  const make = async (id, viaSocket = false, hub = "global", trackToken = false) => {
+    const token = await createClientToken({ secret: config.signingSecret, user: { id } });
     const client = createAndromedusClient({
       url: viaSocket ? (await mf.ready).origin : api, project: slug, publishableKey: pk, hub,
       transport: viaSocket ? "ws" : "http", WebSocket: CollectorSocket,
@@ -262,16 +278,26 @@ async function testBatches(dispatch, proposal, board) {
         requestBytes += Buffer.byteLength(args[1].body);
         return dispatch(...args);
       },
-      token: await createClientToken({ secret: config.signingSecret, user: { id } }),
+      ...(trackToken ? { getToken: () => { tokenReads++; return token; } } : { token }),
     });
     clients.push(client);
     return client;
   };
-  async function series(i) {
+  async function pair(i) {
     const group = i < 256 ? "cup" : "cup" + Math.floor(i / 256);
     const room = batchWait ? directBatchRoom(group, i % 256) : "cup_" + i;
-    const ids = players(room);
-    const [first, second] = await Promise.all(ids.map(id => make(id)));
+    const id = waves > 1 ? i : room;
+    const ids = ["red_" + id, "blue_" + id];
+    // Verification reads after restart use HTTP, independent of the join transport.
+    const users = await Promise.all(ids.map(id => make(id, false, "global", signed && !playerSockets)));
+    const devices = playerSockets ? await Promise.all(ids.map(id => make(id, true, "global", true))) : users;
+    const players = devices.map(client => createDirectPlayer(client, anyApi.play.join));
+    return { room, ids, users, devices, players };
+  }
+  function series(pair, index, wave) {
+    const { ids, users: [first, second], players } = pair;
+    const room = waves > 1 ? directBatchRoom("again" + wave, index) : pair.room;
+    const i = index + wave;
     const tape = JSON.parse(proposal.transcript);
     const expected = board.split("");
     for (let bit = 0; bit < 8; bit++) {
@@ -302,68 +328,80 @@ async function testBatches(dispatch, proposal, board) {
       room, expected: [expected.join(""), board, board],
       async join(withKey) {
         if (!withKey) {
-          for (const response of await Promise.all([first, second].map(c => c.mutation(anyApi.play.join, { room }))))
+          for (const response of await Promise.all(pair.devices.map(c => c.mutation(anyApi.play.join, { room }))))
             assert.deepEqual(response, { players: ids });
           return;
         }
-        const [left, right] = await Promise.all([createDirectSigner(), createDirectSigner()]);
-        const [l, r] = await Promise.all([first.mutation(anyApi.play.join, { room, publicKey: left.publicKey }),
-          second.mutation(anyApi.play.join, { room, publicKey: right.publicKey })]);
+        if (strategy === "fresh") for (const player of players) player.clear();
+        const [l, r] = await Promise.all(players.map(player => player.join(room)));
         assert.deepEqual(l.players, ids);
         assert.deepEqual(r.players, ids);
-        return async () => ({ proposal: a, approvals: await Promise.all([left.approve(l.grant, a), right.approve(r.grant, b)]) });
+        return async () => ({ proposal: a, approvals: await Promise.all([l.approve(a), r.approve(b)]) });
       },
       one: () => first.mutation(anyApi.play.bulk, a),
       two: (overrides = {}) => second.mutation(anyApi.play.bulk, { ...b, ...overrides }),
       read: (target = room) => first.query(anyApi.play.saved, { room: target }),
     };
   }
-  try {
-    const matches = await Promise.all(Array.from({ length: batchSize }, (_, i) => series(i)));
-    await counts();
-    let collector;
+  let collector;
+  async function register(matches, wave) {
     const signers = [];
-    if (signed) {
-      collector = await make("collector", socket);
-      // Compare an app's existing authenticated join with the same join
-      // plus a scoped key. A standalone grant would cost a separate call.
-      for (const withKey of [false, true]) {
-        const start = await usage();
-        for (let i = 0; i < batchSize; i += 16) {
-          const joined = await Promise.all(matches.slice(i, i + 16).map(m => m.join(withKey)));
-          if (withKey) signers.push(...joined);
-        }
-        const enrollment = await counts();
-        const end = await usage();
-        assert.equal(requests, 2 * batchSize);
-        assert.equal(end.written, start.written);
-        assert.equal(end.calls - start.calls, requests);
-        console.log("Device registration", JSON.stringify({ withKey, requests, requestBytes, billedRows: end.written - start.written, ...enrollment }));
-        requests = requestBytes = 0;
+    // Retain the keyless control for the single-series benchmark.
+    for (const withKey of waves === 1 ? [false, true] : [true]) {
+      const start = await usage();
+      const latency = [];
+      for (let i = 0; i < batchSize; i += 16) {
+        const joined = await Promise.all(matches.slice(i, i + 16).map(async match => {
+          const t = performance.now();
+          const sign = await match.join(withKey);
+          latency.push(performance.now() - t);
+          return sign;
+        }));
+        if (withKey) signers.push(...joined);
       }
-      if (transport === "warm") {
-        await new Promise((resolve, reject) => {
-          const timeout = setTimeout(() => reject(Error("Collector connection timeout")), 5000);
-          const stop = collector.onStatus(status => {
-            if (status !== "connected") return;
-            stop();
-            clearTimeout(timeout);
-            resolve();
-          });
-          collector.connect();
-        });
-        const setup = await counts();
-        assert.equal(setup.upgrades, 1);
-        console.log("Socket setup", JSON.stringify(setup));
-        socketBytes = 0;
-      }
+      latency.sort((a, b) => a - b);
+      const enrollment = await counts();
+      const end = await usage();
+      const calls = wave && strategy === "reuse" ? 0 : 2 * batchSize;
+      assert.equal(requests, playerSockets ? 0 : calls);
+      assert.equal(enrollment.messages, playerSockets ? calls : 0);
+      assert.equal(enrollment.upgrades, 0);
+      assert.equal(tokenReads, calls);
+      assert.equal(end.written, start.written);
+      assert.equal(end.calls - start.calls, calls);
+      console.log("Device registration", JSON.stringify({
+        withKey, strategy, wave, calls, requests, tokenReads, requestBytes, socketBytes, billedRows: end.written - start.written,
+        pairP95Ms: +latency[Math.ceil(batchSize * 0.95) - 1].toFixed(3), ...enrollment,
+      }));
+      requests = requestBytes = tokenReads = socketBytes = 0;
     }
+    return signers;
+  }
+  async function warm(role, clients) {
+    const connect = client => new Promise((resolve, reject) => {
+      const timeout = setTimeout(() => reject(Error(role + " connection timeout")), 5000);
+      const stop = client.onStatus(status => {
+        if (status !== "connected") return;
+        stop();
+        clearTimeout(timeout);
+        resolve();
+      });
+      client.connect();
+    });
+    for (let i = 0; i < clients.length; i += 16) await Promise.all(clients.slice(i, i + 16).map(connect));
+    const setup = await counts();
+    assert.equal(setup.upgrades, clients.length);
+    console.log("Socket setup", JSON.stringify({ role, ...setup }));
+    tokenReads = socketBytes = 0;
+  }
+  const sent = [];
+  async function settle(matches, signers, wave) {
+    const initial = sent.length;
     const before = await usage();
     // Same arrival schedule for the receipt-per-room control and every
     // window. By default, 32 pairs finish every 100 ms.
     const start = performance.now();
     const latency = [];
-    const sent = [];
     if (signed) {
       await Promise.all(Array.from({ length: Math.ceil(batchSize / cohortSize) }, async (_, cohort) => {
         if (cohort) await new Promise(r => setTimeout(r, 100 * cohort));
@@ -395,11 +433,12 @@ async function testBatches(dispatch, proposal, board) {
     assert.equal(after.pending, null);
     assert.equal(after.reservations, 0);
     const calls = after.calls - before.calls;
-    assert.equal(calls, signed ? sent.length : 2 * batchSize);
+    assert.equal(calls, signed ? sent.length - initial : 2 * batchSize);
+    assert.equal(tokenReads, 0);
     assert.equal(after.written - before.written, counters.receipts);
     assert.equal(requests, socket ? 0 : calls);
     assert.equal(counters.messages, socket ? calls : 0);
-    assert.equal(counters.upgrades, transport === "cold" ? 1 : 0);
+    assert.equal(counters.upgrades, !wave && transport === "cold" ? 1 : 0);
     if (signed) assert.ok(calls <= batchSize);
     assert.ok(counters.receipts > 0 && counters.receipts <= batchSize);
     if (!batchWait) assert.equal(counters.receipts, batchSize);
@@ -407,12 +446,32 @@ async function testBatches(dispatch, proposal, board) {
     console.log("Direct settlements", JSON.stringify({
       matches: batchSize, rounds: batchSize * 3, requests, maxWaitMs: batchWait, elapsedMs,
       ...(signed && { workload, cohortSize, transport, tier: config.tier ?? "free",
-        editsPerSeries: workload === "short" ? 384 : 6 * ticks }),
+        editsPerSeries, strategy, wave }),
       requestBytes, socketBytes, calls, billedRows: after.written - before.written,
       p50Ms: Math.round(latency[Math.ceil(batchSize * 0.5) - 1]),
       p95Ms: Math.round(latency[Math.ceil(batchSize * 0.95) - 1]), ...counters,
     }));
+    requests = requestBytes = socketBytes = 0;
+    return calls;
+  }
+  try {
+    const pairs = await Promise.all(Array.from({ length: batchSize }, (_, i) => pair(i)));
+    await counts();
+    const connected = playerSockets ? pairs.flatMap(pair => pair.devices) : [];
+    if (playerSockets) await warm("players", connected);
+    if (signed) collector = await make("collector", socket);
+    const matches = [];
+    let sampleSigner, calls = 0;
+    for (let wave = 0; wave < waves; wave++) {
+      const current = pairs.map((pair, i) => series(pair, i, wave));
+      const signers = signed ? await register(current, wave) : [];
+      if (!wave && transport === "warm") await warm("collector", [collector]);
+      calls += await settle(current, signers, wave);
+      matches.push(...current);
+      sampleSigner = signers.at(-1);
+    }
     if (socket) collector.disconnect();
+    for (const client of connected) client.disconnect();
     await mf.dispose();
     mf = boot();
     // Retry via HTTP after restart, including saves that arrived over a socket.
@@ -429,9 +488,9 @@ async function testBatches(dispatch, proposal, board) {
         assert.deepEqual(reply.rejected, []);
         assert.ok(reply.committed.length);
       }
-      const sample = await signers[0]();
+      const sample = await sampleSigner();
       const [altered] = await packDirectApprovals([{ ...sample, proposal: { ...sample.proposal, transcript: "[[0,128,1,128]]" } }]);
-      assert.deepEqual(await collector.mutation(anyApi.play.submit, altered), { committed: [], rejected: [first.room] });
+      assert.deepEqual(await collector.mutation(anyApi.play.submit, altered), { committed: [], rejected: [last.room] });
       await assert.rejects(clients[0].mutation(anyApi.play.submit, sent[0]));
     } else for (const match of [last, first]) {
       for (const reply of [await match.one(), await match.two()]) {
@@ -439,40 +498,51 @@ async function testBatches(dispatch, proposal, board) {
         assert.deepEqual(reply.results.map(unpackBoard), match.expected);
       }
     }
-    await assert.rejects(first.read(first === last ? directBatchRoom("foreign", 0) : last.room));
+    await assert.rejects(first.read(batchSize === 1 ? directBatchRoom("foreign", 0) : last.room));
     if (!signed) await assert.rejects(first.two({ transcript: "[[0,128,1,128]]" }));
     assert.equal((await counts()).receipts, 0);
     console.log("Verified every room after restart. Duplicate approvals made no receipt writes.");
     if (signed) {
       const [alice, bob, carol, dave, curator] = await Promise.all(["alice", "bob", "carol", "dave", "curator"].map(id => make(id)));
-      const rooms = ["signed:0", "signed:1"];
-      const games = await Promise.all([[alice, bob], [carol, dave]].map(async (pair, i) => {
-        const [a, b] = await Promise.all(pair.map(c => joinBoard(c, rooms[i])));
-        const cross = (x, y) => { a.board.receive(y); b.board.receive(x); };
-        cross(a.board.push(i), b.board.push(64 + i + 1));
-        cross(a.board.push(128), b.board.push(128));
-        cross(a.board.seal(), b.board.seal());
-        const [left, right] = await Promise.all([a.approve(), b.approve()]);
-        assert.equal(left.proposal.transcript, right.proposal.transcript);
-        return { proposal: left.proposal, approvals: [left.approval, right.approval] };
-      }));
-      const start = requests;
-      assert.deepEqual(await saveBoards(curator, games), { committed: rooms, rejected: [] });
-      assert.equal(requests - start, 1);
-      assert.equal((await counts()).receipts, 1);
-      // Repack a retried collection into concurrent requests. Changing the
-      // packet boundaries must preserve both acknowledgments and receipts.
-      assert.deepEqual(await saveBoards(curator, games, { maxMatches: 1 }), { committed: rooms, rejected: [] });
-      assert.equal(requests - start, 3);
-      assert.equal((await counts()).receipts, 0);
-      for (const [i, player] of [alice, carol].entries()) {
-        const room = rooms[i];
-        const cells = ".".repeat(i) + "rb" + ".".repeat(62 - i);
-        assert.deepEqual(await player.query(anyApi.signed.saved, { room }), [cells]);
-        await assert.rejects(player.query(anyApi.signed.saved, { room: rooms[1 - i] }));
-        await assert.rejects(curator.query(anyApi.signed.saved, { room }));
-        await assert.rejects(alice.query(anyApi.play.artwork, { room }));
+      async function playGallery(offset) {
+        const rooms = [0, 1].map(i => "signed:" + (i + offset));
+        const before = requests;
+        const games = await Promise.all([[alice, bob], [carol, dave]].map(async (pair, i) => {
+          const [a, b] = await Promise.all(pair.map(c => joinBoard(c, rooms[i])));
+          assert.deepEqual(a.rooms, ["signed:" + i, "signed:" + (i + 2)]);
+          const cross = (x, y) => { a.board.receive(y); b.board.receive(x); };
+          cross(a.board.push(i + offset), b.board.push(64 + i + offset + 1));
+          cross(a.board.push(128), b.board.push(128));
+          cross(a.board.seal(), b.board.seal());
+          const [left, right] = await Promise.all([a.approve(), b.approve()]);
+          assert.equal(left.proposal.transcript, right.proposal.transcript);
+          return { proposal: left.proposal, approvals: [left.approval, right.approval] };
+        }));
+        assert.equal(requests - before, offset ? 0 : 4);
+        const start = requests;
+        assert.deepEqual(await saveBoards(curator, games), { committed: rooms, rejected: [] });
+        assert.equal(requests - start, 1);
+        assert.equal((await counts()).receipts, 1);
+        // Moving the packet boundaries on retry must preserve both acknowledgments and receipts.
+        assert.deepEqual(await saveBoards(curator, games, { maxMatches: 1 }), { committed: rooms, rejected: [] });
+        assert.equal(requests - start, 3);
+        assert.equal((await counts()).receipts, 0);
+        for (const [i, player] of [alice, carol].entries()) {
+          const room = rooms[i];
+          const cells = ".".repeat(i + offset) + "rb" + ".".repeat(62 - i - offset);
+          assert.deepEqual(await player.query(anyApi.signed.saved, { room }), [cells]);
+          await assert.rejects(player.query(anyApi.signed.saved, { room: rooms[1 - i] }));
+          await assert.rejects(curator.query(anyApi.signed.saved, { room }));
+          await assert.rejects(alice.query(anyApi.play.artwork, { room }));
+        }
+        return games;
       }
+      const games = await playGallery(0);
+      await mf.dispose();
+      mf = boot();
+      const rematches = await playGallery(2);
+      assert.equal(rematches[0].approvals[0].publicKey, games[0].approvals[0].publicKey);
+      assert.deepEqual(await alice.query(anyApi.signed.saved, { room: "signed:0" }), ["rb" + ".".repeat(62)]);
       // Fresh, valid grants on a different hub still can't fork the receipt.
       const [red, blue, other] = await Promise.all(["alice", "bob", "curator"].map(id => make(id, false, "shard-1")));
       const proposal = games[0].proposal;
@@ -486,7 +556,7 @@ async function testBatches(dispatch, proposal, board) {
       assert.deepEqual(await other.mutation(anyApi.signed.submit, packet),
         { committed: [], rejected: [proposal.room] });
       assert.equal(await red.query(anyApi.signed.saved, { room: proposal.room }), null);
-      console.log("Signed gallery passed with four players and one collector.");
+      console.log("Signed gallery passed with four players, one collector and no rematch joins after restart.");
     }
   } finally {
     for (const client of clients) client.disconnect();
@@ -631,14 +701,26 @@ try {
     appendFileSync(join(cwd, "andromedus/play.mjs"), `
       import { grantDirectKey, defineSignedDirectSettlement } from "andromedus/sessions";
       import { mutation } from "andromedus/functions";
-      const roster = (_, room) => ["red_" + room, "blue_" + room];
+      // Repeated waves use one distinct group per wave and stable pairs by slot.
+      const groups = Array.from({ length: ${waves} }, (_, i) => "again" + i);
+      function roster(_, room) {
+        if (groups.length === 1) return ["red_" + room, "blue_" + room];
+        const [group, slot] = room.split(":");
+        if (!groups.includes(group) || !Number.isInteger(+slot) || +slot < 0 || +slot >= ${batchSize} ||
+            room !== group + ":" + (+slot)) return null;
+        return ["red_" + slot, "blue_" + slot];
+      }
       export const join = mutation({
         args: { room: v.string(), publicKey: v.optional(v.string()) },
         async handler(ctx, { room, publicKey }) {
           const players = roster(ctx, room);
-          if (!players.includes(ctx.auth.requireUser().id)) throw new AppError("Not a player");
+          if (!players?.includes(ctx.auth.requireUser().id)) throw new AppError("Not a player");
           if (!publicKey) return { players };
-          return { players, grant: await grantDirectKey(ctx, publicKey, "play:submit") };
+          const grant = await grantDirectKey(ctx, publicKey, "play:submit");
+          if (${waves === 1 || strategy === "fresh"}) return { players, grant };
+          const slot = room.split(":")[1];
+          const rematches = groups.map(id => id + ":" + slot).filter(id => id !== room);
+          return { players, grant, rematches };
         },
       });
       export const submit = defineSignedDirectSettlement({
@@ -656,7 +738,7 @@ try {
       export const saved = query({
         args: { room: v.string() },
         async handler(ctx, { room }) {
-          if (!roster(ctx, room).includes(ctx.auth.requireUser().id)) throw new AppError("Not a player");
+          if (!roster(ctx, room)?.includes(ctx.auth.requireUser().id)) throw new AppError("Not a player");
           const boards = ${batchWait ? "await directBatchResult(ctx.db, room)" :
             'JSON.parse((await ctx.db.get("sessionReceipts", room)).checkpoint).results'};
           return boards?.map(unpackBoard) ?? null;
