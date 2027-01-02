@@ -434,7 +434,7 @@ export interface DevStorage {
   appSqlQuery(sql: string, params?: readonly unknown[]): AppSqlQueryResult;
   appSqlMutate(sql: string, params?: readonly unknown[]): AppSqlMutateResult;
   appRunRead<T>(fn: () => Promise<T>): Promise<T>;
-  appRunInTransaction<T>(fn: () => Promise<T> | T): Promise<T>;
+  appRunInTransaction<T>(fn: () => Promise<T> | T, afterCommit?: () => void): Promise<T>;
   appRecordChanges(changes: readonly RowChange[], opts?: AppRecordChangesOptions): AppRecordChangesResult;
   appGetChangeLogStatus(): AppChangeLogStatus;
   appListChangesSince(sinceSeq: number, limit?: number): RowChange[];
@@ -4596,7 +4596,7 @@ class SqliteDevStorage implements DevStorage {
     }
   }
 
-  async appRunInTransaction<T>(fn: () => Promise<T> | T): Promise<T> {
+  async appRunInTransaction<T>(fn: () => Promise<T> | T, afterCommit?: () => void): Promise<T> {
     if (this.txLocal.getStore() === true) {
       const sp = `sp_${++this.txSavepointSeq}`;
       this.db.exec(`SAVEPOINT ${sp}`);
@@ -4627,6 +4627,7 @@ class SqliteDevStorage implements DevStorage {
       try {
         const result = await this.txLocal.run(true, () => Promise.resolve(fn()));
         this.db.exec("COMMIT");
+        afterCommit?.();
         return result;
       } catch (err) {
         try {
@@ -6576,7 +6577,7 @@ class JsonDevStorage implements DevStorage {
     }
   }
 
-  async appRunInTransaction<T>(fn: () => Promise<T> | T): Promise<T> {
+  async appRunInTransaction<T>(fn: () => Promise<T> | T, afterCommit?: () => void): Promise<T> {
     if (this.txLocal.getStore() === true) {
       const snapshot = structuredClone(this.data);
       try {
@@ -6600,6 +6601,7 @@ class JsonDevStorage implements DevStorage {
       const result = await this.txLocal.run(true, () => Promise.resolve(fn()));
       this.inTransaction = false;
       this.persist();
+      afterCommit?.();
       return result;
     } catch (err) {
       this.data = snapshot;

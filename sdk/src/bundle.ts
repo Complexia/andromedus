@@ -2802,7 +2802,7 @@ export async function bundleFunctions(
     alias: {
       andromedus: sdkFile("index"),
       ...Object.fromEntries(
-        ["functions", "server", "schema", "values", "reactivity", "access"].map((file) => ["andromedus/" + file, sdkFile(file)]),
+        ["functions", "server", "schema", "values", "reactivity", "access", "sessions"].map((file) => ["andromedus/" + file, sdkFile(file)]),
       ),
     },
     logLevel: "silent",

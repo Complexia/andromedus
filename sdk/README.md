@@ -38,6 +38,13 @@ See [game recipes](https://andromedus.dev/games), [publishing options](https://a
 and the [checkpoint example](https://github.com/Complexia/andromedus/tree/main/sdk/examples/checkpoints).
 The client examples work without a game SDK.
 
+### Authoritative Sessions (prototype)
+
+[Sessions](examples/sessions/README.md) let server rules order player inputs,
+advance a simulation on demand and commit one durable outcome. Try the sprint
+and shared pixel board with the matching development SDK and runtime. Use
+Streams for replaceable movement between snapshots.
+
 ### Stream positions and save replays
 
 Use Andromedus 0.18.0 or newer. The client waits for the server to

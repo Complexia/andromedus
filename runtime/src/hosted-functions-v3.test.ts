@@ -205,6 +205,33 @@ const benchSchema: SchemaSnapshot = {
 // ---------------------------------------------------------------------------
 
 describe("v3 upgrade 1: predicate-level OCC & KeyLockManager", () => {
+  test("room contention returns a retryable conflict before exhausting storage calls", async () => {
+    const path = "game:play";
+    const entrypoint: MockEntrypoint = {
+      describe: async () => JSON.stringify([[path, "mutation", "public"]]),
+      run: async (input, _db, storage) => {
+        const { now } = JSON.parse(await storage(JSON.stringify({ op: "sessionRead", room: "test" })));
+        // A fresh command wins every time the original command is retried.
+        if ((input.user as { id: string }).id === "first") {
+          await h.hosted.invoke("mutation", { path, args: {} }, { id: "peer" }, false, "", makeTrace());
+        }
+        await storage(JSON.stringify({ op: "sessionWrite", data: "ok", until: now + 30000 }));
+        return JSON.stringify({ value: true });
+      },
+    };
+    const h = createHostedHarness({
+      schema: benchSchema,
+      entrypoint,
+      manifest: { queries: [], mutations: [{ path, kind: "mutation", visibility: "public" }], actions: [] },
+    });
+    await h.deploy();
+    const trace = makeTrace();
+    await expect(h.hosted.invoke("mutation", { path, args: {} }, { id: "first" }, false, "", trace))
+      .rejects.toMatchObject({ code: "conflict" });
+    expect(trace.storageCalls).toBe(8);
+    expect(trace.retries).toBe(3);
+  });
+
   test("16 concurrent uncontended RMWs (c0..c15) succeed 100% with 0 retries and 0 409s", async () => {
     const entrypoint: MockEntrypoint = {
       describe: async () => JSON.stringify([["counters:inc", "mutation", "public"]]),

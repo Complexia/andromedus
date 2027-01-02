@@ -34,12 +34,14 @@ import {
   httpRouter,
   internalMutation,
   mutation,
+  makeFunctionReference,
   query,
   action,
 } from "./functions.js";
 import { defineSchema, defineTable } from "./schema.js";
 import { AndromedusError } from "./types.js";
 import { v } from "./values.js";
+import { defineSession, sessionTable, openSession, type SessionSnapshot } from "./sessions.js";
 
 function createMockLiveBridge() {
   const published: Array<{ topic: string; event: string; payload: unknown }> = [];
@@ -2092,5 +2094,120 @@ describe("Track 4 Hardening: SQL sandbox bypasses, native SQLite aggregate(), an
       storage.close();
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+
+describe("authoritative sessions", () => {
+  for (const backend of ["sqlite", "json"] as const) {
+    test(`${backend}: ordered inputs, atomic reward and cold recovery fencing`, async () => {
+      const storage = await createDevStorage({ dbPath: ":memory:", backend });
+      const runtime = createBackendRuntime({
+        cwd: process.cwd(), functionsDir: "andromedus", storage, liveBridge: createMockLiveBridge().bridge,
+      });
+      let fail = true;
+      let allowed = true;
+      const play = defineSession({
+        version: "v1", players: () => allowed ? ["a", "b"] : ["b"],
+        input: v.int(), initial: () => 0, checkpointEvery: 2,
+        apply: (score, n) => score + n,
+        finished: score => score >= 4,
+        async commit(db, total) {
+          await db.insert("rewards", { total });
+          if (fail) throw new Error("Cannot pay");
+        },
+      });
+      const schema = defineSchema({ sessions: sessionTable(), rewards: defineTable({ total: v.number() }) });
+      const load = () => runtime.registerModulesInMemory({ schema, modules: { test: { play } } });
+      load();
+      const submit = (command: object, id = "a", version = "v1") => runtime.runMutation<SessionSnapshot<number>>(
+        "test:play", { room: "r", version, command }, { user: id ? { id } : null },
+      );
+      const input = (seq: number, epoch = 1) => ({ type: "input", epoch, seq, input: 1 });
+      const open = { type: "open" };
+      try {
+        await expect(submit(open, "")).rejects.toThrow();
+        await expect(submit(open, "c")).rejects.toThrow();
+        await expect(submit(open, "a", "v2")).rejects.toThrow();
+        const start = await submit(open);
+        expect(start.value.epoch).toBe(1);
+        expect((await submit(input(1))).invalidatedTables).toEqual([]);
+        expect((await submit(input(1))).value.state).toBe(1);
+        await expect(submit(input(3))).rejects.toThrow();
+        expect((await submit(input(1), "b")).value.checkpoint).toBe(2);
+        expect((await submit(input(2))).value.state).toBe(3);
+        load();
+        await expect(submit(input(3))).rejects.toThrow();
+        expect((await submit(open)).value).toMatchObject({ state: 2, epoch: 2, lastSeq: 1 });
+        await expect(submit(input(2))).rejects.toThrow();
+        allowed = false;
+        await expect(submit(input(2, 2))).rejects.toThrow();
+        allowed = true;
+        await submit(input(2, 2));
+        await expect(submit(input(3, 2))).rejects.toThrow("Cannot pay");
+        expect((await submit(open)).value.state).toBe(3);
+        fail = false;
+        const finish = await submit(input(3, 2));
+        expect(finish.value.status).toBe("finished");
+        expect((await submit(input(3, 2))).value).toEqual(finish.value);
+        load();
+        expect((await submit(open)).value).toEqual(finish.value);
+        expect(storage.appQuery("rewards").items.map(r => r.total)).toEqual([4]);
+      } finally {
+        runtime.close();
+        storage.close();
+      }
+    });
+  }
+
+  test("expired or over-budget callers cannot run the reducer or finish", async () => {
+    let now = 10000, data: string | null = null, calls = 0;
+    const ctx = {
+      auth: { requireUser: () => ({ id: "a" }) },
+      db: {
+        query: () => ({ where: () => ({ first: async () => row }) }),
+        insert: async (_table: string, fields: object) => { row = { ...fields, _id: "row" }; return "row"; },
+      },
+      __session: {
+        read: async () => ({ path: "test:play", hub: "global", data, now }),
+        write: async (next: string | null) => { data = next; },
+      },
+    };
+    let row: object | null = null;
+    const play = defineSession({
+      version: "v1", players: () => ["a"], lifetimeMs: 1000,
+      input: v.string(), initial: () => 0, finished: () => false,
+      apply: n => n + 1, step: n => { calls++; return n; },
+    });
+    const open = () => play.handler(ctx, { version: "v1", room: "r", command: { type: "open" } });
+    for (let i = 0; i < 60; i++) await open();
+    await expect(open()).rejects.toThrow("rate exceeded");
+    now += 500;
+    expect((await open()).tick).toBe(15);
+    now += 500;
+    expect((await open()).status).toBe("expired");
+    expect(data).toBeNull();
+    expect(calls).toBe(15);
+  });
+
+  test("on a lost reply the client requires reconciliation before another input", async () => {
+    const calls: unknown[] = [];
+    const ref = makeFunctionReference<"mutation", {
+      room: string; version: string;
+      command: { type: "open" } | { type: "sync"; epoch: number } | { type: "input"; input: number; seq: number; epoch: number };
+    }, SessionSnapshot<number>>("game:play");
+    const client = {
+      mutation: async (_ref: unknown, args?: unknown): Promise<any> => {
+        calls.push(args);
+        if (calls.length === 2) throw Error("Lost reply");
+        return { epoch: 1, lastSeq: calls.length > 1 ? 1 : 0, status: "active" };
+      },
+    };
+    const room = await openSession(client, ref, { room: "r", version: "v1" });
+    await expect(room.send(2)).rejects.toThrow("Lost reply");
+    await expect(room.send(3)).rejects.toThrow("resume");
+    await room.resume();
+    await room.send(3);
+    expect(calls.at(-1)).toMatchObject({ command: { type: "input", seq: 2, input: 3 } });
   });
 });

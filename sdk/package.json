@@ -21,6 +21,7 @@
   "files": [
     "dist",
     "examples/local-tasks.mjs",
+    "examples/sessions",
     "examples/checkpoints",
     "examples/stream-rivals.mjs",
     "examples/stream-replays.mjs",
@@ -112,6 +113,11 @@
       "types": "./dist/realtime.d.ts",
       "import": "./dist/realtime.js",
       "default": "./dist/realtime.js"
+    },
+    "./sessions": {
+      "types": "./dist/sessions.d.ts",
+      "import": "./dist/sessions.js",
+      "default": "./dist/sessions.js"
     },
     "./postgres": {
       "types": "./dist/postgres.d.ts",

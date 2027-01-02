@@ -608,6 +608,7 @@ async function buildDefaultModuleAliases(
     const sdkExt = thisFile.endsWith(".ts") ? ".ts" : ".js";
 
     const schemaPath = join(sdkDir, `schema${sdkExt}`);
+    aliases["andromedus/sessions"] = pathToFileURL(join(sdkDir, `sessions${sdkExt}`)).href;
     const accessPath = join(sdkDir, `access${sdkExt}`);
     if (existsSync(accessPath)) aliases["andromedus/access"] = pathToFileURL(accessPath).href;
     const valuesPath = join(sdkDir, `values${sdkExt}`);
@@ -1931,6 +1932,7 @@ export class BackendRuntime {
   private readonly watchEnabled: boolean;
 
   private revision = 0;
+  private rooms = new Map<string, { data: string; until: number }>();
   private activeRevDir: string | null = null;
   private computeTargets = new Map<string, ComputeTarget>();
 
@@ -2020,6 +2022,7 @@ export class BackendRuntime {
       tables = this.storage.appGetSchema().tables.map((t) => t.name);
     }
 
+    this.rooms = new Map();
     this.currentSchema = loaded.schema;
     this.currentHttpRouter = loaded.httpRouter;
     this.functions = loaded.functions;
@@ -2082,6 +2085,7 @@ export class BackendRuntime {
       tables = this.storage.appGetSchema().tables.map((t) => t.name);
     }
 
+    this.rooms = new Map();
     this.currentHttpRouter = reg.http ?? null;
     this.functions = new Map();
     this.computeTargets.clear();
@@ -2698,6 +2702,33 @@ export class BackendRuntime {
         env: { ...this.env },
       };
 
+      // The storage transaction serializes room commands too. Install the
+      // new volatile state only after commit, before releasing its lock.
+      const rooms = this.rooms;
+      let roomKey: string | undefined;
+      let publishRoom: (() => void) | undefined;
+      Object.assign(ctx, {
+        __session: {
+          read: async (room: string) => {
+            if (roomKey || !user) throw Error("Invalid session invocation");
+            roomKey = JSON.stringify([path, room]);
+            const slot = rooms.get(roomKey);
+            const now = Date.now();
+            return { now, path, hub: "global", data: slot && slot.until > now ? slot.data : null };
+          },
+          write: async (data: string | null, until: number) => {
+            const key = roomKey;
+            if (!key || publishRoom) throw Error("Invalid session write");
+            if (until && until <= Date.now()) throw Error("Session expired");
+            if (data && !rooms.has(key) && rooms.size >= 128) {
+              for (const [id, entry] of rooms) if (entry.until <= Date.now()) rooms.delete(id);
+              if (rooms.size >= 128) throw Error("Session capacity exhausted");
+            }
+            publishRoom = () => { if (data === null) rooms.delete(key); else rooms.set(key, { data, until }); };
+          },
+        },
+      });
+
       // Execute handler + return validation + atomic change_log append inside one DB transaction.
       // If anything throws, DB & dev_change_log roll back and ZERO WS deltas / invalidations are emitted!
       let commitSeq = 0;
@@ -2710,8 +2741,9 @@ export class BackendRuntime {
         } else {
           commitSeq = this.storage.appGetChangeLogStatus().latestSeq;
         }
+        if (roomKey && rooms !== this.rooms) throw Error("Session deployment changed");
         return validated;
-      });
+      }, () => publishRoom?.());
 
       // Transaction committed!
       // 1. Flush buffered ctx.live.publish / ctx.live.invalidate / ctx.scheduler calls.

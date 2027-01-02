@@ -18,6 +18,10 @@ export function hostedServices(call: Call) {
     return invoke("schedule", { runAt, name: getFunctionPath(ref), args, options });
   }
   return {
+    __session: {
+      read: (room: string) => invoke("sessionRead", { room }),
+      write: (data: string | null, until: number) => invoke("sessionWrite", { data, until }),
+    },
     scheduler: {
       runAt: (when: number | Date, ...args: ParametersAfterTime) => schedule(Number(when), ...args),
       runAfter: (ms: number, ...args: ParametersAfterTime) => schedule(Date.now() + ms, ...args),

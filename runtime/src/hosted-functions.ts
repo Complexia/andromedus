@@ -1,3 +1,4 @@
+import { SessionMemory } from "./session-memory";
 import { workerModules } from "./compute-wasm";
 import { HostedCompute } from "./compute";
 import type { CapabilityRequest } from "./capabilities";
@@ -18,6 +19,7 @@ import { LiveError, type LiveErrorCode, type LiveHubRuntimeContext, type LiveUse
 const sharedEncoder = new TextEncoder();
 const RECENT_CHANGES_LIMIT = 512;
 const MUTATION_MAX_ATTEMPTS = 12;
+const MAX_STORAGE_CALLS = 8;
 const DEFAULT_MAX_ATTEMPTS = 4;
 const MAX_FAST_COLLECT_ROWS = 16384;
 const APP_ERROR_MAX_MESSAGE = 1024;
@@ -671,6 +673,7 @@ export class HostedFunctions {
   private revision = 0;
   private generation = 0;
   private readonly slots = new InvocationSlots();
+  private sessionMemory?: SessionMemory;
   private readonly keyLocks = new KeyLockManager();
   private readonly cache = new ReadCache();
   private readonly queryCache = new QueryResultCache();
@@ -736,6 +739,7 @@ export class HostedFunctions {
     }
     if (replaced) {
       this.generation++;
+      this.sessionMemory?.clear();
       this.invalidateMetadata();
     }
   }
@@ -1415,7 +1419,11 @@ export class HostedFunctions {
       const snapshot = this.getActiveSchema();
       const maxAttempts = kind === "mutation" ? MUTATION_MAX_ATTEMPTS : DEFAULT_MAX_ATTEMPTS;
       let lastConflictLockKeys: string[] = [];
+      let sessionCommand = false;
       for (let attempt = 0; attempt < maxAttempts; attempt++) {
+        // A retry needs room for both the read and the staged write.
+        // Preserve the original conflict instead of failing mid-attempt.
+        if (sessionCommand && trace.storageCalls + 2 > MAX_STORAGE_CALLS) break;
         // Attempt 0 runs optimistically with zero locking; contended mutation
         // retries acquire sorted per-key FIFO locks across isolate.run + commit.
         let releaseLocks: (() => void) | undefined;
@@ -1453,6 +1461,7 @@ export class HostedFunctions {
           let stepStart: { name: string; kind: string; time: number } | undefined;
           let active = true;
           let failed = false;
+          let room: ReturnType<SessionMemory["begin"]> | undefined;
           let storageWrite = false;
           let pendingCompute = 0;
           let queuedCompute: AbortController | undefined;
@@ -1490,8 +1499,21 @@ export class HostedFunctions {
                     bounded(request, 384 * 1024, "storage request");
                     const operation = JSON.parse(request);
                     const op = operation?.op;
-                    if (op === "checkpoint" ? ++checkpoints > 65 : ++trace.storageCalls > 8)
+                    if (op === "checkpoint" ? ++checkpoints > 65 : ++trace.storageCalls > MAX_STORAGE_CALLS)
                       throw new Error("Capability exhausted.");
+                    if (op === "sessionRead" || op === "sessionWrite") {
+                      if (kind !== "mutation" || !user || key) throw Error("Session requires a direct authenticated mutation.");
+                      if (op === "sessionRead") {
+                        if (room) throw Error("One session per invocation.");
+                        sessionCommand = true;
+                        const at = now();
+                        room = (this.sessionMemory ??= new SessionMemory()).begin(path, operation.room, at);
+                        return JSON.stringify({ data: room.data, now: at, path, hub: this.deps.context().hub });
+                      }
+                      if (!room) throw Error("Read session before staging a change.");
+                      room.stage(operation.data, operation.until);
+                      return "null";
+                    }
                     if (op === "compute") {
                       if (kind !== "action") throw new Error("Denied.");
                       // CPU reservations are irreversible. Never rerun this
@@ -1675,6 +1697,12 @@ export class HostedFunctions {
             intents.length = 0;
             enqueued.length = 0;
           }
+          // Concurrent commands can both have read the same in-memory
+          // revision without touching a DB row. Retry against the winner.
+          if (room && !room.ready(now())) {
+            lastConflictLockKeys = ["room:" + room.key];
+            continue;
+          }
           const commitSeq = this.deps.commit(db, () => {
             // The delivery row itself is the durable receipt. A lost lease aborts
             // all writes, including any new work this delivery attempted to stage.
@@ -1699,6 +1727,7 @@ export class HostedFunctions {
               now() + 86_400_000,
             );
           });
+          room?.commit();
           trace.rowsWritten = db.rowsWritten;
           if (enqueued.length) trace.enqueuedIds = enqueued;
           if (intents.length) {
