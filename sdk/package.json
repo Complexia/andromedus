@@ -1,6 +1,6 @@
 {
   "name": "andromedus",
-  "version": "0.25.0",
+  "version": "0.26.0",
   "description": "Reactive TypeScript backend with SQLite, React subscriptions, local full-stack starters, CLI and MCP tools for coding agents. No account needed locally.",
   "mcpName": "io.github.Complexia/andromedus",
   "homepage": "https://andromedus.dev",
